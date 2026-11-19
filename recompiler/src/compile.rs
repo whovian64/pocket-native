@@ -96,20 +96,30 @@ pub fn objects(dir: &Path, sources: &[String], progress: Progress) -> Result<Vec
     // that reaches memory through the host's view of all of it
     let extra = std::env::var("RECOMP_CFLAGS").unwrap_or_default();
     let extra = extra.as_str();
+    let command = || {
+        let mut command = Command::new(&compiler);
+        command.args(FLAGS).args(if cfg!(windows) { &[][..] } else { UNIX_FLAGS }).args(extra.split_whitespace()).arg("-I").arg(dir);
+        command
+    };
     let compiles = |source: &String| {
         let path = dir.join(source);
-        Command::new(&compiler)
-            .args(FLAGS)
-            .args(if cfg!(windows) { &[][..] } else { UNIX_FLAGS })
-            .args(extra.split_whitespace())
-            .arg("-I")
-            .arg(dir)
-            .arg("-c")
-            .arg(&path)
-            .arg("-o")
-            .arg(path.with_extension("o"))
-            .status()
-            .is_ok_and(|s| s.success())
+        let object = path.with_extension("o");
+        let Ok(output) = command().arg("-c").arg(&path).arg("-o").arg(&object).output() else {
+            return false;
+        };
+        if output.status.success() {
+            return true;
+        }
+        let errors = String::from_utf8_lossy(&output.stderr);
+        let assembly = path.with_extension("s");
+        if errors.contains(OUT_OF_RANGE)
+            && command().arg("-S").arg(&path).arg("-o").arg(&assembly).status().is_ok_and(|s| s.success())
+            && assemble_far(&compiler, &assembly, &object)
+        {
+            return true;
+        }
+        eprint!("{errors}");
+        false
     };
     std::thread::scope(|scope| {
         for _ in 0..jobs {
@@ -156,6 +166,59 @@ pub fn objects(dir: &Path, sources: &[String], progress: Progress) -> Result<Vec
         return Err(format!("{} failed to compile, {}", failures.len(), failures.join(" ")));
     }
     Ok(sources.iter().map(|source| dir.join(source).with_extension("o")).collect())
+}
+
+/// what the assembler says of a branch gcc took for in reach and wasn't,
+/// as gcc 8 does somewhere in Super Street Fighter IV's code.
+const OUT_OF_RANGE: &str = "conditional branch out of range";
+
+/// a conditional branch to target as the opposite one over a plain branch,
+/// which reaches 128 MB, or None for a line that isn't one.
+fn far(line: &str, over: &str) -> Option<String> {
+    const OPPOSITES: [(&str, &str); 10] =
+        [("eq", "ne"), ("cs", "cc"), ("hs", "lo"), ("mi", "pl"), ("vs", "vc"), ("hi", "ls"), ("ge", "lt"), ("gt", "le"), ("cbz", "cbnz"), ("tbz", "tbnz")];
+    let opposite = |op: &str| OPPOSITES.iter().find_map(|&(a, b)| (op == a).then_some(b).or((op == b).then_some(a)));
+    let (op, operands) = line.trim().split_once(char::is_whitespace)?;
+    let (kept, target) = operands.trim().rsplit_once(',').map_or(("", operands.trim()), |(kept, target)| (kept, target.trim()));
+    let op = match opposite(op) {
+        Some(other) => other.to_owned(),
+        None => format!("b.{}", opposite(op.strip_prefix("b.").or(op.strip_prefix('b'))?)?),
+    };
+    let kept = if kept.is_empty() { String::new() } else { format!("{kept}, ") };
+    Some(format!("\t{op}\t{kept}{over}\n\tb\t{target}\n{over}:"))
+}
+
+/// assembles assembly into object, each branch the assembler finds out of
+/// reach put over a plain one, until none is.
+fn assemble_far(compiler: &str, assembly: &Path, object: &Path) -> bool {
+    for round in 0..8 {
+        let Ok(output) = Command::new(compiler).arg("-c").arg(assembly).arg("-o").arg(object).output() else {
+            return false;
+        };
+        if output.status.success() {
+            return true;
+        }
+        let errors = String::from_utf8_lossy(&output.stderr);
+        let far_lines: std::collections::BTreeSet<usize> = errors
+            .lines()
+            .filter(|line| line.ends_with(OUT_OF_RANGE))
+            .filter_map(|line| line.split(": Error:").next()?.rsplit_once(':')?.1.parse().ok())
+            .collect();
+        let Ok(text) = std::fs::read_to_string(assembly) else {
+            return false;
+        };
+        let mut lines: Vec<String> = text.lines().map(str::to_owned).collect();
+        for (i, number) in far_lines.iter().enumerate() {
+            match lines.get(number - 1).and_then(|line| far(line, &format!(".Lpn_far{round}_{i}"))) {
+                Some(replaced) => lines[number - 1] = replaced,
+                None => return false,
+            }
+        }
+        if far_lines.is_empty() || std::fs::write(assembly, lines.join("\n") + "\n").is_err() {
+            return false;
+        }
+    }
+    false
 }
 
 /// links objects into a shared library. on Windows gcc's runtime goes in
@@ -206,5 +269,46 @@ pub fn archive(objects: &[PathBuf], library: &Path) -> Result<(), String> {
     match status {
         Ok(status) if status.success() => Ok(()),
         _ => Err("archiving failed".to_owned()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_branch_out_of_reach_goes_over_a_plain_one() {
+        assert_eq!(far("\tbne\t.L5", ".Lo").unwrap(), "\tb.eq\t.Lo\n\tb\t.L5\n.Lo:");
+        assert_eq!(far("\tb.ls .L5", ".Lo").unwrap(), "\tb.hi\t.Lo\n\tb\t.L5\n.Lo:");
+        assert_eq!(far("\tcbz\tw0, .L7", ".Lo").unwrap(), "\tcbnz\tw0, .Lo\n\tb\t.L7\n.Lo:");
+        assert_eq!(far("\ttbnz\tx3, 31, .L9", ".Lo").unwrap(), "\ttbz\tx3, 31, .Lo\n\tb\t.L9\n.Lo:");
+        assert!(far("\tb\t.L5", ".Lo").is_none());
+        assert!(far("\tbl\tf", ".Lo").is_none());
+    }
+
+    #[test]
+    #[ignore = "needs aarch64-linux-gnu-gcc, run with --ignored"]
+    fn branches_past_reach_assemble() {
+        let dir = std::env::temp_dir().join(format!("far-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let assembly = dir.join("far.s");
+        std::fs::write(&assembly, "\t.text\nf:\n\ttbz\tx0, 3, .L1\n\tcbz\tw1, .L1\n\tbeq\t.L1\n\t.space 2000000\n.L1:\n\tret\n").unwrap();
+        assert!(assemble_far("aarch64-linux-gnu-gcc", &assembly, &dir.join("far.o")));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    #[ignore = "needs aarch64-linux-gnu-gcc, run with --ignored"]
+    fn a_file_gcc_misjudges_still_compiles() {
+        let dir = std::env::temp_dir().join(format!("misjudged-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        // gcc counts the asm as one instruction, so it branches over it short
+        let source = "int g(int);\nint f(int x, int y) {\n    while (y) {\n        if (x & 8) break;\n        if (x > y) goto out;\n        if (!x) goto out;\n        __asm__ volatile(\".space 2000000\");\n        y = g(y);\n    }\n    return y;\nout:\n    return g(x);\n}\n";
+        std::fs::write(dir.join("far.c"), source).unwrap();
+        if std::env::var("CC").is_err() {
+            std::env::set_var("CC", "aarch64-linux-gnu-gcc");
+        }
+        assert!(objects(&dir, &["far.c".to_owned()], &|_, _| true).is_ok());
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }
