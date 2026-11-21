@@ -64,7 +64,7 @@ pub fn dispatch(system: &mut System, number: u32) {
         0x0A => sleep_thread(system),
         0x0B => get_thread_priority(system),
         0x0C => set_thread_priority(system),
-        0x11 => system.cpu.regs[0] = 0, // GetCurrentProcessorNumber
+        0x11 => system.cpu.regs[0] = system.kernel.core as u32, // GetCurrentProcessorNumber
         0x13 => create_mutex(system),
         0x14 => release_mutex(system),
         0x15 => create_semaphore(system),
