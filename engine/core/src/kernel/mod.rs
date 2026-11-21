@@ -246,12 +246,12 @@ impl Kernel {
         let mut next = self.pick_next();
         // a thread back at the same registers time after time is spinning on
         // work another does, as one on the console's other core can: the
-        // others ready go first, the spinner gets one turn in SPIN_SHARE to
-        // see what changed
+        // others ready go first, with none the core idles to the next event,
+        // and the spinner gets one turn in SPIN_SHARE to see what changed
         if let Some(chosen) = next.filter(|&id| self.threads[id as usize].spin.1 >= SPIN_SAMPLES) {
             self.spin_turns = self.spin_turns.wrapping_add(1);
             if !self.spin_turns.is_multiple_of(SPIN_SHARE) {
-                next = self.pick_other(chosen, self.threads[chosen as usize].priority).or(next);
+                next = self.pick_other(chosen, self.threads[chosen as usize].priority);
             }
         }
         self.all_blocked = next.is_none();
