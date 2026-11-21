@@ -131,6 +131,7 @@ pub fn run(mut args: Vec<String>) {
     let mut settings: Settings = settings::load(&settings_path);
     // the layout this game was left in, over the one used last
     (settings.layout, settings.swapped) = (game.layout.unwrap_or(settings.layout), game.swapped.unwrap_or(settings.swapped));
+    settings.frame_cap = game.frame_cap.unwrap_or(settings.frame_cap);
     // the menu's rotation over ZAKURO_PANEL_ROTATE, before the panel starts
     let rotate = match settings.rotation {
         Rotation::Auto => None,
@@ -423,7 +424,7 @@ pub fn run(mut args: Vec<String>) {
                 }
                 Action::Resume => {
                     settings::save(&settings_path, &settings);
-                    (game.layout, game.swapped) = (Some(settings.layout), Some(settings.swapped));
+                    (game.layout, game.swapped, game.frame_cap) = (Some(settings.layout), Some(settings.swapped), Some(settings.frame_cap));
                     settings::save(&game_path, &game);
                     (overlay, status, next) = (None, None, Instant::now());
                 }
@@ -725,7 +726,7 @@ pub fn run(mut args: Vec<String>) {
         std::process::exit(code);
     }
     settings::save(&settings_path, &settings);
-    (game.layout, game.swapped) = (Some(settings.layout), Some(settings.swapped));
+    (game.layout, game.swapped, game.frame_cap) = (Some(settings.layout), Some(settings.swapped), Some(settings.frame_cap));
     settings::save(&game_path, &game);
     system.stop_gpu();
     if let Some(before) = BEFORE_EXIT.get() {
