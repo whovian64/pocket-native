@@ -2558,11 +2558,14 @@ impl Gles {
         let input_kind = Kind::Color(t.input_format);
         let output_kind = Kind::Color(t.output_format);
         static CPU: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        if t.copy.0 == 0 || t.copy.1 == 0 || *CPU.get_or_init(|| crate::switch("ZAKURO_CPU_TRANSFERS", "display transfers on the CPU")) {
+        // flipped, an input shorter than the output fills the output's last
+        // rows, which the CPU puts where they go
+        let short = t.flip && t.copy.1 < t.output_height;
+        if t.copy.0 == 0 || t.copy.1 == 0 || short || *CPU.get_or_init(|| crate::switch("ZAKURO_CPU_TRANSFERS", "display transfers on the CPU")) {
             return Ok(false);
         }
+        // the input rows read, from the first
         let rows = t.copy.1 * t.scale.1;
-        let first = if t.flip { t.input_height - rows } else { 0 };
         // a linear input is a picture an earlier transfer left linear, as
         // Paper Mario's, read the same way, row by row rather than eight
         let tiled = !t.input_linear;
@@ -2570,7 +2573,7 @@ impl Gles {
         let tile_rows = step * t.input_width * input_kind.bytes();
         let row_in = |s: &Surface| {
             let offset = t.input.checked_sub(s.addr).filter(|offset| offset % tile_rows == 0)? / tile_rows * step;
-            (offset + first + rows <= s.height).then_some(offset)
+            (offset + rows <= s.height).then_some(offset)
         };
         let output_len = t.output_width * t.output_height * output_kind.bytes();
         let Some((addr, input_size, row, drawn_under)) = self
@@ -2592,7 +2595,7 @@ impl Gles {
         // or the output takes rows of the drawing nothing drew and the copy
         // doesn't read, as RE:R and MH3U put their bottom screen just
         // before the rows of the drawing they copy to it
-        let read = (addr as u64 + ((row + first) / step * tile_rows) as u64, addr as u64 + ((row + first + rows).div_ceil(step) * tile_rows) as u64);
+        let read = (addr as u64 + (row / step * tile_rows) as u64, addr as u64 + ((row + rows).div_ceil(step) * tile_rows) as u64);
         let beside = !drawn_under && (read.1 <= t.output as u64 || output_end <= read.0);
         if !beside && (addr as u64) < output_end - gap && (t.output as u64) < input_end {
             return Ok(false);
@@ -2636,7 +2639,8 @@ impl Gles {
             let pair = |name: &str, x: u32, y: u32| gl.uniform_2_i32(gl.get_uniform_location(program, name).as_ref(), x as i32, y as i32);
             pair("size", up(t.copy.0), up(t.copy.1));
             pair("scale", t.scale.0, t.scale.1);
-            int("input_height", up(t.input_height) as i32);
+            // a flip turns the rows read over, not the whole input
+            int("input_height", up(rows) as i32);
             int("output_height", up(t.output_height) as i32);
             int("flip", t.flip as i32);
             int("input_format", format_index(t.input_format));
