@@ -2,8 +2,9 @@
 #
 # build.sh for Windows: builds Pocket Native and games for the handheld from
 # your own ROMs, .3ds/.cci or .cia files, compressed (.zcci/.zcia) or not,
-# with your console's aes_keys.txt where they are encrypted, inside a
-# container (Docker Desktop or Podman). With no ROM it asks for them.
+# with your console's aes_keys.txt where they are encrypted, on this PC with
+# a kit that carries its compiler, else inside a container (Docker Desktop
+# or Podman). With no ROM it asks for them.
 # -Precache (or PN_PRECACHE=1) lists the shaders the games' models need for
 # the handheld to build when a game first starts. Leaves "Pocket Native" in
 # the output folder, build\ by default, to copy into roms\ports on the card.
@@ -62,6 +63,31 @@ function KeysFor($file) {
     $picked = @(Pick "A .cia needs your console's aes_keys.txt, pick it" "aes_keys.txt|aes_keys.txt|Text files (*.txt)|*.txt" $false)
     if ($picked.Count -gt 0) { $script:Keys = $picked[0] }
     return $script:Keys
+}
+
+# a kit that carries its own compiler and programs builds on this PC, else
+# in a container
+$clang = Join-Path $repo "toolchain\bin\clang.exe"
+$recomp = Join-Path $repo "bin\3dsrecomp.exe"
+$native = (Test-Path -LiteralPath $clang -PathType Leaf) -and (Test-Path -LiteralPath $recomp -PathType Leaf) -and (Test-Path -LiteralPath (Join-Path $repo "engine\pocket-native") -PathType Leaf)
+if ($native) {
+    $failed = @()
+    foreach ($file in $Rom) {
+        $arguments = @("kit", $file, $Out, "--kit", $repo, "--work", (Join-Path $Out ".work"))
+        $gameKeys = KeysFor $file
+        if ($gameKeys) { $arguments += @("--keys", $gameKeys) }
+        if ($env:PN_PRECACHE) { $arguments += "--precache" }
+        $env:RECOMP_TARGET = "aarch64-linux-gnu"; $env:CC = $clang; $env:RECOMP_A64 = "1"; $env:RECOMP_CFLAGS = "-DRECOMP_FASTMEM"
+        & $recomp @arguments
+        if ($LASTEXITCODE -ne 0) { $failed += $file }
+    }
+    & (Join-Path $PSScriptRoot "update.ps1") -Check
+    if ($failed.Count -gt 0) {
+        Write-Host "== these did not build:"
+        $failed | ForEach-Object { Write-Host "   $_" }
+        exit 1
+    }
+    exit 0
 }
 
 $engine = @("docker", "podman") | Where-Object { Get-Command $_ -ErrorAction SilentlyContinue } | Select-Object -First 1

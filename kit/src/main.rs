@@ -102,6 +102,7 @@ impl App {
         let (send, newer) = channel();
         let checking = kit.clone();
         std::thread::spawn(move || drop(send.send(jobs::newer_version(&checking))));
+        let checking_engine = check_engine(&kit);
         let mut app = App {
             saved: Saved::load(&kit),
             list: games::compatibility(&kit),
@@ -113,7 +114,7 @@ impl App {
             job: None,
             show_log: false,
             engine: None,
-            checking_engine: Some(check_engine()),
+            checking_engine: Some(checking_engine),
             newer: Some(newer),
             update: None,
             message: problem,
@@ -272,6 +273,9 @@ impl eframe::App for App {
                         Some(Engine::Running(engine)) => {
                             ui.label(egui::RichText::new(format!("builds with {engine}")).weak());
                         }
+                        Some(Engine::Native) => {
+                            ui.label(egui::RichText::new("builds on this PC").weak());
+                        }
                         Some(Engine::Stopped(engine)) => {
                             check_again = ui.button("Check again").clicked();
                             let name = if engine == "docker" { "Docker Desktop" } else { "Podman" };
@@ -293,7 +297,7 @@ impl eframe::App for App {
                     }
                     if check_again {
                         self.engine = None;
-                        self.checking_engine = Some(check_engine());
+                        self.checking_engine = Some(check_engine(&self.kit));
                     }
                 });
             });
@@ -328,7 +332,7 @@ impl eframe::App for App {
             ui.add_space(4.0);
             ui.horizontal(|ui| {
                 let selected = self.games.iter().filter(|game| game.selected).count();
-                let can = !self.running() && matches!(self.engine, Some(Engine::Running(_)));
+                let can = !self.running() && matches!(self.engine, Some(Engine::Running(_) | Engine::Native));
                 let build = egui::Button::new(egui::RichText::new(format!("Build {selected} game{}", if selected == 1 { "" } else { "s" })).size(18.0)).min_size(egui::vec2(160.0, 36.0));
                 if ui.add_enabled(can && selected > 0, build).clicked() {
                     self.start(Kind::Build);
@@ -408,10 +412,11 @@ impl eframe::App for App {
 
 /// the container engine looked for off the window's thread, as docker info
 /// can take a moment.
-fn check_engine() -> Receiver<Engine> {
+fn check_engine(kit: &Path) -> Receiver<Engine> {
     let (send, receive) = channel();
+    let kit = kit.to_owned();
     std::thread::spawn(move || {
-        let _ = send.send(jobs::engine());
+        let _ = send.send(jobs::engine(&kit));
     });
     receive
 }

@@ -3,8 +3,8 @@
 #
 # Builds Pocket Native and games for the handheld from your own ROMs,
 # .3ds/.cci or .cia files, compressed (.zcci/.zcia) or not, with your
-# console's aes_keys.txt where they are encrypted, inside a container
-# (podman or docker). With no ROM it asks for them, --precache (or
+# console's aes_keys.txt where they are encrypted, on this PC with a kit
+# that carries its compiler, else inside a container (podman or docker). With no ROM it asks for them, --precache (or
 # PN_PRECACHE=1) lists the shaders the games' models need for the handheld
 # to build when a game first starts, and --wait waits for Enter at the end.
 # Leaves "Pocket Native" in the output directory, build/ by default, to copy
@@ -45,11 +45,17 @@ fi
 for rom in "${roms[@]}"; do
     [ -f "$rom" ] || { echo "no such file: $rom"; exit 2; }
 done
-engine=$(command -v podman || command -v docker) || { echo "the build needs podman or docker"; exit 1; }
-image=pocket-native-build:$(sha256sum "$repo/scripts/container/Containerfile" | cut -c1-12)
-if ! "$engine" image inspect "$image" >/dev/null 2>&1; then
-    echo "== making the build container, once"
-    "$engine" build -f "$repo/scripts/container/Containerfile" -t "$image" "$repo/scripts/container"
+# a kit that carries its own compiler and programs builds on this PC, else
+# in a container
+native=""
+[ -x "$repo/toolchain/bin/clang" ] && [ -x "$repo/bin/3dsrecomp" ] && [ -f "$repo/engine/pocket-native" ] && native=1
+if [ -z "$native" ]; then
+    engine=$(command -v podman || command -v docker) || { echo "the build needs podman or docker"; exit 1; }
+    image=pocket-native-build:$(sha256sum "$repo/scripts/container/Containerfile" | cut -c1-12)
+    if ! "$engine" image inspect "$image" >/dev/null 2>&1; then
+        echo "== making the build container, once"
+        "$engine" build -f "$repo/scripts/container/Containerfile" -t "$image" "$repo/scripts/container"
+    fi
 fi
 
 mkdir -p "$out/.work"
@@ -70,6 +76,11 @@ for rom in "${roms[@]}"; do
             keys=$(pick "A .cia needs your console's aes_keys.txt, pick it" "aes_keys.txt" "aes_keys.txt *.txt" || true)
             rom_keys="$keys"
         fi
+    fi
+    if [ -n "$native" ]; then
+        RECOMP_TARGET=aarch64-linux-gnu CC="$repo/toolchain/bin/clang" RECOMP_A64=1 RECOMP_CFLAGS=-DRECOMP_FASTMEM \
+            "$repo/bin/3dsrecomp" kit "$rom" "$out" --kit "$repo" --work "$out/.work" ${rom_keys:+--keys "$rom_keys"} ${PN_PRECACHE:+--precache} || failed+=("$rom")
+        continue
     fi
     if [ -n "$rom_keys" ]; then
         mounts+=(-v "$(dirname "$rom_keys"):/keys:ro")

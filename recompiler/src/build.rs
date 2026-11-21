@@ -203,9 +203,15 @@ pub fn apply_hints(title: &Title, programs: &mut [(String, Program)], analyses: 
 
 /// the addresses Zakuro wrote down next to a title's library, those it ran
 /// in its interpreter for want of code, odd for Thumb.
+/// RECOMP_HINTS names another file of them, as the kit gives the handheld's.
 pub fn hints(program_id: u64) -> Vec<u32> {
-    let Some(dir) = abi::library_dir() else { return Vec::new() };
-    let path = dir.join(abi::library_name(program_id)).with_extension("hints");
+    let path = match std::env::var_os("RECOMP_HINTS") {
+        Some(path) => PathBuf::from(path),
+        None => match abi::library_dir() {
+            Some(dir) => dir.join(abi::library_name(program_id)).with_extension("hints"),
+            None => return Vec::new(),
+        },
+    };
     let Ok(text) = std::fs::read_to_string(path) else { return Vec::new() };
     text.lines()
         .map(str::trim)

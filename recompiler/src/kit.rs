@@ -45,16 +45,12 @@ pub fn run(kit: &Kit) -> Result<(), String> {
     let games = pn.join("games").join(&id);
 
     println!("== recompiling the game for the handheld");
-    // the places the handheld ran the interpreter at, for the build to take
-    if let Some(dir) = recomp_abi::library_dir() {
-        let hints = dir.join(&id).with_extension("hints");
-        let _ = std::fs::remove_file(&hints);
-        let played = games.join("title.hints");
-        if std::fs::metadata(&played).is_ok_and(|meta| meta.len() > 0) {
-            std::fs::create_dir_all(&dir).map_err(|e| at(&dir, e))?;
-            std::fs::copy(&played, &hints).map_err(|e| at(&hints, e))?;
-            println!("== with the places the handheld interpreted");
-        }
+    // the places the handheld ran the interpreter at, for the build to take,
+    // and none of this PC's own
+    let played = games.join("title.hints");
+    std::env::set_var("RECOMP_HINTS", &played);
+    if std::fs::metadata(&played).is_ok_and(|meta| meta.len() > 0) {
+        println!("== with the places the handheld interpreted");
     }
     let recomp = kit.work.join("recomp").join(&id);
     let overrides = kit.kit.join("titles").join(&id).join("overrides");
