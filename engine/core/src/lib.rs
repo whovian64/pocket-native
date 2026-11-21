@@ -166,6 +166,9 @@ pub struct System {
     next_audio_frame: u64,
     /// cycle count at which the scheduler is next forced to run.
     next_preempt: u64,
+    /// how far the second core has run: it catches up to the first a
+    /// window at a time, in the share of it the title gave it.
+    core1_cycles: u64,
 
     /// sampling profiler, counts how often each thread was found at each PC.
     pub profile: Option<BTreeMap<(String, u32), u64>>,
@@ -193,6 +196,10 @@ pub const AUDIO_SAMPLE_RATE: f64 = kernel::thread::CPU_CLOCK_HZ as f64 / 8192.0;
 
 /// how often the scheduler is forced to run even if no thread yields.
 pub const PREEMPT_INTERVAL: u64 = 8192;
+/// how far the first core gets ahead before the second catches up, and the
+/// share of its time the second gets when a title never says.
+const CORE1_WINDOW: u64 = 4 * PREEMPT_INTERVAL;
+const CORE1_SHARE: u64 = 25;
 
 /// how many instruction addresses are kept for fault reports.
 const HISTORY_LENGTH: usize = 64;
@@ -245,6 +252,7 @@ impl System {
             next_frame_boundary: CYCLES_PER_FRAME,
             next_audio_frame: CYCLES_PER_AUDIO_FRAME,
             next_preempt: PREEMPT_INTERVAL,
+            core1_cycles: 0,
             profile: None,
             recompiled: None,
             hints: None,
@@ -330,8 +338,17 @@ impl System {
         if self.kernel.reschedule_pending || self.kernel.current_thread.is_none() {
             self.reschedule();
         }
+        // the second core's threads run beside the first's, as on the
+        // console: caught up a window at a time, and at once when the first
+        // core has nothing to run
+        if self.kernel.core == 0 && self.kernel.core1_ready() && (self.kernel.current_thread.is_none() || self.cpu.cycles >= self.core1_cycles + CORE1_WINDOW) {
+            self.run_core1();
+            if self.kernel.reschedule_pending || self.kernel.current_thread.is_none() {
+                self.reschedule();
+            }
+        }
 
-        if self.kernel.current_thread.is_none() && self.gpu_busy() {
+        if self.kernel.core == 0 && self.kernel.current_thread.is_none() && self.gpu_busy() {
             if !self.realtime_gpu {
                 let start = std::time::Instant::now();
                 self.wait_gpu();
@@ -347,6 +364,12 @@ impl System {
         if self.kernel.current_thread.is_none() {
             // everything is blocked.
             let mut limit = deadline.unwrap_or(self.cpu.cycles + CYCLES_PER_FRAME);
+            // the second core working on, the first idles a window at a
+            // time, the second catching up after each, rather than past what
+            // the first waits on from it
+            if self.kernel.core == 0 && self.kernel.core1_ready() {
+                limit = limit.min(self.cpu.cycles + CORE1_WINDOW);
+            }
             // an audio thread waits on the DSP's interrupt, which only fires
             // at an audio frame boundary, skipping past one would lose it.
             if self.services.dsp.running {
@@ -550,7 +573,7 @@ impl System {
         // a stop for the scheduler unwinds every guest call the code is in,
         // which the host then enters again one at a time. it only changes
         // anything when another thread can run
-        if self.kernel.others_ready() {
+        if self.kernel.others_ready() || self.kernel.core == 0 && self.kernel.core1_ready() {
             limit = limit.min(self.next_preempt);
         }
         if let Some(deadline) = deadline {
@@ -604,6 +627,28 @@ impl System {
         }
         self.note(pc);
         self.recompiled_budget(deadline)
+    }
+
+    /// runs the second core's threads from where it was up to the first
+    /// core's time, for the share of it the title gave the second core, the
+    /// rest of the window that core idle.
+    fn run_core1(&mut self) {
+        let now = self.cpu.cycles;
+        let share = match self.services.apt.cpu_time_limit {
+            share @ 1..=100 => share as u64,
+            _ => CORE1_SHARE,
+        };
+        let end = self.core1_cycles + now.saturating_sub(self.core1_cycles) * share / 100;
+        self.kernel.switch_core(&mut self.cpu, 1);
+        self.cpu.cycles = self.core1_cycles;
+        while self.cpu.cycles < end && !self.exited && !self.broke {
+            self.step(Some(end));
+            if self.kernel.current_thread.is_none() && !self.kernel.core1_ready() {
+                break;
+            }
+        }
+        self.kernel.switch_core(&mut self.cpu, 0);
+        (self.core1_cycles, self.cpu.cycles) = (now, now);
     }
 
     /// the scheduling pass a step makes first when it is due.

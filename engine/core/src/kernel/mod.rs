@@ -61,6 +61,10 @@ pub struct Kernel {
     relief: bool,
     /// turns a spinning thread was up for, every SPIN_SHARE-th its own.
     spin_turns: u32,
+    /// the core being scheduled, 1 for the threads a title made on the
+    /// console's second, and whether those get one of their own at all.
+    pub core: u8,
+    pub two_cores: bool,
     /// a thread began or stopped waiting, or a mutex changed hands, so the
     /// priorities lent have to be worked out again.
     priorities_stale: bool,
@@ -98,6 +102,8 @@ impl Kernel {
             all_blocked: false,
             relief: false,
             spin_turns: 0,
+            core: 0,
+            two_cores: std::env::var_os("ZAKURO_ONE_CORE").is_none(),
             priorities_stale: false,
             thread_objects: std::collections::HashMap::new(),
             process_object: None,
@@ -320,7 +326,7 @@ impl Kernel {
         self.live
             .iter()
             .map(|&id| (id, &self.threads[id as usize]))
-            .filter(|&(id, t)| id != chosen && t.is_runnable() && t.priority >= priority)
+            .filter(|&(id, t)| id != chosen && t.is_runnable() && t.priority >= priority && self.here(t))
             .min_by_key(|(_, t)| t.priority)
             .map(|(id, _)| id)
     }
@@ -332,7 +338,7 @@ impl Kernel {
             .live
             .iter()
             .map(|&id| &self.threads[id as usize])
-            .filter(|t| t.is_runnable())
+            .filter(|t| t.is_runnable() && self.here(t))
             .map(|t| t.priority)
             .min()?;
 
@@ -349,7 +355,7 @@ impl Kernel {
         let start = self.current_thread.map_or(0, |id| id + 1);
         let ready = |&&id: &&ThreadId| {
             let t = &self.threads[id as usize];
-            t.is_runnable() && t.priority == best
+            t.is_runnable() && t.priority == best && self.here(t)
         };
         self.live.iter().filter(|id| **id >= start).find(ready).or_else(|| self.live.iter().find(ready)).copied()
     }
@@ -597,7 +603,32 @@ impl Kernel {
 
     /// whether a thread besides the current one could run.
     pub fn others_ready(&self) -> bool {
-        self.live.iter().any(|&id| Some(id) != self.current_thread && self.threads[id as usize].is_runnable())
+        self.live.iter().any(|&id| Some(id) != self.current_thread && self.threads[id as usize].is_runnable() && self.here(&self.threads[id as usize]))
+    }
+
+    /// whether a thread runs on the core being scheduled: the second core's
+    /// are those a title made on it, every other one the first's.
+    fn here(&self, thread: &Thread) -> bool {
+        !self.two_cores || (thread.processor_id == 1) == (self.core == 1)
+    }
+
+    /// whether a thread of the second core's is ready to run.
+    pub fn core1_ready(&self) -> bool {
+        self.two_cores && self.live.iter().map(|&id| &self.threads[id as usize]).any(|t| t.processor_id == 1 && t.is_runnable())
+    }
+
+    /// leaves the thread running for the scheduler to pick up again on its
+    /// own core, which core then schedules.
+    pub fn switch_core(&mut self, cpu: &mut Cpu, core: u8) {
+        if let Some(current) = self.current_thread.take() {
+            let thread = &mut self.threads[current as usize];
+            thread.context.save_from(cpu);
+            if thread.status == ThreadStatus::Running {
+                thread.status = ThreadStatus::Ready;
+            }
+        }
+        self.core = core;
+        self.reschedule_pending = true;
     }
 
     /// the earliest tick a blocked thread wants to wake at.

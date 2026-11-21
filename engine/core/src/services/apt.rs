@@ -468,6 +468,7 @@ pub fn handle(system: &mut System, buffer: &CommandBuffer, header: Header) -> bo
         // SetAppCpuTimeLimit / GetAppCpuTimeLimit
         0x004F => {
             system.services.apt.cpu_time_limit = buffer.get(&mut system.memory, 2);
+            log::info!("apt: the title gives the second core {}% of its time", system.services.apt.cpu_time_limit);
             buffer.reply(&mut system.memory, 0x004F, &[]);
             true
         }
