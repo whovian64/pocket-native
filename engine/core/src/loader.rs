@@ -250,8 +250,12 @@ fn map_code(system: &mut System, title: &Title) -> Result<(), LoadError> {
         // segment's real size and its page-aligned size is defined.
         system.memory.zero_physical(block.addr, mapped_size);
 
+        // .text and .rodata in whole pages, as the console maps them: a
+        // translation's patch puts its code in the padding after .text.
+        // .data's stays zero, .bss starts there
         let start = source_offset as usize;
-        let end = start + info.size as usize;
+        let whole = if name == ".data" { info.size } else { mapped_size } as usize;
+        let end = (start + whole).min(code.len()).max(start + info.size as usize);
         let bytes = code.get(start..end).ok_or(LoadError::ShortCodeImage)?;
         // the write has to go to physical memory, .text and .rodata are about
         // to be visible to the guest without write permission.

@@ -52,6 +52,8 @@ impl Segment {
 pub struct Image {
     pub entry: u32,
     pub text: Segment,
+    /// where .text's own bytes end, the rest of its last page padding
+    pub text_end: u32,
     pub rodata: Segment,
     pub data: Segment,
 }
@@ -62,20 +64,20 @@ impl Image {
     pub fn from_title(title: &Title) -> Result<Image, Error> {
         let code = title.code()?;
         let header = &title.exheader;
-        let segment = |info: CodeSetInfo, offset: usize| Segment {
+        let segment = |info: CodeSetInfo, offset: usize, size: usize| Segment {
             base: info.address,
-            bytes: code
-                .get(offset..offset + info.size as usize)
-                .unwrap_or_default()
-                .to_vec(),
+            bytes: code.get(offset..(offset + size).min(code.len())).unwrap_or_default().to_vec(),
         };
         let rodata_offset = header.text.num_pages as usize * PAGE_SIZE;
         let data_offset = rodata_offset + header.rodata.num_pages as usize * PAGE_SIZE;
         Ok(Image {
             entry: header.text.address,
-            text: segment(header.text, 0),
-            rodata: segment(header.rodata, rodata_offset),
-            data: segment(header.data, data_offset),
+            text_end: header.text.address + header.text.size,
+            // all of .text's pages, a translation's patch puts code in the
+            // padding after it
+            text: segment(header.text, 0, rodata_offset),
+            rodata: segment(header.rodata, rodata_offset, header.rodata.size as usize),
+            data: segment(header.data, data_offset, header.data.size as usize),
         })
     }
 
@@ -90,7 +92,7 @@ impl Image {
         let pointers = [&self.rodata, &self.data]
             .into_iter()
             .flat_map(Segment::words)
-            .filter(|&(_, value)| self.text.contains(value & !1))
+            .filter(|&(_, value)| self.text.contains(value & !1) && value & !1 < self.text_end)
             .map(|(_, value)| (value, Source::Pointer));
         let seeds = entry.chain(exports).chain(imported).chain(pointers).collect();
         Program { text: self.text, seeds, slots: None }
@@ -109,10 +111,26 @@ mod tests {
     }
 
     #[test]
+    fn a_call_into_the_padding_after_text_is_followed_but_no_pointer_there() {
+        let image = Image {
+            entry: BASE,
+            // bl to the padding, bx lr, and in the padding a bx lr
+            text: segment(BASE, &[0xEB00_0000, 0xE12F_FF1E, 0xE12F_FF1E]),
+            text_end: BASE + 8,
+            rodata: segment(0x0020_0000, &[BASE + 8]),
+            data: segment(0x0030_0000, &[]),
+        };
+        let program = image.into_program(&[], &[]);
+        assert_eq!(program.seeds.len(), 1);
+        assert!(discover::analyze(&program).functions.contains_key(&(BASE + 8)));
+    }
+
+    #[test]
     fn pointers_in_data_become_functions() {
         let image = Image {
             entry: BASE,
             text: segment(BASE, &[0xE12F_FF1E, 0x4770_4770, 0xE12F_FF1E]),
+            text_end: BASE + 12,
             rodata: segment(0x0020_0000, &[BASE + 8, 12345]),
             data: segment(0x0030_0000, &[BASE + 5]),
         };
