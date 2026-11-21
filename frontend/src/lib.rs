@@ -43,7 +43,7 @@ use crate::font::{Canvas, Font};
 use crate::input::{Pad, B, FN, L1, L2, L3, R1, R2, R3, SELECT, START};
 use crate::menu::{Action, Menu, Status};
 use crate::profile::Profile;
-use crate::settings::{Advanced, Cursor, Dpad, GameSettings, Layout, Power, RightStick, Rotation, Settings};
+use crate::settings::{Advanced, Cursor, Dpad, GameSettings, Layout, Power, RightStick, Rotation, Settings, Stick};
 
 /// the exit code that asks the launcher to start the game again.
 const RESET: i32 = 3;
@@ -534,7 +534,10 @@ pub fn run(mut args: Vec<String>) {
         }
         let step = input::cursor_step(settings.touch_speed);
         if c_stick || !keys.contains(&L2) {
-            let (across, down) = if settings.dpad == Dpad::Touch { input::dpad(&keys) } else { (0.0, 0.0) };
+            let (mut across, mut down) = if settings.dpad == Dpad::Touch { input::dpad(&keys) } else { (0.0, 0.0) };
+            if settings.left_stick == Stick::Touch {
+                (across, down) = (across + input::stick(axes[0]), down + input::stick(axes[1]));
+            }
             let (x, y) = if c_stick { (0.0, 0.0) } else { (input::stick(axes[3]), input::stick(axes[4])) };
             let was = cursor;
             cursor.0 = (cursor.0 + (x + across).clamp(-1.0, 1.0) * step).clamp(0.0, 319.0);

@@ -96,6 +96,7 @@ pub enum Buttons {
 pub enum Stick {
     CirclePad,
     Dpad,
+    Touch,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

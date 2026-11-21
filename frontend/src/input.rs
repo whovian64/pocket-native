@@ -701,6 +701,7 @@ pub fn controls(keys: &HashSet<u16>, axes: &[i32; 8], settings: &Settings, mappi
             }
             (buttons, 0.0, 0.0)
         }
+        Stick::Touch => (buttons, 0.0, 0.0),
     }
 }
 
