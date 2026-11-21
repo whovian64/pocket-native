@@ -1107,6 +1107,8 @@ struct Copies {
 struct Hidden {
     query: Option<(glow::Query, u64)>,
     until: u64,
+    /// when a query found it off screen
+    hidden_at: Option<std::time::Instant>,
     /// found on screen, drawn without a query until then
     next: u64,
 }
@@ -1114,8 +1116,15 @@ struct Hidden {
 /// heavy draws left out and heavy draws looked at, for ZAKURO_GLES_TIMES.
 static CULLED: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
 
-/// pictures a mesh found off screen is left out for, two or three frames.
+/// pictures a mesh found off screen is left out for, two or three frames,
+/// and no longer than this: a game that shows fewer pictures a frame would
+/// leave it out for a fifth of a second, and its coming back into view late
+/// shows as popping in
 const HIDDEN_PICTURES: u64 = 8;
+const HIDDEN_TIME: std::time::Duration = std::time::Duration::from_millis(50);
+/// pictures one found off screen and then on it is drawn without a query: a
+/// mesh going in and out of view, a part of a model turning, flickers
+const BACK_PICTURES: u64 = 32;
 /// pictures one found on screen is drawn without a query: each query costs a
 /// tiled GPU's driver work, and what is on screen mostly stays there
 const SEEN_PICTURES: u64 = 4;
@@ -1156,16 +1165,16 @@ impl Occlusion {
             if let Some((query, tried)) = mesh.query {
                 if picture > tried && gl.get_query_parameter_u32(query, glow::QUERY_RESULT_AVAILABLE) != 0 {
                     if gl.get_query_parameter_u32(query, glow::QUERY_RESULT) == 0 {
-                        mesh.until = tried + HIDDEN_PICTURES;
+                        (mesh.until, mesh.hidden_at) = (tried + HIDDEN_PICTURES, Some(std::time::Instant::now()));
                     } else {
-                        mesh.next = picture + SEEN_PICTURES;
+                        mesh.next = picture + if mesh.hidden_at.take().is_some() { BACK_PICTURES } else { SEEN_PICTURES };
                     }
                     free.push(query);
                     mesh.query = None;
                 }
             }
             CULLED[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            if picture < mesh.until {
+            if picture < mesh.until && mesh.hidden_at.is_some_and(|at| at.elapsed() < HIDDEN_TIME) {
                 CULLED[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 return (false, None);
             }
