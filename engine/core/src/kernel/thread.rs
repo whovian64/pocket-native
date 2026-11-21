@@ -135,6 +135,9 @@ pub struct Thread {
     /// it has waited since.
     pub running_since: u64,
     pub waited: bool,
+    /// the registers and flags it last ran with, and how many times since
+    /// they stayed the same: a thread spinning on work another one does.
+    pub spin: ([u32; 17], u32),
     /// address this thread is parked on, for arbiter waits.
     pub wait_address: Option<VAddr>,
     /// set when the wait was satisfied, so the syscall knows what to return.
@@ -194,6 +197,7 @@ impl Thread {
             wakeup_at: None,
             running_since: 0,
             waited: true,
+            spin: ([0; 17], 0),
             wait_address: None,
             wait_result: None,
             wait_syscall: None,

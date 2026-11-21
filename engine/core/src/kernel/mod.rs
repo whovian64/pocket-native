@@ -21,6 +21,10 @@ pub const LOWEST_PRIORITY: u32 = 0x3F;
 /// how long a thread may run without waiting before the threads below it
 /// get a share, four frames.
 const STARVATION_TICKS: u64 = 4 * crate::CYCLES_PER_FRAME;
+/// times in a row a thread is seen at the same registers before it counts as
+/// spinning, and the share of turns it keeps then.
+const SPIN_SAMPLES: u32 = 4;
+const SPIN_SHARE: u32 = 8;
 
 pub struct Kernel {
     pub objects: ObjectStore,
@@ -55,6 +59,8 @@ pub struct Kernel {
     /// flips while a thread starves the ones below it, handing every other
     /// slice to them.
     relief: bool,
+    /// turns a spinning thread was up for, every SPIN_SHARE-th its own.
+    spin_turns: u32,
     /// a thread began or stopped waiting, or a mutex changed hands, so the
     /// priorities lent have to be worked out again.
     priorities_stale: bool,
@@ -91,6 +97,7 @@ impl Kernel {
             reschedule_pending: false,
             all_blocked: false,
             relief: false,
+            spin_turns: 0,
             priorities_stale: false,
             thread_objects: std::collections::HashMap::new(),
             process_object: None,
@@ -228,9 +235,25 @@ impl Kernel {
             let thread = &mut self.threads[current as usize];
             if !thread.is_runnable() {
                 thread.waited = true;
+                thread.spin.1 = 0;
+            } else {
+                let mut seen = [0; 17];
+                seen[..16].copy_from_slice(&cpu.regs);
+                seen[16] = cpu.cpsr.to_bits();
+                thread.spin = (seen, if thread.spin.0 == seen { thread.spin.1 + 1 } else { 0 });
             }
         }
         let mut next = self.pick_next();
+        // a thread back at the same registers time after time is spinning on
+        // work another does, as one on the console's other core can: the
+        // others ready go first, the spinner gets one turn in SPIN_SHARE to
+        // see what changed
+        if let Some(chosen) = next.filter(|&id| self.threads[id as usize].spin.1 >= SPIN_SAMPLES) {
+            self.spin_turns = self.spin_turns.wrapping_add(1);
+            if !self.spin_turns.is_multiple_of(SPIN_SHARE) {
+                next = self.pick_other(chosen, self.threads[chosen as usize].priority).or(next);
+            }
+        }
         self.all_blocked = next.is_none();
         // the console runs strictly by priority, but its threads wait on the
         // hardware, and on services for as long as their work takes, where
