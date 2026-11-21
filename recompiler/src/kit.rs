@@ -1,0 +1,407 @@
+//! the kit's build of a game for the handhelds without a container, what
+//! scripts/container/inside.sh does: the game unpacked when it is a Z3DS
+//! one, recompiled, its shaders found, and Pocket Native put together
+//! around it in the output folder from the kit's own files.
+
+use std::path::{Path, PathBuf};
+
+use recomp3ds::build;
+
+/// where the system font and the Mii placeholder come from, Azahar's
+/// open-source archives as C headers.
+const FONT_URL: &str = "https://raw.githubusercontent.com/azahar-emu/azahar/c9e1e946a0b5d30a58ae14dee83c1f203a49622d/externals/open_source_archives/include/shared_font.app.romfs.h";
+const MII_URL: &str = "https://raw.githubusercontent.com/azahar-emu/azahar/c9e1e946a0b5d30a58ae14dee83c1f203a49622d/externals/open_source_archives/include/mii.app.romfs.h";
+
+pub struct Kit<'a> {
+    pub rom: &'a Path,
+    /// the folder the card's "Pocket Native" folder goes in.
+    pub out: &'a Path,
+    /// the kit's files: titles, scripts/device, the licences, and the
+    /// handheld's engine at engine/pocket-native.
+    pub kit: &'a Path,
+    /// where the build keeps what it makes along the way.
+    pub work: &'a Path,
+    pub precache: bool,
+}
+
+pub fn run(kit: &Kit) -> Result<(), String> {
+    let at = |path: &Path, error: std::io::Error| format!("{}, {error}", path.display());
+    std::fs::create_dir_all(kit.work).map_err(|e| at(kit.work, e))?;
+    let game = unpacked(kit.rom, kit.work)?;
+    let id = title_id(&game)?;
+    let name = std::fs::read_to_string(kit.kit.join("titles").join(&id).join("profile.toml"))
+        .ok()
+        .and_then(|profile| profile.lines().find_map(|line| line.strip_prefix("name = \"")?.strip_suffix('"').map(str::to_owned)));
+    println!("== {id} {}", name.as_deref().unwrap_or("(no profile yet)"));
+
+    let top = kit.out.join("Pocket Native");
+    let pn = top.join("pocket-native");
+    let games = pn.join("games").join(&id);
+
+    println!("== recompiling the game for the handheld");
+    // the places the handheld ran the interpreter at, for the build to take
+    if let Some(dir) = recomp_abi::library_dir() {
+        let hints = dir.join(&id).with_extension("hints");
+        let _ = std::fs::remove_file(&hints);
+        let played = games.join("title.hints");
+        if std::fs::metadata(&played).is_ok_and(|meta| meta.len() > 0) {
+            std::fs::create_dir_all(&dir).map_err(|e| at(&dir, e))?;
+            std::fs::copy(&played, &hints).map_err(|e| at(&hints, e))?;
+            println!("== with the places the handheld interpreted");
+        }
+    }
+    let recomp = kit.work.join("recomp").join(&id);
+    let overrides = kit.kit.join("titles").join(&id).join("overrides");
+    let options = build::Options { dir: Some(&recomp), overrides: overrides.is_dir().then_some(overrides.as_path()), cancel: None };
+    build::build(&game, &options, &crate::print_event)?;
+
+    println!("== finding the game's shaders");
+    // the title's own list first, with what the handheld built while it
+    // played, then every other title's, whose lines count for the shaders
+    // this one shares
+    let me = std::env::current_exe().map_err(|e| format!("this program's path, {e}"))?;
+    let titles = kit.kit.join("titles");
+    let mut lists = Vec::new();
+    if kit.precache {
+        let mut own = titles.join(&id).join("shaders.txt");
+        let played = pn.join("games").join(&id).join("data").join("shaders.txt");
+        let learned = kit.work.join(format!("played-{id}.txt"));
+        let _ = std::fs::remove_file(&learned);
+        if played.is_file() && std::process::Command::new(&me).arg("learn").args([&game, &played, &learned]).status().is_ok_and(|s| s.success()) {
+            copy(&learned, &top.join("shaders to share").join(format!("{id}.txt")))?;
+            let text = std::fs::read_to_string(&learned).unwrap_or_default();
+            let ours = std::fs::read_to_string(&own).unwrap_or_default();
+            let mut lines: Vec<&str> = text.lines().skip(1).chain(ours.lines().skip(1)).collect();
+            lines.sort_unstable();
+            lines.dedup();
+            own = kit.work.join(format!("own-{id}.txt"));
+            let header = text.lines().next().unwrap_or_default();
+            std::fs::write(&own, std::iter::once(header).chain(lines).map(|line| format!("{line}\n")).collect::<String>()).map_err(|e| at(&own, e))?;
+        }
+        lists.push(own);
+        let others = std::fs::read_dir(&titles).into_iter().flatten().flatten().map(|entry| entry.path().join("shaders.txt"));
+        lists.extend(others.filter(|list| list.is_file() && *list != titles.join(&id).join("shaders.txt")));
+    }
+    let vertex = kit.work.join("vertex");
+    let _ = std::fs::remove_dir_all(&vertex);
+    let mut shaders = std::process::Command::new(&me);
+    shaders.arg("shaders").args([&game, &vertex]);
+    if kit.precache {
+        shaders.arg("precache").args(&lists);
+    }
+    if !shaders.status().is_ok_and(|s| s.success()) {
+        println!("== none found, they get built as the game needs them");
+    }
+
+    let font = kit.work.join("shared_font.bin");
+    if !font.is_file() {
+        println!("== making the system font");
+        std::fs::write(&font, shared_font(&fetch(FONT_URL)?)?).map_err(|e| at(&font, e))?;
+    }
+
+    println!("== putting Pocket Native together");
+    let sysdata = games.join("sysdata");
+    std::fs::create_dir_all(&sysdata).map_err(|e| at(&sysdata, e))?;
+    copy(&kit.kit.join("engine").join("pocket-native"), &pn.join("pocket-native"))?;
+    let titles = pn.join("titles");
+    let _ = std::fs::remove_dir_all(&titles);
+    copy_tree(&kit.kit.join("titles"), &titles)?;
+    for script in ["run.sh", "power.sh", "3ds.sh"] {
+        copy(&kit.kit.join("scripts").join("device").join(script), &pn.join(script))?;
+    }
+    for licence in ["LICENSE", "CREDITS.md", "assets/fonts/OFL.txt", "THIRD_PARTY_LICENSES.txt"] {
+        let from = kit.kit.join(licence);
+        copy(&from, &pn.join(from.file_name().unwrap_or_default()))?;
+    }
+    stripped(&recomp.join(recomp_abi::library_name(u64::from_str_radix(&id, 16).unwrap_or(0))), &games.join("title.so"))?;
+    copy(&font, &sysdata.join("shared_font.bin"))?;
+    mii_parts_everywhere(kit, &recomp, &pn)?;
+
+    println!("== copying the game");
+    let size = trimmed_size(&game).map_err(|e| at(&game, e))?;
+    let mut from = std::fs::File::open(&game).map_err(|e| at(&game, e))?;
+    let target = games.join("game.3ds");
+    let mut to = std::fs::File::create(&target).map_err(|e| at(&target, e))?;
+    std::io::copy(&mut std::io::Read::take(&mut from, size), &mut to).map_err(|e| at(&target, e))?;
+    let kept = games.join("vertex");
+    let _ = std::fs::remove_dir_all(&kept);
+    if vertex.join("vertex.txt").is_file() {
+        for entry in std::fs::read_dir(&vertex).map_err(|e| at(&vertex, e))?.flatten() {
+            let name = entry.file_name();
+            let name = name.to_string_lossy();
+            if name == "vertex.txt" || name == "precache.txt" || name.ends_with(".pica") {
+                copy(&entry.path(), &kept.join(&*name))?;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// the library without its symbol table, through the llvm-strip beside the
+/// compiler when there is one, which keeps the symbols the engine looks up.
+fn stripped(from: &Path, to: &Path) -> Result<(), String> {
+    let compiler = std::env::var("CC").unwrap_or_default();
+    let strip = Path::new(&compiler).with_file_name(if cfg!(windows) { "llvm-strip.exe" } else { "llvm-strip" });
+    if let Some(parent) = to.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| format!("{}, {e}", parent.display()))?;
+    }
+    let done = strip.is_file() && std::process::Command::new(&strip).arg("-o").args([to, from]).status().is_ok_and(|s| s.success());
+    if done { Ok(()) } else { copy(from, to) }
+}
+
+/// the game itself, or a Z3DS one unpacked into work. a .cia or a game still
+/// encrypted needs the container's build, which decrypts it, for now.
+fn unpacked(rom: &Path, work: &Path) -> Result<PathBuf, String> {
+    let extension = rom.extension().and_then(|e| e.to_str()).unwrap_or_default().to_ascii_lowercase();
+    let game = match extension.as_str() {
+        "zcci" | "zcia" => {
+            println!("== decompressing the .{extension} (Z3DS)");
+            let data = std::fs::read(rom).map_err(|e| format!("{}, {e}", rom.display()))?;
+            let header = |at: usize, size: usize| data.get(at..at + size).map(|bytes| bytes.iter().rev().fold(0usize, |value, &byte| value << 8 | byte as usize));
+            let skip = header(10, 2).zip(header(12, 4)).map(|(a, b)| a + b).filter(|&skip| skip <= data.len()).ok_or("the Z3DS header is cut short")?;
+            let mut decoder = ruzstd::decoding::StreamingDecoder::new(&data[skip..]).map_err(|e| format!("the Z3DS data, {e}"))?;
+            let out = work.join(format!("game.{}", &extension[1..]));
+            let mut file = std::fs::File::create(&out).map_err(|e| format!("{}, {e}", out.display()))?;
+            std::io::copy(&mut decoder, &mut file).map_err(|e| format!("decompressing, {e}"))?;
+            out
+        }
+        _ => rom.to_path_buf(),
+    };
+    if game.extension().is_some_and(|e| e.eq_ignore_ascii_case("cia")) {
+        return Err("a .cia still needs the container's build, which decrypts it".into());
+    }
+    Ok(game)
+}
+
+/// the image's title id, refusing one still encrypted.
+fn title_id(game: &Path) -> Result<String, String> {
+    use std::io::{Read, Seek, SeekFrom};
+    let mut file = std::fs::File::open(game).map_err(|e| format!("{}, {e}", game.display()))?;
+    let mut header = [0u8; 0x200];
+    file.read_exact(&mut header).map_err(|_| format!("{} is not a .3ds/.cci image", game.display()))?;
+    if &header[0x100..0x104] != b"NCSD" {
+        return Err(format!("{} is not a .3ds/.cci image", game.display()));
+    }
+    let id = u64::from_le_bytes(header[0x108..0x110].try_into().unwrap());
+    let first = u32::from_le_bytes(header[0x120..0x124].try_into().unwrap()) as u64 * 0x200;
+    let mut ncch = [0u8; 0x200];
+    file.seek(SeekFrom::Start(first)).and_then(|_| file.read_exact(&mut ncch)).map_err(|_| "the image's first partition is cut short")?;
+    if &ncch[0x100..0x104] != b"NCCH" {
+        return Err("the image's first partition is not an NCCH".into());
+    }
+    if ncch[0x18F] & 4 == 0 {
+        return Err("the image is encrypted: decrypt it first (GodMode9: Decrypt file), or build it with the container and your aes_keys.txt".into());
+    }
+    Ok(format!("{id:016X}"))
+}
+
+/// the image without the card's padding: up to the end of its last
+/// partition, as the card's table gives them.
+fn trimmed_size(game: &Path) -> std::io::Result<u64> {
+    use std::io::Read;
+    let size = std::fs::metadata(game)?.len();
+    let mut header = [0u8; 0x200];
+    std::fs::File::open(game)?.read_exact(&mut header)?;
+    let unit = 0x200u64 << header[0x18E];
+    let end = (0..8)
+        .map(|i| {
+            let word = |at: usize| u32::from_le_bytes(header[at..at + 4].try_into().unwrap()) as u64;
+            word(0x120 + 8 * i) + word(0x124 + 8 * i)
+        })
+        .max()
+        .unwrap_or(0);
+    Ok(if end > 0 && end * unit < size { end * unit } else { size })
+}
+
+/// the file at url, through curl, which Windows and Linux both have.
+fn fetch(url: &str) -> Result<Vec<u8>, String> {
+    let output = std::process::Command::new("curl").args(["-sSfL", url]).output().map_err(|e| format!("could not run curl, {e}"))?;
+    if !output.status.success() {
+        return Err(format!("could not download {url}, {}", String::from_utf8_lossy(&output.stderr).trim()));
+    }
+    Ok(output.stdout)
+}
+
+/// the bytes of an archive written out as a C header.
+fn header_bytes(text: &[u8]) -> Vec<u8> {
+    let text = String::from_utf8_lossy(text);
+    text.split("0x").skip(1).filter_map(|hex| u8::from_str_radix(hex.get(..2)?, 16).ok()).collect()
+}
+
+/// the files of a level 3 RomFS, by name.
+fn romfs_files(data: &[u8]) -> Vec<(String, &[u8])> {
+    let word = |at: usize| data.get(at..at + 4).map(|bytes| u32::from_le_bytes(bytes.try_into().unwrap()) as usize);
+    let quad = |at: usize| data.get(at..at + 8).map(|bytes| u64::from_le_bytes(bytes.try_into().unwrap()) as usize);
+    let (Some(0x28), Some(files_at), Some(files_size), Some(data_at)) = (word(0), word(0x1C), word(0x20), word(0x24)) else {
+        return Vec::new();
+    };
+    let mut files = Vec::new();
+    let mut at = 0;
+    while at + 0x20 <= files_size {
+        let entry = files_at + at;
+        let (Some(offset), Some(size), Some(name_size)) = (quad(entry + 8), quad(entry + 16), word(entry + 0x1C)) else { break };
+        let name: Vec<u16> = data.get(entry + 0x20..entry + 0x20 + name_size).unwrap_or_default().chunks_exact(2).map(|pair| u16::from_le_bytes([pair[0], pair[1]])).collect();
+        if let Some(bytes) = data.get(data_at + offset..data_at + offset + size) {
+            files.push((String::from_utf16_lossy(&name), bytes));
+        }
+        at += 0x20 + (name_size + 3 & !3);
+    }
+    files
+}
+
+/// LZ11, as the system archives keep their files.
+fn lz11(source: &[u8]) -> Option<Vec<u8>> {
+    if source.first() != Some(&0x11) {
+        return None;
+    }
+    let size = source.get(1..4).map(|bytes| bytes[0] as usize | (bytes[1] as usize) << 8 | (bytes[2] as usize) << 16)?;
+    let mut out: Vec<u8> = Vec::with_capacity(size);
+    let mut i = 4;
+    while out.len() < size {
+        let flags = *source.get(i)?;
+        i += 1;
+        for bit in 0..8 {
+            if out.len() >= size {
+                break;
+            }
+            if flags & (0x80 >> bit) == 0 {
+                out.push(*source.get(i)?);
+                i += 1;
+                continue;
+            }
+            let byte = |k: usize| source.get(i + k).map(|&b| b as usize);
+            let (count, distance) = match byte(0)? >> 4 {
+                0 => {
+                    let found = ((byte(0)? & 0xF) << 4 | byte(1)? >> 4) + 0x11;
+                    let distance = (byte(1)? & 0xF) << 8 | byte(2)?;
+                    i += 3;
+                    (found, distance)
+                }
+                1 => {
+                    let found = ((byte(0)? & 0xF) << 12 | byte(1)? << 4 | byte(2)? >> 4) + 0x111;
+                    let distance = (byte(2)? & 0xF) << 8 | byte(3)?;
+                    i += 4;
+                    (found, distance)
+                }
+                short => {
+                    let distance = (byte(0)? & 0xF) << 8 | byte(1)?;
+                    i += 2;
+                    (short + 1, distance)
+                }
+            };
+            for _ in 0..count {
+                let from = out.len().checked_sub(distance + 1)?;
+                out.push(out[from]);
+            }
+        }
+    }
+    Some(out)
+}
+
+/// shared_font.bin, the 0x80-byte APT header and the BCFNT unrelocated,
+/// from Azahar's open-source font archive.
+fn shared_font(archive_header: &[u8]) -> Result<Vec<u8>, String> {
+    let romfs = header_bytes(archive_header);
+    let compressed = romfs_files(&romfs).into_iter().find(|(name, _)| name == "cbf_std.bcfnt.lz").ok_or("the font archive has no cbf_std.bcfnt.lz")?.1;
+    let mut font = lz11(compressed).filter(|font| font.starts_with(b"CFNT")).ok_or("the font archive's font is not LZ11 BCFNT")?;
+    font[3] = b'U';
+    let mut out = vec![0u8; 0x80];
+    out[..12].copy_from_slice(&[2u32, 1, font.len() as u32].map(u32::to_le_bytes).concat());
+    out.extend(font);
+    Ok(out)
+}
+
+/// whether data is the console's Mii parts: their version, then the twenty
+/// parts' offsets in order, the first just past them, inside the file.
+fn is_mii_parts(data: &[u8]) -> bool {
+    let words: Vec<u32> = data.chunks_exact(4).take(21).map(|bytes| u32::from_le_bytes(bytes.try_into().unwrap())).collect();
+    words.len() == 21 && words[0] == 0x0509_0014 && words[1] == 0x54 && words[1..].windows(2).all(|pair| pair[0] <= pair[1]) && (words[20] as usize) < data.len()
+}
+
+/// the Mii parts in data, itself or a file of its RomFS.
+fn mii_parts(data: &[u8]) -> Option<Vec<u8>> {
+    std::iter::once(data).chain(romfs_files(data).into_iter().map(|(_, file)| file)).find(|found| is_mii_parts(found)).map(<[u8]>::to_vec)
+}
+
+/// the console's Mii parts in every game's sysdata, the player's own when
+/// the kit has them or the game carries them, else Azahar's placeholder.
+fn mii_parts_everywhere(kit: &Kit, recomp: &Path, pn: &Path) -> Result<(), String> {
+    let own = ["CFL_Res.dat", "00000000.app.romfs"].iter().filter_map(|name| std::fs::read(kit.kit.join(name)).ok()).find_map(|data| mii_parts(&data));
+    let own = own.or_else(|| std::fs::read(recomp.join("CFL_Res.dat")).ok());
+    let placeholder = kit.work.join("mii_placeholder.dat");
+    if own.is_none() && !placeholder.is_file() {
+        match fetch(MII_URL).map(|header| mii_parts(&header_bytes(&header))) {
+            Ok(Some(parts)) => std::fs::write(&placeholder, parts).map_err(|e| format!("{}, {e}", placeholder.display()))?,
+            _ => println!("== no Mii placeholder, Mii heads stay blank"),
+        }
+    }
+    let placeholder = std::fs::read(&placeholder).ok();
+    for sysdata in std::fs::read_dir(pn.join("games")).into_iter().flatten().flatten().map(|entry| entry.path().join("sysdata")).filter(|dir| dir.is_dir()) {
+        if let Some(parts) = &own {
+            std::fs::write(sysdata.join("CFL_Res.dat"), parts).map_err(|e| format!("{}, {e}", sysdata.display()))?;
+            let _ = std::fs::remove_file(sysdata.join("CFL_Res.placeholder.dat"));
+        } else if let Some(parts) = &placeholder {
+            std::fs::write(sysdata.join("CFL_Res.placeholder.dat"), parts).map_err(|e| format!("{}, {e}", sysdata.display()))?;
+        }
+    }
+    Ok(())
+}
+
+/// copies a file, its permissions with it, the folder it goes in made.
+fn copy(from: &Path, to: &Path) -> Result<(), String> {
+    if let Some(parent) = to.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| format!("{}, {e}", parent.display()))?;
+    }
+    std::fs::copy(from, to).map(|_| ()).map_err(|e| format!("copying {} to {}, {e}", from.display(), to.display()))
+}
+
+fn copy_tree(from: &Path, to: &Path) -> Result<(), String> {
+    for entry in std::fs::read_dir(from).map_err(|e| format!("{}, {e}", from.display()))?.flatten() {
+        let target = to.join(entry.file_name());
+        if entry.path().is_dir() {
+            copy_tree(&entry.path(), &target)?;
+        } else {
+            copy(&entry.path(), &target)?;
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn lz11_takes_literals_and_back_references() {
+        // "ab", then three bytes from two back: "ababa"
+        assert_eq!(lz11(&[0x11, 5, 0, 0, 0b0010_0000, b'a', b'b', 0x20, 0x01]).unwrap(), b"ababa");
+    }
+
+    #[test]
+    fn a_z3ds_game_is_its_zstd_stream_after_the_header_and_metadata() {
+        let dir = std::env::temp_dir().join(format!("z3ds-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let game: Vec<u8> = (0..100_000u32).map(|i| (i * 7 % 251) as u8).collect();
+        let mut file = vec![0u8; 0x20];
+        file[10..12].copy_from_slice(&0x20u16.to_le_bytes());
+        file[12..16].copy_from_slice(&8u32.to_le_bytes());
+        file.extend([0xAA; 8]);
+        file.extend(ruzstd::encoding::compress_to_vec(&game[..], ruzstd::encoding::CompressionLevel::Fastest));
+        std::fs::write(dir.join("game.zcci"), &file).unwrap();
+        let unpacked = unpacked(&dir.join("game.zcci"), &dir).unwrap();
+        assert_eq!(std::fs::read(unpacked).unwrap(), game);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_card_image_is_trimmed_to_its_last_partition() {
+        let dir = std::env::temp_dir().join(format!("trim-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut image = vec![0u8; 0x4000];
+        image[0x120..0x124].copy_from_slice(&1u32.to_le_bytes());
+        image[0x124..0x128].copy_from_slice(&3u32.to_le_bytes());
+        std::fs::write(dir.join("game.3ds"), &image).unwrap();
+        assert_eq!(trimmed_size(&dir.join("game.3ds")).unwrap(), 4 * 0x200);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+}

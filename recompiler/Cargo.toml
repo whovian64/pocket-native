@@ -18,4 +18,5 @@ verify = ["host", "dep:zakuro-cpu"]
 
 [dependencies]
 recomp-abi = { path = "abi", default-features = false }
+ruzstd = "0.8"
 zakuro-cpu = { workspace = true, optional = true }

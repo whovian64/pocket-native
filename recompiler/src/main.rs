@@ -10,6 +10,8 @@
 use std::path::{Path, PathBuf};
 use std::process::exit;
 
+mod kit;
+
 use recomp3ds::build::{self, Event};
 use recomp3ds::discover::{self, Analysis, Byte, Mode, Program, Source};
 use recomp3ds::rom::Title;
@@ -24,6 +26,7 @@ usage, 3dsrecomp analyze <rom>
        3dsrecomp verify <rom> <library> [count]
        3dsrecomp shaders <rom> [<dir> [precache [<title list> [<other titles' lists>...]]]]
        3dsrecomp learn <rom> <a run's shaders.txt> <title list>
+       3dsrecomp kit <rom> <out> [--kit <dir>] [--work <dir>] [--precache]
 
 build without a dir works in the cache and installs the library where
 Zakuro finds it on its own. shaders with precache also lists the shaders
@@ -31,7 +34,9 @@ the title's models need, those its title list holds and those of other
 titles' lists for shaders it has too, for the engine to build before the
 game starts. learn adds the shaders a run
 used, from its shaders.txt and the vertex programs kept beside it, to a
-title list, which holds no game data.";
+title list, which holds no game data. kit puts Pocket Native together
+for the handhelds in out around the game, as the container's build does,
+from the kit's files in the kit dir, the current one when none is given.";
 
 /// what the options on the command line ask for.
 #[derive(Default)]
@@ -42,6 +47,10 @@ struct Options {
     name: Option<String>,
     /// a Zakuro checkout for port to build against.
     zakuro: Option<PathBuf>,
+    /// the kit's files, and where it works, for kit.
+    kit: Option<PathBuf>,
+    work: Option<PathBuf>,
+    precache: bool,
 }
 
 fn main() {
@@ -59,6 +68,9 @@ fn main() {
             "--overrides" => options.overrides = Some(value().into()),
             "--name" => options.name = Some(value()),
             "--zakuro" => options.zakuro = Some(value().into()),
+            "--kit" => options.kit = Some(value().into()),
+            "--work" => options.work = Some(value().into()),
+            "--precache" => options.precache = true,
             other if other.starts_with("--") => {
                 eprintln!("unknown option {other}\n{USAGE}");
                 exit(2);
@@ -75,6 +87,15 @@ fn main() {
         ["shaders", rom, dir] => shaders(rom, Some(Path::new(dir)), None),
         ["shaders", rom, dir, "precache", ref lists @ ..] => shaders(rom, Some(Path::new(dir)), Some(lists.iter().map(Path::new).collect())),
         ["learn", rom, recorded, list] => learn(rom, Path::new(recorded), Path::new(list)),
+        ["kit", rom, out] => {
+            let kit_dir = options.kit.unwrap_or_else(|| PathBuf::from("."));
+            let work = options.work.unwrap_or_else(|| build::cache_dir(0).with_file_name("kit"));
+            let kit = kit::Kit { rom: Path::new(rom), out: Path::new(out), kit: &kit_dir, work: &work, precache: options.precache };
+            if let Err(error) = kit::run(&kit) {
+                eprintln!("{error}");
+                exit(1);
+            }
+        }
         #[cfg(feature = "verify")]
         ["verify", rom, library] => check(rom, Path::new(library), 500),
         #[cfg(feature = "verify")]
