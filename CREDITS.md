@@ -54,6 +54,8 @@ pull requests:
 - **birgitzprinz**: the RG351P/M's OSH PB pad ([#45](https://github.com/whovian64/pocket-native/pull/45))
 - **AleWiccan**: TrimUI handhelds on their stock firmware's PowerVR driver ([#70](https://github.com/whovian64/pocket-native/pull/70))
 - **buffgwen**: nuubOS's Wayland window ([#82](https://github.com/whovian64/pocket-native/pull/82))
+- **Marlos001**: homebrew saves on the SD card ([#78](https://github.com/whovian64/pocket-native/pull/78))
+  and vertex buffers kept alive through index uploads ([#87](https://github.com/whovian64/pocket-native/pull/87))
 
 ## Menu font
 
