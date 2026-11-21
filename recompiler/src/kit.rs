@@ -7,6 +7,8 @@ use std::path::{Path, PathBuf};
 
 use recomp3ds::build;
 
+use crate::decrypt::{self, Keys};
+
 /// where the system font and the Mii placeholder come from, Azahar's
 /// open-source archives as C headers.
 const FONT_URL: &str = "https://raw.githubusercontent.com/azahar-emu/azahar/c9e1e946a0b5d30a58ae14dee83c1f203a49622d/externals/open_source_archives/include/shared_font.app.romfs.h";
@@ -22,12 +24,16 @@ pub struct Kit<'a> {
     /// where the build keeps what it makes along the way.
     pub work: &'a Path,
     pub precache: bool,
+    /// the console's aes_keys.txt, for a game still encrypted and its Mii
+    /// parts.
+    pub keys: Option<&'a Path>,
 }
 
 pub fn run(kit: &Kit) -> Result<(), String> {
     let at = |path: &Path, error: std::io::Error| format!("{}, {error}", path.display());
     std::fs::create_dir_all(kit.work).map_err(|e| at(kit.work, e))?;
-    let game = unpacked(kit.rom, kit.work)?;
+    let keys = kit.keys.map(decrypt::load_keys).transpose()?;
+    let game = unpacked(kit.rom, kit.work, keys.as_ref())?;
     let id = title_id(&game)?;
     let name = std::fs::read_to_string(kit.kit.join("titles").join(&id).join("profile.toml"))
         .ok()
@@ -115,7 +121,7 @@ pub fn run(kit: &Kit) -> Result<(), String> {
     }
     stripped(&recomp.join(recomp_abi::library_name(u64::from_str_radix(&id, 16).unwrap_or(0))), &games.join("title.so"))?;
     copy(&font, &sysdata.join("shared_font.bin"))?;
-    mii_parts_everywhere(kit, &recomp, &pn)?;
+    mii_parts_everywhere(kit, keys.as_ref(), &recomp, &pn)?;
 
     println!("== copying the game");
     let size = trimmed_size(&game).map_err(|e| at(&game, e))?;
@@ -149,28 +155,49 @@ fn stripped(from: &Path, to: &Path) -> Result<(), String> {
     if done { Ok(()) } else { copy(from, to) }
 }
 
-/// the game itself, or a Z3DS one unpacked into work. a .cia or a game still
-/// encrypted needs the container's build, which decrypts it, for now.
-fn unpacked(rom: &Path, work: &Path) -> Result<PathBuf, String> {
+/// the game itself, decrypted into work when it is a .cia or still
+/// encrypted, and unpacked first when it is a Z3DS one.
+fn unpacked(rom: &Path, work: &Path, keys: Option<&Keys>) -> Result<PathBuf, String> {
     let extension = rom.extension().and_then(|e| e.to_str()).unwrap_or_default().to_ascii_lowercase();
-    let game = match extension.as_str() {
-        "zcci" | "zcia" => {
-            println!("== decompressing the .{extension} (Z3DS)");
-            let data = std::fs::read(rom).map_err(|e| format!("{}, {e}", rom.display()))?;
-            let header = |at: usize, size: usize| data.get(at..at + size).map(|bytes| bytes.iter().rev().fold(0usize, |value, &byte| value << 8 | byte as usize));
-            let skip = header(10, 2).zip(header(12, 4)).map(|(a, b)| a + b).filter(|&skip| skip <= data.len()).ok_or("the Z3DS header is cut short")?;
-            let mut decoder = ruzstd::decoding::StreamingDecoder::new(&data[skip..]).map_err(|e| format!("the Z3DS data, {e}"))?;
-            let out = work.join(format!("game.{}", &extension[1..]));
-            let mut file = std::fs::File::create(&out).map_err(|e| format!("{}, {e}", out.display()))?;
-            std::io::copy(&mut decoder, &mut file).map_err(|e| format!("decompressing, {e}"))?;
-            out
-        }
-        _ => rom.to_path_buf(),
-    };
+    let mut game = rom.to_path_buf();
+    if extension == "zcci" || extension == "zcia" {
+        println!("== decompressing the .{extension} (Z3DS)");
+        let data = std::fs::read(rom).map_err(|e| format!("{}, {e}", rom.display()))?;
+        let header = |at: usize, size: usize| data.get(at..at + size).map(|bytes| bytes.iter().rev().fold(0usize, |value, &byte| value << 8 | byte as usize));
+        let skip = header(10, 2).zip(header(12, 4)).map(|(a, b)| a + b).filter(|&skip| skip <= data.len()).ok_or("the Z3DS header is cut short")?;
+        let mut decoder = ruzstd::decoding::StreamingDecoder::new(&data[skip..]).map_err(|e| format!("the Z3DS data, {e}"))?;
+        game = work.join(format!("game.{}", &extension[1..]));
+        let mut file = std::fs::File::create(&game).map_err(|e| format!("{}, {e}", game.display()))?;
+        std::io::copy(&mut decoder, &mut file).map_err(|e| format!("decompressing, {e}"))?;
+    }
     if game.extension().is_some_and(|e| e.eq_ignore_ascii_case("cia")) {
-        return Err("a .cia still needs the container's build, which decrypts it".into());
+        println!("== decrypting the .cia");
+        let out = work.join("game.3ds");
+        decrypt::decrypt(&game, &out, keys)?;
+        return Ok(out);
+    }
+    if encrypted(&game)? {
+        println!("== decrypting the game");
+        let out = work.join("game.decrypted.3ds");
+        decrypt::decrypt(&game, &out, keys)?;
+        return Ok(out);
     }
     Ok(game)
+}
+
+/// whether a card image's first partition lacks the no-crypto flag, as one
+/// encrypted or decrypted by an older tool that left the flag set.
+fn encrypted(game: &Path) -> Result<bool, String> {
+    use std::io::{Read, Seek, SeekFrom};
+    let mut file = std::fs::File::open(game).map_err(|e| format!("{}, {e}", game.display()))?;
+    let mut header = [0u8; 0x200];
+    if file.read_exact(&mut header).is_err() || &header[0x100..0x104] != b"NCSD" {
+        return Ok(false);
+    }
+    let first = u32::from_le_bytes(header[0x120..0x124].try_into().unwrap()) as u64 * 0x200;
+    let mut flags = [0u8];
+    file.seek(SeekFrom::Start(first + 0x18F)).and_then(|_| file.read_exact(&mut flags)).map_err(|_| "the image's first partition is cut short")?;
+    Ok(flags[0] & 4 == 0)
 }
 
 /// the image's title id, refusing one still encrypted.
@@ -190,7 +217,7 @@ fn title_id(game: &Path) -> Result<String, String> {
         return Err("the image's first partition is not an NCCH".into());
     }
     if ncch[0x18F] & 4 == 0 {
-        return Err("the image is encrypted: decrypt it first (GodMode9: Decrypt file), or build it with the container and your aes_keys.txt".into());
+        return Err("the image is still encrypted after decrypting it".into());
     }
     Ok(format!("{id:016X}"))
 }
@@ -323,28 +350,77 @@ fn mii_parts(data: &[u8]) -> Option<Vec<u8>> {
     std::iter::once(data).chain(romfs_files(data).into_iter().map(|(_, file)| file)).find(|found| is_mii_parts(found)).map(<[u8]>::to_vec)
 }
 
-/// the console's Mii parts in every game's sysdata, the player's own when
-/// the kit has them or the game carries them, else Azahar's placeholder.
-fn mii_parts_everywhere(kit: &Kit, recomp: &Path, pn: &Path) -> Result<(), String> {
+/// the console's Mii parts in every game's sysdata, from the kit's folder,
+/// a game that carries them (Animal Crossing: New Leaf does) or Nintendo's
+/// servers with the keys' common key, kept in work for the builds after,
+/// else Azahar's placeholder.
+fn mii_parts_everywhere(kit: &Kit, keys: Option<&Keys>, recomp: &Path, pn: &Path) -> Result<(), String> {
+    let write = |path: &Path, data: &[u8]| std::fs::write(path, data).map_err(|e| format!("{}, {e}", path.display()));
+    let kept = kit.work.join("mii_parts.dat");
     let own = ["CFL_Res.dat", "00000000.app.romfs"].iter().filter_map(|name| std::fs::read(kit.kit.join(name)).ok()).find_map(|data| mii_parts(&data));
-    let own = own.or_else(|| std::fs::read(recomp.join("CFL_Res.dat")).ok());
+    if let Some(parts) = own {
+        write(&kept, &parts)?;
+    } else if !kept.is_file() {
+        if let Some(parts) = std::fs::read(recomp.join("CFL_Res.dat")).ok().or_else(|| keys.and_then(mii_parts_from_nintendo)) {
+            write(&kept, &parts)?;
+        }
+    }
     let placeholder = kit.work.join("mii_placeholder.dat");
-    if own.is_none() && !placeholder.is_file() {
+    if !kept.is_file() && !placeholder.is_file() {
         match fetch(MII_URL).map(|header| mii_parts(&header_bytes(&header))) {
-            Ok(Some(parts)) => std::fs::write(&placeholder, parts).map_err(|e| format!("{}, {e}", placeholder.display()))?,
+            Ok(Some(parts)) => write(&placeholder, &parts)?,
             _ => println!("== no Mii placeholder, Mii heads stay blank"),
         }
     }
-    let placeholder = std::fs::read(&placeholder).ok();
+    let (parts, placeholder) = (std::fs::read(&kept).ok(), std::fs::read(&placeholder).ok());
     for sysdata in std::fs::read_dir(pn.join("games")).into_iter().flatten().flatten().map(|entry| entry.path().join("sysdata")).filter(|dir| dir.is_dir()) {
-        if let Some(parts) = &own {
-            std::fs::write(sysdata.join("CFL_Res.dat"), parts).map_err(|e| format!("{}, {e}", sysdata.display()))?;
+        if let Some(parts) = &parts {
+            write(&sysdata.join("CFL_Res.dat"), parts)?;
             let _ = std::fs::remove_file(sysdata.join("CFL_Res.placeholder.dat"));
         } else if let Some(parts) = &placeholder {
-            std::fs::write(sysdata.join("CFL_Res.placeholder.dat"), parts).map_err(|e| format!("{}, {e}", sysdata.display()))?;
+            write(&sysdata.join("CFL_Res.placeholder.dat"), parts)?;
         }
     }
     Ok(())
+}
+
+/// the console's Mii parts from Nintendo's update servers, the way a 3DS gets
+/// its system data: the Mii data title's ticket, metadata and content, the
+/// title key opened with the keys' common key.
+fn mii_parts_from_nintendo(keys: &Keys) -> Option<Vec<u8>> {
+    const CDN: &str = "http://nus.cdn.c.shop.nintendowifi.net/ccs/download/0004009b00010202/";
+    let (ticket, tmd) = match fetch(&format!("{CDN}cetk")).and_then(|ticket| Ok((ticket, fetch(&format!("{CDN}tmd"))?))) {
+        Ok(both) => both,
+        Err(error) => {
+            println!("== Nintendo's servers can't be reached for the Mii parts, {error}");
+            return None;
+        }
+    };
+    let Ok(key) = decrypt::title_key(&ticket, Some(keys)) else {
+        println!("== the aes_keys.txt has no common key, no Mii parts from Nintendo's servers");
+        return None;
+    };
+    for (id, index, kind, size) in decrypt::contents(&tmd).ok()? {
+        let mut content = fetch(&format!("{CDN}{id:08x}")).ok()?;
+        content.truncate(size as usize);
+        if kind & 1 != 0 {
+            decrypt::cbc(&key, decrypt::content_iv(index), &mut content);
+        }
+        let mut plain = std::io::Cursor::new(Vec::new());
+        decrypt::ncch(&mut std::io::Cursor::new(&content), 0, &mut plain, 0, content.len() as u64, Some(keys), true).ok()?;
+        let ncch = plain.into_inner();
+        let word = |at: usize| ncch.get(at..at + 4).map(|bytes| u32::from_le_bytes(bytes.try_into().unwrap()) as usize);
+        // the RomFS's level 3, past the IVFC header and master hash, on a
+        // block of its own
+        let romfs = word(0x1B0)? * 0x200;
+        let block = 1usize.checked_shl(word(romfs + 0x4C)? as u32)?;
+        let level3 = ncch.get(romfs + (0x60 + word(romfs + 0x08)?).div_ceil(block) * block..)?;
+        if let Some((_, parts)) = romfs_files(level3).into_iter().find(|(_, file)| is_mii_parts(file)) {
+            println!("== the console's Mii parts from Nintendo's servers, for Mii heads (experimental)");
+            return Some(parts.to_vec());
+        }
+    }
+    None
 }
 
 /// copies a file, its permissions with it, the folder it goes in made.
@@ -388,7 +464,7 @@ mod tests {
         file.extend([0xAA; 8]);
         file.extend(ruzstd::encoding::compress_to_vec(&game[..], ruzstd::encoding::CompressionLevel::Fastest));
         std::fs::write(dir.join("game.zcci"), &file).unwrap();
-        let unpacked = unpacked(&dir.join("game.zcci"), &dir).unwrap();
+        let unpacked = unpacked(&dir.join("game.zcci"), &dir, None).unwrap();
         assert_eq!(std::fs::read(unpacked).unwrap(), game);
         std::fs::remove_dir_all(&dir).unwrap();
     }

@@ -10,6 +10,7 @@
 use std::path::{Path, PathBuf};
 use std::process::exit;
 
+mod decrypt;
 mod kit;
 
 use recomp3ds::build::{self, Event};
@@ -26,7 +27,8 @@ usage, 3dsrecomp analyze <rom>
        3dsrecomp verify <rom> <library> [count]
        3dsrecomp shaders <rom> [<dir> [precache [<title list> [<other titles' lists>...]]]]
        3dsrecomp learn <rom> <a run's shaders.txt> <title list>
-       3dsrecomp kit <rom> <out> [--kit <dir>] [--work <dir>] [--precache]
+       3dsrecomp decrypt <.cia or .3ds> <out.3ds> [--keys <aes_keys.txt>]
+       3dsrecomp kit <rom> <out> [--kit <dir>] [--work <dir>] [--keys <aes_keys.txt>] [--precache]
 
 build without a dir works in the cache and installs the library where
 Zakuro finds it on its own. shaders with precache also lists the shaders
@@ -51,6 +53,7 @@ struct Options {
     kit: Option<PathBuf>,
     work: Option<PathBuf>,
     precache: bool,
+    keys: Option<PathBuf>,
 }
 
 fn main() {
@@ -71,6 +74,7 @@ fn main() {
             "--kit" => options.kit = Some(value().into()),
             "--work" => options.work = Some(value().into()),
             "--precache" => options.precache = true,
+            "--keys" => options.keys = Some(value().into()),
             other if other.starts_with("--") => {
                 eprintln!("unknown option {other}\n{USAGE}");
                 exit(2);
@@ -87,10 +91,17 @@ fn main() {
         ["shaders", rom, dir] => shaders(rom, Some(Path::new(dir)), None),
         ["shaders", rom, dir, "precache", ref lists @ ..] => shaders(rom, Some(Path::new(dir)), Some(lists.iter().map(Path::new).collect())),
         ["learn", rom, recorded, list] => learn(rom, Path::new(recorded), Path::new(list)),
+        ["decrypt", game, out] => {
+            let keys = options.keys.as_deref().map(decrypt::load_keys).transpose();
+            if let Err(error) = keys.and_then(|keys| decrypt::decrypt(Path::new(game), Path::new(out), keys.as_ref())) {
+                eprintln!("{error}");
+                exit(1);
+            }
+        }
         ["kit", rom, out] => {
             let kit_dir = options.kit.unwrap_or_else(|| PathBuf::from("."));
             let work = options.work.unwrap_or_else(|| build::cache_dir(0).with_file_name("kit"));
-            let kit = kit::Kit { rom: Path::new(rom), out: Path::new(out), kit: &kit_dir, work: &work, precache: options.precache };
+            let kit = kit::Kit { rom: Path::new(rom), out: Path::new(out), kit: &kit_dir, work: &work, precache: options.precache, keys: options.keys.as_deref() };
             if let Err(error) = kit::run(&kit) {
                 eprintln!("{error}");
                 exit(1);
