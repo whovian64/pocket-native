@@ -50,7 +50,9 @@ pub struct GxCommand {
 
 #[derive(Default)]
 pub struct GspState {
-    pub shared_memory_handle: Option<u32>,
+    /// the block, the service's to keep: each registration gets a handle
+    /// of its own, a title closing one and registering again a new one
+    pub shared_memory: Option<crate::kernel::object::ObjectId>,
     pub shared_memory_address: u32,
     /// event the client waits on for relayed interrupts.
     pub interrupt_event: Option<u32>,
@@ -276,7 +278,8 @@ pub fn handle(system: &mut System, buffer: &CommandBuffer, header: Header) -> bo
                 system.kernel.objects.release(old);
             }
 
-            let handle = ensure_shared_memory(system);
+            let block = ensure_shared_memory(system);
+            let handle = system.kernel.handles.create(&mut system.kernel.objects, block, "GSP shared memory");
             let index = system.services.gsp.thread_index;
             log::debug!("gsp: registered interrupt relay queue, slot {index}");
             // 0x2A07 alongside success tells the caller the GPU was already
@@ -360,10 +363,10 @@ fn fill_width(control: u32) -> u32 {
     }
 }
 
-/// creates the shared memory block on first use and maps it for the client.
-fn ensure_shared_memory(system: &mut System) -> u32 {
-    if let Some(handle) = system.services.gsp.shared_memory_handle {
-        return handle;
+/// the shared memory block, made on first use.
+fn ensure_shared_memory(system: &mut System) -> crate::kernel::object::ObjectId {
+    if let Some(block) = system.services.gsp.shared_memory {
+        return block;
     }
 
     let block = system
@@ -382,12 +385,9 @@ fn ensure_shared_memory(system: &mut System) -> u32 {
             paddr: block.addr,
             mapped_at: None,
         }));
-    let handle = system
-        .kernel
-        .handles
-        .create(&mut system.kernel.objects, object, "GSP shared memory");
-    system.services.gsp.shared_memory_handle = Some(handle);
-    handle
+    system.kernel.objects.add_ref(object);
+    system.services.gsp.shared_memory = Some(object);
+    object
 }
 
 /// address of this client's interrupt queue inside the shared block.
@@ -579,6 +579,24 @@ mod tests {
     use crate::memory::{MemoryState, Permission};
     use crate::{Config, System};
 
+    /// a title that closes its handle to the block and registers again, as
+    /// Dragon Quest VII does, gets a handle it can map, not the closed one.
+    #[test]
+    fn registering_again_after_closing_the_block_hands_out_a_live_handle() {
+        let (mut system, buffer) = crate::services::tests::system_with_thread();
+        let register = |system: &mut System| {
+            buffer.set(&mut system.memory, 0, Header::new(command::REGISTER_INTERRUPT_RELAY_QUEUE, 1, 2).0);
+            crate::services::handle_request(system, crate::services::Target::service("gsp::Gpu".into(), 0));
+            buffer.get(&mut system.memory, 4)
+        };
+        let first = register(&mut system);
+        let kernel = &mut system.kernel;
+        assert!(kernel.handles.close(&mut kernel.objects, first));
+        let second = register(&mut system);
+        assert_ne!(first, second);
+        assert_eq!(system.kernel.resolve(second), system.services.gsp.shared_memory);
+    }
+
     /// a New 3DS keeps the linear heap at 0x30000000, past physical FCRAM,
     /// so a GX command naming it there is left as it is, not moved again.
     #[test]
@@ -594,9 +612,7 @@ mod tests {
     /// can write into the FrameBufferInfo table the way a game would.
     fn system_with_mapped_gsp_shm() -> (System, u32) {
         let mut system = System::new(Config::default());
-        ensure_shared_memory(&mut system);
-        let handle = system.services.gsp.shared_memory_handle.unwrap();
-        let object = system.kernel.resolve(handle).unwrap();
+        let object = ensure_shared_memory(&mut system);
         let paddr = match system.kernel.objects.get(object) {
             Some(KObject::SharedMemory(block)) => block.paddr,
             _ => panic!("expected the GSP block to exist"),
