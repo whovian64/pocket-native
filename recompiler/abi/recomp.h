@@ -298,7 +298,7 @@ static inline uint32_t media_saturate16(Context *ctx, uint32_t value, int bits, 
 }
 
 /* one lane of a parallel add or subtract, 8 or 16 bits wide. */
-static inline uint32_t media_lane(uint32_t a, uint32_t b, int width, int sub, int is_signed, int saturating,
+__attribute__((always_inline)) static inline uint32_t media_lane(uint32_t a, uint32_t b, int width, int sub, int is_signed, int saturating,
                                   int halving, int *ge) {
     uint32_t mask = width == 16 ? 0xFFFFu : 0xFFu;
     int32_t wide;
@@ -322,7 +322,7 @@ static inline uint32_t media_lane(uint32_t a, uint32_t b, int width, int sub, in
 /* sadd16, uqsub8, shasx and the rest. op1 picks signed or unsigned and
    plain, saturating or halving, op2 the lanes. only the plain forms set
    ge. */
-static inline uint32_t media_parallel(Context *ctx, int op1, int op2, uint32_t a, uint32_t b) {
+__attribute__((always_inline)) static inline uint32_t media_parallel(Context *ctx, int op1, int op2, uint32_t a, uint32_t b) {
     int is_signed = !(op1 & 4), saturating = (op1 & 3) == 2, halving = (op1 & 3) == 3;
     uint32_t result = 0;
     int ge = 0, g;
