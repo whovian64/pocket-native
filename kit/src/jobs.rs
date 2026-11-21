@@ -343,13 +343,14 @@ pub enum Engine {
     Missing,
     Stopped(&'static str),
     Running(&'static str),
-    /// the kit carries its own compiler and programs, no container needed.
+    /// the kit carries its programs and builds on this PC, the compiler
+    /// downloaded on the first build.
     Native,
 }
 
 pub fn engine(kit: &Path) -> Engine {
-    let exe = |path: PathBuf| if cfg!(windows) { path.with_extension("exe") } else { path };
-    if [exe(kit.join("toolchain").join("bin").join("clang")), exe(kit.join("bin").join("3dsrecomp")), kit.join("engine").join("pocket-native")].iter().all(|path| path.is_file()) {
+    let recomp = kit.join("bin").join(if cfg!(windows) { "3dsrecomp.exe" } else { "3dsrecomp" });
+    if recomp.is_file() && kit.join("bin").join("aarch64").join("pocket-native").is_file() {
         return Engine::Native;
     }
     let order = if cfg!(windows) { ["docker", "podman"] } else { ["podman", "docker"] };

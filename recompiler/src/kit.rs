@@ -19,7 +19,7 @@ pub struct Kit<'a> {
     /// the folder the card's "Pocket Native" folder goes in.
     pub out: &'a Path,
     /// the kit's files: titles, scripts/device, the licences, and the
-    /// handheld's engine at engine/pocket-native.
+    /// handheld's engine at bin/aarch64/pocket-native.
     pub kit: &'a Path,
     /// where the build keeps what it makes along the way.
     pub work: &'a Path,
@@ -32,6 +32,11 @@ pub struct Kit<'a> {
 pub fn run(kit: &Kit) -> Result<(), String> {
     let at = |path: &Path, error: std::io::Error| format!("{}, {error}", path.display());
     std::fs::create_dir_all(kit.work).map_err(|e| at(kit.work, e))?;
+    // zig's cache in work, cleared for each game rather than growing
+    let cache = kit.work.join("zig-cache");
+    let _ = std::fs::remove_dir_all(&cache);
+    std::env::set_var("ZIG_GLOBAL_CACHE_DIR", &cache);
+    std::env::set_var("ZIG_LOCAL_CACHE_DIR", &cache);
     let keys = kit.keys.map(decrypt::load_keys).transpose()?;
     let game = unpacked(kit.rom, kit.work, keys.as_ref())?;
     let id = title_id(&game)?;
@@ -104,7 +109,7 @@ pub fn run(kit: &Kit) -> Result<(), String> {
     println!("== putting Pocket Native together");
     let sysdata = games.join("sysdata");
     std::fs::create_dir_all(&sysdata).map_err(|e| at(&sysdata, e))?;
-    copy(&kit.kit.join("engine").join("pocket-native"), &pn.join("pocket-native"))?;
+    copy(&kit.kit.join("bin").join("aarch64").join("pocket-native"), &pn.join("pocket-native"))?;
     let titles = pn.join("titles");
     let _ = std::fs::remove_dir_all(&titles);
     copy_tree(&kit.kit.join("titles"), &titles)?;
@@ -136,19 +141,28 @@ pub fn run(kit: &Kit) -> Result<(), String> {
             }
         }
     }
+    let _ = std::fs::remove_dir_all(&cache);
     Ok(())
 }
 
-/// the library without its symbol table, through the llvm-strip beside the
-/// compiler when there is one, which keeps the symbols the engine looks up.
+/// the library without its symbol table, through zig's objcopy or the
+/// llvm-strip beside the compiler, which keep the symbols the engine looks up.
 fn stripped(from: &Path, to: &Path) -> Result<(), String> {
-    let compiler = std::env::var("CC").unwrap_or_default();
-    let strip = Path::new(&compiler).with_file_name(if cfg!(windows) { "llvm-strip.exe" } else { "llvm-strip" });
+    let compiler = PathBuf::from(std::env::var_os("CC").unwrap_or_default());
+    let llvm = compiler.with_file_name(if cfg!(windows) { "llvm-strip.exe" } else { "llvm-strip" });
+    let mut strip = std::process::Command::new(&compiler);
+    if compiler.file_stem().is_some_and(|stem| stem == "zig") {
+        strip.args(["objcopy", "--strip-all"]).args([from, to]);
+    } else if llvm.is_file() {
+        strip = std::process::Command::new(&llvm);
+        strip.arg("-o").args([to, from]);
+    } else {
+        return copy(from, to);
+    }
     if let Some(parent) = to.parent() {
         std::fs::create_dir_all(parent).map_err(|e| format!("{}, {e}", parent.display()))?;
     }
-    let done = strip.is_file() && std::process::Command::new(&strip).arg("-o").args([to, from]).status().is_ok_and(|s| s.success());
-    if done { Ok(()) } else { copy(from, to) }
+    if strip.status().is_ok_and(|s| s.success()) { Ok(()) } else { copy(from, to) }
 }
 
 /// the game itself, decrypted into work when it is a .cia or still

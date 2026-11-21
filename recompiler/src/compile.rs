@@ -27,10 +27,24 @@ fn for_windows() -> bool {
     target().map_or(cfg!(windows), |target| target.contains("windows"))
 }
 
+/// whether the compiler is clang, or zig, whose cc is clang with lld.
+fn clang(compiler: &str) -> bool {
+    compiler.contains("clang") || zig(compiler)
+}
+
+fn zig(compiler: &str) -> bool {
+    Path::new(compiler).file_stem().is_some_and(|stem| stem == "zig")
+}
+
 /// the compiler, given the target when it is clang, which builds for any.
+/// zig's cc checks for undefined behaviour and writes debug information
+/// unless told not to, plain clang doesn't.
 fn compiler_command(compiler: &str) -> Command {
     let mut command = Command::new(compiler);
-    if let Some(target) = target().filter(|_| compiler.contains("clang")) {
+    if zig(compiler) {
+        command.args(["cc", "-fno-sanitize=all", "-g0"]);
+    }
+    if let Some(target) = target().filter(|_| clang(compiler)) {
         command.arg(format!("--target={target}"));
     }
     command
@@ -42,7 +56,7 @@ pub type Progress<'a> = &'a (dyn Fn(usize, usize) -> bool + Sync);
 
 /// whether a program runs, asked for its version.
 fn runs(program: &str) -> bool {
-    Command::new(program).arg("--version").stdout(Stdio::null()).stderr(Stdio::null()).status().is_ok_and(|s| s.success())
+    Command::new(program).arg(if zig(program) { "version" } else { "--version" }).stdout(Stdio::null()).stderr(Stdio::null()).status().is_ok_and(|s| s.success())
 }
 
 /// the first of the tools that runs, or the one named in variable.
@@ -253,7 +267,7 @@ fn assemble_far(compiler: &str, assembly: &Path, object: &Path) -> bool {
 /// with it, so the DLL needs no other DLL beside it.
 pub fn shared(objects: &[PathBuf], library: &Path) -> Result<(), String> {
     let compiler = compiler();
-    let (windows, clang) = (for_windows(), compiler.contains("clang"));
+    let (windows, clang) = (for_windows(), clang(&compiler));
     let mut command = compiler_command(&compiler);
     // clang links with lld, which puts in the long branches past 128 MB itself
     if clang {

@@ -3,7 +3,7 @@
 # build.sh for Windows: builds Pocket Native and games for the handheld from
 # your own ROMs, .3ds/.cci or .cia files, compressed (.zcci/.zcia) or not,
 # with your console's aes_keys.txt where they are encrypted, on this PC with
-# a kit that carries its compiler, else inside a container (Docker Desktop
+# a kit that carries its programs, else inside a container (Docker Desktop
 # or Podman). With no ROM it asks for them.
 # -Precache (or PN_PRECACHE=1) lists the shaders the games' models need for
 # the handheld to build when a game first starts. Leaves "Pocket Native" in
@@ -65,19 +65,39 @@ function KeysFor($file) {
     return $script:Keys
 }
 
-# a kit that carries its own compiler and programs builds on this PC, else
-# in a container
-$clang = Join-Path $repo "toolchain\bin\clang.exe"
+# a kit that carries its programs builds on this PC, with zig as its C
+# compiler, downloaded on the first build, else in a container
 $recomp = Join-Path $repo "bin\3dsrecomp.exe"
-$native = (Test-Path -LiteralPath $clang -PathType Leaf) -and (Test-Path -LiteralPath $recomp -PathType Leaf) -and (Test-Path -LiteralPath (Join-Path $repo "engine\pocket-native") -PathType Leaf)
+$native = (Test-Path -LiteralPath $recomp -PathType Leaf) -and (Test-Path -LiteralPath (Join-Path $repo "bin\aarch64\pocket-native") -PathType Leaf) -and $env:PROCESSOR_ARCHITECTURE -eq "AMD64"
 if ($native) {
+    $zigName = "zig-windows-x86_64-0.13.0"
+    $toolchain = Join-Path $repo "toolchain"
+    $zig = Join-Path $toolchain "$zigName\zig.exe"
+    if (-not (Test-Path -LiteralPath $zig -PathType Leaf)) {
+        Write-Host "== downloading the C compiler, zig 0.13.0, once"
+        New-Item -ItemType Directory -Force -Path $toolchain | Out-Null
+        $archive = Join-Path $toolchain "$zigName.zip"
+        curl.exe -fSL "https://ziglang.org/download/0.13.0/$zigName.zip" -o $archive
+        if ($LASTEXITCODE -ne 0 -or (Get-FileHash -Algorithm SHA256 -LiteralPath $archive).Hash -ne "d859994725ef9402381e557c60bb57497215682e355204d754ee3df75ee3c158") {
+            Remove-Item -LiteralPath $archive -ErrorAction SilentlyContinue
+            Write-Host "the download isn't the compiler it should be"
+            exit 1
+        }
+        $part = Join-Path $toolchain ".part"
+        Remove-Item -Recurse -Force -LiteralPath $part -ErrorAction SilentlyContinue
+        New-Item -ItemType Directory -Force -Path $part | Out-Null
+        tar.exe -xf $archive -C $part
+        if ($LASTEXITCODE -ne 0) { Expand-Archive -LiteralPath $archive -DestinationPath $part -Force }
+        Move-Item -LiteralPath (Join-Path $part $zigName) -Destination $toolchain
+        Remove-Item -Recurse -Force -LiteralPath $part, $archive
+    }
     $failed = @()
     foreach ($file in $Rom) {
         $arguments = @("kit", $file, $Out, "--kit", $repo, "--work", (Join-Path $Out ".work"))
         $gameKeys = KeysFor $file
         if ($gameKeys) { $arguments += @("--keys", $gameKeys) }
         if ($env:PN_PRECACHE) { $arguments += "--precache" }
-        $env:RECOMP_TARGET = "aarch64-linux-gnu"; $env:CC = $clang; $env:RECOMP_A64 = "1"; $env:RECOMP_CFLAGS = "-DRECOMP_FASTMEM"
+        $env:RECOMP_TARGET = "aarch64-linux-gnu"; $env:CC = $zig; $env:RECOMP_A64 = "1"; $env:RECOMP_CFLAGS = "-DRECOMP_FASTMEM"
         & $recomp @arguments
         if ($LASTEXITCODE -ne 0) { $failed += $file }
     }

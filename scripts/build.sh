@@ -4,7 +4,7 @@
 # Builds Pocket Native and games for the handheld from your own ROMs,
 # .3ds/.cci or .cia files, compressed (.zcci/.zcia) or not, with your
 # console's aes_keys.txt where they are encrypted, on this PC with a kit
-# that carries its compiler, else inside a container (podman or docker). With no ROM it asks for them, --precache (or
+# that carries its programs, else inside a container (podman or docker). With no ROM it asks for them, --precache (or
 # PN_PRECACHE=1) lists the shaders the games' models need for the handheld
 # to build when a game first starts, and --wait waits for Enter at the end.
 # Leaves "Pocket Native" in the output directory, build/ by default, to copy
@@ -45,11 +45,30 @@ fi
 for rom in "${roms[@]}"; do
     [ -f "$rom" ] || { echo "no such file: $rom"; exit 2; }
 done
-# a kit that carries its own compiler and programs builds on this PC, else
-# in a container
+# a kit that carries its programs builds on this PC, with zig as its C
+# compiler, downloaded on the first build, else in a container
 native=""
-[ -x "$repo/toolchain/bin/clang" ] && [ -x "$repo/bin/3dsrecomp" ] && [ -f "$repo/engine/pocket-native" ] && native=1
-if [ -z "$native" ]; then
+if [ -x "$repo/bin/3dsrecomp" ] && [ -f "$repo/bin/aarch64/pocket-native" ]; then
+    case "$(uname -m)" in
+        x86_64) native=x86_64 zig_sum=d45312e61ebcc48032b77bc4cf7fd6915c11fa16e4aad116b66c9468211230ea ;;
+        aarch64) native=aarch64 zig_sum=041ac42323837eb5624068acd8b00cd5777dac4cf91179e8dad7a7e90dd0c556 ;;
+    esac
+fi
+if [ -n "$native" ]; then
+    zig_name="zig-linux-$native-0.13.0"
+    zig="$repo/toolchain/$zig_name/zig"
+    if [ ! -x "$zig" ]; then
+        echo "== downloading the C compiler, zig 0.13.0, once"
+        mkdir -p "$repo/toolchain"
+        archive="$repo/toolchain/$zig_name.tar.xz"
+        curl -fSL "https://ziglang.org/download/0.13.0/$zig_name.tar.xz" -o "$archive"
+        echo "$zig_sum  $archive" | sha256sum -c --quiet - || { rm -f "$archive"; echo "the download isn't the compiler it should be"; exit 1; }
+        rm -rf "$repo/toolchain/.part" && mkdir "$repo/toolchain/.part"
+        tar -xJf "$archive" -C "$repo/toolchain/.part"
+        mv "$repo/toolchain/.part/$zig_name" "$repo/toolchain/"
+        rm -rf "$archive" "$repo/toolchain/.part"
+    fi
+else
     engine=$(command -v podman || command -v docker) || { echo "the build needs podman or docker"; exit 1; }
     image=pocket-native-build:$(sha256sum "$repo/scripts/container/Containerfile" | cut -c1-12)
     if ! "$engine" image inspect "$image" >/dev/null 2>&1; then
@@ -78,7 +97,7 @@ for rom in "${roms[@]}"; do
         fi
     fi
     if [ -n "$native" ]; then
-        RECOMP_TARGET=aarch64-linux-gnu CC="$repo/toolchain/bin/clang" RECOMP_A64=1 RECOMP_CFLAGS=-DRECOMP_FASTMEM \
+        RECOMP_TARGET=aarch64-linux-gnu CC="$zig" RECOMP_A64=1 RECOMP_CFLAGS=-DRECOMP_FASTMEM \
             "$repo/bin/3dsrecomp" kit "$rom" "$out" --kit "$repo" --work "$out/.work" ${rom_keys:+--keys "$rom_keys"} ${PN_PRECACHE:+--precache} || failed+=("$rom")
         continue
     fi
