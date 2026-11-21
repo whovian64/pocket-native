@@ -112,8 +112,13 @@ impl Pacer {
         }
         let wanted = (1.0 + (self.target - behind) / self.target).clamp(0.75, 2.5);
         self.ratio += (wanted - self.ratio) * 0.1;
+        // within half the target either way, past what the stretcher holds
+        // back, the sound goes out as it came: every stretched segment is a
+        // splice, and a steady one every 23 ms made a game's square waves
+        // choppy
+        let ratio = if (behind - self.target).abs() < self.target / 2.0 + (SEGMENT + SEEK) as f64 { 1.0 } else { self.ratio };
         self.chunk.clear();
-        self.stretch.stretch(self.ratio, &mut self.chunk);
+        self.stretch.stretch(ratio, &mut self.chunk);
         device.write(&self.chunk);
         behind
     }
@@ -358,7 +363,7 @@ impl Stretch {
                 break;
             }
             let mut best = (f32::MIN, base);
-            if self.tail.is_empty() {
+            if self.tail.is_empty() || ratio == 1.0 {
                 best.1 = base;
             } else {
                 for start in (base.saturating_sub(SEEK)..=base + SEEK).step_by(4) {
@@ -498,6 +503,43 @@ mod tests {
     fn a_fast_title_does_not_drift() {
         let behind = run(4096, 1.05, 5.0, true);
         assert!(behind < 0.25, "{:.0} ms behind after five minutes", behind * 1000.0);
+    }
+
+    /// at one to one the sound goes out as it came, a square wave of a
+    /// game's music with no splice in it
+    #[test]
+    fn unstretched_sound_goes_out_as_it_came() {
+        let square: Vec<[i16; 2]> = (0..48_000).map(|i| if (i / 37) % 2 == 0 { [6000; 2] } else { [-6000; 2] }).collect();
+        let mut stretch = Stretch::default();
+        let mut out = Vec::new();
+        for chunk in square.chunks(547) {
+            stretch.feed(chunk);
+            stretch.stretch(1.0, &mut out);
+        }
+        assert!(out.len() > 40_000);
+        assert!(out == square[..out.len()], "spliced at {:?}", out.iter().zip(&square).position(|(a, b)| a != b));
+    }
+
+    /// a device that keeps the sound at the target hears it as it came,
+    /// a square wave of a game's music with no splice in it
+    #[test]
+    fn sound_near_the_target_goes_out_as_it_came() {
+        struct Steady(Vec<[i16; 2]>);
+        impl Device for Steady {
+            fn queued(&mut self) -> i64 {
+                (AUDIO_SAMPLE_RATE * 0.1) as i64
+            }
+            fn write(&mut self, frames: &[[i16; 2]]) {
+                self.0.extend_from_slice(frames);
+            }
+        }
+        let square: Vec<[i16; 2]> = (0..96_000).map(|i| if (i / 37) % 2 == 0 { [6000; 2] } else { [-6000; 2] }).collect();
+        let (mut device, mut pacer) = (Steady(Vec::new()), Pacer::new(0.1, (0.4, 0.1)));
+        for chunk in square.chunks(545) {
+            pacer.take(&mut device, chunk);
+        }
+        assert!(device.0.len() > 80_000);
+        assert!(device.0 == square[..device.0.len()], "spliced at {:?}", device.0.iter().zip(&square).position(|(a, b)| a != b));
     }
 
     #[test]
