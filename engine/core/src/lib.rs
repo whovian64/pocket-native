@@ -641,12 +641,14 @@ impl System {
         let end = self.core1_cycles + now.saturating_sub(self.core1_cycles) * share / 100;
         self.kernel.switch_core(&mut self.cpu, 1);
         self.cpu.cycles = self.core1_cycles;
+        self.kernel.clock_floor = now;
         while self.cpu.cycles < end && !self.exited && !self.broke {
             self.step(Some(end));
             if self.kernel.current_thread.is_none() && !self.kernel.core1_ready() {
                 break;
             }
         }
+        self.kernel.clock_floor = 0;
         self.kernel.switch_core(&mut self.cpu, 0);
         (self.core1_cycles, self.cpu.cycles) = (now, now);
     }

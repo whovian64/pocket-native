@@ -65,6 +65,11 @@ pub struct Kernel {
     /// console's second, and whether those get one of their own at all.
     pub core: u8,
     pub two_cores: bool,
+    /// the first core's time while the second catches up behind it, the
+    /// earliest the clock reads: both read one clock on the console, and a
+    /// thread taking the time since one the first core read, or the shared
+    /// page's, would go below zero.
+    pub clock_floor: u64,
     /// a thread began or stopped waiting, or a mutex changed hands, so the
     /// priorities lent have to be worked out again.
     priorities_stale: bool,
@@ -104,6 +109,7 @@ impl Kernel {
             spin_turns: 0,
             core: 0,
             two_cores: std::env::var_os("ZAKURO_ONE_CORE").is_none(),
+            clock_floor: 0,
             priorities_stale: false,
             thread_objects: std::collections::HashMap::new(),
             process_object: None,

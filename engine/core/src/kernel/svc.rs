@@ -1005,7 +1005,7 @@ pub(crate) const REQUEST_TICKS: u64 = nanos_to_ticks(39_000);
 // ---------------------------------------------------------------------------
 
 fn get_system_tick(system: &mut System) {
-    let tick = system.cpu.cycles;
+    let tick = system.cpu.cycles.max(system.kernel.clock_floor);
     system.cpu.regs[0] = tick as u32;
     system.cpu.regs[1] = (tick >> 32) as u32;
     // the call itself takes this long on the console, two in a row read
@@ -1214,6 +1214,17 @@ mod tests {
         };
         let first = read();
         assert_eq!(read() - first, SYSTEM_TICK_COST);
+    }
+
+    /// the second core catching up behind the first reads the first's
+    /// time, never one before what the first already read.
+    #[test]
+    fn the_second_core_never_reads_the_clock_behind_the_first() {
+        let mut system = System::new(crate::Config::default());
+        system.cpu.cycles = 1000;
+        system.kernel.clock_floor = 5000;
+        dispatch(&mut system, 0x28);
+        assert_eq!(system.cpu.regs[0] as u64 | (system.cpu.regs[1] as u64) << 32, 5000);
     }
 
     /// memory comes back zeroed after it was freed, and freeing the second
