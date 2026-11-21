@@ -16,6 +16,26 @@ const FLAGS: &[&str] = &["-O2", "-ffp-contract=off", "-fno-math-errno", "-w"];
 /// library: it calls none, so one build loads on glibc and Android alike.
 const UNIX_FLAGS: &[&str] = &["-fPIC", "-fvisibility=hidden", "-fno-stack-protector"];
 
+/// the target the code is built for as clang names it, RECOMP_TARGET,
+/// aarch64-linux-gnu for the handhelds, or none for this machine.
+fn target() -> Option<String> {
+    std::env::var("RECOMP_TARGET").ok().filter(|target| !target.is_empty())
+}
+
+/// whether the library is a Windows one, by the target or this machine.
+fn for_windows() -> bool {
+    target().map_or(cfg!(windows), |target| target.contains("windows"))
+}
+
+/// the compiler, given the target when it is clang, which builds for any.
+fn compiler_command(compiler: &str) -> Command {
+    let mut command = Command::new(compiler);
+    if let Some(target) = target().filter(|_| compiler.contains("clang")) {
+        command.arg(format!("--target={target}"));
+    }
+    command
+}
+
 /// what progress hears after each file, how many are done and of how
 /// many, answering whether to go on.
 pub type Progress<'a> = &'a (dyn Fn(usize, usize) -> bool + Sync);
@@ -97,8 +117,8 @@ pub fn objects(dir: &Path, sources: &[String], progress: Progress) -> Result<Vec
     let extra = std::env::var("RECOMP_CFLAGS").unwrap_or_default();
     let extra = extra.as_str();
     let command = || {
-        let mut command = Command::new(&compiler);
-        command.args(FLAGS).args(if cfg!(windows) { &[][..] } else { UNIX_FLAGS }).args(extra.split_whitespace()).arg("-I").arg(dir);
+        let mut command = compiler_command(&compiler);
+        command.args(FLAGS).args(if for_windows() { &[][..] } else { UNIX_FLAGS }).args(extra.split_whitespace()).arg("-I").arg(dir);
         command
     };
     let compiles = |source: &String| {
@@ -116,7 +136,7 @@ pub fn objects(dir: &Path, sources: &[String], progress: Progress) -> Result<Vec
         // own, Windows' x.s being x.S
         let assembly = path.with_extension("far.s");
         let to_assembly: &[&str] = if path.extension().is_some_and(|extension| extension == "S") { &["-E", "-P"] } else { &["-S"] };
-        if errors.contains(OUT_OF_RANGE)
+        if (errors.contains(OUT_OF_RANGE) || errors.contains(OUT_OF_RANGE_LLVM))
             && command().args(to_assembly).arg(&path).arg("-o").arg(&assembly).status().is_ok_and(|s| s.success())
             && assemble_far(&compiler, &assembly, &object)
         {
@@ -173,8 +193,10 @@ pub fn objects(dir: &Path, sources: &[String], progress: Progress) -> Result<Vec
 }
 
 /// what the assembler says of a branch gcc took for in reach and wasn't,
-/// as gcc 8 does somewhere in Super Street Fighter IV's code.
+/// as gcc 8 does somewhere in Super Street Fighter IV's code, and what
+/// clang's says of one in an a64 .S file.
 const OUT_OF_RANGE: &str = "conditional branch out of range";
+const OUT_OF_RANGE_LLVM: &str = "fixup value out of range";
 
 /// a conditional branch to target as the opposite one over a plain branch,
 /// which reaches 128 MB, or None for a line that isn't one.
@@ -195,18 +217,20 @@ fn far(line: &str, over: &str) -> Option<String> {
 /// assembles assembly into object, each branch the assembler finds out of
 /// reach put over a plain one, until none is.
 fn assemble_far(compiler: &str, assembly: &Path, object: &Path) -> bool {
+    let prefix = format!("{}:", assembly.display());
     for round in 0..8 {
-        let Ok(output) = Command::new(compiler).arg("-c").arg(assembly).arg("-o").arg(object).output() else {
+        let Ok(output) = compiler_command(compiler).arg("-c").arg(assembly).arg("-o").arg(object).output() else {
             return false;
         };
         if output.status.success() {
             return true;
         }
         let errors = String::from_utf8_lossy(&output.stderr);
+        // gas's "x.s:12: Error: ..." and clang's "x.s:12:3: error: ..."
         let far_lines: std::collections::BTreeSet<usize> = errors
             .lines()
-            .filter(|line| line.ends_with(OUT_OF_RANGE))
-            .filter_map(|line| line.split(": Error:").next()?.rsplit_once(':')?.1.parse().ok())
+            .filter(|line| line.ends_with(OUT_OF_RANGE) || line.ends_with(OUT_OF_RANGE_LLVM))
+            .filter_map(|line| line.strip_prefix(&prefix)?.split(':').next()?.parse().ok())
             .collect();
         let Ok(text) = std::fs::read_to_string(assembly) else {
             return false;
@@ -229,21 +253,26 @@ fn assemble_far(compiler: &str, assembly: &Path, object: &Path) -> bool {
 /// with it, so the DLL needs no other DLL beside it.
 pub fn shared(objects: &[PathBuf], library: &Path) -> Result<(), String> {
     let compiler = compiler();
-    let mut command = Command::new(&compiler);
-    if cfg!(windows) && compiler.contains("gcc") {
+    let (windows, clang) = (for_windows(), compiler.contains("clang"));
+    let mut command = compiler_command(&compiler);
+    // clang links with lld, which puts in the long branches past 128 MB itself
+    if clang {
+        command.arg("-fuse-ld=lld");
+    }
+    if windows && compiler.contains("gcc") {
         command.arg("-static-libgcc");
     }
     // nothing from a C library, gcc's own helpers linked in after the code
-    if !cfg!(windows) {
+    if !windows {
         command.arg("-nostdlib");
     }
     // and for the handhelds nothing left to find at load time, which
     // Android's loader would refuse the whole library over
-    if compiler.contains("aarch64") {
+    if compiler.contains("aarch64") || target().is_some_and(|target| target.contains("aarch64")) {
         command.arg("-Wl,--no-undefined");
     }
     command.arg("-shared").arg("-o").arg(library).args(objects);
-    if !cfg!(windows) && compiler.contains("gcc") {
+    if !windows && compiler.contains("gcc") {
         command.arg("-lgcc");
     }
     let first = command.output();
@@ -253,7 +282,7 @@ pub fn shared(objects: &[PathBuf], library: &Path) -> Result<(), String> {
     // the build image's ld puts no long branch stub in for a call to a
     // hidden function out of reach, as past 128 MB of a big game's code:
     // gold does
-    if !cfg!(windows) && compiler.contains("gcc") && command.arg("-fuse-ld=gold").status().is_ok_and(|status| status.success()) {
+    if !windows && compiler.contains("gcc") && command.arg("-fuse-ld=gold").status().is_ok_and(|status| status.success()) {
         return Ok(());
     }
     if let Ok(output) = first {

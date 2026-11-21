@@ -112,7 +112,7 @@ fn extension(out: &mut String, scope: &Scope, a: u32, op: u32, double: bool, rd:
                     (true, true) => String::new(),
                 };
                 if high.is_empty() {
-                    format!("double v = {}; {}", get(true, rm), set(true, rd, "sqrt(v)"))
+                    format!("double v = {}; {}", get(true, rm), set(true, rd, "__builtin_sqrt(v)"))
                 } else {
                     format!("uint32_t low = ctx->vfp[{m}], high = {high}; ctx->vfp[{d}] = low; ctx->vfp[{}] = high;", d + 1)
                 }
@@ -121,7 +121,7 @@ fn extension(out: &mut String, scope: &Scope, a: u32, op: u32, double: bool, rd:
                     (false, false) => format!("ctx->vfp[{rd}] = ctx->vfp[{rm}];"),
                     (false, true) => format!("ctx->vfp[{rd}] = ctx->vfp[{rm}] & 0x7FFFFFFFu;"),
                     (true, false) => format!("ctx->vfp[{rd}] = ctx->vfp[{rm}] ^ 0x80000000u;"),
-                    (true, true) => set(false, rd, &format!("sqrtf({})", get(false, rm))),
+                    (true, true) => set(false, rd, &format!("__builtin_sqrtf({})", get(false, rm))),
                 }
             };
             scalar(out, double, 9 + ((second as u32) << 1 | top as u32), (rd, rd, rm), &body)

@@ -3,7 +3,11 @@
 /* a copy of the library's own, which Android's loader needs: a call to
    the C library's memcpy is left unresolved there and the whole library
    with it. eight bytes a step, kept a loop rather than made a memcpy call */
+#ifdef __clang__
+__attribute__((no_builtin("memcpy")))
+#else
 __attribute__((optimize("no-tree-loop-distribute-patterns")))
+#endif
 static void copy(uint8_t *dst, const uint8_t *src, uint32_t size) {
     for (; size >= 8; size -= 8, dst += 8, src += 8) {
         uint64_t word;

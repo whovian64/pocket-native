@@ -42,7 +42,9 @@ pub fn library_dir() -> Option<PathBuf> {
 /// the file a title's library goes by, named after its title id, with the
 /// system's extension for them, so, dll or dylib.
 pub fn library_name(program_id: u64) -> String {
-    format!("{program_id:016X}.{}", std::env::consts::DLL_EXTENSION)
+    // a library built for another machine, RECOMP_TARGET, is named as it
+    let extension = std::env::var("RECOMP_TARGET").ok().filter(|target| !target.is_empty()).map_or(std::env::consts::DLL_EXTENSION, |target| if target.contains("windows") { "dll" } else { "so" });
+    format!("{program_id:016X}.{extension}")
 }
 
 /// the library installed for a title, if there is one.

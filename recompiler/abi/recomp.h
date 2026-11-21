@@ -3,9 +3,7 @@
 #ifndef RECOMP_H
 #define RECOMP_H
 
-#include <math.h>
 #include <stdint.h>
-#include <string.h>
 
 #define RECOMP_ABI 7
 
@@ -511,7 +509,7 @@ static inline float vfp_apply_s(int op, float a, float b, float acc) {
     case 6: return a + b;
     case 7: return a - b;
     case 8: return a / b;
-    default: return sqrtf(b);
+    default: return __builtin_sqrtf(b);
     }
 }
 
@@ -527,9 +525,9 @@ static inline double vfp_apply_d(int op, double a, double b, double acc) {
     case 7: return a - b;
     case 8: return a / b;
     case 9: return b;
-    case 10: return fabs(b);
+    case 10: return __builtin_fabs(b);
     case 11: return -b;
-    default: return sqrt(b);
+    default: return __builtin_sqrt(b);
     }
 }
 
