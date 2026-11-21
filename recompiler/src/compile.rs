@@ -111,9 +111,13 @@ pub fn objects(dir: &Path, sources: &[String], progress: Progress) -> Result<Vec
             return true;
         }
         let errors = String::from_utf8_lossy(&output.stderr);
-        let assembly = path.with_extension("s");
+        // the assembly gcc makes of C, or the .S preprocessed, with no line
+        // markers so the assembler's line numbers are its own. a name of its
+        // own, Windows' x.s being x.S
+        let assembly = path.with_extension("far.s");
+        let to_assembly: &[&str] = if path.extension().is_some_and(|extension| extension == "S") { &["-E", "-P"] } else { &["-S"] };
         if errors.contains(OUT_OF_RANGE)
-            && command().arg("-S").arg(&path).arg("-o").arg(&assembly).status().is_ok_and(|s| s.success())
+            && command().args(to_assembly).arg(&path).arg("-o").arg(&assembly).status().is_ok_and(|s| s.success())
             && assemble_far(&compiler, &assembly, &object)
         {
             return true;
@@ -294,6 +298,19 @@ mod tests {
         let assembly = dir.join("far.s");
         std::fs::write(&assembly, "\t.text\nf:\n\ttbz\tx0, 3, .L1\n\tcbz\tw1, .L1\n\tbeq\t.L1\n\t.space 2000000\n.L1:\n\tret\n").unwrap();
         assert!(assemble_far("aarch64-linux-gnu-gcc", &assembly, &dir.join("far.o")));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    #[ignore = "needs aarch64-linux-gnu-gcc, run with --ignored"]
+    fn an_assembly_file_with_a_branch_past_reach_still_compiles() {
+        let dir = std::env::temp_dir().join(format!("far-asm-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("a64_000.S"), "\t.text\n\t.globl f\nf:\n\tcbz w0, 1f\n\t.space 2000000\n1:\n\tret\n").unwrap();
+        if std::env::var("CC").is_err() {
+            std::env::set_var("CC", "aarch64-linux-gnu-gcc");
+        }
+        assert!(objects(&dir, &["a64_000.S".to_owned()], &|_, _| true).is_ok());
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
