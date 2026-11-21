@@ -19,6 +19,7 @@ pub mod ir;
 pub mod ir_rst;
 pub mod keyboard;
 pub mod ldr_ro;
+pub mod mic;
 pub mod mii_selector;
 pub mod misc;
 pub mod nfc;
@@ -70,6 +71,7 @@ pub struct ServiceState {
     pub dsp: dsp::DspState,
     pub ir: ir::IrState,
     pub ir_rst: ir_rst::IrRstState,
+    pub mic: mic::MicState,
     pub y2r: y2r::Y2rState,
     pub nfc: nfc::NfcState,
     pub cecd: cecd::CecdState,
@@ -108,6 +110,7 @@ pub fn handle_request(system: &mut System, target: Target) {
         "ldr:ro" => ldr_ro::handle(system, &buffer, header),
         "ir:USER" => ir::handle(system, &buffer, header),
         "ir:rst" => ir_rst::handle(system, &buffer, header),
+        "mic:u" => mic::handle(system, &buffer, header),
         "y2r:u" => y2r::handle(system, &buffer, header),
         "frd:u" | "frd:a" => frd::handle(system, &buffer, header),
         "nfc:u" | "nfc:m" => nfc::handle(system, &buffer, header),
