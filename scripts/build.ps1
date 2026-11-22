@@ -66,7 +66,8 @@ function KeysFor($file) {
 }
 
 # a kit that carries its programs builds on this PC, with zig as its C
-# compiler, downloaded on the first build, else in a container
+# compiler, downloaded on the first build; what doesn't build there, or
+# every game in a kit without them, builds in a container
 $recomp = Join-Path $repo "bin\3dsrecomp.exe"
 $native = (Test-Path -LiteralPath $recomp -PathType Leaf) -and (Test-Path -LiteralPath (Join-Path $repo "bin\aarch64\pocket-native") -PathType Leaf) -and $env:PROCESSOR_ARCHITECTURE -eq "AMD64"
 if ($native) {
@@ -81,16 +82,19 @@ if ($native) {
         if ($LASTEXITCODE -ne 0 -or (Get-FileHash -Algorithm SHA256 -LiteralPath $archive).Hash -ne "d859994725ef9402381e557c60bb57497215682e355204d754ee3df75ee3c158") {
             Remove-Item -LiteralPath $archive -ErrorAction SilentlyContinue
             Write-Host "the download isn't the compiler it should be"
-            exit 1
+            $native = $false
+        } else {
+            $part = Join-Path $toolchain ".part"
+            Remove-Item -Recurse -Force -LiteralPath $part -ErrorAction SilentlyContinue
+            New-Item -ItemType Directory -Force -Path $part | Out-Null
+            tar.exe -xf $archive -C $part
+            if ($LASTEXITCODE -ne 0) { Expand-Archive -LiteralPath $archive -DestinationPath $part -Force }
+            Move-Item -LiteralPath (Join-Path $part $zigName) -Destination $toolchain
+            Remove-Item -Recurse -Force -LiteralPath $part, $archive
         }
-        $part = Join-Path $toolchain ".part"
-        Remove-Item -Recurse -Force -LiteralPath $part -ErrorAction SilentlyContinue
-        New-Item -ItemType Directory -Force -Path $part | Out-Null
-        tar.exe -xf $archive -C $part
-        if ($LASTEXITCODE -ne 0) { Expand-Archive -LiteralPath $archive -DestinationPath $part -Force }
-        Move-Item -LiteralPath (Join-Path $part $zigName) -Destination $toolchain
-        Remove-Item -Recurse -Force -LiteralPath $part, $archive
     }
+}
+if ($native) {
     $failed = @()
     foreach ($file in $Rom) {
         $arguments = @("kit", $file, $Out, "--kit", $repo, "--work", (Join-Path $Out ".work"))
@@ -101,13 +105,18 @@ if ($native) {
         & $recomp @arguments
         if ($LASTEXITCODE -ne 0) { $failed += $file }
     }
-    & (Join-Path $PSScriptRoot "update.ps1") -Check
-    if ($failed.Count -gt 0) {
-        Write-Host "== these did not build:"
-        $failed | ForEach-Object { Write-Host "   $_" }
-        exit 1
+    $container = @("docker", "podman") | Where-Object { Get-Command $_ -ErrorAction SilentlyContinue } | Select-Object -First 1
+    if ($failed.Count -eq 0 -or -not $container) {
+        & (Join-Path $PSScriptRoot "update.ps1") -Check
+        if ($failed.Count -gt 0) {
+            Write-Host "== these did not build:"
+            $failed | ForEach-Object { Write-Host "   $_" }
+            exit 1
+        }
+        exit 0
     }
-    exit 0
+    Write-Host "== building in a container instead: $($failed -join ', ')"
+    $Rom = $failed
 }
 
 $engine = @("docker", "podman") | Where-Object { Get-Command $_ -ErrorAction SilentlyContinue } | Select-Object -First 1

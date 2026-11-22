@@ -46,7 +46,8 @@ for rom in "${roms[@]}"; do
     [ -f "$rom" ] || { echo "no such file: $rom"; exit 2; }
 done
 # a kit that carries its programs builds on this PC, with zig as its C
-# compiler, downloaded on the first build, else in a container
+# compiler, downloaded on the first build; what doesn't build there, or
+# every game in a kit without them, builds in a container
 native=""
 if [ -x "$repo/bin/3dsrecomp" ] && [ -f "$repo/bin/aarch64/pocket-native" ]; then
     case "$(uname -m)" in
@@ -54,53 +55,67 @@ if [ -x "$repo/bin/3dsrecomp" ] && [ -f "$repo/bin/aarch64/pocket-native" ]; the
         aarch64) native=aarch64 zig_sum=041ac42323837eb5624068acd8b00cd5777dac4cf91179e8dad7a7e90dd0c556 ;;
     esac
 fi
+fetch_zig() {
+    echo "== downloading the C compiler, zig 0.13.0, once"
+    local archive="$repo/toolchain/$zig_name.tar.xz"
+    mkdir -p "$repo/toolchain" || return 1
+    curl -fSL "https://ziglang.org/download/0.13.0/$zig_name.tar.xz" -o "$archive" && echo "$zig_sum  $archive" | sha256sum -c --quiet - ||
+        { rm -f "$archive"; echo "the download isn't the compiler it should be"; return 1; }
+    rm -rf "$repo/toolchain/.part" && mkdir "$repo/toolchain/.part" && tar -xJf "$archive" -C "$repo/toolchain/.part" &&
+        mv "$repo/toolchain/.part/$zig_name" "$repo/toolchain/" || return 1
+    rm -rf "$archive" "$repo/toolchain/.part"
+}
 if [ -n "$native" ]; then
     zig_name="zig-linux-$native-0.13.0"
     zig="$repo/toolchain/$zig_name/zig"
-    if [ ! -x "$zig" ]; then
-        echo "== downloading the C compiler, zig 0.13.0, once"
-        mkdir -p "$repo/toolchain"
-        archive="$repo/toolchain/$zig_name.tar.xz"
-        curl -fSL "https://ziglang.org/download/0.13.0/$zig_name.tar.xz" -o "$archive"
-        echo "$zig_sum  $archive" | sha256sum -c --quiet - || { rm -f "$archive"; echo "the download isn't the compiler it should be"; exit 1; }
-        rm -rf "$repo/toolchain/.part" && mkdir "$repo/toolchain/.part"
-        tar -xJf "$archive" -C "$repo/toolchain/.part"
-        mv "$repo/toolchain/.part/$zig_name" "$repo/toolchain/"
-        rm -rf "$archive" "$repo/toolchain/.part"
+    [ -x "$zig" ] || fetch_zig || native=""
+fi
+
+# a game takes the keys given, else the aes_keys.txt beside it or in the
+# kit, for an encrypted one, and a .cia else the one picked when asked
+keys_for() {
+    rom_keys="$keys"
+    [ -n "$rom_keys" ] && return
+    for near in "$(dirname "$1")/aes_keys.txt" "$repo/aes_keys.txt"; do
+        [ -f "$near" ] && { rom_keys="$near"; return; }
+    done
+    if [[ "${1,,}" == *.cia || "${1,,}" == *.zcia ]] && [ -n "${DISPLAY:-}${WAYLAND_DISPLAY:-}" ]; then
+        keys=$(pick "A .cia needs your console's aes_keys.txt, pick it" "aes_keys.txt" "aes_keys.txt *.txt" || true)
+        rom_keys="$keys"
     fi
-else
-    engine=$(command -v podman || command -v docker) || { echo "the build needs podman or docker"; exit 1; }
+}
+
+mkdir -p "$out/.work"
+engine=$(command -v podman || command -v docker || true)
+failed=()
+if [ -n "$native" ]; then
+    for rom in "${roms[@]}"; do
+        keys_for "$rom"
+        RECOMP_TARGET=aarch64-linux-gnu CC="$zig" RECOMP_A64=1 RECOMP_CFLAGS=-DRECOMP_FASTMEM \
+            "$repo/bin/3dsrecomp" kit "$rom" "$out" --kit "$repo" --work "$out/.work" ${rom_keys:+--keys "$rom_keys"} ${PN_PRECACHE:+--precache} || failed+=("$rom")
+    done
+    roms=()
+    if [ ${#failed[@]} -gt 0 ] && [ -n "$engine" ]; then
+        echo "== building in a container instead: ${failed[*]}"
+        roms=("${failed[@]}") failed=()
+    fi
+elif [ -z "$engine" ]; then
+    echo "the build needs podman or docker"
+    exit 1
+fi
+if [ ${#roms[@]} -gt 0 ]; then
     image=pocket-native-build:$(sha256sum "$repo/scripts/container/Containerfile" | cut -c1-12)
     if ! "$engine" image inspect "$image" >/dev/null 2>&1; then
         echo "== making the build container, once"
         "$engine" build -f "$repo/scripts/container/Containerfile" -t "$image" "$repo/scripts/container"
     fi
+    user=(--user "$(id -u):$(id -g)")
+    [ "$(basename "$engine")" = podman ] && user=(--userns=keep-id)
 fi
-
-mkdir -p "$out/.work"
-user=(--user "$(id -u):$(id -g)")
-[ "$(basename "$engine")" = podman ] && user=(--userns=keep-id)
-failed=()
 for rom in "${roms[@]}"; do
     mounts=(-v "$repo:/src:ro,Z" -v "$out/.work:/work" -v "$out:/out" -v "$(dirname "$rom"):/rom:ro,Z")
     args=("/rom/$(basename "$rom")")
-    # a game takes the keys given, else the aes_keys.txt beside it or in the
-    # kit, for an encrypted one, and a .cia else the one picked when asked
-    rom_keys="$keys"
-    if [ -z "$rom_keys" ]; then
-        for near in "$(dirname "$rom")/aes_keys.txt" "$repo/aes_keys.txt"; do
-            [ -f "$near" ] && { rom_keys="$near"; break; }
-        done
-        if [ -z "$rom_keys" ] && [[ "${rom,,}" == *.cia || "${rom,,}" == *.zcia ]] && [ -n "${DISPLAY:-}${WAYLAND_DISPLAY:-}" ]; then
-            keys=$(pick "A .cia needs your console's aes_keys.txt, pick it" "aes_keys.txt" "aes_keys.txt *.txt" || true)
-            rom_keys="$keys"
-        fi
-    fi
-    if [ -n "$native" ]; then
-        RECOMP_TARGET=aarch64-linux-gnu CC="$zig" RECOMP_A64=1 RECOMP_CFLAGS=-DRECOMP_FASTMEM \
-            "$repo/bin/3dsrecomp" kit "$rom" "$out" --kit "$repo" --work "$out/.work" ${rom_keys:+--keys "$rom_keys"} ${PN_PRECACHE:+--precache} || failed+=("$rom")
-        continue
-    fi
+    keys_for "$rom"
     if [ -n "$rom_keys" ]; then
         mounts+=(-v "$(dirname "$rom_keys"):/keys:ro")
         args+=("/keys/$(basename "$rom_keys")")
