@@ -5,8 +5,7 @@
 
 use std::path::{Path, PathBuf};
 
-use recomp3ds::build;
-
+use crate::build::{self, Event};
 use crate::decrypt::{self, Keys};
 
 /// where the system font and the Mii placeholder come from, Azahar's
@@ -29,8 +28,10 @@ pub struct Kit<'a> {
     pub keys: Option<&'a Path>,
 }
 
-pub fn run(kit: &Kit) -> Result<(), String> {
+/// the build, saying how it goes through events as build::build does.
+pub fn run(kit: &Kit, events: &(dyn Fn(Event) + Sync)) -> Result<(), String> {
     let at = |path: &Path, error: std::io::Error| format!("{}, {error}", path.display());
+    let say = |text: String| events(Event::Note(text));
     std::fs::create_dir_all(kit.work).map_err(|e| at(kit.work, e))?;
     // zig's cache in work, cleared for each game rather than growing
     let cache = kit.work.join("zig-cache");
@@ -38,35 +39,34 @@ pub fn run(kit: &Kit) -> Result<(), String> {
     std::env::set_var("ZIG_GLOBAL_CACHE_DIR", &cache);
     std::env::set_var("ZIG_LOCAL_CACHE_DIR", &cache);
     let keys = kit.keys.map(decrypt::load_keys).transpose()?;
-    let game = unpacked(kit.rom, kit.work, keys.as_ref())?;
+    let game = unpacked(kit.rom, kit.work, keys.as_ref(), &say)?;
     let id = title_id(&game)?;
     let name = std::fs::read_to_string(kit.kit.join("titles").join(&id).join("profile.toml"))
         .ok()
         .and_then(|profile| profile.lines().find_map(|line| line.strip_prefix("name = \"")?.strip_suffix('"').map(str::to_owned)));
-    println!("== {id} {}", name.as_deref().unwrap_or("(no profile yet)"));
+    say(format!("== {id} {}", name.as_deref().unwrap_or("(no profile yet)")));
 
     let top = kit.out.join("Pocket Native");
     let pn = top.join("pocket-native");
     let games = pn.join("games").join(&id);
 
-    println!("== recompiling the game for the handheld");
+    say("== recompiling the game for the handheld".to_owned());
     // the places the handheld ran the interpreter at, for the build to take,
     // and none of this PC's own
     let played = games.join("title.hints");
     std::env::set_var("RECOMP_HINTS", &played);
     if std::fs::metadata(&played).is_ok_and(|meta| meta.len() > 0) {
-        println!("== with the places the handheld interpreted");
+        say("== with the places the handheld interpreted".to_owned());
     }
     let recomp = kit.work.join("recomp").join(&id);
     let overrides = kit.kit.join("titles").join(&id).join("overrides");
     let options = build::Options { dir: Some(&recomp), overrides: overrides.is_dir().then_some(overrides.as_path()), cancel: None };
-    build::build(&game, &options, &crate::print_event)?;
+    build::build(&game, &options, events)?;
 
-    println!("== finding the game's shaders");
+    say("== finding the game's shaders".to_owned());
     // the title's own list first, with what the handheld built while it
     // played, then every other title's, whose lines count for the shaders
     // this one shares
-    let me = std::env::current_exe().map_err(|e| format!("this program's path, {e}"))?;
     let titles = kit.kit.join("titles");
     let mut lists = Vec::new();
     if kit.precache {
@@ -74,7 +74,9 @@ pub fn run(kit: &Kit) -> Result<(), String> {
         let played = pn.join("games").join(&id).join("data").join("shaders.txt");
         let learned = kit.work.join(format!("played-{id}.txt"));
         let _ = std::fs::remove_file(&learned);
-        if played.is_file() && std::process::Command::new(&me).arg("learn").args([&game, &played, &learned]).status().is_ok_and(|s| s.success()) {
+        let learning = played.is_file().then(|| std::panic::catch_unwind(|| crate::precache::learn_into(&game, &played, &learned)));
+        if let Some(Ok(Ok(summary))) = learning {
+            say(summary);
             copy(&learned, &top.join("shaders to share").join(format!("{id}.txt")))?;
             let text = std::fs::read_to_string(&learned).unwrap_or_default();
             let ours = std::fs::read_to_string(&own).unwrap_or_default();
@@ -91,22 +93,19 @@ pub fn run(kit: &Kit) -> Result<(), String> {
     }
     let vertex = kit.work.join("vertex");
     let _ = std::fs::remove_dir_all(&vertex);
-    let mut shaders = std::process::Command::new(&me);
-    shaders.arg("shaders").args([&game, &vertex]);
-    if kit.precache {
-        shaders.arg("precache").args(&lists);
-    }
-    if !shaders.status().is_ok_and(|s| s.success()) {
-        println!("== none found, they get built as the game needs them");
+    let lists: Vec<&Path> = lists.iter().map(PathBuf::as_path).collect();
+    let found = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| crate::shaders::extract(&game, Some(&vertex), kit.precache.then_some(lists.as_slice()), &say)));
+    if !matches!(found, Ok(Ok(()))) {
+        say("== none found, they get built as the game needs them".to_owned());
     }
 
     let font = kit.work.join("shared_font.bin");
     if !font.is_file() {
-        println!("== making the system font");
+        say("== making the system font".to_owned());
         std::fs::write(&font, shared_font(&fetch(FONT_URL)?)?).map_err(|e| at(&font, e))?;
     }
 
-    println!("== putting Pocket Native together");
+    say("== putting Pocket Native together".to_owned());
     let sysdata = games.join("sysdata");
     std::fs::create_dir_all(&sysdata).map_err(|e| at(&sysdata, e))?;
     copy(&kit.kit.join("bin").join("aarch64").join("pocket-native"), &pn.join("pocket-native"))?;
@@ -122,9 +121,9 @@ pub fn run(kit: &Kit) -> Result<(), String> {
     }
     stripped(&recomp.join(recomp_abi::library_name(u64::from_str_radix(&id, 16).unwrap_or(0))), &games.join("title.so"))?;
     copy(&font, &sysdata.join("shared_font.bin"))?;
-    mii_parts_everywhere(kit, keys.as_ref(), &recomp, &pn)?;
+    mii_parts_everywhere(kit, keys.as_ref(), &recomp, &pn, &say)?;
 
-    println!("== copying the game");
+    say("== copying the game".to_owned());
     let size = trimmed_size(&game).map_err(|e| at(&game, e))?;
     let mut from = std::fs::File::open(&game).map_err(|e| at(&game, e))?;
     let target = games.join("game.3ds");
@@ -167,11 +166,11 @@ fn stripped(from: &Path, to: &Path) -> Result<(), String> {
 
 /// the game itself, decrypted into work when it is a .cia or still
 /// encrypted, and unpacked first when it is a Z3DS one.
-fn unpacked(rom: &Path, work: &Path, keys: Option<&Keys>) -> Result<PathBuf, String> {
+fn unpacked(rom: &Path, work: &Path, keys: Option<&Keys>, say: &dyn Fn(String)) -> Result<PathBuf, String> {
     let extension = rom.extension().and_then(|e| e.to_str()).unwrap_or_default().to_ascii_lowercase();
     let mut game = rom.to_path_buf();
     if extension == "zcci" || extension == "zcia" {
-        println!("== decompressing the .{extension} (Z3DS)");
+        say(format!("== decompressing the .{extension} (Z3DS)"));
         let data = std::fs::read(rom).map_err(|e| format!("{}, {e}", rom.display()))?;
         let header = |at: usize, size: usize| data.get(at..at + size).map(|bytes| bytes.iter().rev().fold(0usize, |value, &byte| value << 8 | byte as usize));
         let skip = header(10, 2).zip(header(12, 4)).map(|(a, b)| a + b).filter(|&skip| skip <= data.len()).ok_or("the Z3DS header is cut short")?;
@@ -181,13 +180,13 @@ fn unpacked(rom: &Path, work: &Path, keys: Option<&Keys>) -> Result<PathBuf, Str
         std::io::copy(&mut decoder, &mut file).map_err(|e| format!("decompressing, {e}"))?;
     }
     if game.extension().is_some_and(|e| e.eq_ignore_ascii_case("cia")) {
-        println!("== decrypting the .cia");
+        say("== decrypting the .cia".to_owned());
         let out = work.join("game.3ds");
         decrypt::decrypt(&game, &out, keys)?;
         return Ok(out);
     }
     if encrypted(&game)? {
-        println!("== decrypting the game");
+        say("== decrypting the game".to_owned());
         let out = work.join("game.decrypted.3ds");
         decrypt::decrypt(&game, &out, keys)?;
         return Ok(out);
@@ -364,14 +363,14 @@ fn mii_parts(data: &[u8]) -> Option<Vec<u8>> {
 /// a game that carries them (Animal Crossing: New Leaf does) or Nintendo's
 /// servers with the keys' common key, kept in work for the builds after,
 /// else Azahar's placeholder.
-fn mii_parts_everywhere(kit: &Kit, keys: Option<&Keys>, recomp: &Path, pn: &Path) -> Result<(), String> {
+fn mii_parts_everywhere(kit: &Kit, keys: Option<&Keys>, recomp: &Path, pn: &Path, say: &dyn Fn(String)) -> Result<(), String> {
     let write = |path: &Path, data: &[u8]| std::fs::write(path, data).map_err(|e| format!("{}, {e}", path.display()));
     let kept = kit.work.join("mii_parts.dat");
     let own = ["CFL_Res.dat", "00000000.app.romfs"].iter().filter_map(|name| std::fs::read(kit.kit.join(name)).ok()).find_map(|data| mii_parts(&data));
     if let Some(parts) = own {
         write(&kept, &parts)?;
     } else if !kept.is_file() {
-        if let Some(parts) = std::fs::read(recomp.join("CFL_Res.dat")).ok().or_else(|| keys.and_then(mii_parts_from_nintendo)) {
+        if let Some(parts) = std::fs::read(recomp.join("CFL_Res.dat")).ok().or_else(|| keys.and_then(|keys| mii_parts_from_nintendo(keys, say))) {
             write(&kept, &parts)?;
         }
     }
@@ -379,7 +378,7 @@ fn mii_parts_everywhere(kit: &Kit, keys: Option<&Keys>, recomp: &Path, pn: &Path
     if !kept.is_file() && !placeholder.is_file() {
         match fetch(MII_URL).map(|header| mii_parts(&header_bytes(&header))) {
             Ok(Some(parts)) => write(&placeholder, &parts)?,
-            _ => println!("== no Mii placeholder, Mii heads stay blank"),
+            _ => say("== no Mii placeholder, Mii heads stay blank".to_owned()),
         }
     }
     let (parts, placeholder) = (std::fs::read(&kept).ok(), std::fs::read(&placeholder).ok());
@@ -397,17 +396,17 @@ fn mii_parts_everywhere(kit: &Kit, keys: Option<&Keys>, recomp: &Path, pn: &Path
 /// the console's Mii parts from Nintendo's update servers, the way a 3DS gets
 /// its system data: the Mii data title's ticket, metadata and content, the
 /// title key opened with the keys' common key.
-fn mii_parts_from_nintendo(keys: &Keys) -> Option<Vec<u8>> {
+fn mii_parts_from_nintendo(keys: &Keys, say: &dyn Fn(String)) -> Option<Vec<u8>> {
     const CDN: &str = "http://nus.cdn.c.shop.nintendowifi.net/ccs/download/0004009b00010202/";
     let (ticket, tmd) = match fetch(&format!("{CDN}cetk")).and_then(|ticket| Ok((ticket, fetch(&format!("{CDN}tmd"))?))) {
         Ok(both) => both,
         Err(error) => {
-            println!("== Nintendo's servers can't be reached for the Mii parts, {error}");
+            say(format!("== Nintendo's servers can't be reached for the Mii parts, {error}"));
             return None;
         }
     };
     let Ok(key) = decrypt::title_key(&ticket, Some(keys)) else {
-        println!("== the aes_keys.txt has no common key, no Mii parts from Nintendo's servers");
+        say("== the aes_keys.txt has no common key, no Mii parts from Nintendo's servers".to_owned());
         return None;
     };
     for (id, index, kind, size) in decrypt::contents(&tmd).ok()? {
@@ -426,7 +425,7 @@ fn mii_parts_from_nintendo(keys: &Keys) -> Option<Vec<u8>> {
         let block = 1usize.checked_shl(word(romfs + 0x4C)? as u32)?;
         let level3 = ncch.get(romfs + (0x60 + word(romfs + 0x08)?).div_ceil(block) * block..)?;
         if let Some((_, parts)) = romfs_files(level3).into_iter().find(|(_, file)| is_mii_parts(file)) {
-            println!("== the console's Mii parts from Nintendo's servers, for Mii heads (experimental)");
+            say("== the console's Mii parts from Nintendo's servers, for Mii heads (experimental)".to_owned());
             return Some(parts.to_vec());
         }
     }
@@ -474,7 +473,7 @@ mod tests {
         file.extend([0xAA; 8]);
         file.extend(ruzstd::encoding::compress_to_vec(&game[..], ruzstd::encoding::CompressionLevel::Fastest));
         std::fs::write(dir.join("game.zcci"), &file).unwrap();
-        let unpacked = unpacked(&dir.join("game.zcci"), &dir, None).unwrap();
+        let unpacked = unpacked(&dir.join("game.zcci"), &dir, None, &|_| {}).unwrap();
         assert_eq!(std::fs::read(unpacked).unwrap(), game);
         std::fs::remove_dir_all(&dir).unwrap();
     }

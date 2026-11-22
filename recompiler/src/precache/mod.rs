@@ -138,3 +138,20 @@ mod tests {
         assert_eq!(regs[&0x126], 0x0300_0000);
     }
 }
+
+/// a run's shaders as a title list, added to what the list had, and what
+/// that came to.
+pub fn learn_into(rom: &Path, recorded: &Path, list: &Path) -> Result<String, String> {
+    let title = Title::load(rom).map_err(|e| format!("{}: {e}", rom.display()))?;
+    let found = shaders::find(&title);
+    let (mut lines, unknown) = learn(&|file| shaders::files(&title, file), &found, recorded).map_err(|e| format!("{}: {e}", recorded.display()))?;
+    let learned = lines.len();
+    let before = std::fs::read_to_string(list).unwrap_or_default();
+    if before.lines().next() == Some(TITLE_HEADER) {
+        lines.extend(before.lines().skip(1).map(str::to_owned));
+    }
+    let added = lines.len() - before.lines().count().saturating_sub(1);
+    let text = std::iter::once(TITLE_HEADER.to_owned()).chain(lines).collect::<Vec<_>>().join("\n") + "\n";
+    list.parent().map_or(Ok(()), std::fs::create_dir_all).and_then(|()| std::fs::write(list, text)).map_err(|e| format!("{}: {e}", list.display()))?;
+    Ok(format!("{learned} shaders from the run, {added} new to {}{}", list.display(), if unknown > 0 { format!(", {unknown} with a vertex program the game's files have not") } else { String::new() }))
+}

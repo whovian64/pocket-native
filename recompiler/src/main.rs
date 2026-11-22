@@ -10,13 +10,10 @@
 use std::path::{Path, PathBuf};
 use std::process::exit;
 
-mod decrypt;
-mod kit;
-
 use recomp3ds::build::{self, Event};
 use recomp3ds::discover::{self, Analysis, Byte, Mode, Program, Source};
 use recomp3ds::rom::Title;
-use recomp3ds::{compile, port};
+use recomp3ds::{compile, decrypt, kit, port};
 #[cfg(feature = "verify")]
 use recomp3ds::{abi, codegen, image, imported, module_files, static_module, verify};
 
@@ -102,7 +99,7 @@ fn main() {
             let kit_dir = options.kit.unwrap_or_else(|| PathBuf::from("."));
             let work = options.work.unwrap_or_else(|| build::cache_dir(0).with_file_name("kit"));
             let kit = kit::Kit { rom: Path::new(rom), out: Path::new(out), kit: &kit_dir, work: &work, precache: options.precache, keys: options.keys.as_deref() };
-            if let Err(error) = kit::run(&kit) {
+            if let Err(error) = kit::run(&kit, &print_event) {
                 eprintln!("{error}");
                 exit(1);
             }
@@ -506,67 +503,25 @@ impl Totals {
     }
 }
 
+/// a run's shaders as a title list, added to what the list had.
+fn learn(rom: &str, recorded: &Path, list: &Path) {
+    match recomp3ds::precache::learn_into(Path::new(rom), recorded, list) {
+        Ok(summary) => println!("{summary}"),
+        Err(error) => {
+            eprintln!("{error}");
+            exit(1);
+        }
+    }
+}
+
 /// the title's shader binaries, and with a folder each one's words written
 /// there with an index, for what a run's shader list holds to be checked
 /// against.
-/// a run's shaders as a title list, added to what the list had.
-fn learn(rom: &str, recorded: &Path, list: &Path) {
-    let title = Title::load(rom).unwrap_or_else(|e| {
-        eprintln!("{rom}: {e}");
-        exit(1);
-    });
-    let found = recomp3ds::shaders::find(&title);
-    let (mut lines, unknown) = recomp3ds::precache::learn(&|file| recomp3ds::shaders::files(&title, file), &found, recorded).unwrap_or_else(|e| {
-        eprintln!("{}: {e}", recorded.display());
-        exit(1);
-    });
-    let learned = lines.len();
-    let before = std::fs::read_to_string(list).unwrap_or_default();
-    if before.lines().next() == Some(recomp3ds::precache::TITLE_HEADER) {
-        lines.extend(before.lines().skip(1).map(str::to_owned));
-    }
-    let added = lines.len() - before.lines().count().saturating_sub(1);
-    let text = std::iter::once(recomp3ds::precache::TITLE_HEADER.to_owned()).chain(lines).collect::<Vec<_>>().join("\n") + "\n";
-    if let Err(e) = list.parent().map_or(Ok(()), std::fs::create_dir_all).and_then(|()| std::fs::write(list, text)) {
-        eprintln!("{}: {e}", list.display());
-        exit(1);
-    }
-    println!("{learned} shaders from the run, {added} new to {}{}", list.display(), if unknown > 0 { format!(", {unknown} with a vertex program the game's files have not") } else { String::new() });
-}
-
 fn shaders(rom: &str, dir: Option<&Path>, precache: Option<Vec<&Path>>) {
-    let title = Title::load(rom).unwrap_or_else(|e| {
-        eprintln!("{rom}: {e}");
+    if let Err(error) = recomp3ds::shaders::extract(Path::new(rom), dir, precache.as_deref(), &|line| println!("{line}")) {
+        eprintln!("{error}");
         exit(1);
-    });
-    let found = recomp3ds::shaders::find(&title);
-    let mut index = String::new();
-    for (n, shbin) in found.iter().enumerate() {
-        let entries: Vec<String> = shbin.entries.iter().map(|e| format!("{}{:x}-{:x}", if e.geometry { "g" } else { "v" }, e.main, e.end)).collect();
-        println!("{n:4} {:5} words {:3} descriptors {} {}", shbin.code.len(), shbin.descriptors.len(), entries.join(","), shbin.source);
-        index += &format!("{n}\t{}\t{}\t{}\n", shbin.code.len(), entries.join(","), shbin.source);
-        if let Some(dir) = dir {
-            let words: Vec<u8> = shbin.code.iter().chain(&shbin.descriptors).flat_map(|w| w.to_le_bytes()).collect();
-            let _ = std::fs::create_dir_all(dir).and_then(|()| std::fs::write(dir.join(format!("{n}.bin")), words));
-        }
     }
-    if let Some(dir) = dir {
-        let _ = std::fs::write(dir.join("index.tsv"), index);
-        match recomp3ds::shaders::write_vertex_list(&found, dir) {
-            Ok(0) => println!("no vertex shaders to list"),
-            Ok(count) => println!("{count} vertex shaders listed in {}", dir.join("vertex.txt").display()),
-            Err(error) => eprintln!("could not write the vertex list: {error}"),
-        }
-        if let Some(lists) = precache {
-            match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| recomp3ds::precache::write(&title, &found, dir, &lists))) {
-                Ok(Ok(0)) => println!("no shaders to precache, they get built as the game needs them"),
-                Ok(Ok(count)) => println!("{count} shaders to precache listed in {}", dir.join("precache.txt").display()),
-                Ok(Err(error)) => eprintln!("could not write the precache list, the shaders get built as the game needs them: {error}"),
-                Err(_) => eprintln!("could not work out the shaders to precache, they get built as the game needs them"),
-            }
-        }
-    }
-    println!("{} shader binaries, {} shaders", found.len(), found.iter().map(|s| s.entries.len()).sum::<usize>());
 }
 
 fn executable_instructions(analysis: &Analysis) -> usize {

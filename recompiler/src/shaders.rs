@@ -486,3 +486,39 @@ mod tests {
         assert_eq!(lz11(&packed).as_deref(), Some(&b"abcabcabc"[..]));
     }
 }
+
+/// the title's shader binaries said one a line, and with a folder each
+/// one's words written there with an index and the vertex list, and with
+/// lists the shaders its models need to precache.
+pub fn extract(rom: &std::path::Path, dir: Option<&std::path::Path>, precache: Option<&[&std::path::Path]>, say: &dyn Fn(String)) -> Result<(), String> {
+    let title = Title::load(rom).map_err(|e| format!("{}: {e}", rom.display()))?;
+    let found = find(&title);
+    let mut index = String::new();
+    for (n, shbin) in found.iter().enumerate() {
+        let entries: Vec<String> = shbin.entries.iter().map(|e| format!("{}{:x}-{:x}", if e.geometry { "g" } else { "v" }, e.main, e.end)).collect();
+        say(format!("{n:4} {:5} words {:3} descriptors {} {}", shbin.code.len(), shbin.descriptors.len(), entries.join(","), shbin.source));
+        index += &format!("{n}\t{}\t{}\t{}\n", shbin.code.len(), entries.join(","), shbin.source);
+        if let Some(dir) = dir {
+            let words: Vec<u8> = shbin.code.iter().chain(&shbin.descriptors).flat_map(|w| w.to_le_bytes()).collect();
+            let _ = std::fs::create_dir_all(dir).and_then(|()| std::fs::write(dir.join(format!("{n}.bin")), words));
+        }
+    }
+    if let Some(dir) = dir {
+        let _ = std::fs::write(dir.join("index.tsv"), index);
+        match write_vertex_list(&found, dir) {
+            Ok(0) => say("no vertex shaders to list".to_owned()),
+            Ok(count) => say(format!("{count} vertex shaders listed in {}", dir.join("vertex.txt").display())),
+            Err(error) => say(format!("could not write the vertex list: {error}")),
+        }
+        if let Some(lists) = precache {
+            match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| crate::precache::write(&title, &found, dir, lists))) {
+                Ok(Ok(0)) => say("no shaders to precache, they get built as the game needs them".to_owned()),
+                Ok(Ok(count)) => say(format!("{count} shaders to precache listed in {}", dir.join("precache.txt").display())),
+                Ok(Err(error)) => say(format!("could not write the precache list, the shaders get built as the game needs them: {error}")),
+                Err(_) => say("could not work out the shaders to precache, they get built as the game needs them".to_owned()),
+            }
+        }
+    }
+    say(format!("{} shader binaries, {} shaders", found.len(), found.iter().map(|s| s.entries.len()).sum::<usize>()));
+    Ok(())
+}
