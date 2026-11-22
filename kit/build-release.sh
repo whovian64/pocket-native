@@ -1,30 +1,56 @@
 #!/bin/bash
 # kit/build-release.sh <out dir>: the kit's window for a release, Linux built
 # in the handhelds' build image (its old C library runs on most systems) and
-# Windows cross built with MinGW
+# Windows cross built with MinGW, each carrying the kit with the programs to
+# build games without a container, and those programs again as the assets
+# update.sh and update.ps1 fetch
 set -euo pipefail
 out="$(realpath -m "${1:?usage: kit/build-release.sh <out dir>}")"
 repo="$(cd "$(dirname "$0")/.." && pwd)"
+version=$(sed -n 's/^version = "\(.*\)"$/\1/p' "$repo/Cargo.toml" | head -1)
 engine=$(command -v podman || command -v docker)
 work="$out/.work"
 mkdir -p "$work"
-# the kit as git has it, carried in the window for when there's no kit around
-git -C "$repo" archive --format=tar HEAD | python3 -c '
-import struct, sys, tarfile
-with tarfile.open(fileobj=sys.stdin.buffer, mode="r|") as kit, open(sys.argv[1], "wb") as pack:
-    for item in kit:
-        if item.isfile():
-            name = item.name.encode()
-            pack.write(struct.pack("<I", len(name)) + name + struct.pack("<IQ", item.mode, item.size) + kit.extractfile(item).read())
-' "$work/kit.pack"
 hash=$(sha256sum "$repo/scripts/container/Containerfile" | cut -c1-12)
 linux="pocket-native-build:$hash"
 "$engine" image exists "$linux" 2>/dev/null || "$engine" build -t "$linux" -f "$repo/scripts/container/Containerfile" "$repo/scripts/container"
 "$engine" build -q -t pocket-native-kit-windows -f "$repo/kit/Containerfile.windows" "$repo/kit" >/dev/null
 user=(--user "$(id -u):$(id -g)")
 [ "$(basename "$engine")" = podman ] && user=(--userns=keep-id)
-run() { "$engine" run --rm "${user[@]}" -v "$repo:/src:ro" -v "$work:/work" -e POCKET_NATIVE_KIT_PACK=/work/kit.pack -e CARGO_HOME=/work/cargo -e CARGO_TARGET_DIR=/work/target -e HOME=/work "$@"; }
-run "$linux" sh -c 'cd /src && cargo build -q --release --locked -p pocket-native-kit && strip -o /work/pocket-native-kit /work/target/release/pocket-native-kit'
-run localhost/pocket-native-kit-windows sh -c 'cd /src && cargo build -q --release --locked --target x86_64-pc-windows-gnu -p pocket-native-kit && x86_64-w64-mingw32-strip -o /work/pocket-native-kit.exe /work/target/x86_64-pc-windows-gnu/release/pocket-native-kit.exe'
+# a target folder for each image, as one's build scripts may not run in the other
+run() { "$engine" run --rm "${user[@]}" -v "$repo:/src:ro" -v "$work:/work" -e CARGO_HOME=/work/cargo -e CARGO_TARGET_DIR="/work/target-$([[ $1 == *windows* ]] && echo windows || echo linux)" -e HOME=/work -e POCKET_NATIVE_KIT_PACK "$@"; }
+
+# the programs: the recompiler for each system and the handhelds' engine
+rm -rf "$work/bin" && mkdir -p "$work/bin/linux/aarch64" "$work/bin/windows/aarch64"
+run "$linux" sh -c 'cd /src && cargo build -q --release --locked -p recomp3ds --bin 3dsrecomp && cargo build -q --release --locked --target aarch64-unknown-linux-gnu -p pocket-native &&
+    strip -o /work/bin/linux/3dsrecomp $CARGO_TARGET_DIR/release/3dsrecomp && aarch64-linux-gnu-strip -o /work/bin/linux/aarch64/pocket-native $CARGO_TARGET_DIR/aarch64-unknown-linux-gnu/release/pocket-native'
+run localhost/pocket-native-kit-windows sh -c 'cd /src && cargo build -q --release --locked --target x86_64-pc-windows-gnu -p recomp3ds --bin 3dsrecomp &&
+    x86_64-w64-mingw32-strip -o /work/bin/windows/3dsrecomp.exe $CARGO_TARGET_DIR/x86_64-pc-windows-gnu/release/3dsrecomp.exe'
+cp "$work/bin/linux/aarch64/pocket-native" "$work/bin/windows/aarch64/"
+tar -czf "$out/pocket-native-bin-$version-linux.tar.gz" -C "$work/bin/linux" .
+rm -f "$out/pocket-native-bin-$version-windows.zip" && (cd "$work/bin/windows" && zip -qr "$out/pocket-native-bin-$version-windows.zip" .)
+
+# the kit as git has it with that system's programs in bin/, carried in the
+# window for when there's no kit around
+pack() {
+    git -C "$repo" archive --format=tar HEAD | python3 -c '
+import os, struct, sys, tarfile
+def add(pack, name, mode, data):
+    name = name.encode()
+    pack.write(struct.pack("<I", len(name)) + name + struct.pack("<IQ", mode, len(data)) + data)
+with tarfile.open(fileobj=sys.stdin.buffer, mode="r|") as kit, open(sys.argv[1], "wb") as pack:
+    for item in kit:
+        if item.isfile():
+            add(pack, item.name, item.mode, kit.extractfile(item).read())
+    for root, _, files in os.walk(sys.argv[2]):
+        for name in sorted(files):
+            path = os.path.join(root, name)
+            add(pack, "bin/" + os.path.relpath(path, sys.argv[2]).replace(os.sep, "/"), 0o755, open(path, "rb").read())
+' "$work/kit-$1.pack" "$work/bin/$1"
+}
+pack linux
+pack windows
+POCKET_NATIVE_KIT_PACK=/work/kit-linux.pack run "$linux" sh -c 'cd /src && cargo build -q --release --locked -p pocket-native-kit && strip -o /work/pocket-native-kit $CARGO_TARGET_DIR/release/pocket-native-kit'
+POCKET_NATIVE_KIT_PACK=/work/kit-windows.pack run localhost/pocket-native-kit-windows sh -c 'cd /src && cargo build -q --release --locked --target x86_64-pc-windows-gnu -p pocket-native-kit && x86_64-w64-mingw32-strip -o /work/pocket-native-kit.exe $CARGO_TARGET_DIR/x86_64-pc-windows-gnu/release/pocket-native-kit.exe'
 mv "$work/pocket-native-kit" "$work/pocket-native-kit.exe" "$out/"
-ls -l "$out/pocket-native-kit" "$out/pocket-native-kit.exe"
+ls -l "$out/pocket-native-kit" "$out/pocket-native-kit.exe" "$out/pocket-native-bin-$version-linux.tar.gz" "$out/pocket-native-bin-$version-windows.zip"

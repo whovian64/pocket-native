@@ -69,6 +69,18 @@ else
     rm -rf "$work"
 fi
 
+# the release's programs for building without a container, when it has
+# them for this system, else the games build in one
+bin=$(printf %s "$release" | grep -o '"browser_download_url": *"[^"]*/pocket-native-bin-[^"/]*-linux\.tar\.gz"' | head -1 | sed 's/.*: *"\(.*\)"/\1/' || true)
+if [ -d "$repo/bin" ]; then
+    mkdir -p "$repo/.old" && rm -rf "$repo/.old/bin" && mv "$repo/bin" "$repo/.old/"
+fi
+if [ -n "$bin" ]; then
+    echo "== downloading the kit's programs"
+    mkdir "$repo/bin" && curl -fsSL -H "User-Agent: pocket-native" "$bin" | tar xz -C "$repo/bin" ||
+        { rm -rf "$repo/bin"; echo "could not get them, the games build in a container"; }
+fi
+
 # the games already built, built again with the new kit
 exec bash "$repo/scripts/batch-rebuild.sh" --out "$out" ${wait:+--wait}
 }

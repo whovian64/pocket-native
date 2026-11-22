@@ -64,6 +64,30 @@ if (Test-Path -LiteralPath (Join-Path $repo ".git")) {
     Remove-Item -Recurse -Force -LiteralPath $work
 }
 
+# the release's programs for building without a container, when it has
+# them for this system, else the games build in one
+$bin = Join-Path $repo "bin"
+if (Test-Path -LiteralPath $bin) {
+    $old = Join-Path $repo ".old"
+    New-Item -ItemType Directory -Force -Path $old | Out-Null
+    Remove-Item -Recurse -Force -LiteralPath (Join-Path $old "bin") -ErrorAction SilentlyContinue
+    Move-Item -LiteralPath $bin -Destination $old
+}
+$asset = $release.assets | Where-Object { $_.name -like "pocket-native-bin-*-windows.zip" } | Select-Object -First 1
+if ($asset) {
+    Write-Host "== downloading the kit's programs"
+    try {
+        $ProgressPreference = "SilentlyContinue"
+        $zip = Join-Path $repo "bin.zip"
+        Invoke-WebRequest -Uri $asset.browser_download_url -Headers $headers -OutFile $zip -UseBasicParsing
+        Expand-Archive -LiteralPath $zip -DestinationPath $bin
+        Remove-Item -LiteralPath $zip
+    } catch {
+        Remove-Item -Recurse -Force -LiteralPath $bin, $zip -ErrorAction SilentlyContinue
+        Write-Host "could not get them, the games build in a container"
+    }
+}
+
 # the games already built, built again with the new kit
 & (Join-Path $repo "scripts\batch-rebuild.ps1") -Out $Out
 exit $LASTEXITCODE
