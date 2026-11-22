@@ -67,7 +67,7 @@ def main():
 
     out.write_text(
         "Pocket Native is under the MIT license (LICENSE beside this file).\n"
-        "These are the licenses of what it is built from.\n\n" + FONTS + "\n" + "\n".join(sections), encoding="utf-8")
+        "These are the licenses of what it is built from.\n\n" + (FONTS + "\n" if name != "recomp3ds" else "") + "\n".join(sections), encoding="utf-8")
     print(f"{len(sections)} crates")
 
 

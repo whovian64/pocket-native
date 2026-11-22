@@ -115,7 +115,7 @@ pub fn run(kit: &Kit, events: &(dyn Fn(Event) + Sync)) -> Result<(), String> {
     for script in ["run.sh", "power.sh", "3ds.sh"] {
         copy(&kit.kit.join("scripts").join("device").join(script), &pn.join(script))?;
     }
-    for licence in ["LICENSE", "CREDITS.md", "assets/fonts/OFL.txt", "THIRD_PARTY_LICENSES.txt"] {
+    for licence in ["LICENSE", "CREDITS.md", "assets/fonts/OFL.txt", "bin/aarch64/THIRD_PARTY_LICENSES.txt"] {
         let from = kit.kit.join(licence);
         copy(&from, &pn.join(from.file_name().unwrap_or_default()))?;
     }

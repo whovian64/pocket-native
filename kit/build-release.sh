@@ -20,13 +20,17 @@ user=(--user "$(id -u):$(id -g)")
 # a target folder for each image, as one's build scripts may not run in the other
 run() { "$engine" run --rm "${user[@]}" -v "$repo:/src:ro" -v "$work:/work" -e CARGO_HOME=/work/cargo -e CARGO_TARGET_DIR="/work/target-$([[ $1 == *windows* ]] && echo windows || echo linux)" -e HOME=/work -e POCKET_NATIVE_KIT_PACK "$@"; }
 
-# the programs: the recompiler for each system and the handhelds' engine
+# the programs: the recompiler for each system and the handhelds' engine,
+# with the licenses of what each is built from
 rm -rf "$work/bin" && mkdir -p "$work/bin/linux/aarch64" "$work/bin/windows/aarch64"
 run "$linux" sh -c 'cd /src && cargo build -q --release --locked -p recomp3ds --bin 3dsrecomp && cargo build -q --release --locked --target aarch64-unknown-linux-gnu -p pocket-native &&
-    strip -o /work/bin/linux/3dsrecomp $CARGO_TARGET_DIR/release/3dsrecomp && aarch64-linux-gnu-strip -o /work/bin/linux/aarch64/pocket-native $CARGO_TARGET_DIR/aarch64-unknown-linux-gnu/release/pocket-native'
+    strip -o /work/bin/linux/3dsrecomp $CARGO_TARGET_DIR/release/3dsrecomp && aarch64-linux-gnu-strip -o /work/bin/linux/aarch64/pocket-native $CARGO_TARGET_DIR/aarch64-unknown-linux-gnu/release/pocket-native &&
+    python3 tools/third_party.py /work/bin/linux/aarch64/THIRD_PARTY_LICENSES.txt >/dev/null &&
+    python3 tools/third_party.py /work/bin/linux/THIRD_PARTY_LICENSES.txt recomp3ds x86_64-unknown-linux-gnu >/dev/null &&
+    python3 tools/third_party.py /work/bin/windows/THIRD_PARTY_LICENSES.txt recomp3ds x86_64-pc-windows-gnu >/dev/null'
 run localhost/pocket-native-kit-windows sh -c 'cd /src && cargo build -q --release --locked --target x86_64-pc-windows-gnu -p recomp3ds --bin 3dsrecomp &&
     x86_64-w64-mingw32-strip -o /work/bin/windows/3dsrecomp.exe $CARGO_TARGET_DIR/x86_64-pc-windows-gnu/release/3dsrecomp.exe'
-cp "$work/bin/linux/aarch64/pocket-native" "$work/bin/windows/aarch64/"
+cp "$work/bin/linux/aarch64/"* "$work/bin/windows/aarch64/"
 tar -czf "$out/pocket-native-bin-$version-linux.tar.gz" -C "$work/bin/linux" .
 rm -f "$out/pocket-native-bin-$version-windows.zip" && (cd "$work/bin/windows" && zip -qr "$out/pocket-native-bin-$version-windows.zip" .)
 
