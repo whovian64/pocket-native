@@ -465,7 +465,11 @@ public final class Launcher extends Activity {
     private final List<Document> foundRoms = new ArrayList<>();
     private final List<CheckBox> romChecks = new ArrayList<>();
     private LinearLayout romList, progressBox;
-    private TextView folderLabel, keysLabel, currentLabel, totalLabel, noteLabel, failuresLabel;
+    private TextView folderLabel, keysLabel, currentLabel, totalLabel, noteLabel, failuresLabel, listHelp;
+    /** the list shows the games built already, to build again, not a folder's. */
+    private boolean updating;
+    private final List<File> rebuilding = new ArrayList<>();
+    private Button updateButton;
     private ProgressBar currentBar, totalBar;
     private Button folderButton, selectAll, startButton;
 
@@ -508,6 +512,7 @@ public final class Launcher extends Activity {
         }
         if (romList == null) {
             makeBuildPage();
+            showList();
         }
         keysLabel.setText(keysFile().isFile() ? "Console keys: added" : "Console keys: none, needed for .cia files and encrypted games");
         if (!building && busyBuilding()) {
@@ -535,12 +540,30 @@ public final class Launcher extends Activity {
         LinearLayout page = new LinearLayout(this);
         page.setOrientation(LinearLayout.VERTICAL);
         page.setPadding(dp(16), dp(8), dp(16), dp(24));
-        page.addView(text("Build games", 22, Color.WHITE));
-        page.addView(text("Choose a folder with your 3DS games (.3ds, .cci, .cia, .zcci, .zcia). The folders inside it are searched too.", 15, 0xFFBBBBBB));
+        LinearLayout title = new LinearLayout(this);
+        title.setOrientation(LinearLayout.HORIZONTAL);
+        title.setGravity(Gravity.CENTER_VERTICAL);
+        title.addView(text("Build games", 22, Color.WHITE), new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1));
+        updateButton = button("Update games", v -> {
+            updating = !updating;
+            showList();
+        });
+        title.addView(updateButton);
+        page.addView(title);
+        listHelp = text("", 15, 0xFFBBBBBB);
+        page.addView(listHelp);
         folderButton = button("Choose a folder", v -> startActivityForResult(new Intent(Intent.ACTION_OPEN_DOCUMENT_TREE), BUILD_FOLDER));
         page.addView(folderButton);
         folderLabel = text("No folder chosen yet", 15, 0xFFBBBBBB);
         page.addView(folderLabel);
+        CheckBox precache = new CheckBox(this);
+        precache.setText("Precache shaders");
+        precache.setTextColor(Color.WHITE);
+        precache.setTextSize(TypedValue.COMPLEX_UNIT_SP, 16);
+        precache.setChecked(prefs().getBoolean("build_precache", true));
+        precache.setOnCheckedChangeListener((box, checked) -> prefs().edit().putBoolean("build_precache", checked).apply());
+        page.addView(precache);
+        page.addView(text("Works out the shaders a game's 3D models need, for it to build them the first time it starts instead of while you play. That first start takes longer.", 13, 0xFF999999));
         keysLabel = text("", 15, 0xFFBBBBBB);
         page.addView(keysLabel);
         page.addView(button("Add console keys (aes_keys.txt)", v -> startActivityForResult(openable(), PICK_KEYS)));
@@ -598,24 +621,65 @@ public final class Launcher extends Activity {
             runOnUiThread(() -> {
                 foundRoms.clear();
                 foundRoms.addAll(found);
-                romChecks.clear();
-                romList.removeAllViews();
-                for (Document rom : found) {
-                    CheckBox check = new CheckBox(this);
-                    check.setText(rom.name + "  (" + String.format("%.1f GB", rom.size / 1e9) + ")");
-                    check.setTextColor(Color.WHITE);
-                    check.setTextSize(TypedValue.COMPLEX_UNIT_SP, 15);
-                    check.setOnCheckedChangeListener((box, checked) -> updateStart());
-                    romChecks.add(check);
-                    romList.addView(check);
-                }
                 String name = DocumentsContract.getTreeDocumentId(tree);
                 name = name.substring(name.lastIndexOf(':') + 1);
                 folderLabel.setText(found.isEmpty() ? "No 3DS games in " + name : found.size() + (found.size() == 1 ? " game" : " games") + " in " + name + ". Tick the ones to build.");
-                selectAll.setVisibility(found.size() > 1 ? View.VISIBLE : View.GONE);
-                updateStart();
+                showList();
             });
         }).start();
+    }
+
+    /** the list as the mode has it: a folder's games to build, or the ones built already to build again. */
+    private void showList() {
+        romChecks.clear();
+        romList.removeAllViews();
+        folderButton.setVisibility(updating ? View.GONE : View.VISIBLE);
+        folderLabel.setVisibility(updating ? View.GONE : View.VISIBLE);
+        updateButton.setText(updating ? "New games" : "Update games");
+        updateButton.setSelected(updating);
+        List<String> labels = new ArrayList<>();
+        List<Boolean> ticked = new ArrayList<>();
+        if (updating) {
+            // the games an older Pocket Native built first, ticked
+            String now = version();
+            rebuilding.clear();
+            rebuilding.addAll(games);
+            Collections.sort(rebuilding, (a, b) -> Boolean.compare(now.equals(builtWith(a)), now.equals(builtWith(b))));
+            for (File folder : rebuilding) {
+                String with = builtWith(folder);
+                labels.add(name(folder) + "  (" + (with.isEmpty() ? "version not known" : "built with " + with) + ")");
+                ticked.add(!now.equals(with));
+            }
+            listHelp.setText(rebuilding.isEmpty() ? "No games yet: build some first."
+                    : "Your games, built again with this version of Pocket Native, for its fixes and with what each learned while you played: the shaders it built and the places it interpreted. Saves stay.");
+        } else {
+            for (Document rom : foundRoms) {
+                labels.add(rom.name + "  (" + String.format("%.1f GB", rom.size / 1e9) + ")");
+                ticked.add(false);
+            }
+            listHelp.setText("Choose a folder with your 3DS games (.3ds, .cci, .cia, .zcci, .zcia). The folders inside it are searched too.");
+        }
+        for (int i = 0; i < labels.size(); i++) {
+            CheckBox check = new CheckBox(this);
+            check.setText(labels.get(i));
+            check.setTextColor(Color.WHITE);
+            check.setTextSize(TypedValue.COMPLEX_UNIT_SP, 15);
+            check.setChecked(ticked.get(i));
+            check.setOnCheckedChangeListener((box, checked) -> updateStart());
+            romChecks.add(check);
+            romList.addView(check);
+        }
+        selectAll.setVisibility(labels.size() > 1 ? View.VISIBLE : View.GONE);
+        updateStart();
+    }
+
+    /** the version of Pocket Native that built a game here, empty when it wasn't noted. */
+    private static String builtWith(File folder) {
+        try {
+            return new String(readAll(new File(folder, "built.txt")), StandardCharsets.UTF_8).trim();
+        } catch (IOException error) {
+            return "";
+        }
     }
 
     private void findRoms(Uri tree, String parent, int depth, List<Document> found) {
@@ -655,7 +719,11 @@ public final class Launcher extends Activity {
         ArrayList<String> uris = new ArrayList<>(), names = new ArrayList<>();
         int cia = 0;
         for (int i = 0; i < romChecks.size(); i++) {
-            if (romChecks.get(i).isChecked()) {
+            if (romChecks.get(i).isChecked() && updating) {
+                File folder = rebuilding.get(i);
+                uris.add(Uri.fromFile(new File(folder, "game.3ds")).toString());
+                names.add(name(folder));
+            } else if (romChecks.get(i).isChecked()) {
                 Document rom = foundRoms.get(i);
                 uris.add(DocumentsContract.buildDocumentUriUsingTree(buildFolder, rom.id).toString());
                 names.add(rom.name);
@@ -681,6 +749,7 @@ public final class Launcher extends Activity {
                 .putStringArrayListExtra("names", names)
                 .putExtra("keys", keysFile().isFile() ? keysFile().getPath() : null)
                 .putExtra("jobs", buildJobs)
+                .putExtra("precache", prefs().getBoolean("build_precache", true))
                 .putExtra("games", new File(volumes.get(0), "games").getPath())
                 .putExtra("receiver", progress)
                 .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
@@ -1097,7 +1166,7 @@ public final class Launcher extends Activity {
         File folder = new File(incoming.getParentFile(), id);
         if (folder.isDirectory()) {
             // a game added again keeps its saves and settings
-            for (String name : new String[] {"game.3ds", "sysdata", "name.txt", "icon.png"}) {
+            for (String name : new String[] {"game.3ds", "sysdata", "name.txt", "icon.png", "built.txt"}) {
                 File old = new File(folder, name);
                 deleteAll(old);
                 File fresh = new File(incoming, name);
@@ -1109,6 +1178,11 @@ public final class Launcher extends Activity {
         } else if (!incoming.renameTo(folder)) {
             throw new IOException("could not move it into place");
         }
+    }
+
+    /** in copied to a file, its folders made, for Builder. */
+    static void copyFile(InputStream in, File to) throws IOException {
+        copy(in, to, "", -1, null);
     }
 
     private static void copy(InputStream in, File to, String what, long total, Progress progress) throws IOException {

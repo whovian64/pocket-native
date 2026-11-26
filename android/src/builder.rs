@@ -6,7 +6,7 @@
 use std::path::Path;
 
 use jni::objects::{JByteArray, JClass, JObject, JObjectArray, JString, JValue};
-use jni::sys::{jint, jstring};
+use jni::sys::{jboolean, jint, jstring};
 use jni::JNIEnv;
 use recomp3ds::build::Event;
 use recomp3ds::phone::{self, Tier};
@@ -31,11 +31,12 @@ fn text(env: JNIEnv, text: &str) -> jstring {
 
 /// builds the game at paths[0], its folder going in paths[1]'s "Pocket
 /// Native", with the kit's titles at paths[2], working in paths[3], with
-/// the keys at paths[4] when not empty and the compiler in paths[5],
+/// the keys at paths[4] when not empty and the compiler in paths[5], the
+/// shaders the game's models need listed when precache,
 /// telling listener how it goes and asking it for downloads. Answers the
 /// error, or null when it built.
 #[no_mangle]
-extern "system" fn Java_io_github_pocketnative_Builder_build<'a>(mut env: JNIEnv<'a>, _class: JClass<'a>, paths: JObjectArray<'a>, jobs: jint, listener: JObject<'a>) -> jstring {
+extern "system" fn Java_io_github_pocketnative_Builder_build<'a>(mut env: JNIEnv<'a>, _class: JClass<'a>, paths: JObjectArray<'a>, jobs: jint, precache: jboolean, listener: JObject<'a>) -> jstring {
     let outcome = (|| -> Result<(), String> {
         let mut path = |i| -> Result<String, String> {
             let item = env.get_object_array_element(&paths, i).map_err(|e| e.to_string())?;
@@ -94,7 +95,7 @@ extern "system" fn Java_io_github_pocketnative_Builder_build<'a>(mut env: JNIEnv
             out: Path::new(&out),
             kit: Path::new(&kit),
             work: Path::new(&work),
-            precache: true,
+            precache: precache != 0,
             keys,
             game_only: true,
             fetch: Some(&fetch),

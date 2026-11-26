@@ -47,7 +47,7 @@ public final class Builder extends Service {
     static native String judge();
 
     /** the error, or null when it built. */
-    private static native String build(String[] paths, int jobs, Builder listener);
+    private static native String build(String[] paths, int jobs, boolean precache, Builder listener);
 
     static final String LLVM = "18.1.8";
     private static final String LLVM_URL = "https://github.com/whovian64/pocket-native/releases/download/llvm-" + LLVM + "/llvm-" + LLVM + "-android.zip";
@@ -90,6 +90,7 @@ public final class Builder extends Service {
         startForeground(SHOWN, shown.build(), ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC);
         String keys = intent.getStringExtra("keys");
         int jobs = intent.getIntExtra("jobs", 1);
+        precache = intent.getBooleanExtra("precache", true);
         File games = new File(intent.getStringExtra("games"));
         new Thread(() -> {
             int built = 0;
@@ -149,6 +150,8 @@ public final class Builder extends Service {
     /** what the launcher's build page hears: the game, of how many, and how it goes. */
     private static final int PROGRESS = 1, GAME_DONE = 2, FINISHED = 3;
     private ResultReceiver receiver;
+    /** the shaders a game's models need listed, for it to build them when it first starts. */
+    private boolean precache = true;
     private volatile int index, count;
     private volatile String name = "";
 
@@ -175,39 +178,60 @@ public final class Builder extends Service {
             if (!work.mkdirs() || !out.mkdirs()) {
                 return "could not make the folders to build in";
             }
-            try (ParcelFileDescriptor fd = getContentResolver().openFileDescriptor(rom, "r")) {
-                if (fd == null) {
-                    return "could not open the game";
-                }
-                // the game copied in, the C and what it compiles to, and the
-                // game decrypted when it is encrypted, besides the game
-                // copied out
-                long size = fd.getStatSize();
-                long needed = 2 * size + (3L << 30);
-                if (new StatFs(work.getPath()).getAvailableBytes() < needed || new StatFs(out.getPath()).getAvailableBytes() < size) {
-                    return "not enough free storage, building it needs " + (needed + size) / (1 << 30) + " GB";
-                }
-                // a copy of its own to build from, by a name that keeps its
-                // kind: the picked file opens only through the descriptor
-                // given for it, not again by its path
-                String kind = name.contains(".") ? name.substring(name.lastIndexOf('.')).toLowerCase() : ".3ds";
-                File game = new File(work, "game" + kind);
-                try (InputStream in = new java.io.FileInputStream(fd.getFileDescriptor()); OutputStream to = new FileOutputStream(game)) {
-                    byte[] buffer = new byte[4 << 20];
-                    long copied = 0;
-                    int read;
-                    while ((read = in.read(buffer)) > 0) {
-                        to.write(buffer, 0, read);
-                        copied += read;
-                        show("Copying the game in", (int) (copied >> 20), (int) Math.max(1, size >> 20));
+            File game;
+            if ("file".equals(rom.getScheme())) {
+                // a game in the list built again: from its own copy, with
+                // what playing it taught, the places it interpreted and the
+                // shaders it built, where the kit reads them
+                game = new File(rom.getPath());
+                File folder = game.getParentFile();
+                File into = new File(out, "Pocket Native/pocket-native/games/" + folder.getName());
+                for (String learned : new String[] {"title.hints", "data/shaders.txt"}) {
+                    File from = new File(folder, learned);
+                    if (from.isFile()) {
+                        try (InputStream in = new java.io.FileInputStream(from)) {
+                            Launcher.copyFile(in, new File(into, learned));
+                        }
                     }
                 }
-                String[] paths = {game.getPath(), out.getPath(), getFilesDir().getPath(), new File(work, "kit").getPath(), keys == null ? "" : keys, tools.getPath()};
-                String error = build(paths, jobs, this);
-                if (error != null) {
-                    note(error);
-                    return error;
+                if (new StatFs(work.getPath()).getAvailableBytes() < (3L << 30) + game.length()) {
+                    return "not enough free storage, building it again needs " + ((3L << 30) + game.length()) / (1 << 30) + " GB";
                 }
+            } else {
+                try (ParcelFileDescriptor fd = getContentResolver().openFileDescriptor(rom, "r")) {
+                    if (fd == null) {
+                        return "could not open the game";
+                    }
+                    // the game copied in, the C and what it compiles to, and
+                    // the game decrypted when it is encrypted, besides the
+                    // game copied out
+                    long size = fd.getStatSize();
+                    long needed = 2 * size + (3L << 30);
+                    if (new StatFs(work.getPath()).getAvailableBytes() < needed || new StatFs(out.getPath()).getAvailableBytes() < size) {
+                        return "not enough free storage, building it needs " + (needed + size) / (1 << 30) + " GB";
+                    }
+                    // a copy of its own to build from, by a name that keeps
+                    // its kind: the picked file opens only through the
+                    // descriptor given for it, not again by its path
+                    String kind = name.contains(".") ? name.substring(name.lastIndexOf('.')).toLowerCase() : ".3ds";
+                    game = new File(work, "game" + kind);
+                    try (InputStream in = new java.io.FileInputStream(fd.getFileDescriptor()); OutputStream to = new FileOutputStream(game)) {
+                        byte[] buffer = new byte[4 << 20];
+                        long copied = 0;
+                        int read;
+                        while ((read = in.read(buffer)) > 0) {
+                            to.write(buffer, 0, read);
+                            copied += read;
+                            show("Copying the game in", (int) (copied >> 20), (int) Math.max(1, size >> 20));
+                        }
+                    }
+                }
+            }
+            String[] paths = {game.getPath(), out.getPath(), getFilesDir().getPath(), new File(work, "kit").getPath(), keys == null ? "" : keys, tools.getPath()};
+            String error = build(paths, jobs, precache, this);
+            if (error != null) {
+                note(error);
+                return error;
             }
             File[] built = new File(out, "Pocket Native/pocket-native/games").listFiles();
             if (built == null || built.length != 1) {
@@ -217,6 +241,11 @@ public final class Builder extends Service {
             Launcher.deleteAll(settled);
             if (!built[0].renameTo(settled)) {
                 return "could not move the game into place";
+            }
+            // which Pocket Native built it, for Update games to tell
+            try (OutputStream stamp = new FileOutputStream(new File(settled, "built.txt"))) {
+                stamp.write(getPackageManager().getPackageInfo(getPackageName(), 0).versionName.getBytes(java.nio.charset.StandardCharsets.UTF_8));
+            } catch (android.content.pm.PackageManager.NameNotFoundException ignored) {
             }
             return null;
         } catch (IOException error) {
