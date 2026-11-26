@@ -33,11 +33,11 @@ pub struct Library {
     /// the code found for addresses lately, each in a slot its address
     /// picks, a jump through a register looks its target up, which is a
     /// search through every function otherwise. one for each core.
-    found: [Box<[Found]>; 2],
+    found: [Box<[Found]>; 3],
     /// modules placed so far, and as each core's found last knew it, which
     /// it starts over when that is behind.
     placings: AtomicU64,
-    seen: [AtomicU64; 2],
+    seen: [AtomicU64; 3],
 }
 
 // SAFETY: each core reads and fills its own found only; the code's tables
@@ -307,9 +307,9 @@ impl Library {
             code,
             fallbacks: AtomicU64::new(0),
             in_place: AtomicU64::new(0),
-            found: [Library::nothing_found(), Library::nothing_found()],
+            found: [Library::nothing_found(), Library::nothing_found(), Library::nothing_found()],
             placings: AtomicU64::new(0),
-            seen: [AtomicU64::new(0), AtomicU64::new(0)],
+            seen: [AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0)],
         }
     }
 

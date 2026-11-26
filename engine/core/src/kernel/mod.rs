@@ -631,9 +631,9 @@ impl Kernel {
         self.live.iter().map(|&id| &self.threads[id as usize]).any(|t| core_of(t) == 2 && t.is_runnable())
     }
 
-    /// whether a thread was made on a New 3DS's third core.
-    pub fn core2_used(&self) -> bool {
-        self.live.iter().any(|&id| self.threads[id as usize].processor_id == 2)
+    /// whether a thread was made on processor.
+    pub fn core_used(&self, processor: i32) -> bool {
+        self.live.iter().any(|&id| self.threads[id as usize].processor_id == processor)
     }
 
     /// leaves the thread running for the scheduler to pick up again on its
@@ -884,7 +884,7 @@ mod tests {
 fn core_of(thread: &Thread) -> u8 {
     match thread.processor_id {
         1 => 1,
-        2 if crate::dual::active() => 2,
+        2 if crate::dual::active(2) => 2,
         _ => 0,
     }
 }

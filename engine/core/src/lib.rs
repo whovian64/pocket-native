@@ -317,8 +317,10 @@ impl System {
         self.end_frame();
         // the third core done with the frame too, the system the program's
         // until the next
-        if dual::active() && dual::PENDING.load(Ordering::Acquire) > 0 {
-            dual::wait_for_third(self, 0, || dual::PENDING.load(Ordering::Acquire) == 0);
+        for core in [1, 2] {
+            if dual::active(core) {
+                dual::wait_for(self, core, dual::FRAME_END);
+            }
         }
         FrameOutcome::Completed
     }
@@ -350,20 +352,44 @@ impl System {
         // the second core's threads run beside the first's, as on the
         // console: caught up a window at a time, and at once when the first
         // core has nothing to run
+        if self.kernel.core == 0 && dual::any_active() {
+            dual::first_step(self);
+        }
         if self.kernel.core == 0 && self.kernel.core1_ready() && (self.kernel.current_thread.is_none() || self.cpu.cycles >= self.core1_cycles + CORE1_WINDOW) {
-            self.run_core1();
+            if dual::active(1) {
+                self.core1_cycles = self.cpu.cycles;
+                self.hand_window(1);
+            } else {
+                self.run_core1();
+            }
             if self.kernel.reschedule_pending || self.kernel.current_thread.is_none() {
                 self.reschedule();
             }
         }
-        if self.kernel.core == 0 && dual::active() {
-            self.keep_third_core();
+        // a New 3DS title's third core likewise, the whole of its time the
+        // title's
+        if self.kernel.core == 0 && dual::active(2) && self.kernel.core2_ready() && (self.kernel.current_thread.is_none() || self.cpu.cycles >= self.core2_cycles + CORE1_WINDOW) {
+            self.core2_cycles = self.cpu.cycles;
+            self.hand_window(2);
+            if self.kernel.reschedule_pending || self.kernel.current_thread.is_none() {
+                self.reschedule();
+            }
+        }
+        if self.kernel.core == 0 && dual::any_active() {
+            for core in [1, 2] {
+                if dual::active(core) {
+                    dual::wait_for(self, core, dual::AHEAD);
+                }
+            }
+            if self.kernel.reschedule_pending || self.kernel.current_thread.is_none() {
+                self.reschedule();
+            }
         }
 
         if self.kernel.core == 0 && self.kernel.current_thread.is_none() && self.gpu_busy() {
             if !self.realtime_gpu {
                 let start = std::time::Instant::now();
-                if dual::active() {
+                if dual::any_active() {
                     dual::release(self);
                     self.wait_gpu_idle();
                     dual::acquire(self);
@@ -384,7 +410,7 @@ impl System {
             // the second core working on, the first idles a window at a
             // time, the second catching up after each, rather than past what
             // the first waits on from it
-            if self.kernel.core == 0 && (self.kernel.core1_ready() || dual::active() && self.kernel.core2_ready()) {
+            if self.kernel.core == 0 && (self.kernel.core1_ready() || dual::active(2) && self.kernel.core2_ready()) {
                 limit = limit.min(self.cpu.cycles + CORE1_WINDOW);
             }
             // an audio thread waits on the DSP's interrupt, which only fires
@@ -593,7 +619,7 @@ impl System {
         // a stop for the scheduler unwinds every guest call the code is in,
         // which the host then enters again one at a time. it only changes
         // anything when another thread can run
-        if self.kernel.others_ready() || self.kernel.core == 0 && (self.kernel.core1_ready() || dual::active() && self.kernel.core2_ready()) {
+        if self.kernel.others_ready() || self.kernel.core == 0 && (self.kernel.core1_ready() || dual::active(2) && self.kernel.core2_ready()) {
             limit = limit.min(self.next_preempt);
         }
         if let Some(deadline) = deadline {
@@ -673,61 +699,56 @@ impl System {
         (self.core1_cycles, self.cpu.cycles) = (now, now);
     }
 
-    /// with a New 3DS's third core on a thread of its own, hands it the
-    /// first core's time a window at a time while the first runs on, runs
-    /// the window itself when it has nothing to run, and waits for the
-    /// third core when it fell too far behind.
-    fn keep_third_core(&mut self) {
-        dual::first_step(self);
-        if self.kernel.core2_ready() && (self.kernel.current_thread.is_none() || self.cpu.cycles >= self.core2_cycles + CORE1_WINDOW) {
-            let now = self.cpu.cycles;
-            self.core2_cycles = now;
-            if self.kernel.current_thread.is_none() {
-                if dual::PENDING.load(Ordering::Acquire) > 0 {
-                    dual::wait_for_third(self, 1, || dual::PENDING.load(Ordering::Acquire) == 0);
-                }
-                dual::as_third(self, |system| system.third_core_window(now));
-            } else {
-                dual::request(now);
-            }
-        }
-        if dual::PENDING.load(Ordering::Relaxed) > dual::LAG {
-            dual::wait_for_third(self, 2, || dual::PENDING.load(Ordering::Acquire) <= dual::LAG / 2);
-        }
-        if self.kernel.reschedule_pending || self.kernel.current_thread.is_none() {
-            self.reschedule();
+    /// with core on a thread of its own, hands it the first core's time up
+    /// to now while the first runs on, or runs that window itself once the
+    /// core is done with the others when it has nothing of its own to run.
+    fn hand_window(&mut self, core: u8) {
+        let now = self.cpu.cycles;
+        if self.kernel.current_thread.is_none() {
+            dual::wait_for(self, core, dual::NOTHING_TO_RUN);
+            dual::run_as(self, core, |system| system.core_window(core, now));
+        } else {
+            dual::request(core, now);
         }
     }
 
-    /// the third core's threads run from where it got to up to the first
-    /// core's time now, on its thread or the first's.
-    pub(crate) fn third_core_window(&mut self, now: u64) {
-        let base = dual::BASE.load(Ordering::Acquire);
+    /// a core's threads run from where it got to up to the first core's
+    /// time now, on its thread or the first's: the second core for the
+    /// share of it the title gave it, as run_core1 does, a New 3DS's third
+    /// core the whole of it.
+    pub(crate) fn core_window(&mut self, core: u8, now: u64) {
+        let base = dual::base(core);
+        let share = match self.services.apt.cpu_time_limit {
+            _ if core == 2 => 100,
+            share @ 1..=100 => share as u64,
+            _ => CORE1_SHARE,
+        };
+        let end = base + now.saturating_sub(base) * share / 100;
+        let ready = |kernel: &kernel::Kernel| if core == 2 { kernel.core2_ready() } else { kernel.core1_ready() };
         self.cpu.cycles = base;
         self.kernel.clock_floor = now;
         self.kernel.reschedule_pending = true;
-        while self.cpu.cycles < now && !self.exited && !self.broke {
+        while self.cpu.cycles < end && !self.exited && !self.broke {
             if self.kernel.reschedule_pending || self.kernel.current_thread.is_none() {
                 self.reschedule();
             }
             if self.kernel.current_thread.is_none() {
                 // idle up to the next thing a thread waits for, as a step does
                 match self.kernel.next_event() {
-                    Some(tick) if tick > self.cpu.cycles => self.cpu.cycles = tick.min(now),
-                    _ => self.cpu.cycles = now,
+                    Some(tick) if tick > self.cpu.cycles => self.cpu.cycles = tick.min(end),
+                    _ => self.cpu.cycles = end,
                 }
                 self.kernel.reschedule_pending = true;
             } else {
-                self.execute(Some(now));
+                self.execute(Some(end));
             }
-            if self.kernel.current_thread.is_none() && !self.kernel.core2_ready() {
+            if self.kernel.current_thread.is_none() && !ready(&self.kernel) {
                 break;
             }
         }
-        dual::CYCLES_RUN.fetch_add(self.cpu.cycles.saturating_sub(base), Ordering::Relaxed);
+        dual::caught_up(core, now, self.cpu.cycles.saturating_sub(base));
         self.kernel.clock_floor = 0;
         self.cpu.cycles = now;
-        dual::BASE.store(now, Ordering::Release);
     }
 
     /// the scheduling pass a step makes first when it is due.
@@ -845,12 +866,14 @@ impl System {
     fn end_frame(&mut self) {
         dual::touched();
         self.frames += 1;
-        if dual::active() && self.frames.is_multiple_of(600) {
+        if dual::any_active() && self.frames.is_multiple_of(600) {
             dual::report();
         }
-        // the third core gets a thread of its own once the title has one there
-        if dual::enabled() && !dual::active() && self.kernel.core2_used() {
-            dual::start(self);
+        // a core gets a thread of its own once the title has one there
+        for core in [1, 2] {
+            if dual::enabled(core) && !dual::active(core) && self.kernel.core_used(core as i32) {
+                dual::start(self, core);
+            }
         }
         if self.frames.is_multiple_of(hints::SAVE_EVERY) {
             if let Some(hints) = &mut self.hints {

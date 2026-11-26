@@ -353,6 +353,9 @@ pub struct Advanced {
     /// a New 3DS game's third core on a thread of its own, beside the
     /// first's: an experiment.
     pub third_core: bool,
+    /// the console's second core so too, slower for most games: what runs
+    /// there is mostly what the first waits for.
+    pub second_core: bool,
 }
 
 impl Default for Advanced {
@@ -398,6 +401,7 @@ impl Default for Advanced {
             separable_shaders: false,
             new3ds: false,
             third_core: false,
+            second_core: false,
         }
     }
 }
@@ -426,6 +430,7 @@ impl Advanced {
             background_shaders: false,
             separable_shaders: false,
             third_core: false,
+            second_core: false,
             ..self
         }
     }
@@ -468,6 +473,7 @@ impl Advanced {
             ("ZAKURO_STAND_INS", self.stand_ins),
             ("ZAKURO_SEPARABLE_SHADERS", self.separable_shaders),
             ("ZAKURO_THIRD_CORE", self.third_core),
+            ("ZAKURO_SECOND_CORE", self.second_core),
         ] {
             if on {
                 std::env::set_var(variable, "1");
