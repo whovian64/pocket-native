@@ -14,6 +14,8 @@ crate-type = ["cdylib"]
 
 [target.'cfg(target_os = "android")'.dependencies]
 pocket-native = { path = "../frontend" }
+# building a game on the phone
+recomp3ds = { path = "../recompiler", default-features = false }
 zakuro-gpu.workspace = true
 log.workspace = true
 android-activity = { version = "0.6.1", features = ["native-activity"] }

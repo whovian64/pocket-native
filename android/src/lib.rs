@@ -17,6 +17,8 @@
 
 #![cfg(target_os = "android")]
 
+mod builder;
+
 use std::ffi::c_void;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU8, Ordering};

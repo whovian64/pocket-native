@@ -2517,6 +2517,7 @@ dependencies = [
  "jni 0.21.1",
  "log",
  "pocket-native",
+ "recomp3ds",
  "zakuro-gpu",
 ]
 
