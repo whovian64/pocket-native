@@ -33,16 +33,21 @@ trait Device {
 
 pub fn play(samples: mpsc::Receiver<Vec<[i16; 2]>>) {
     std::thread::spawn(move || {
+        // the device opens once the game's sound comes, after its shaders
+        // are prepared: one left open and silent through minutes of that
+        // came up mute on some systems
+        let Ok(start) = samples.recv() else { return };
         let Some(mut device) = open() else {
             for _ in samples {}
             return;
         };
+        let mut start = Some(start);
         let mut pacer = Pacer::new(device.target(), device.catch_up());
         let mut since_log = std::time::Instant::now();
         loop {
             // half a second with nothing, the game paused or the app away,
             // and the device stops until sound comes again
-            let first = match samples.recv_timeout(std::time::Duration::from_millis(500)) {
+            let first = match start.take().map(Ok).unwrap_or_else(|| samples.recv_timeout(std::time::Duration::from_millis(500))) {
                 Ok(first) => first,
                 Err(mpsc::RecvTimeoutError::Timeout) => {
                     device.idle(true);
@@ -143,6 +148,8 @@ struct Alsa {
     write: unsafe extern "C" fn(*mut u8, *const u8, u64) -> i64,
     recover: unsafe extern "C" fn(*mut u8, i32, i32) -> i32,
     delay: unsafe extern "C" fn(*mut u8, *mut i64) -> i32,
+    /// whether the device was found broken past recovering, said once.
+    broken: bool,
 }
 
 #[cfg(not(target_os = "android"))]
@@ -171,7 +178,7 @@ impl Alsa {
                 get(pcm, &mut buffer, &mut period);
                 log::info!("sound at {} Hz, the device buffering {buffer} samples in periods of {period}", AUDIO_SAMPLE_RATE.round());
             }
-            Some(Alsa { _library: alsa, pcm, write, recover, delay })
+            Some(Alsa { _library: alsa, pcm, write, recover, delay, broken: false })
         }
     }
 }
@@ -206,7 +213,12 @@ impl Device for Alsa {
             let written = unsafe { (self.write)(self.pcm, frames[done..].as_ptr().cast(), (frames.len() - done) as u64) };
             if written < 0 {
                 // SAFETY: as above
-                if unsafe { (self.recover)(self.pcm, written as i32, 1) } < 0 {
+                let recovered = unsafe { (self.recover)(self.pcm, written as i32, 1) };
+                if recovered < 0 {
+                    if !self.broken {
+                        log::warn!("the sound device failed ({written}) and did not recover ({recovered}), sound stops");
+                        self.broken = true;
+                    }
                     break;
                 }
             } else {
