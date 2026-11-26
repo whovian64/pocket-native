@@ -245,7 +245,7 @@ fn main() {
     );
     println!("pc:            0x{:08X}", system.cpu.current_pc());
     println!("threads:       {}", system.kernel.threads.len());
-    for thread in &system.kernel.threads {
+    for thread in system.kernel.threads.iter() {
         println!(
             "  {:<10} {:?} prio {} pc 0x{:08X}",
             thread.name, thread.status, thread.priority, thread.context.regs[15]

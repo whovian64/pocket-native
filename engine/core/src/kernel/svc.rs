@@ -427,7 +427,7 @@ fn exit_thread(system: &mut System) {
 
 fn exit_process(system: &mut System) {
     log::info!("guest called svcExitProcess");
-    for thread in &mut system.kernel.threads {
+    for thread in system.kernel.threads.iter_mut() {
         thread.status = ThreadStatus::Dead;
     }
     system.kernel.current_thread = None;

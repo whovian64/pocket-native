@@ -26,10 +26,42 @@ const STARVATION_TICKS: u64 = 4 * crate::CYCLES_PER_FRAME;
 const SPIN_SAMPLES: u32 = 4;
 const SPIN_SHARE: u32 = 8;
 
+/// the threads, counting each time one could have changed.
+#[derive(Default)]
+pub struct Threads {
+    list: Vec<Thread>,
+    changes: u64,
+}
+
+impl std::ops::Deref for Threads {
+    type Target = Vec<Thread>;
+    fn deref(&self) -> &Vec<Thread> {
+        &self.list
+    }
+}
+
+impl std::ops::DerefMut for Threads {
+    fn deref_mut(&mut self) -> &mut Vec<Thread> {
+        self.changes += 1;
+        &mut self.list
+    }
+}
+
+impl std::fmt::Debug for Threads {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.list.fmt(f)
+    }
+}
+
+type Outlook = (Option<u64>, bool, bool, bool);
+type OutlookFrom = (u64, Option<ThreadId>, u8, bool, usize, bool);
+
 pub struct Kernel {
     pub objects: ObjectStore,
     pub handles: HandleTable,
-    pub threads: Vec<Thread>,
+    pub threads: Threads,
+    /// what outlook found, and what it found it from.
+    outlook: std::cell::Cell<Option<(OutlookFrom, Outlook)>>,
     /// the threads not dead yet, in the order they were made.
     live: Vec<ThreadId>,
     pub current_thread: Option<ThreadId>,
@@ -76,7 +108,7 @@ pub struct Kernel {
 
     /// cached objects backing the pseudo-handles, so that duplicating
     /// CUR_THREAD_HANDLE twice yields the same object.
-    thread_objects: std::collections::HashMap<ThreadId, ObjectId>,
+    thread_objects: rustc_hash::FxHashMap<ThreadId, ObjectId>,
     process_object: Option<ObjectId>,
 
     /// the timers, gone through for the next one due instead of every
@@ -92,7 +124,8 @@ impl Kernel {
         Kernel {
             objects: ObjectStore::default(),
             handles: HandleTable::default(),
-            threads: Vec::new(),
+            threads: Threads::default(),
+            outlook: std::cell::Cell::new(None),
             live: Vec::new(),
             current_thread: None,
             next_tls_slot: 0,
@@ -111,7 +144,7 @@ impl Kernel {
             two_cores: std::env::var_os("ZAKURO_ONE_CORE").is_none(),
             clock_floor: 0,
             priorities_stale: false,
-            thread_objects: std::collections::HashMap::new(),
+            thread_objects: Default::default(),
             process_object: None,
             timers: Vec::new(),
             pulsed: Vec::new(),
@@ -431,7 +464,14 @@ impl Kernel {
     /// rather than four: the next tick a blocked thread or a timer one waits
     /// on is due, as next_event, and whether another thread of this core, one
     /// of the second core's and one of the third's are ready.
-    pub fn outlook(&self) -> (Option<u64>, bool, bool, bool) {
+    pub fn outlook(&self) -> Outlook {
+        let key = (self.threads.changes, self.current_thread, self.core, self.two_cores, self.live.len(), crate::dual::active(2));
+        let reuse = self.timers.is_empty() && !crate::dual::any_active();
+        if let Some((seen, outlook)) = self.outlook.get().filter(|_| reuse) {
+            if seen == key {
+                return outlook;
+            }
+        }
         let (mut next, mut others, mut core1, mut core2) = (None::<u64>, false, false, false);
         let mut earliest = |tick: u64| next = Some(next.map_or(tick, |next| next.min(tick)));
         for &id in &self.live {
@@ -440,11 +480,9 @@ impl Kernel {
                 if let Some(at) = thread.wakeup_at {
                     earliest(at);
                 }
-                for &object in &thread.wait_objects {
-                    if let (true, Some(KObject::Timer(timer))) = (self.timers.contains(&object), self.objects.get(object)) {
-                        if let Some(at) = timer.fire_at {
-                            earliest(at);
-                        }
+                for &object in thread.wait_objects.iter().filter(|object| self.timers.contains(object)) {
+                    if let Some(KObject::Timer(sync::Timer { fire_at: Some(at), .. })) = self.objects.get(object) {
+                        earliest(*at);
                     }
                 }
             } else if thread.is_runnable() {
@@ -454,7 +492,9 @@ impl Kernel {
                 core2 |= core == 2;
             }
         }
-        (next, others, core1, core2)
+        let outlook = (next, others, core1, core2);
+        self.outlook.set(reuse.then_some((key, outlook)));
+        outlook
     }
 
     /// checks one blocked thread's condition and unblocks it if satisfied.

@@ -1,6 +1,6 @@
 //! kernel objects and the per-process handle table.
 
-use std::collections::HashMap;
+use rustc_hash::FxHashMap as HashMap;
 
 use zakuro_common::VAddr;
 
@@ -158,11 +158,11 @@ pub struct HandleTable {
 impl Default for HandleTable {
     fn default() -> Self {
         HandleTable {
-            entries: HashMap::new(),
+            entries: HashMap::default(),
             // real handles start well above zero so that a zeroed variable
             // used as a handle fails loudly.
             next: 0x0001_0000,
-            labels: HashMap::new(),
+            labels: HashMap::default(),
         }
     }
 }
