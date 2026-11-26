@@ -179,18 +179,29 @@ public final class Builder extends Service {
                 if (fd == null) {
                     return "could not open the game";
                 }
-                // the C and what it compiles to, and the game decrypted
-                // when it is encrypted, besides the game copied
+                // the game copied in, the C and what it compiles to, and the
+                // game decrypted when it is encrypted, besides the game
+                // copied out
                 long size = fd.getStatSize();
-                long needed = size + (3L << 30);
+                long needed = 2 * size + (3L << 30);
                 if (new StatFs(work.getPath()).getAvailableBytes() < needed || new StatFs(out.getPath()).getAvailableBytes() < size) {
                     return "not enough free storage, building it needs " + (needed + size) / (1 << 30) + " GB";
                 }
-                // the build reads the game through its descriptor, by a name
-                // that keeps its kind
+                // a copy of its own to build from, by a name that keeps its
+                // kind: the picked file opens only through the descriptor
+                // given for it, not again by its path
                 String kind = name.contains(".") ? name.substring(name.lastIndexOf('.')).toLowerCase() : ".3ds";
                 File game = new File(work, "game" + kind);
-                Os.symlink("/proc/self/fd/" + fd.getFd(), game.getPath());
+                try (InputStream in = new java.io.FileInputStream(fd.getFileDescriptor()); OutputStream to = new FileOutputStream(game)) {
+                    byte[] buffer = new byte[4 << 20];
+                    long copied = 0;
+                    int read;
+                    while ((read = in.read(buffer)) > 0) {
+                        to.write(buffer, 0, read);
+                        copied += read;
+                        show("Copying the game in", (int) (copied >> 20), (int) Math.max(1, size >> 20));
+                    }
+                }
                 String[] paths = {game.getPath(), out.getPath(), getFilesDir().getPath(), new File(work, "kit").getPath(), keys == null ? "" : keys, tools.getPath()};
                 String error = build(paths, jobs, this);
                 if (error != null) {
@@ -208,7 +219,7 @@ public final class Builder extends Service {
                 return "could not move the game into place";
             }
             return null;
-        } catch (IOException | ErrnoException error) {
+        } catch (IOException error) {
             note(error.toString());
             return error.getMessage();
         } finally {
