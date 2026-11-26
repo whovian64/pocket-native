@@ -70,8 +70,9 @@ pub fn play(samples: mpsc::Receiver<Vec<[i16; 2]>>) {
             let behind = pacer.take(device.as_mut(), &input);
             if since_log.elapsed() >= std::time::Duration::from_secs(30) {
                 log::info!(
-                    "sound {:.0} ms behind, stretched {:.2} times, {} ms left out to catch up, {} underruns so far",
+                    "sound {:.0} ms behind, stretched {:.2} times (aiming at {:.2}), {} ms left out to catch up, {} underruns so far",
                     behind / AUDIO_SAMPLE_RATE * 1000.0,
+                    pacer.applied,
                     pacer.ratio,
                     (std::mem::take(&mut pacer.dropped) as f64 / AUDIO_SAMPLE_RATE * 1000.0) as u64,
                     device.underruns()
@@ -92,6 +93,8 @@ struct Pacer {
     over: f64,
     to: f64,
     ratio: f64,
+    /// the ratio last applied, 1 when the sound went out as it came.
+    applied: f64,
     chunk: Vec<[i16; 2]>,
     /// frames left out since the last look.
     dropped: usize,
@@ -100,7 +103,7 @@ struct Pacer {
 impl Pacer {
     fn new(target_seconds: f64, (over, to): (f64, f64)) -> Pacer {
         let frames = |seconds: f64| AUDIO_SAMPLE_RATE * seconds;
-        Pacer { stretch: Stretch::default(), target: frames(target_seconds), over: frames(over), to: frames(to), ratio: 1.0, chunk: Vec::new(), dropped: 0 }
+        Pacer { stretch: Stretch::default(), target: frames(target_seconds), over: frames(over), to: frames(to), ratio: 1.0, applied: 1.0, chunk: Vec::new(), dropped: 0 }
     }
 
     /// takes the title's newest sound to the device, and says how many of
@@ -122,6 +125,7 @@ impl Pacer {
         // splice, and a steady one every 23 ms made a game's square waves
         // choppy
         let ratio = if (behind - self.target).abs() < self.target / 2.0 + (SEGMENT + SEEK) as f64 { 1.0 } else { self.ratio };
+        self.applied = ratio;
         self.chunk.clear();
         self.stretch.stretch(ratio, &mut self.chunk);
         device.write(&self.chunk);
