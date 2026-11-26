@@ -613,14 +613,27 @@ impl Kernel {
     }
 
     /// whether a thread runs on the core being scheduled: the second core's
-    /// are those a title made on it, every other one the first's.
+    /// are those a title made on it, a New 3DS's third core's those made
+    /// there once that core has a thread of its own, every other one the
+    /// first's.
     fn here(&self, thread: &Thread) -> bool {
-        !self.two_cores || (thread.processor_id == 1) == (self.core == 1)
+        !self.two_cores || core_of(thread) == self.core
     }
 
     /// whether a thread of the second core's is ready to run.
     pub fn core1_ready(&self) -> bool {
-        self.two_cores && self.live.iter().map(|&id| &self.threads[id as usize]).any(|t| t.processor_id == 1 && t.is_runnable())
+        self.two_cores && self.live.iter().map(|&id| &self.threads[id as usize]).any(|t| core_of(t) == 1 && t.is_runnable())
+    }
+
+    /// whether a thread of the third core's is ready to run, on its own
+    /// thread.
+    pub fn core2_ready(&self) -> bool {
+        self.live.iter().map(|&id| &self.threads[id as usize]).any(|t| core_of(t) == 2 && t.is_runnable())
+    }
+
+    /// whether a thread was made on a New 3DS's third core.
+    pub fn core2_used(&self) -> bool {
+        self.live.iter().any(|&id| self.threads[id as usize].processor_id == 2)
     }
 
     /// leaves the thread running for the scheduler to pick up again on its
@@ -863,5 +876,15 @@ mod tests {
         kernel.schedule(&mut cpu, 1);
         assert_eq!(kernel.thread(low).priority, 0x30);
         assert_eq!(kernel.current_thread, Some(high));
+    }
+}
+
+/// the core a thread runs on: 1 for those a title made on the second, 2 for
+/// a New 3DS's third core's once that has a thread of its own, else 0.
+fn core_of(thread: &Thread) -> u8 {
+    match thread.processor_id {
+        1 => 1,
+        2 if crate::dual::active() => 2,
+        _ => 0,
     }
 }

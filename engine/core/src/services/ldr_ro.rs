@@ -80,7 +80,7 @@ pub fn handle(system: &mut System, buffer: &CommandBuffer, header: Header) -> bo
                 Ok(fix_size) => {
                     copy_back(system, base, size);
                     shrink(system, base, if fix_size == 0 { size } else { fix_size });
-                    if let (Some(library), Some(module)) = (&mut system.recompiled, system.cro.modules.last()) {
+                    if let (Some(library), Some(module)) = (&system.recompiled, system.cro.modules.last()) {
                         library.place(&module.name, module.base);
                     }
                     buffer.reply(&mut system.memory, id, &[fix_size])
@@ -100,7 +100,7 @@ pub fn handle(system: &mut System, buffer: &CommandBuffer, header: Header) -> bo
         UNLOAD_CRO => {
             let address = buffer.get(&mut system.memory, 1);
             let module = system.cro.modules.iter().find(|m| m.base == address);
-            if let (Some(library), Some(module)) = (&mut system.recompiled, module) {
+            if let (Some(library), Some(module)) = (&system.recompiled, module) {
                 library.place(&module.name, 0);
             }
             system.cro.unload(&mut system.memory, address);

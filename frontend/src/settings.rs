@@ -350,6 +350,9 @@ pub struct Advanced {
     pub separable_shaders: bool,
     /// a game with a New 3DS mode run as on a New 3DS.
     pub new3ds: bool,
+    /// a New 3DS game's third core on a thread of its own, beside the
+    /// first's: an experiment.
+    pub third_core: bool,
 }
 
 impl Default for Advanced {
@@ -394,6 +397,7 @@ impl Default for Advanced {
             stand_ins: !small,
             separable_shaders: false,
             new3ds: false,
+            third_core: false,
         }
     }
 }
@@ -421,6 +425,7 @@ impl Advanced {
             exact_events: true,
             background_shaders: false,
             separable_shaders: false,
+            third_core: false,
             ..self
         }
     }
@@ -462,6 +467,7 @@ impl Advanced {
             ("ZAKURO_SYNC_SHADERS", !self.background_shaders),
             ("ZAKURO_STAND_INS", self.stand_ins),
             ("ZAKURO_SEPARABLE_SHADERS", self.separable_shaders),
+            ("ZAKURO_THIRD_CORE", self.third_core),
         ] {
             if on {
                 std::env::set_var(variable, "1");

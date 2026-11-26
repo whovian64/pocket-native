@@ -91,7 +91,7 @@ pub fn load(path: impl AsRef<std::path::Path>, mut config: Config) -> Result<Sys
             match crate::recompiled::Library::linked(linked) {
                 Ok(library) => {
                     log::info!("running the recompiled code linked in, {}", library.describe());
-                    system.recompiled = Some(library);
+                    system.recompiled = Some(std::sync::Arc::new(library));
                 }
                 Err(error) => log::warn!("could not use the code linked in, {error}, interpreting everything"),
             }
@@ -108,7 +108,7 @@ pub fn load(path: impl AsRef<std::path::Path>, mut config: Config) -> Result<Sys
         match opened {
             Ok(library) => {
                 log::info!("running recompiled code from {}, {}", path.display(), library.describe());
-                system.recompiled = Some(library);
+                system.recompiled = Some(std::sync::Arc::new(library));
                 let text = exheader_text(&title);
                 system.hints = Some(crate::hints::Hints::new(&path, text));
             }

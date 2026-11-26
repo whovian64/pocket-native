@@ -433,10 +433,10 @@ fn swap(out: &mut String, scope: &Scope, a: u32, op: u32) -> bool {
     if rd == 15 {
         return interpret(out, scope, a, op);
     }
-    let (read, write, cast) = if op & (1 << 22) != 0 { ("mem_read8", "mem_write8", "(uint8_t)") } else { ("mem_read32", "mem_write32", "") };
+    let swap = if op & (1 << 22) != 0 { "swap8" } else { "swap32" };
     emit!(
         out,
-        "    {{ uint32_t address = {}, source = {}, old = {read}(ctx, address); {write}(ctx, address, {cast}source); ctx->r[{rd}] = old; }}",
+        "    {{ uint32_t address = {}, source = {}; ctx->r[{rd}] = {swap}(ctx, address, source); }}",
         reg(scope, (op >> 16) & 0xF, a + 8),
         reg(scope, op & 0xF, a + 8)
     );
@@ -455,27 +455,24 @@ fn exclusive(out: &mut String, scope: &Scope, a: u32, op: u32) -> bool {
         return interpret(out, scope, a, op);
     }
     let address = reg(scope, (op >> 16) & 0xF, a + 8);
-    let (read, write, cast) = match size {
-        0b00 | 0b01 => ("mem_read32", "mem_write32", ""),
-        0b10 => ("mem_read8", "mem_write8", "(uint8_t)"),
-        _ => ("mem_read16", "mem_write16", "(uint16_t)"),
+    let (read, strex) = match size {
+        0b00 => ("mem_read32", "strex32"),
+        0b01 => ("", "strex64"),
+        0b10 => ("mem_read8", "strex8"),
+        _ => ("mem_read16", "strex16"),
     };
     if load {
         let value = if size == 0b01 {
-            format!("ctx->r[{rd}] = mem_read32(ctx, address); ctx->r[{}] = mem_read32(ctx, address + 4);", rd + 1)
+            format!("ctx->r[{rd}] = mem_read32(ctx, address); ctx->r[{}] = mem_read32(ctx, address + 4); ctx->exclusive_value = ctx->r[{rd}] | (uint64_t)ctx->r[{}] << 32;", rd + 1, rd + 1)
         } else {
-            format!("ctx->r[{rd}] = {read}(ctx, address);")
+            format!("ctx->r[{rd}] = {read}(ctx, address); ctx->exclusive_value = ctx->r[{rd}];")
         };
         emit!(out, "    {{ uint32_t address = {address}; ctx->exclusive = 1; ctx->exclusive_address = address; {value} }}");
     } else {
-        let store = if size == 0b01 {
-            format!("mem_write32(ctx, address, ctx->r[{rm}]); mem_write32(ctx, address + 4, ctx->r[{}]);", rm + 1)
-        } else {
-            format!("{write}(ctx, address, {cast}ctx->r[{rm}]);")
-        };
+        let value = if size == 0b01 { format!("ctx->r[{rm}] | (uint64_t)ctx->r[{}] << 32", rm + 1) } else { format!("ctx->r[{rm}]") };
         emit!(
             out,
-            "    {{ uint32_t address = {address}; if (ctx->exclusive && ctx->exclusive_address == address) {{ {store} ctx->exclusive = 0; ctx->r[{rd}] = 0; }} else ctx->r[{rd}] = 1; }}"
+            "    {{ uint32_t address = {address}; if (ctx->exclusive && ctx->exclusive_address == address && {strex}(ctx, address, {value})) {{ ctx->exclusive = 0; ctx->r[{rd}] = 0; }} else ctx->r[{rd}] = 1; }}"
         );
     }
     true

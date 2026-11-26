@@ -5,7 +5,7 @@
 
 #include <stdint.h>
 
-#define RECOMP_ABI 7
+#define RECOMP_ABI 8
 
 typedef struct Context Context;
 typedef void (*Code)(Context *);
@@ -66,6 +66,8 @@ struct Context {
        or null when the host has no such view. code built with
        RECOMP_FASTMEM reads and writes through it. */
     uint8_t *fastmem;
+    /* what the last ldrex read, which its strex stores over. */
+    uint64_t exclusive_value;
 };
 
 typedef struct Entry {
@@ -220,6 +222,32 @@ static inline void (mem_write32)(Context *ctx, uint32_t address, uint32_t value)
 #define mem_write8(ctx, address, value) do { *(RECOMP_VIEW(ctx) + (uint32_t)(address)) = (uint8_t)(value); } while (0)
 #define mem_write16(ctx, address, value) do { uint16_t __v = (value); __builtin_memcpy(RECOMP_VIEW(ctx) + (uint32_t)(address), &__v, 2); } while (0)
 #define mem_write32(ctx, address, value) do { uint32_t __v = (value); __builtin_memcpy(RECOMP_VIEW(ctx) + (uint32_t)(address), &__v, 4); } while (0)
+#endif
+
+/* swp, and a strex's store, which goes through only while memory still holds
+   what its ldrex read, saying whether it did. through the host's view of all
+   memory they are atomic, for a second core running at the same time;
+   without one nothing else runs meanwhile. */
+#ifdef RECOMP_FASTMEM
+#define RECOMP_ATOMIC(type, ctx, address) ((type *)(RECOMP_VIEW(ctx) + (uint32_t)(address)))
+static inline uint32_t swap32(Context *ctx, uint32_t address, uint32_t value) { return __atomic_exchange_n(RECOMP_ATOMIC(uint32_t, ctx, address), value, __ATOMIC_SEQ_CST); }
+static inline uint8_t swap8(Context *ctx, uint32_t address, uint8_t value) { return __atomic_exchange_n(RECOMP_ATOMIC(uint8_t, ctx, address), value, __ATOMIC_SEQ_CST); }
+#define RECOMP_STREX(bits) \
+    static inline int strex##bits(Context *ctx, uint32_t address, uint##bits##_t value) { \
+        uint##bits##_t expected = (uint##bits##_t)ctx->exclusive_value; \
+        return __atomic_compare_exchange_n(RECOMP_ATOMIC(uint##bits##_t, ctx, address), &expected, value, 0, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST); \
+    }
+RECOMP_STREX(8)
+RECOMP_STREX(16)
+RECOMP_STREX(32)
+RECOMP_STREX(64)
+#else
+static inline uint32_t swap32(Context *ctx, uint32_t address, uint32_t value) { uint32_t old = mem_read32(ctx, address); mem_write32(ctx, address, value); return old; }
+static inline uint8_t swap8(Context *ctx, uint32_t address, uint8_t value) { uint8_t old = mem_read8(ctx, address); mem_write8(ctx, address, value); return old; }
+static inline int strex8(Context *ctx, uint32_t address, uint8_t value) { mem_write8(ctx, address, value); return 1; }
+static inline int strex16(Context *ctx, uint32_t address, uint16_t value) { mem_write16(ctx, address, value); return 1; }
+static inline int strex32(Context *ctx, uint32_t address, uint32_t value) { mem_write32(ctx, address, value); return 1; }
+static inline int strex64(Context *ctx, uint32_t address, uint64_t value) { mem_write32(ctx, address, (uint32_t)value); mem_write32(ctx, address + 4, (uint32_t)(value >> 32)); return 1; }
 #endif
 
 #define C_EQ (F_Z)
