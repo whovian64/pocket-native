@@ -298,6 +298,7 @@ impl System {
 
     /// runs one frame's worth of emulation.
     pub fn run_frame(&mut self) -> FrameOutcome {
+        let _host = recompiled::HostFloatMode::keep();
         // HID samples its inputs on its own, whether or not anyone pressed
         // anything
         let input = self.services.hid.input;

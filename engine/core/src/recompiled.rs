@@ -143,27 +143,51 @@ fn ctx_thumb(ctx: *mut Context) -> u32 {
 
 /// sets the cpu's flush-to-zero and default NaN as fpscr has them, which the
 /// code built for ARM64 leaves to it, handing back what it had.
-#[cfg(target_arch = "aarch64")]
 fn float_mode(fpscr: u32) -> u64 {
-    let old: u64;
-    // SAFETY: only the two bits change, which nothing but float results reads
-    unsafe { std::arch::asm!("mrs {old}, fpcr", "msr fpcr, {new}", old = out(reg) old, new = in(reg) (fpscr & 0x0300_0000) as u64) };
+    let (old, new) = (fpcr(), (fpscr & 0x0300_0000) as u64);
+    if old != new {
+        restore_float_mode(new);
+    }
     old
 }
 
 #[cfg(target_arch = "aarch64")]
+fn fpcr() -> u64 {
+    let fpcr: u64;
+    // SAFETY: reading it changes nothing
+    unsafe { std::arch::asm!("mrs {fpcr}, fpcr", fpcr = out(reg) fpcr) };
+    fpcr
+}
+
+#[cfg(target_arch = "aarch64")]
 fn restore_float_mode(fpcr: u64) {
-    // SAFETY: as float_mode
+    // SAFETY: only the two bits change, which nothing but float results reads
     unsafe { std::arch::asm!("msr fpcr, {fpcr}", fpcr = in(reg) fpcr) };
 }
 
 #[cfg(not(target_arch = "aarch64"))]
-fn float_mode(_fpscr: u32) -> u64 {
+fn fpcr() -> u64 {
     0
 }
 
 #[cfg(not(target_arch = "aarch64"))]
 fn restore_float_mode(_fpcr: u64) {}
+
+/// the host's float mode, back when this goes: the title's stays on between
+/// the code's runs in a frame, setting it costs as much as a few calls.
+pub struct HostFloatMode(u64);
+
+impl HostFloatMode {
+    pub fn keep() -> HostFloatMode {
+        HostFloatMode(fpcr())
+    }
+}
+
+impl Drop for HostFloatMode {
+    fn drop(&mut self) {
+        restore_float_mode(self.0);
+    }
+}
 
 /// runs one instruction the code left to the interpreter.
 unsafe extern "C" fn interpret(ctx: *mut Context, address: u32, _opcode: u32) {
@@ -337,7 +361,7 @@ impl Library {
     /// the code that can run from address, bit 0 set for Thumb, in the
     /// executable or in a module that is loaded.
     fn lookup(&self, address: u32) -> Option<Code> {
-        let core = crate::dual::core() as usize;
+        let core = if crate::dual::any_active() { crate::dual::core() as usize } else { 0 };
         // what was found before a module was placed may have moved or gone
         let placings = self.placings.load(Ordering::Acquire);
         if self.seen[core].load(Ordering::Relaxed) != placings {
@@ -413,7 +437,7 @@ impl Library {
             exclusive_value: 0,
         };
         store(&system.cpu, &mut ctx);
-        let host_float_mode = float_mode(system.cpu.vfp.fpscr);
+        float_mode(system.cpu.vfp.fpscr);
         // everything the code reaches of the system goes through this one
         // pointer from here, until the run is over
         let system: *mut System = system;
@@ -458,7 +482,6 @@ impl Library {
             }
         };
 
-        restore_float_mode(host_float_mode);
         // SAFETY: the code is done with the system
         let cpu = unsafe { &mut (*system).cpu };
         load(&ctx, cpu);
