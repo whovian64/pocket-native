@@ -1431,6 +1431,8 @@ impl Worker {
                         set_layout(if turn.is_some() { (height, width) } else { (width, height) });
                         PANEL.with(|screen| *screen.borrow_mut() = Some(Panel { egl, output, program: None, textures: [None, None], empty: None, linear: None, overlay: None, overlay_textures: HashMap::new(), between: Between::default(), canvas: None, second: None }));
                     }
+                    // SAFETY: on the GL thread, its context current
+                    let _ = programs::RENDERER.set(unsafe { format!("{} ({})", gl.get_parameter_string(glow::RENDERER), gl.get_parameter_string(glow::VERSION)) });
                     let gl: &'static glow::Context = Box::leak(Box::new(gl));
                     GL_CONTEXT.set(Some(gl));
                     SHARE_GROUP.set(egl as *const Egl as usize);
