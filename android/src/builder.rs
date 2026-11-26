@@ -50,6 +50,10 @@ extern "system" fn Java_io_github_pocketnative_Builder_build<'a>(mut env: JNIEnv
         std::env::set_var("RECOMP_A64", "1");
         std::env::set_var("RECOMP_CFLAGS", format!("-DRECOMP_FASTMEM -ffreestanding -nostdlibinc -isystem {}", tools.join("include").display()));
         std::env::set_var("RECOMP_JOBS", jobs.max(1).to_string());
+        // Android has no /tmp, where clang puts an assembly file preprocessed
+        let tmp = Path::new(&work).join("tmp");
+        std::fs::create_dir_all(&tmp).map_err(|e| format!("{}, {e}", tmp.display()))?;
+        std::env::set_var("TMPDIR", &tmp);
 
         let vm = env.get_java_vm().map_err(|e| e.to_string())?;
         let listener = env.new_global_ref(&listener).map_err(|e| e.to_string())?;

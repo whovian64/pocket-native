@@ -19,7 +19,8 @@ onmessage = ({ data }) => {
   const work = new Dir();
   for (const [name, bytes] of Object.entries(files)) put(work, name.replace(/^\/work\//, ''), new File(bytes));
   const said = [];
-  const wasi = new Wasi({ args, preopens: { '/work': work, '/include': include }, say: (line) => said.push(line) });
+  // a /tmp for what clang makes along the way, as the preprocessed assembly
+  const wasi = new Wasi({ args, env: { TMPDIR: '/tmp' }, preopens: { '/work': work, '/include': include, '/tmp': new Dir() }, say: (line) => said.push(line) });
   let code;
   try {
     // LLVM built for threads it never starts
