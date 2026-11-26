@@ -22,7 +22,9 @@ onmessage = ({ data }) => {
   const wasi = new Wasi({ args, preopens: { '/work': work, '/include': include }, say: (line) => said.push(line) });
   let code;
   try {
-    code = wasi.start(new WebAssembly.Instance(llvm, wasi.imports()));
+    // LLVM built for threads it never starts
+    const imports = { ...wasi.imports(), wasi: { 'thread-spawn': () => -1 } };
+    code = wasi.start(new WebAssembly.Instance(llvm, imports));
   } catch (error) {
     code = -1;
     said.push(String(error));

@@ -13,6 +13,8 @@ set -euo pipefail
 out="$(realpath -m "${1:?usage: kit/build-llvm.sh <out dir> [android] [wasi]}")"
 shift
 [ $# -gt 0 ] || set -- android wasi
+# wasi-fast: the page's compiler built for speed, Release with WebAssembly
+# SIMD, where wasi is YoWASP's smaller MinSizeRel
 repo="$(cd "$(dirname "$0")/.." && pwd)"
 jobs=${JOBS:-$(nproc)}
 version=18.1.8
@@ -79,14 +81,17 @@ for target in "$@"; do
             box=$("$engine" create "$image")
             "$engine" cp "$box:/opt/ndk" "$ndk.part" && "$engine" rm "$box" >/dev/null && mv "$ndk.part" "$ndk"
         fi
-        # Android 11, as the app, its C++ library inside the program
+        # Android 11, as the app, its C++ library inside the program; ThinLTO,
+        # and tuned for the big cores a phone needs to build at all, still
+        # running on any ARMv8, as an allowed Exynos 9810's M3 is
         cmake -B "$out/build-android" "${common[@]}" "${cross[@]}" -DCMAKE_TOOLCHAIN_FILE="$ndk/build/cmake/android.toolchain.cmake" \
-            -DANDROID_ABI=arm64-v8a -DANDROID_PLATFORM=android-30 -DANDROID_STL=c++_static -DLLVM_HOST_TRIPLE=aarch64-linux-android >/dev/null
+            -DANDROID_ABI=arm64-v8a -DANDROID_PLATFORM=android-30 -DANDROID_STL=c++_static -DLLVM_HOST_TRIPLE=aarch64-linux-android \
+            -DLLVM_ENABLE_LTO=Thin -DLLVM_PARALLEL_LINK_JOBS=1 -DCMAKE_C_FLAGS=-mtune=cortex-a76 -DCMAKE_CXX_FLAGS=-mtune=cortex-a76 >/dev/null
         ninja -C "$out/build-android" -j "$jobs" llvm-driver
         "$ndk/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-strip" -o "$out/build-android/llvm.stripped" "$out/build-android/bin/llvm"
         pack android "$out/build-android/llvm.stripped" llvm
         ;;
-    wasi)
+    wasi | wasi-fast)
         get wasi-sdk-22.0-linux.tar.gz https://github.com/WebAssembly/wasi-sdk/releases/download/wasi-sdk-22/wasi-sdk-22.0-linux.tar.gz fa46b8f1b5170b0fecc0daf467c39f44a6d326b80ced383ec4586a50bc38d7b8
         sdk="$out/wasi-sdk-22.0"
         [ -d "$sdk" ] || tar -xzf "$out/dl/wasi-sdk-22.0-linux.tar.gz" -C "$out"
@@ -94,7 +99,9 @@ for target in "$@"; do
         # off is broken, taken out again by LTO as nothing starts one; mmap
         # emulated for calls never made; room to compile a big file
         flags="--sysroot $sdk/share/wasi-sysroot -pthread -D_WASI_EMULATED_MMAN -flto"
-        cat > "$out/wasi.cmake" <<END
+        kind=MinSizeRel
+        [ "$target" = wasi-fast ] && { flags="$flags -msimd128"; kind=Release; }
+        cat > "$out/$target.cmake" <<END
 set(WASI TRUE)
 set(CMAKE_SYSTEM_NAME Generic)
 set(CMAKE_SYSTEM_VERSION 1)
@@ -115,10 +122,10 @@ set(CMAKE_C_FLAGS "$flags" CACHE STRING "")
 set(CMAKE_CXX_FLAGS "$flags" CACHE STRING "")
 set(CMAKE_EXE_LINKER_FLAGS "-lwasi-emulated-mman -Wl,--max-memory=4294967296 -Wl,-z,stack-size=1048576 -Wl,--stack-first -flto -Wl,--strip-all" CACHE STRING "")
 END
-        cmake -B "$out/build-wasi" "${common[@]}" "${cross[@]}" -DCMAKE_TOOLCHAIN_FILE="$out/wasi.cmake" -DCMAKE_BUILD_TYPE=MinSizeRel \
+        cmake -B "$out/build-$target" "${common[@]}" "${cross[@]}" -DCMAKE_TOOLCHAIN_FILE="$out/$target.cmake" -DCMAKE_BUILD_TYPE=$kind \
             -DLLVM_HOST_TRIPLE=wasm32-wasip1 -DLLVM_ENABLE_THREADS=OFF -DLLVM_ENABLE_PIC=OFF -DLLVM_BUILD_STATIC=ON >/dev/null
-        ninja -C "$out/build-wasi" -j "$jobs" llvm-driver
-        pack wasi "$out/build-wasi/bin/llvm.wasm" llvm.wasm
+        ninja -C "$out/build-$target" -j "$jobs" llvm-driver
+        pack "$target" "$(ls "$out/build-$target/bin/llvm.wasm" "$out/build-$target/bin/llvm" 2>/dev/null | head -1)" llvm.wasm
         ;;
     *) echo "no such build: $target"; exit 2 ;;
     esac

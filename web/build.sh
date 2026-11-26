@@ -13,7 +13,27 @@ mkdir -p "$out"
 cp "$repo/web/"{index.html,app.js,wasi.js,build-worker.js,cc-worker.js} "$out/"
 cargo build -q --release --locked --manifest-path "$repo/Cargo.toml" --target wasm32-wasip1 -p recomp3ds --bin 3dsrecomp
 cp "$(cargo metadata -q --format-version 1 --manifest-path "$repo/Cargo.toml" | python3 -c 'import json,sys; print(json.load(sys.stdin)["target_directory"])')/wasm32-wasip1/release/3dsrecomp.wasm" "$out/"
-cp "$llvm/bin/llvm.wasm" "$out/"
+# LLVM's memory made unshared: built for threads, it never starts one, and
+# a page with shared memory would need headers a static host can't give
+python3 -c '
+import sys
+data = bytearray(open(sys.argv[1], "rb").read())
+def leb(at):
+    value = shift = 0
+    while True:
+        byte = data[at]; at += 1
+        value |= (byte & 0x7f) << shift; shift += 7
+        if byte < 0x80: return value, at
+at = 8
+while at < len(data):
+    size, body = leb(at + 1)
+    if data[at] == 5:
+        limits = leb(body)[1]
+        data[limits] &= ~2
+        break
+    at = body + size
+open(sys.argv[2], "wb").write(data)
+' "$(ls "$llvm/bin/llvm.wasm" "$llvm/bin/llvm" 2>/dev/null | head -1)" "$out/llvm.wasm"
 # files as kit.pack has them: u32 name length, name, u32 mode, u64 size, bytes
 pack() {
     python3 -c '

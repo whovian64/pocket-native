@@ -2,8 +2,15 @@
 // file system in memory. A file can also be a reader of the person's own
 // file, read a piece at a time and never held whole: { size, read(at, length) }.
 
-const E = { SUCCESS: 0, ACCES: 2, BADF: 8, EXIST: 20, INVAL: 28, IO: 29, ISDIR: 31, NOENT: 44, NOSYS: 52, NOTDIR: 54, NOTEMPTY: 55 };
-const DIR = 3, REGULAR = 4;
+const E = { SUCCESS: 0, ACCES: 2, BADF: 8, EXIST: 20, INVAL: 28, IO: 29, ISDIR: 31, NOENT: 44, NOSYS: 52, NOTDIR: 54, NOTEMPTY: 55, SPIPE: 70 };
+const CHARACTER = 2, DIR = 3, REGULAR = 4;
+// a number for each file and folder, as an inode: clang tells files apart by it
+const inodes = new WeakMap();
+let lastInode = 0;
+const inode = (node) => {
+  if (!inodes.has(node)) inodes.set(node, ++lastInode);
+  return BigInt(inodes.get(node));
+};
 
 export class Exit extends Error {
   constructor(code) {
@@ -140,12 +147,14 @@ export class Wasi {
     const node = name === '.' ? dir : dir.entries.get(name);
     return { dir, name, node };
   }
+  // stdin, stdout and stderr, given no node, are character devices
   stat(node, at) {
     const view = this.view();
     for (let i = 0; i < 64; i += 8) view.setBigUint64(at + i, 0n, true);
-    view.setUint8(at + 16, node instanceof Dir ? DIR : REGULAR);
+    if (node) view.setBigUint64(at + 8, inode(node), true);
+    view.setUint8(at + 16, !node ? CHARACTER : node instanceof Dir ? DIR : REGULAR);
     view.setBigUint64(at + 24, 1n, true);
-    view.setBigUint64(at + 32, BigInt(node instanceof Dir ? 0 : node.size), true);
+    view.setBigUint64(at + 32, BigInt(!node || node instanceof Dir ? 0 : node.size), true);
   }
   strings(list, pointers, buffer) {
     const view = this.view();
@@ -271,6 +280,7 @@ export class Wasi {
         return E.SUCCESS;
       },
       fd_seek: (fd, offset, whence, result) => {
+        if (fd <= 2) return E.SPIPE;
         const file = w.fds.get(fd);
         if (!file || file.node instanceof Dir) return E.BADF;
         const base = [0, file.at, file.node.size][whence];
@@ -295,7 +305,7 @@ export class Wasi {
       fd_fdstat_get: (fd, at) => {
         const file = w.fds.get(fd);
         const view = w.view();
-        const type = fd <= 2 ? 2 : !file ? null : file.node instanceof Dir ? DIR : REGULAR;
+        const type = fd <= 2 ? CHARACTER : !file ? null : file.node instanceof Dir ? DIR : REGULAR;
         if (type === null) return E.BADF;
         view.setUint8(at, type);
         view.setUint16(at + 2, 0, true);
@@ -305,8 +315,8 @@ export class Wasi {
       },
       fd_filestat_get: (fd, at) => {
         const file = w.fds.get(fd);
-        if (!file) return E.BADF;
-        w.stat(file.node, at);
+        if (!file && fd > 2) return E.BADF;
+        w.stat(file && file.node, at);
         return E.SUCCESS;
       },
       fd_filestat_set_size: (fd, size) => {
@@ -340,7 +350,7 @@ export class Wasi {
           const header = new Uint8Array(24 + name.length);
           const entry = new DataView(header.buffer);
           entry.setBigUint64(0, BigInt(i + 1), true);
-          entry.setBigUint64(8, BigInt(i + 1), true);
+          entry.setBigUint64(8, inode(file.node.entries.get(names[i])), true);
           entry.setUint32(16, name.length, true);
           entry.setUint8(20, file.node.entries.get(names[i]) instanceof Dir ? DIR : REGULAR);
           header.set(name, 24);
