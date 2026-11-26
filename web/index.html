@@ -1,0 +1,46 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Pocket Native builder</title>
+<style>
+  :root { --bg: #111; --fg: #e8e8e8; --dim: #9a9a9a; --panel: #1c1c1c; --line: #333; --blue: #2f6fe0; }
+  @media (prefers-color-scheme: light) { :root:not([data-theme="dark"]) { --bg: #f6f6f6; --fg: #151515; --dim: #555; --panel: #fff; --line: #ddd; } }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: var(--bg); color: var(--fg); font: 16px/1.45 system-ui, sans-serif; }
+  main { max-width: 760px; margin: 0 auto; padding: 24px 16px 48px; }
+  h1 { font-size: 1.6rem; margin: 0 0 4px; }
+  p { color: var(--dim); margin: 0 0 16px; }
+  .panel { background: var(--panel); border: 1px solid var(--line); border-radius: 10px; padding: 16px; margin-bottom: 16px; }
+  label { display: block; font-weight: 600; margin: 12px 0 4px; }
+  label:first-child { margin-top: 0; }
+  input[type=file] { width: 100%; color: var(--dim); }
+  .check { display: flex; gap: 8px; align-items: center; font-weight: 400; }
+  button, a.button { display: inline-block; background: var(--blue); color: #fff; border: 0; border-radius: 8px; padding: 10px 18px; font: inherit; font-weight: 600; cursor: pointer; text-decoration: none; margin-top: 16px; }
+  button:disabled { opacity: 0.5; cursor: default; }
+  progress { width: 100%; height: 10px; margin-top: 12px; }
+  pre { white-space: pre-wrap; word-break: break-word; max-height: 320px; overflow: auto; font-size: 13px; color: var(--dim); margin: 12px 0 0; }
+  .error { color: #e05050; }
+</style>
+</head>
+<body>
+<main>
+  <h1>Pocket Native builder</h1>
+  <p>Builds a 3DS game you own for Pocket Native, all in this browser. Your ROM and keys stay on this device; nothing is uploaded. The result is the same "Pocket Native" folder the PC kit makes, to copy into roms/ports on a handheld's card, or to add in the Android app.</p>
+  <div class="panel">
+    <label for="rom">Your game (.3ds, .cci, .cia, .zcci or .zcia)</label>
+    <input id="rom" type="file" accept=".3ds,.cci,.cia,.zcci,.zcia">
+    <label for="keys">Your console's aes_keys.txt (for .cia and encrypted games)</label>
+    <input id="keys" type="file" accept=".txt">
+    <label class="check"><input id="precache" type="checkbox" checked> List the shaders to build when the game first starts</label>
+    <button id="build" disabled>Build</button>
+    <progress id="bar" value="0" max="1" hidden></progress>
+    <pre id="log"></pre>
+    <a id="save" class="button" hidden>Save the folder (zip)</a>
+  </div>
+  <p id="room"></p>
+</main>
+<script type="module" src="app.js"></script>
+</body>
+</html>
