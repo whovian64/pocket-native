@@ -337,6 +337,10 @@ pub fn run(mut args: Vec<String>) {
                     axes[0] = (across * input::STICK) as i32;
                     axes[1] = (down * input::STICK) as i32;
                 }
+                if let Some((across, down)) = held.c_stick {
+                    axes[3] = (across * input::STICK) as i32;
+                    axes[4] = (down * input::STICK) as i32;
+                }
                 held.free.first().copied()
             }
             None => fingers.first().map(|&(_, x, y)| (x, y)),
@@ -478,8 +482,9 @@ pub fn run(mut args: Vec<String>) {
             tilt_from = (Instant::now(), false);
         }
         // the right stick as the C-stick, L2 and R2 as ZL and ZR, which
-        // leaves tilting and touching to the cursor's way
-        let c_stick = settings.right_stick == RightStick::CStick;
+        // leaves tilting and touching to the cursor's way; the touch
+        // controls' C-stick, ZL and ZR always are
+        let c_stick = settings.right_stick == RightStick::CStick || on_screen.is_some();
         let reversed = |reverse: bool| if reverse { -1.0 } else { 1.0 };
         let tilt = if keys.contains(&L2) && !c_stick {
             (input::stick(axes[3]) * reversed(settings.reverse_tilt_x), input::stick(axes[4]) * reversed(settings.reverse_tilt_y))

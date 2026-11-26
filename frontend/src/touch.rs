@@ -25,6 +25,8 @@ enum Kind {
     Flat(u16, &'static str),
     Dpad,
     Stick,
+    /// the New 3DS's C-stick, for its games.
+    CStick,
 }
 
 #[derive(Clone, Copy)]
@@ -48,11 +50,13 @@ enum Grip {
     Free,
 }
 
-/// what the fingers hold: keys, the circle pad from -1 to 1 across and
-/// down, and the fingers on none of them, which touch the screens.
+/// what the fingers hold: keys, the circle pad and the C-stick from -1 to 1
+/// across and down, and the fingers on none of them, which touch the
+/// screens.
 pub struct Held {
     pub keys: HashSet<u16>,
     pub stick: Option<(f32, f32)>,
+    pub c_stick: Option<(f32, f32)>,
     pub free: Vec<(f32, f32)>,
 }
 
@@ -80,8 +84,8 @@ pub struct Controls {
     placed: Vec<Control>,
     /// the layout's size and the screens' areas they were placed around.
     around: Option<((u32, u32), [Option<[i32; 4]>; 2])>,
-    /// the keys and circle pad the overlay last drawn shows held.
-    drawn: Option<(Vec<u16>, Option<(i8, i8)>, Arc<Overlay>)>,
+    /// the keys, circle pad and C-stick the overlay last drawn shows held.
+    drawn: Option<(Vec<u16>, [Option<(i8, i8)>; 2], Arc<Overlay>)>,
     grips: HashMap<i32, Grip>,
     custom: Custom,
     editing: Option<Editing>,
@@ -93,7 +97,7 @@ fn path() -> std::path::PathBuf {
 
 /// the control nearest a point, within its reach, of those which takes.
 fn nearest(placed: &[Control], (x, y): (f32, f32), which: impl Fn(&Control) -> bool) -> Option<usize> {
-    let reach = |control: &Control| control.radius * if control.kind == Kind::Stick { 1.6 } else { 1.3 };
+    let reach = |control: &Control| control.radius * if matches!(control.kind, Kind::Stick | Kind::CStick) { 1.6 } else { 1.3 };
     (0..placed.len())
         .filter(|&index| which(&placed[index]))
         .map(|index| ((x - placed[index].at[0]).hypot(y - placed[index].at[1]) / reach(&placed[index]), index))
@@ -132,13 +136,14 @@ impl Controls {
             let row = |fraction: f32| band + (h - band) * fraction;
             let top = band + 1.1 * u;
             vec![
-                round(L2, "L2", "L2", 1.3 * u, top, 0.75),
+                round(L2, "ZL", "L2", 1.3 * u, top, 0.75),
                 round(L1, "L", "L", 3.2 * u, top, 0.75),
                 round(R1, "R", "R", w - 3.2 * u, top, 0.75),
-                round(R2, "R2", "R2", w - 1.3 * u, top, 0.75),
+                round(R2, "ZR", "R2", w - 1.3 * u, top, 0.75),
                 flat(FN, "Menu", w / 2.0, top),
                 other(Kind::Stick, "Stick", 2.6 * u, row(0.42), 1.7),
                 other(Kind::Dpad, "Dpad", 2.6 * u, row(0.78), 1.45),
+                other(Kind::CStick, "C-stick", w - 2.7 * u, row(0.88), 1.1),
                 flat(SELECT, "Select", w / 2.0 - 1.3 * u, h - 0.9 * u),
                 flat(START, "Start", w / 2.0 + 1.3 * u, h - 0.9 * u),
             ]
@@ -152,12 +157,13 @@ impl Controls {
             let left = if left >= 5.0 * u { left / 2.0 } else { 2.5 * u };
             let right = if w - right >= 5.0 * u { (right + w) / 2.0 } else { w - 2.5 * u };
             vec![
-                round(L2, "L2", "L2", 1.3 * u, 1.0 * u, 0.75),
+                round(L2, "ZL", "L2", 1.3 * u, 1.0 * u, 0.75),
                 round(L1, "L", "L", 3.3 * u, 1.0 * u, 0.75),
                 round(R1, "R", "R", w - 3.3 * u, 1.0 * u, 0.75),
-                round(R2, "R2", "R2", w - 1.3 * u, 1.0 * u, 0.75),
+                round(R2, "ZR", "R2", w - 1.3 * u, 1.0 * u, 0.75),
                 other(Kind::Stick, "Stick", left, 0.40 * h, 1.6),
                 other(Kind::Dpad, "Dpad", left, 0.74 * h, 1.4),
+                other(Kind::CStick, "C-stick", right, 0.78 * h, 0.95),
                 flat(FN, "Menu", left, h - 0.75 * u),
                 flat(SELECT, "Select", right - 1.2 * u, h - 0.75 * u),
                 flat(START, "Start", right + 1.2 * u, h - 0.75 * u),
@@ -184,7 +190,7 @@ impl Controls {
     pub fn hold(&mut self, font: &Font, size: (u32, u32), screens: [Option<[i32; 4]>; 2], fingers: &[(i32, f32, f32)]) -> Held {
         self.place(font, size, screens);
         self.grips.retain(|id, _| fingers.iter().any(|finger| finger.0 == *id));
-        let mut held = Held { keys: HashSet::new(), stick: None, free: Vec::new() };
+        let mut held = Held { keys: HashSet::new(), stick: None, c_stick: None, free: Vec::new() };
         let button = |control: &Control| matches!(control.kind, Kind::Round(..) | Kind::Flat(..));
         for &(id, x, y) in fingers {
             let grip = *self.grips.entry(id).or_insert_with(|| match nearest(&self.placed, (x, y), |_| true) {
@@ -221,10 +227,15 @@ impl Controls {
                         }
                     }
                 }
-                Kind::Stick => {
+                Kind::Stick | Kind::CStick => {
                     let (across, down) = (dx / control.radius, dy / control.radius);
                     let length = across.hypot(down).max(1.0);
-                    held.stick = Some((across / length, down / length));
+                    let at = Some((across / length, down / length));
+                    if control.kind == Kind::Stick {
+                        held.stick = at;
+                    } else {
+                        held.c_stick = at;
+                    }
                 }
             }
         }
@@ -236,7 +247,7 @@ impl Controls {
     pub fn overlay(&mut self, font: &Font, held: &Held) -> Arc<Overlay> {
         let mut keys: Vec<u16> = held.keys.iter().copied().collect();
         keys.sort_unstable();
-        let stick = held.stick.map(|(x, y)| ((x * 8.0) as i8, (y * 8.0) as i8));
+        let stick = [held.stick, held.c_stick].map(|at| at.map(|(x, y)| ((x * 8.0) as i8, (y * 8.0) as i8)));
         if let Some((drawn_keys, drawn_stick, overlay)) = &self.drawn {
             if *drawn_keys == keys && *drawn_stick == stick {
                 return overlay.clone();
@@ -247,6 +258,7 @@ impl Controls {
             Kind::Round(key, _) | Kind::Flat(key, _) => held.keys.contains(&key),
             Kind::Dpad => false,
             Kind::Stick => held.stick.is_some(),
+            Kind::CStick => held.c_stick.is_some(),
         }, held);
         let overlay = finish(canvas);
         self.drawn = Some((keys, stick, overlay.clone()));
@@ -282,10 +294,13 @@ impl Controls {
                     }
                     canvas.fill([x - arm, y - arm, x + arm, y + arm], shade(on));
                 }
-                Kind::Stick => {
+                Kind::Stick | Kind::CStick => {
                     canvas.disc([x, y], r, rgba([255, 255, 255], 35));
-                    let (across, down) = held.stick.unwrap_or_default();
+                    let (across, down) = if control.kind == Kind::Stick { held.stick } else { held.c_stick }.unwrap_or_default();
                     canvas.disc([x + across * r * 0.55, y + down * r * 0.55], r * 0.5, shade(on));
+                    if control.kind == Kind::CStick {
+                        label(canvas, SMALL, "C", [x + across * r * 0.55, y + down * r * 0.55]);
+                    }
                 }
             }
         }
@@ -389,7 +404,7 @@ impl Controls {
         let mut canvas = Canvas::new(font, (w, h));
         canvas.fill([0.0, 0.0, w as f32, h as f32], rgba([0, 0, 0], 120));
         let group = self.editing.as_ref().and_then(|editing| editing.group);
-        let held = Held { keys: HashSet::new(), stick: None, free: Vec::new() };
+        let held = Held { keys: HashSet::new(), stick: None, c_stick: None, free: Vec::new() };
         self.draw(&mut canvas, |control| Some(control.group) == group, &held);
         let tools = self.tools(font);
         for (([x, y], half), name) in tools.iter().zip(TOOLS) {
