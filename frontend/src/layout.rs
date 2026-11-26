@@ -3,6 +3,9 @@
 
 use crate::settings::{Aspect, Layout, Stretch};
 
+/// whether a gamepad has been used, which hides the touch controls.
+pub static PAD_USED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 const TOP: [f32; 2] = [400.0, 240.0];
 const BOTTOM: [f32; 2] = [320.0, 240.0];
 
@@ -24,8 +27,8 @@ pub fn shown(settings: &crate::settings::Settings) -> [Option<[i32; 4]>; 2] {
     }
     if !zakuro_gpu::second_window() {
         // a portrait window with the touch controls under the screens keeps
-        // them to its top part
-        let portrait = settings.touch_controls && size.1 > size.0;
+        // them to its top part, until a gamepad hides the controls
+        let portrait = settings.touch_controls && !PAD_USED.load(std::sync::atomic::Ordering::Relaxed) && size.1 > size.0;
         let room = if portrait { (size.0, size.1 * 11 / 20) } else { size };
         let mut shown = areas(settings.layout, settings.swapped, settings.aspect, room);
         if portrait {
@@ -106,8 +109,15 @@ pub fn areas(layout: Layout, swapped: bool, aspect: Aspect, (width, height): (u3
         // or both as they are
         Layout::BigTop | Layout::Original => {
             let (big, small) = if layout == Layout::BigTop { (1.3, 0.7) } else { (1.0, 1.0) };
-            let scale = fit((first[0] * big).max(second[0] * small), 240.0 * (big + small));
-            let ([a, b], [c, d]) = (size(first, big * scale), size(second, small * scale));
+            let (across, down) = ((first[0] * big).max(second[0] * small), 240.0 * (big + small));
+            let scale = fit(across, down);
+            // and in a window too narrow for them, tall or square, the
+            // second grows into the room left under the first, up to the
+            // first's size
+            let [a, b] = size(first, big * scale);
+            let narrow = width as f32 / across < height as f32 / down;
+            let grown = if narrow { (big * scale).min((height - b) as f32 / second[1]).min(width as f32 / second[0]).max(small * scale) } else { small * scale };
+            let [c, d] = size(second, grown);
             let top = (height - b - d) / 2;
             [Some([(width - a) / 2, top, a, b]), Some([(width - c) / 2, top + b, c, d])]
         }
@@ -177,6 +187,14 @@ mod tests {
         assert_eq!(areas(Layout::Original, false, Aspect::SixteenNine, r36s), [Some([106, 0, 427, 240]), Some([160, 240, 320, 240])]);
         assert_eq!(areas(Layout::BigTop, false, Aspect::Integer, r36s), [Some([120, 36, 400, 240]), Some([208, 276, 224, 168])]);
         assert_eq!(areas(Layout::BigTop, false, Aspect::Stretch, r36s), [Some([0, 0, 640, 312]), Some([182, 312, 276, 168])]);
+    }
+
+    /// a portrait or square panel, as the MagicX Zero 40's: Big top's
+    /// bottom screen grows into the room under the top one, up to its size.
+    #[test]
+    fn tall_windows_fill_under_big_top() {
+        assert_eq!(areas(Layout::BigTop, false, Aspect::Original, (720, 960)), [Some([0, 48, 720, 432]), Some([72, 480, 576, 432])]);
+        assert_eq!(areas(Layout::BigTop, false, Aspect::Original, (720, 720)), [Some([0, 0, 720, 432]), Some([168, 432, 384, 288])]);
     }
 
     /// DualStack's 640x960 window, both RG DS panels: the top screen as big
