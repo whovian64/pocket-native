@@ -240,6 +240,10 @@ pub fn read_pad(path: String, name: String, pad: Arc<Mutex<Pad>>) {
             return;
         };
         let ranges: [Option<(i32, i32)>; 6] = std::array::from_fn(|axis| axis_range(&device, axis));
+        log::info!("the pad's axes, least and most: {ranges:?}");
+        // how far each way the left stick has gone, logged as it goes
+        // further, for a stick that falls short one way
+        let mut furthest = [0i32; 4];
         // InputPlumber's pad, as ROCKNIX gives the RK3566 handhelds from
         // November 2026, a DualSense with sticks from 0 to 255
         if sticks.is_none() && ranges.iter().flatten().any(|&(least, _)| least >= 0) {
@@ -322,6 +326,13 @@ pub fn read_pad(path: String, name: String, pad: Arc<Mutex<Pad>>) {
                             None => value,
                         };
                         pad.axes[axis] = if inverted { value.saturating_neg() } else { value };
+                        if axis < 2 {
+                            let side = axis * 2 + usize::from(pad.axes[axis] > 0);
+                            if pad.axes[axis].abs() >= furthest[side] + STICK as i32 / 8 {
+                                furthest[side] = pad.axes[axis].abs();
+                                log::info!("left stick {} as far as {:.0}%", ["left", "right", "up", "down"][side], pad.axes[axis].abs() as f32 / STICK * 100.0);
+                            }
+                        }
                     }
                 }
                 (3, None) if (code as usize) < pad.axes.len() => {
