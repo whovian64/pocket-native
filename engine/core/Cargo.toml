@@ -12,6 +12,7 @@ zakuro-common.workspace = true
 zakuro-cpu.workspace = true
 zakuro-fs.workspace = true
 zakuro-gpu = { workspace = true, features = ["gles"] }
+rayon.workspace = true
 log.workspace = true
 thiserror.workspace = true
 bitflags.workspace = true

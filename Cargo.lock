@@ -4217,6 +4217,7 @@ dependencies = [
  "libc",
  "libloading",
  "log",
+ "rayon",
  "recomp-abi",
  "symphonia-codec-aac",
  "symphonia-core",

@@ -7,6 +7,7 @@ use crate::kernel::ipc::{CommandBuffer, Descriptor, Header};
 use crate::kernel::object::ObjectId;
 use crate::kernel::sync::ResetType;
 use crate::System;
+use rayon::prelude::*;
 
 /// the coefficients of the four standard conversions, ITU-R BT.601 and 709,
 /// full range and scaled.
@@ -385,8 +386,10 @@ fn converted(format: u32, width: usize, lines: usize, [luma, chroma_u, chroma_v,
         tile[zakuro_gpu::format::morton_offset(x as u32, y as u32, 8, 1) as usize] = (x, y);
     }
     let mut out = vec![0u8; width * lines * bytes];
-    let mut strip = vec![[0u8; 3]; width * 8];
-    for (number, out) in out.chunks_mut(width * 8 * bytes).enumerate() {
+    // eight lines at a time across the worker threads: on the game's
+    // alone, the conversions took a tenth of DKCR's video time
+    out.par_chunks_mut(width * 8 * bytes).enumerate().for_each(|(number, out)| {
+        let mut strip = vec![[0u8; 3]; width * 8];
         let rows = out.len() / (width * bytes);
         for (row, line) in strip.chunks_exact_mut(width).take(rows).enumerate() {
             let at = number * 8 + row;
@@ -413,7 +416,7 @@ fn converted(format: u32, width: usize, lines: usize, [luma, chroma_u, chroma_v,
             ColorFormat::Rgb5A1 => put::<2>(out, order, alpha, ColorFormat::Rgb5A1),
             _ => put::<2>(out, order, alpha, ColorFormat::Rgb565),
         }
-    }
+    });
     out
 }
 
