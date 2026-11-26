@@ -441,3 +441,32 @@ fn finish(canvas: Canvas) -> Arc<Overlay> {
     overlay.whole = true;
     Arc::new(overlay)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// a phone held upright: a finger on each stick keeps it however far it
+    /// slides off, the C-stick as the circle pad, both pushed all the way
+    /// that way, while a third finger holds A
+    #[test]
+    fn both_sticks_keep_their_fingers_off_them() {
+        let font = Font::load();
+        let mut controls = Controls::default();
+        let (size, screens) = ((1080, 2340), [Some([0, 0, 1080, 648]), Some([135, 648, 810, 607])]);
+        controls.place(&font, size, screens);
+        let where_is = |kind: Kind| controls.placed.iter().find(|control| control.kind == kind).unwrap().at;
+        let (stick, c_stick, a) = (where_is(Kind::Stick), where_is(Kind::CStick), where_is(Kind::Round(A, "A")));
+        let held = controls.hold(&font, size, screens, &[(1, stick[0], stick[1]), (2, c_stick[0], c_stick[1]), (3, a[0], a[1])]);
+        assert_eq!((held.stick, held.c_stick), (Some((0.0, 0.0)), Some((0.0, 0.0))));
+        assert!(held.keys.contains(&A));
+        let held = controls.hold(&font, size, screens, &[(1, stick[0] - 900.0, stick[1]), (2, c_stick[0], c_stick[1] - 1500.0), (3, a[0], a[1])]);
+        let near = |at: Option<(f32, f32)>, want: (f32, f32)| at.is_some_and(|(x, y)| (x - want.0).abs() < 1e-5 && (y - want.1).abs() < 1e-5);
+        assert!(near(held.stick, (-1.0, 0.0)), "{:?}", held.stick);
+        assert!(near(held.c_stick, (0.0, -1.0)), "{:?}", held.c_stick);
+        assert!(held.keys.contains(&A) && held.free.is_empty());
+        // the C-stick's finger lifted, the circle pad's still held
+        let held = controls.hold(&font, size, screens, &[(1, stick[0] - 900.0, stick[1])]);
+        assert!(held.c_stick.is_none() && near(held.stick, (-1.0, 0.0)));
+    }
+}
