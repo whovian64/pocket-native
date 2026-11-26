@@ -1618,6 +1618,10 @@ pub struct Gles {
     /// the batch room was last made in, and the programs that got a second
     /// try after it.
     room_made: Option<u64>,
+    /// how many linked programs stay alive at most, ZAKURO_PROGRAM_CAP, none
+    /// when 0: Mali-G31's r13p0 driver, on handhelds of 1 GB, fails to link
+    /// any more past a few hundred and then draws on the CPU.
+    program_cap: usize,
     retried: rustc_hash::FxHashSet<ProgramKey>,
     /// fingerprints of the sources the driver crashed on before.
     crashed: rustc_hash::FxHashSet<u64>,
@@ -1704,6 +1708,7 @@ impl Gles {
             LOCAL.with(|local| {
                 *local.borrow_mut() = Some(Local { cache: Cached::default(), disturbed: true, uniforms, shading, inputs, indices, vertices, resident: Resident::default(), tables, tables_at: None, table_sets: Default::default(), clears: Vec::new(), occlusion: Occlusion::default() });
             });
+            let program_cap = std::env::var("ZAKURO_PROGRAM_CAP").ok().and_then(|cap| cap.parse().ok()).unwrap_or(if name.contains("r13p0") { 200 } else { 0 });
             let mut gles = Gles {
                 gl,
                 worker,
@@ -1750,6 +1755,7 @@ impl Gles {
                 program_used: Default::default(),
                 stamped: None,
                 room_made: None,
+                program_cap,
                 retried: Default::default(),
                 crashed: crashed(),
                 pictures: 0,
@@ -2986,7 +2992,42 @@ impl Gles {
         };
         self.programs.insert(key.clone(), program);
         self.note_program(&key);
+        self.cap_programs(&key);
         Ok(Some(program))
+    }
+
+    /// past the cap, the programs drawn with longest ago let go of, down to
+    /// four fifths of it, but for the one just built and those the batch
+    /// being made draws with: their binaries stay cached, so one needed
+    /// again links quickly.
+    fn cap_programs(&mut self, kept: &ProgramKey) {
+        if self.program_cap == 0 {
+            return;
+        }
+        // one built and not drawn with yet counts as the newest
+        if let Some(&program) = self.programs.get(kept) {
+            self.program_used.entry(program).or_insert(self.flushes);
+        }
+        if self.programs.len() <= self.program_cap {
+            return;
+        }
+        let mut oldest: Vec<(u64, ProgramKey)> = self.programs.iter().filter(|(key, _)| *key != kept).map(|(key, program)| (self.program_used.get(program).copied().unwrap_or(0), key.clone())).collect();
+        oldest.sort_unstable_by_key(|(at, _)| *at);
+        let mut programs = Vec::new();
+        for (at, key) in oldest.into_iter().take(self.programs.len() - self.program_cap * 4 / 5) {
+            if at == self.flushes {
+                break;
+            }
+            if let Some(program) = self.programs.remove(&key) {
+                self.program_used.remove(&program);
+                programs.push(program);
+            }
+        }
+        self.fragment = None;
+        self.stamped = None;
+        log::info!("let go of {} programs, keeping {} at most for this driver", programs.len(), self.program_cap);
+        let gl = self.gl;
+        self.worker.post_keeping(move || programs.into_iter().for_each(|program| delete_program(&gl, program)));
     }
 
     /// takes up what the compiler thread finished, waiting for one when
@@ -3009,6 +3050,7 @@ impl Gles {
                 Ok(program) => {
                     self.programs.insert(key.clone(), program);
                     self.note_program(&key);
+                    self.cap_programs(&key);
                 }
                 Err(error) if error == SAVED => {}
                 Err(error) if error == SKIPPED => {
