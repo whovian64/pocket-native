@@ -376,17 +376,34 @@ pub fn generate_with(units: &[Unit], overrides: &[Override], a64: bool) -> Vec<(
             emit!(tables, "    {{0x{entry:08X}u, b_{entry:08X}}},");
         }
         emit!(tables, "    {{0xFFFFFFFFu, 0}},\n}};");
+        // looked up by a hash of the address, a slot or two, where a search
+        // through the table missed the cache at each of its fifteen steps:
+        // a call through a register to one of a few targets in turn asks
+        // every time
+        let bits = (inner.len() * 2).max(16).next_power_of_two().trailing_zeros();
+        let mut slots = vec![0u32; 1 << bits];
+        for (index, &entry) in inner.iter().enumerate() {
+            let mut slot = a64_slot(entry, bits);
+            while slots[slot] != 0 {
+                slot = (slot + 1) & ((1 << bits) - 1);
+            }
+            slots[slot] = index as u32 + 1;
+        }
+        emit!(tables, "static const uint32_t a64_slots[] = {{");
+        for row in slots.chunks(16) {
+            emit!(tables, "    {},", row.iter().map(u32::to_string).collect::<Vec<_>>().join(", "));
+        }
+        emit!(tables, "}};");
         emit!(tables, "typedef struct {{ uint32_t address, pad; void (*inner)(void); }} A64Cache;");
         emit!(tables, "void recomp_a64_find(A64Cache *cache, uint32_t address) {{");
-        emit!(tables, "    uint32_t low = 0, high = {};", inner.len());
-        emit!(tables, "    while (low < high) {{");
-        emit!(tables, "        uint32_t middle = (low + high) / 2;");
-        emit!(tables, "        if (a64_inner[middle].address < address) low = middle + 1;");
-        emit!(tables, "        else high = middle;");
-        emit!(tables, "    }}");
-        emit!(tables, "    if (a64_inner[low].address == address) {{");
-        emit!(tables, "        cache->inner = a64_inner[low].inner;");
-        emit!(tables, "        cache->address = address;");
+        emit!(tables, "    for (uint32_t slot = (address * 0x9E3779B1u) >> {};; slot = (slot + 1) & {}u) {{", 32 - bits, (1u32 << bits) - 1);
+        emit!(tables, "        uint32_t index = a64_slots[slot];");
+        emit!(tables, "        if (index == 0) return;");
+        emit!(tables, "        if (a64_inner[index - 1].address == address) {{");
+        emit!(tables, "            cache->inner = a64_inner[index - 1].inner;");
+        emit!(tables, "            cache->address = address;");
+        emit!(tables, "            return;");
+        emit!(tables, "        }}");
         emit!(tables, "    }}");
         emit!(tables, "}}\n");
     }
@@ -505,6 +522,12 @@ fn write_body(out: &mut String, program: &Program, scope: &Scope, entry: u32, fu
         }
     }
     emit!(out, "}}\n");
+}
+
+/// the first slot of recomp_a64_find's table to look in for address, as its
+/// C works it out: the top bits of the address times the golden ratio.
+fn a64_slot(address: u32, bits: u32) -> usize {
+    (address.wrapping_mul(0x9E37_79B1) >> (32 - bits)) as usize
 }
 
 #[cfg(test)]
