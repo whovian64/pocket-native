@@ -633,6 +633,14 @@ struct Resident {
 /// counted in whole pages.
 const RESIDENT_BYTES: usize = 64 << 20;
 
+/// the memory left, MemAvailable, below which what can be made again goes.
+const LOW_MEMORY_MIB: u64 = 128;
+
+fn memory_available_mib() -> Option<u64> {
+    let text = std::fs::read_to_string("/proc/meminfo").ok()?;
+    text.lines().find_map(|line| line.strip_prefix("MemAvailable:")?.split_whitespace().next()?.parse::<u64>().ok()).map(|kib| kib >> 10)
+}
+
 /// how many arrays stay on the GPU before the oldest go, whatever their
 /// size: each is a buffer the driver keeps pages and bookkeeping for, and
 /// Ocarina of Time 3D makes some 85 small ones a second, which ran a 1 GB
@@ -2987,7 +2995,7 @@ impl Gles {
             Ok(program) => program,
             Err(error) if error != REFUSED && self.retried.insert(key.clone()) => {
                 log::warn!("{error}");
-                self.make_room();
+                self.make_room("the driver could not build a program");
                 build_program(&self.gl, &compiled, &fragment, cached.as_deref())?
             }
             Err(error) => return Err(error),
@@ -3066,7 +3074,7 @@ impl Gles {
                     if error != REFUSED {
                         log::warn!("{error}");
                         if self.retried.insert(key.clone()) {
-                            self.make_room();
+                            self.make_room("the driver could not build a program");
                             continue;
                         }
                     }
@@ -3781,6 +3789,14 @@ impl Gles {
         if flushes.is_multiple_of(600) {
             log::debug!("{} surfaces, {} textures, {} programs", self.surfaces.len(), self.textures.len(), self.programs.len());
         }
+        // the system near killing the program for its memory, on a handheld
+        // whose driver keeps what each new shader took: Miku on an RG DS
+        // Plus climbed to 740 MiB over a few songs
+        if flushes.is_multiple_of(120) && self.room_made.is_none_or(|at| flushes - at > 600) {
+            if let Some(available) = memory_available_mib().filter(|&mib| mib < LOW_MEMORY_MIB) {
+                self.make_room(&format!("{available} MiB of memory left"));
+            }
+        }
         let mut gone = Vec::new();
         self.textures.retain(|_, texture| {
             // one whose texels the cache let go of, for new ones at the same
@@ -3810,11 +3826,11 @@ impl Gles {
     }
 
     /// lets go of what the driver holds that can be made again when it
-    /// could not build a program, on a handheld its memory running out: the
+    /// could not build a program or memory runs low, on a handheld: the
     /// textures, the vertex arrays kept on the GPU and the programs nothing
     /// drew with for a while, rather than every draw after it going to the
     /// CPU. Once a batch at most.
-    fn make_room(&mut self) {
+    fn make_room(&mut self, why: &str) {
         if self.room_made == Some(self.flushes) {
             return;
         }
@@ -3844,7 +3860,7 @@ impl Gles {
         }
         self.fragment = None;
         self.stamped = None;
-        log::warn!("the driver could not build a program: letting go of {} textures, {} programs and the vertex arrays kept on the GPU", textures.len(), programs.len());
+        log::warn!("{why}: letting go of {} textures, {} programs and the vertex arrays kept on the GPU", textures.len(), programs.len());
         let gl = self.gl;
         self.worker.post_keeping(move || {
             disturb();
