@@ -35,7 +35,12 @@ pub struct Kit<'a> {
 }
 
 impl Kit<'_> {
+    /// the file at url, or a copy put in the work folder beforehand under
+    /// its last name, as a web page does, having no curl.
     fn get(&self, url: &str) -> Result<Vec<u8>, String> {
+        if let Ok(kept) = std::fs::read(self.work.join(url.rsplit('/').next().unwrap_or_default())) {
+            return Ok(kept);
+        }
         self.fetch.map_or_else(|| fetch(url), |fetch| fetch(url))
     }
 }
