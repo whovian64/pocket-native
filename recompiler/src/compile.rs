@@ -138,6 +138,11 @@ fn base_command(compiler: &str, dir: &Path) -> Command {
     let extra = std::env::var("RECOMP_CFLAGS").unwrap_or_default();
     let mut command = compiler_command(compiler);
     command.args(FLAGS).args(if for_windows() { &[][..] } else { UNIX_FLAGS }).args(extra.split_whitespace()).arg("-I").arg(dir);
+    // clang makes an atomic for Arm a call to compiler-rt, which a library
+    // linked on its own lacks, unless told to write it out
+    if clang(compiler) && target().map_or(cfg!(target_arch = "aarch64"), |target| target.starts_with("aarch64")) {
+        command.arg("-mno-outline-atomics");
+    }
     command
 }
 
