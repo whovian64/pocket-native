@@ -427,6 +427,36 @@ impl Kernel {
         threads.chain(timers).min()
     }
 
+    /// what running code on needs to know, in one pass over the threads
+    /// rather than four: the next tick a blocked thread or a timer one waits
+    /// on is due, as next_event, and whether another thread of this core, one
+    /// of the second core's and one of the third's are ready.
+    pub fn outlook(&self) -> (Option<u64>, bool, bool, bool) {
+        let (mut next, mut others, mut core1, mut core2) = (None::<u64>, false, false, false);
+        let mut earliest = |tick: u64| next = Some(next.map_or(tick, |next| next.min(tick)));
+        for &id in &self.live {
+            let thread = &self.threads[id as usize];
+            if thread.status.is_blocked() {
+                if let Some(at) = thread.wakeup_at {
+                    earliest(at);
+                }
+                for &object in &thread.wait_objects {
+                    if let (true, Some(KObject::Timer(timer))) = (self.timers.contains(&object), self.objects.get(object)) {
+                        if let Some(at) = timer.fire_at {
+                            earliest(at);
+                        }
+                    }
+                }
+            } else if thread.is_runnable() {
+                others |= Some(id) != self.current_thread && self.here(thread);
+                let core = core_of(thread);
+                core1 |= self.two_cores && core == 1;
+                core2 |= core == 2;
+            }
+        }
+        (next, others, core1, core2)
+    }
+
     /// checks one blocked thread's condition and unblocks it if satisfied.
     fn try_satisfy_wait(&mut self, id: ThreadId, tick: u64) -> bool {
         let thread = &self.threads[id as usize];

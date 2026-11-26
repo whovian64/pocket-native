@@ -606,9 +606,13 @@ impl System {
     /// first.
     fn recompiled_budget(&mut self, deadline: Option<u64>) -> Option<(u64, Option<u64>)> {
         let mut limit = self.next_frame_boundary.min(self.next_audio_frame);
+        let (event, others, core1, core2) = self.kernel.outlook();
+        debug_assert_eq!(
+            (event, others, core1, core2 && dual::active(2)),
+            (self.kernel.next_event(), self.kernel.others_ready(), self.kernel.core1_ready(), dual::active(2) && self.kernel.core2_ready())
+        );
         // a thread or a timer due wants the scheduler at its tick, a run
         // that reached it has it look first
-        let event = self.kernel.next_event();
         if let Some(tick) = event {
             if tick <= self.cpu.cycles {
                 self.kernel.reschedule_pending = true;
@@ -619,7 +623,7 @@ impl System {
         // a stop for the scheduler unwinds every guest call the code is in,
         // which the host then enters again one at a time. it only changes
         // anything when another thread can run
-        if self.kernel.others_ready() || self.kernel.core == 0 && (self.kernel.core1_ready() || dual::active(2) && self.kernel.core2_ready()) {
+        if others || self.kernel.core == 0 && (core1 || dual::active(2) && core2) {
             limit = limit.min(self.next_preempt);
         }
         if let Some(deadline) = deadline {
