@@ -4,7 +4,8 @@
 # container (podman or docker). --test makes io.github.pocketnative.test,
 # signed with a test key, which installs beside the real app. The real app is
 # signed with the keystore in KEYSTORE (its password in KEYSTORE_PASS), kept
-# by whoever releases it.
+# by whoever releases it. LLVM_ZIP names the compiler the app builds games
+# with, llvm-<version>-android.zip from kit/build-llvm.sh, packed in it.
 set -euo pipefail
 
 repo="$(cd "$(dirname "$0")/../.." && pwd)"
@@ -24,6 +25,11 @@ if ! "$engine" image inspect "$image" >/dev/null 2>&1; then
     "$engine" build -f "$repo/scripts/android/Containerfile" -t "$image" "$repo/scripts/android"
 fi
 mkdir -p "$out/.work-android"
+llvm=$(sed -n 's/.*String LLVM = "\(.*\)";/\1/p' "$repo/scripts/android/java/io/github/pocketnative/Builder.java")
+sum=$(sed -n 's/.*LLVM_SHA256 = "\(.*\)";/\1/p' "$repo/scripts/android/java/io/github/pocketnative/Builder.java")
+[ -n "${LLVM_ZIP:-}" ] && [ -f "$LLVM_ZIP" ] || { echo "LLVM_ZIP names llvm-$llvm-android.zip, which kit/build-llvm.sh android makes"; exit 2; }
+[ "$(sha256sum "$LLVM_ZIP" | cut -c1-64)" = "$sum" ] || { echo "$LLVM_ZIP isn't the compiler Builder.java expects (LLVM_SHA256)"; exit 2; }
+cp "$LLVM_ZIP" "$out/.work-android/llvm-$llvm-android.zip"
 user=(--user "$(id -u):$(id -g)")
 [ "$(basename "$engine")" = podman ] && user=(--userns=keep-id)
 mounts=(-v "$repo:/src:ro" -v "$out/.work-android:/work" -v "$out:/out")

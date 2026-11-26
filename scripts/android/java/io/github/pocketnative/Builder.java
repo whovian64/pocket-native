@@ -50,8 +50,7 @@ public final class Builder extends Service {
     private static native String build(String[] paths, int jobs, boolean precache, Builder listener);
 
     static final String LLVM = "18.1.8";
-    private static final String LLVM_URL = "https://github.com/whovian64/pocket-native/releases/download/llvm-" + LLVM + "/llvm-" + LLVM + "-android.zip";
-    /** the zip's SHA-256, it being a program the app runs. */
+    /** the zip's SHA-256, it being a program the app runs, packed in the app. */
     private static final String LLVM_SHA256 = "081ace64ec1d34f510e39cac291d2a42f6bfe98e775d0bff76002d3d3b876614";
     private static final String CHANNEL = "build";
     private static final int SHOWN = 1;
@@ -257,7 +256,7 @@ public final class Builder extends Service {
         }
     }
 
-    /** the compiler, downloaded and checked the first time. */
+    /** the compiler the app came with, unpacked and checked the first time. */
     private File toolchain() throws IOException, ErrnoException {
         File dir = new File(getFilesDir(), "llvm-" + LLVM);
         if (new File(dir, "bin/llvm").isFile()) {
@@ -265,8 +264,8 @@ public final class Builder extends Service {
         }
         File part = new File(getFilesDir(), "llvm.part");
         Launcher.deleteAll(part);
-        note("== downloading the C compiler, LLVM " + LLVM + ", once");
-        shown.setContentText("Downloading the C compiler, once");
+        note("== unpacking the C compiler, LLVM " + LLVM + ", once");
+        shown.setContentText("Unpacking the C compiler, once");
         getSystemService(NotificationManager.class).notify(SHOWN, shown.build());
         MessageDigest digest;
         try {
@@ -274,14 +273,11 @@ public final class Builder extends Service {
         } catch (NoSuchAlgorithmException error) {
             throw new IOException(error);
         }
-        // the zip put in the app's folder by hand, else downloaded
-        File given = new File(getExternalFilesDir(null), "llvm-" + LLVM + "-android.zip");
-        HttpURLConnection connection = given.isFile() ? null : (HttpURLConnection) new URL(LLVM_URL).openConnection();
         InputStream source;
         try {
-            source = connection == null ? new java.io.FileInputStream(given) : connection.getInputStream();
+            source = getAssets().open("llvm-" + LLVM + "-android.zip");
         } catch (IOException error) {
-            throw new IOException("the C compiler couldn't be downloaded (" + error.getClass().getSimpleName() + "). On Build games, use \"Use a compiler zip on this phone\" with llvm-" + LLVM + "-android.zip");
+            throw new IOException("this app was built without the C compiler, so it can't build games");
         }
         try (InputStream raw = new DigestInputStream(new BufferedInputStream(source), digest);
              ZipInputStream zip = new ZipInputStream(raw)) {
@@ -308,11 +304,7 @@ public final class Builder extends Service {
                 to.setReadOnly();
             }
             while (raw.read(buffer) > 0) {
-                // the rest of the download, for its digest
-            }
-        } finally {
-            if (connection != null) {
-                connection.disconnect();
+                // the rest of the zip, for its digest
             }
         }
         StringBuilder hex = new StringBuilder();
@@ -321,7 +313,7 @@ public final class Builder extends Service {
         }
         if (!hex.toString().equals(LLVM_SHA256)) {
             Launcher.deleteAll(part);
-            throw new IOException("the compiler downloaded isn't the one this app expects");
+            throw new IOException("the compiler packed in this app isn't the one it expects");
         }
         for (String alias : new String[] {"clang", "ld.lld", "llvm-strip"}) {
             Os.symlink("llvm", new File(part, "bin/" + alias).getPath());

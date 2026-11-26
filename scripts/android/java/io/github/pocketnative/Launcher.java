@@ -82,7 +82,6 @@ public final class Launcher extends Activity {
     private static final int ADD_PACK = 2;
     private static final int BUILD_FOLDER = 3;
     private static final int PICK_KEYS = 4;
-    private static final int PICK_COMPILER = 5;
     /** a shortcut's intent: the game in the "game" extra, played at once. */
     private static final String PLAY_GAME = "io.github.pocketnative.PLAY";
     private static final String RELEASES = "https://api.github.com/repos/whovian64/pocket-native/releases/latest";
@@ -459,8 +458,6 @@ public final class Launcher extends Activity {
     /** how many files a build compiles at once, from the phone check. */
     private int buildJobs = 1;
     private boolean building;
-    /** the compiler to be downloaded, the person having said so. */
-    private boolean downloadCompiler;
     private Uri buildFolder;
     private final List<Document> foundRoms = new ArrayList<>();
     private final List<CheckBox> romChecks = new ArrayList<>();
@@ -567,10 +564,6 @@ public final class Launcher extends Activity {
         keysLabel = text("", 15, 0xFFBBBBBB);
         page.addView(keysLabel);
         page.addView(button("Add console keys (aes_keys.txt)", v -> startActivityForResult(openable(), PICK_KEYS)));
-        if (!new File(getFilesDir(), "llvm-" + Builder.LLVM + "/bin/llvm").isFile()) {
-            page.addView(text("The C compiler (36 MB) downloads the first time you build. If you have its zip, llvm-" + Builder.LLVM + "-android.zip, you can use that instead.", 14, 0xFF999999));
-            page.addView(button("Use a compiler zip on this phone", v -> startActivityForResult(openable(), PICK_COMPILER)));
-        }
         selectAll = button("Select all", v -> {
             boolean all = romChecks.stream().allMatch(CheckBox::isChecked);
             romChecks.forEach(check -> check.setChecked(!all));
@@ -703,19 +696,6 @@ public final class Launcher extends Activity {
 
     /** the ticked games built one after another by Builder, in its own process, its progress coming back here. */
     private void startBuilds() {
-        boolean compiler = new File(getFilesDir(), "llvm-" + Builder.LLVM + "/bin/llvm").isFile()
-                || new File(getExternalFilesDir(null), "llvm-" + Builder.LLVM + "-android.zip").isFile();
-        if (!compiler && !downloadCompiler) {
-            new AlertDialog.Builder(this).setTitle("The C compiler is needed first")
-                    .setMessage("Building needs the C compiler, llvm-" + Builder.LLVM + "-android.zip (36 MB), once. Choose the zip if it's on this phone, or download it.")
-                    .setPositiveButton("Choose the zip", (dialog, which) -> startActivityForResult(openable(), PICK_COMPILER))
-                    .setNeutralButton("Download it", (dialog, which) -> {
-                        downloadCompiler = true;
-                        startBuilds();
-                    })
-                    .setNegativeButton("Cancel", null).show();
-            return;
-        }
         ArrayList<String> uris = new ArrayList<>(), names = new ArrayList<>();
         int cia = 0;
         for (int i = 0; i < romChecks.size(); i++) {
@@ -900,16 +880,6 @@ public final class Launcher extends Activity {
             }
             prefs().edit().putString("build_folder", uri.toString()).apply();
             scanFolder(uri);
-        } else if (request == PICK_COMPILER) {
-            // checked against its SHA-256 when a build unpacks it
-            inBackground("Copying", progress -> {
-                InputStream in = getContentResolver().openInputStream(uri);
-                if (in == null) {
-                    throw new IOException("could not open it");
-                }
-                copy(in, new File(getExternalFilesDir(null), "llvm-" + Builder.LLVM + "-android.zip"), "the compiler", -1, progress);
-                return "The compiler is ready for the first build";
-            });
         } else if (request == PICK_KEYS) {
             inBackground("Adding", progress -> {
                 InputStream in = getContentResolver().openInputStream(uri);
