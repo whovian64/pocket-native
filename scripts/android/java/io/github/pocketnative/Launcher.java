@@ -23,6 +23,9 @@ import android.hardware.display.DisplayManager;
 import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
+import android.os.Handler;
+import android.os.Looper;
+import android.os.ResultReceiver;
 import android.os.Environment;
 import android.provider.DocumentsContract;
 import android.provider.OpenableColumns;
@@ -33,6 +36,7 @@ import android.view.View;
 import android.view.ViewGroup;
 import android.widget.BaseAdapter;
 import android.widget.Button;
+import android.widget.CheckBox;
 import android.widget.ImageView;
 import android.widget.LinearLayout;
 import android.widget.ListView;
@@ -76,8 +80,9 @@ public final class Launcher extends Activity {
     private static final int BLUE = 0xFF2F6FE0;
     private static final int ADD_FOLDER = 1;
     private static final int ADD_PACK = 2;
-    private static final int BUILD_ROM = 3;
+    private static final int BUILD_FOLDER = 3;
     private static final int PICK_KEYS = 4;
+    private static final int PICK_COMPILER = 5;
     /** a shortcut's intent: the game in the "game" extra, played at once. */
     private static final String PLAY_GAME = "io.github.pocketnative.PLAY";
     private static final String RELEASES = "https://api.github.com/repos/whovian64/pocket-native/releases/latest";
@@ -104,6 +109,8 @@ public final class Launcher extends Activity {
         bar.setPadding(dp(8), dp(8), dp(8), dp(8));
         bar.addView(button("Update", v -> update()), weight());
         bar.addView(button("Add game", v -> addGame()), weight());
+        buildButton = button("Build games", v -> buildGames());
+        bar.addView(buildButton, weight());
         deviceButton = button("Device", v -> showDevice(devicePage.getVisibility() != View.VISIBLE));
         bar.addView(deviceButton, weight());
         root.addView(bar, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
@@ -116,6 +123,9 @@ public final class Launcher extends Activity {
         devicePage = new ScrollView(this);
         devicePage.setVisibility(View.GONE);
         body.addView(devicePage);
+        buildPage = new ScrollView(this);
+        buildPage.setVisibility(View.GONE);
+        body.addView(buildPage);
         root.addView(body, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1));
 
         empty = new TextView(this);
@@ -236,6 +246,9 @@ public final class Launcher extends Activity {
     }
 
     private void refresh() {
+        if (keysLabel != null) {
+            keysLabel.setText(keysFile().isFile() ? "Console keys: added" : "Console keys: none, needed for .cia files and encrypted games");
+        }
         games.clear();
         for (File volume : volumes()) {
             File[] folders = new File(volume, "games").listFiles();
@@ -420,15 +433,11 @@ public final class Launcher extends Activity {
     private void addGame() {
         new AlertDialog.Builder(this)
                 .setTitle("Add game")
-                .setItems(new String[] {"A folder the kit built", "A pack file", "Build one on this phone from a ROM", "Your console's keys (aes_keys.txt), for .cia and encrypted games"}, (dialog, which) -> {
+                .setItems(new String[] {"A folder the kit built", "A pack file"}, (dialog, which) -> {
                     if (which == 0) {
                         startActivityForResult(new Intent(Intent.ACTION_OPEN_DOCUMENT_TREE), ADD_FOLDER);
-                    } else if (which == 1) {
-                        startActivityForResult(openable(), ADD_PACK);
-                    } else if (which == 2) {
-                        buildHere();
                     } else {
-                        startActivityForResult(openable(), PICK_KEYS);
+                        startActivityForResult(openable(), ADD_PACK);
                     }
                 })
                 .show();
@@ -441,13 +450,27 @@ public final class Launcher extends Activity {
         return pick;
     }
 
-    /** how many files a build here compiles at once, once the phone is found up to it. */
-    private int buildJobs = 1;
+    // ---- building games on the phone
 
-    /** a game built here, if the phone is strong enough or the person goes past the warning. */
-    private void buildHere() {
-        if (busyBuilding()) {
-            Toast.makeText(this, "A game is building already, see its notification", Toast.LENGTH_LONG).show();
+    private static final String[] ROM_KINDS = {".3ds", ".cci", ".cia", ".zcci", ".zcia"};
+    private static final int PROGRESS = 1, GAME_DONE = 2, FINISHED = 3;
+    private ScrollView buildPage;
+    private Button buildButton;
+    /** how many files a build compiles at once, from the phone check. */
+    private int buildJobs = 1;
+    private boolean building;
+    private Uri buildFolder;
+    private final List<Document> foundRoms = new ArrayList<>();
+    private final List<CheckBox> romChecks = new ArrayList<>();
+    private LinearLayout romList, progressBox;
+    private TextView folderLabel, keysLabel, currentLabel, totalLabel, noteLabel, failuresLabel;
+    private ProgressBar currentBar, totalBar;
+    private Button folderButton, selectAll, startButton;
+
+    /** the phone check, then the build page: refused on a phone too weak, warned on one that may struggle. */
+    private void buildGames() {
+        if (building || busyBuilding()) {
+            showBuild(true);
             return;
         }
         String[] verdict;
@@ -459,15 +482,247 @@ public final class Launcher extends Activity {
         }
         buildJobs = Integer.parseInt(verdict[1]);
         if ("blocked".equals(verdict[0])) {
-            new AlertDialog.Builder(this).setTitle("This phone can't build games").setMessage(verdict[2] + ". Build the game with Pocket Native's kit on a PC, then add its folder or pack file.").setPositiveButton("OK", null).show();
+            new AlertDialog.Builder(this).setTitle("This phone can't build games")
+                    .setMessage(verdict[2] + ".\n\nBuild them on a PC with Pocket Native's kit, with \"Build games only\" ticked, then use Add game.")
+                    .setPositiveButton("OK", null).show();
         } else if ("warned".equals(verdict[0])) {
-            new AlertDialog.Builder(this).setTitle("Building may not go well here").setMessage(verdict[2] + ".")
-                    .setPositiveButton("Build anyway", (dialog, which) -> startActivityForResult(openable(), BUILD_ROM))
+            new AlertDialog.Builder(this).setTitle("This phone may struggle to build games").setMessage(verdict[2] + ".")
+                    .setPositiveButton("Build anyway", (dialog, which) -> showBuild(true))
                     .setNegativeButton("Cancel", null).show();
         } else {
-            startActivityForResult(openable(), BUILD_ROM);
+            showBuild(true);
         }
     }
+
+    private void showBuild(boolean shown) {
+        devicePage.setVisibility(View.GONE);
+        deviceButton.setSelected(false);
+        buildPage.setVisibility(shown ? View.VISIBLE : View.GONE);
+        gamesPage.setVisibility(shown ? View.GONE : View.VISIBLE);
+        buildButton.setSelected(shown);
+        if (!shown) {
+            refresh();
+            return;
+        }
+        if (romList == null) {
+            makeBuildPage();
+        }
+        keysLabel.setText(keysFile().isFile() ? "Console keys: added" : "Console keys: none, needed for .cia files and encrypted games");
+        if (!building && busyBuilding()) {
+            currentLabel.setText("Games are building in the background, their progress is in the notification");
+            progressBox.setVisibility(View.VISIBLE);
+        }
+    }
+
+    private TextView text(String words, int sp, int color) {
+        TextView view = new TextView(this);
+        view.setText(words);
+        view.setTextSize(TypedValue.COMPLEX_UNIT_SP, sp);
+        view.setTextColor(color);
+        view.setPadding(0, dp(6), 0, dp(6));
+        return view;
+    }
+
+    private ProgressBar bar() {
+        ProgressBar bar = new ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal);
+        bar.setMax(1000);
+        return bar;
+    }
+
+    private void makeBuildPage() {
+        LinearLayout page = new LinearLayout(this);
+        page.setOrientation(LinearLayout.VERTICAL);
+        page.setPadding(dp(16), dp(8), dp(16), dp(24));
+        page.addView(text("Build games", 22, Color.WHITE));
+        page.addView(text("Choose a folder with your 3DS games (.3ds, .cci, .cia, .zcci, .zcia). The folders inside it are searched too.", 15, 0xFFBBBBBB));
+        folderButton = button("Choose a folder", v -> startActivityForResult(new Intent(Intent.ACTION_OPEN_DOCUMENT_TREE), BUILD_FOLDER));
+        page.addView(folderButton);
+        folderLabel = text("No folder chosen yet", 15, 0xFFBBBBBB);
+        page.addView(folderLabel);
+        keysLabel = text("", 15, 0xFFBBBBBB);
+        page.addView(keysLabel);
+        page.addView(button("Add console keys (aes_keys.txt)", v -> startActivityForResult(openable(), PICK_KEYS)));
+        if (!new File(getFilesDir(), "llvm-" + Builder.LLVM + "/bin/llvm").isFile()) {
+            page.addView(text("The C compiler (36 MB) downloads the first time you build. If you have its zip, llvm-" + Builder.LLVM + "-android.zip, you can use that instead.", 14, 0xFF999999));
+            page.addView(button("Use a compiler zip on this phone", v -> startActivityForResult(openable(), PICK_COMPILER)));
+        }
+        selectAll = button("Select all", v -> {
+            boolean all = romChecks.stream().allMatch(CheckBox::isChecked);
+            romChecks.forEach(check -> check.setChecked(!all));
+        });
+        selectAll.setVisibility(View.GONE);
+        page.addView(selectAll);
+        romList = new LinearLayout(this);
+        romList.setOrientation(LinearLayout.VERTICAL);
+        page.addView(romList);
+        startButton = button("Start", v -> startBuilds());
+        startButton.setEnabled(false);
+        page.addView(startButton);
+        progressBox = new LinearLayout(this);
+        progressBox.setOrientation(LinearLayout.VERTICAL);
+        progressBox.setVisibility(View.GONE);
+        currentLabel = text("", 16, Color.WHITE);
+        currentBar = bar();
+        totalLabel = text("", 16, Color.WHITE);
+        totalBar = bar();
+        noteLabel = text("", 13, 0xFF999999);
+        failuresLabel = text("", 14, 0xFFE07070);
+        for (View view : new View[] {currentLabel, currentBar, totalLabel, totalBar, noteLabel, failuresLabel}) {
+            progressBox.addView(view);
+        }
+        page.addView(progressBox);
+        page.addView(button("Back to games", v -> showBuild(false)));
+        buildPage.addView(page);
+        // the folder chosen last time, while the app may still read it
+        String last = prefs().getString("build_folder", null);
+        if (last != null) {
+            Uri folder = Uri.parse(last);
+            for (android.content.UriPermission granted : getContentResolver().getPersistedUriPermissions()) {
+                if (granted.getUri().equals(folder) && granted.isReadPermission()) {
+                    scanFolder(folder);
+                }
+            }
+        }
+    }
+
+    /** the games in a chosen folder and the folders in it, listed with a box each. */
+    private void scanFolder(Uri tree) {
+        buildFolder = tree;
+        folderLabel.setText("Looking for games...");
+        new Thread(() -> {
+            List<Document> found = new ArrayList<>();
+            findRoms(tree, DocumentsContract.getTreeDocumentId(tree), 0, found);
+            Collections.sort(found, (a, b) -> a.name.compareToIgnoreCase(b.name));
+            runOnUiThread(() -> {
+                foundRoms.clear();
+                foundRoms.addAll(found);
+                romChecks.clear();
+                romList.removeAllViews();
+                for (Document rom : found) {
+                    CheckBox check = new CheckBox(this);
+                    check.setText(rom.name + "  (" + String.format("%.1f GB", rom.size / 1e9) + ")");
+                    check.setTextColor(Color.WHITE);
+                    check.setTextSize(TypedValue.COMPLEX_UNIT_SP, 15);
+                    check.setOnCheckedChangeListener((box, checked) -> updateStart());
+                    romChecks.add(check);
+                    romList.addView(check);
+                }
+                String name = DocumentsContract.getTreeDocumentId(tree);
+                name = name.substring(name.lastIndexOf(':') + 1);
+                folderLabel.setText(found.isEmpty() ? "No 3DS games in " + name : found.size() + (found.size() == 1 ? " game" : " games") + " in " + name + ". Tick the ones to build.");
+                selectAll.setVisibility(found.size() > 1 ? View.VISIBLE : View.GONE);
+                updateStart();
+            });
+        }).start();
+    }
+
+    private void findRoms(Uri tree, String parent, int depth, List<Document> found) {
+        for (Document document : children(tree, parent)) {
+            String name = document.name.toLowerCase();
+            if (document.folder) {
+                if (depth < 4) {
+                    findRoms(tree, document.id, depth + 1, found);
+                }
+            } else if (java.util.Arrays.stream(ROM_KINDS).anyMatch(name::endsWith)) {
+                found.add(document);
+            }
+        }
+    }
+
+    private void updateStart() {
+        long ticked = romChecks.stream().filter(CheckBox::isChecked).count();
+        startButton.setEnabled(ticked > 0 && !building);
+        startButton.setText(ticked > 1 ? "Start, " + ticked + " games" : "Start");
+    }
+
+    /** the ticked games built one after another by Builder, in its own process, its progress coming back here. */
+    private void startBuilds() {
+        ArrayList<String> uris = new ArrayList<>(), names = new ArrayList<>();
+        int cia = 0;
+        for (int i = 0; i < romChecks.size(); i++) {
+            if (romChecks.get(i).isChecked()) {
+                Document rom = foundRoms.get(i);
+                uris.add(DocumentsContract.buildDocumentUriUsingTree(buildFolder, rom.id).toString());
+                names.add(rom.name);
+                cia += rom.name.toLowerCase().matches(".*\\.z?cia$") ? 1 : 0;
+            }
+        }
+        if (cia > 0 && !keysFile().isFile()) {
+            new AlertDialog.Builder(this).setTitle("Console keys needed")
+                    .setMessage(cia + (cia == 1 ? " of these is a .cia" : " of these are .cia files") + ", which can't be built without your console's keys. Add them with \"Add console keys\", or untick those games.")
+                    .setPositiveButton("OK", null).show();
+            return;
+        }
+        List<File> volumes = volumes();
+        if (volumes.isEmpty()) {
+            Toast.makeText(this, "No storage to put the games on", Toast.LENGTH_LONG).show();
+            return;
+        }
+        if (Build.VERSION.SDK_INT >= 33 && checkSelfPermission("android.permission.POST_NOTIFICATIONS") != android.content.pm.PackageManager.PERMISSION_GRANTED) {
+            requestPermissions(new String[] {"android.permission.POST_NOTIFICATIONS"}, 0);
+        }
+        Intent build = new Intent(this, Builder.class)
+                .putStringArrayListExtra("roms", uris)
+                .putStringArrayListExtra("names", names)
+                .putExtra("keys", keysFile().isFile() ? keysFile().getPath() : null)
+                .putExtra("jobs", buildJobs)
+                .putExtra("games", new File(volumes.get(0), "games").getPath())
+                .putExtra("receiver", progress)
+                .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
+        startForegroundService(build);
+        building = true;
+        folderButton.setEnabled(false);
+        updateStart();
+        failuresLabel.setText("");
+        progressBox.setVisibility(View.VISIBLE);
+        currentLabel.setText("Starting...");
+        currentBar.setIndeterminate(true);
+        totalLabel.setText(names.size() > 1 ? "All " + names.size() + " games" : "");
+        totalBar.setVisibility(names.size() > 1 ? View.VISIBLE : View.GONE);
+        totalBar.setProgress(0);
+    }
+
+    /** what Builder says as it goes: a game's progress, a game done, the queue done. */
+    private final ResultReceiver progress = new ResultReceiver(new Handler(Looper.getMainLooper())) {
+        @Override
+        protected void onReceiveResult(int code, Bundle data) {
+            if (currentLabel == null) {
+                return;
+            }
+            int index = data.getInt("index"), count = data.getInt("count");
+            String name = data.getString("name", "");
+            if (code == PROGRESS) {
+                int done = data.getInt("done"), of = data.getInt("of");
+                currentLabel.setText("Building " + name + (count > 1 ? " (" + (index + 1) + " of " + count + ")" : ""));
+                currentBar.setIndeterminate(of == 0);
+                if (of > 0) {
+                    currentBar.setProgress(done * 1000 / of);
+                }
+                totalBar.setProgress((int) ((index + (of > 0 ? (double) done / of : 0)) * 1000 / count));
+                totalLabel.setText(count > 1 ? index + " of " + count + " games done" : "");
+                if (data.getString("note") != null) {
+                    noteLabel.setText(data.getString("note"));
+                }
+            } else if (code == GAME_DONE) {
+                String error = data.getString("error");
+                if (error != null) {
+                    failuresLabel.append(name + ": " + error + "\n");
+                }
+                takeBuiltQuietly();
+            } else if (code == FINISHED) {
+                building = false;
+                folderButton.setEnabled(true);
+                int built = data.getInt("built");
+                currentBar.setIndeterminate(false);
+                currentBar.setProgress(1000);
+                totalBar.setProgress(1000);
+                currentLabel.setText(built == count ? (count == 1 ? "Built. " : "All " + count + " built. ") + "Back to games to play." : "Built " + built + " of " + count + ".");
+                totalLabel.setText("");
+                noteLabel.setText(failuresLabel.length() > 0 ? "The build's log is build.log beside the games." : "");
+                updateStart();
+            }
+        }
+    };
 
     /** whether the builder's process is up, building. */
     private boolean busyBuilding() {
@@ -485,45 +740,36 @@ public final class Launcher extends Activity {
         return new File(getFilesDir(), "aes_keys.txt");
     }
 
-    /** the picked ROM built by Builder, in its own process. */
-    private void startBuild(Uri rom) {
-        String name = "game.3ds";
-        try (Cursor cursor = getContentResolver().query(rom, new String[] {OpenableColumns.DISPLAY_NAME}, null, null, null)) {
-            if (cursor != null && cursor.moveToFirst() && cursor.getString(0) != null) {
-                name = cursor.getString(0);
-            }
-        }
-        String lower = name.toLowerCase();
-        if ((lower.endsWith(".cia") || lower.endsWith(".zcia")) && !keysFile().isFile()) {
-            new AlertDialog.Builder(this).setTitle("A .cia needs your console's keys").setMessage("Add your aes_keys.txt first: Add game, then Your console's keys.").setPositiveButton("OK", null).show();
-            return;
-        }
-        List<File> volumes = volumes();
-        if (volumes.isEmpty()) {
-            Toast.makeText(this, "No storage to put the game on", Toast.LENGTH_LONG).show();
-            return;
-        }
-        try {
-            getContentResolver().takePersistableUriPermission(rom, Intent.FLAG_GRANT_READ_URI_PERMISSION);
-        } catch (SecurityException ignored) {
-            // the grant with the intent does
-        }
-        if (Build.VERSION.SDK_INT >= 33 && checkSelfPermission("android.permission.POST_NOTIFICATIONS") != android.content.pm.PackageManager.PERMISSION_GRANTED) {
-            requestPermissions(new String[] {"android.permission.POST_NOTIFICATIONS"}, 0);
-        }
-        Intent build = new Intent(this, Builder.class).setData(rom).addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
-                .putExtra("name", name)
-                .putExtra("keys", keysFile().isFile() ? keysFile().getPath() : null)
-                .putExtra("jobs", buildJobs)
-                .putExtra("games", new File(volumes.get(0), "games").getPath());
-        startForegroundService(build);
-        Toast.makeText(this, "Building " + name + ", it shows in the notifications. The game comes into the list when it's done.", Toast.LENGTH_LONG).show();
-    }
-
     @Override
     protected void onResume() {
         super.onResume();
-        takeBuilt();
+        // while the page builds, it takes each game in as it is done
+        if (!building) {
+            takeBuilt();
+        }
+    }
+
+    /** the games built here since, taken in without a dialog, the list refreshed. */
+    private void takeBuiltQuietly() {
+        new Thread(() -> {
+            synchronized (this) {
+                for (File volume : volumes()) {
+                    File[] found = new File(volume, "games").listFiles((dir, name) -> name.startsWith(".built-"));
+                    for (File folder : found == null ? new File[0] : found) {
+                        File incoming = new File(folder.getParentFile(), ".incoming");
+                        deleteAll(incoming);
+                        try {
+                            if (folder.renameTo(incoming)) {
+                                settle(incoming);
+                            }
+                        } catch (IOException error) {
+                            deleteAll(incoming);
+                        }
+                    }
+                }
+            }
+            runOnUiThread(this::refresh);
+        }).start();
     }
 
     /** the games built here since, taken in as an added one is. */
@@ -562,8 +808,24 @@ public final class Launcher extends Activity {
             inBackground("Adding", progress -> withCleanUp(() -> added(importFolder(uri, progress))));
         } else if (request == ADD_PACK) {
             inBackground("Adding", progress -> withCleanUp(() -> added(importPack(uri, progress))));
-        } else if (request == BUILD_ROM) {
-            startBuild(uri);
+        } else if (request == BUILD_FOLDER) {
+            try {
+                getContentResolver().takePersistableUriPermission(uri, Intent.FLAG_GRANT_READ_URI_PERMISSION);
+            } catch (SecurityException ignored) {
+                // read while the app runs
+            }
+            prefs().edit().putString("build_folder", uri.toString()).apply();
+            scanFolder(uri);
+        } else if (request == PICK_COMPILER) {
+            // checked against its SHA-256 when a build unpacks it
+            inBackground("Copying", progress -> {
+                InputStream in = getContentResolver().openInputStream(uri);
+                if (in == null) {
+                    throw new IOException("could not open it");
+                }
+                copy(in, new File(getExternalFilesDir(null), "llvm-" + Builder.LLVM + "-android.zip"), "the compiler", -1, progress);
+                return "The compiler is ready for the first build";
+            });
         } else if (request == PICK_KEYS) {
             inBackground("Adding", progress -> {
                 InputStream in = getContentResolver().openInputStream(uri);
@@ -986,6 +1248,8 @@ public final class Launcher extends Activity {
 
     /** the Device page in the game list's place, or the list back. */
     private void showDevice(boolean shown) {
+        buildPage.setVisibility(View.GONE);
+        buildButton.setSelected(false);
         devicePage.setVisibility(shown ? View.VISIBLE : View.GONE);
         gamesPage.setVisibility(shown ? View.GONE : View.VISIBLE);
         deviceButton.setSelected(shown);
@@ -1159,6 +1423,8 @@ public final class Launcher extends Activity {
     public void onBackPressed() {
         if (devicePage.getVisibility() == View.VISIBLE) {
             showDevice(false);
+        } else if (buildPage.getVisibility() == View.VISIBLE) {
+            showBuild(false);
         } else {
             super.onBackPressed();
         }

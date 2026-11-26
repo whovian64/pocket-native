@@ -9,7 +9,9 @@ import android.content.Intent;
 import android.content.pm.ServiceInfo;
 import android.net.Uri;
 import android.os.IBinder;
+import android.os.Bundle;
 import android.os.ParcelFileDescriptor;
+import android.os.ResultReceiver;
 import android.os.StatFs;
 import android.system.ErrnoException;
 import android.system.Os;
@@ -23,6 +25,7 @@ import java.io.OutputStream;
 import java.io.Writer;
 import java.net.HttpURLConnection;
 import java.net.URL;
+import java.util.ArrayList;
 import java.security.DigestInputStream;
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
@@ -67,37 +70,88 @@ public final class Builder extends Service {
 
     @Override
     public int onStartCommand(Intent intent, int flags, int startId) {
-        if (busy || intent == null || intent.getData() == null) {
+        ArrayList<String> roms = intent == null ? null : intent.getStringArrayListExtra("roms");
+        if (busy || roms == null || roms.isEmpty()) {
             return START_NOT_STICKY;
         }
         busy = true;
+        ArrayList<String> names = intent.getStringArrayListExtra("names");
+        receiver = intent.getParcelableExtra("receiver");
+        count = roms.size();
         NotificationManager manager = getSystemService(NotificationManager.class);
         manager.createNotificationChannel(new NotificationChannel(CHANNEL, "Building games", NotificationManager.IMPORTANCE_LOW));
-        String name = intent.getStringExtra("name");
         PendingIntent open = PendingIntent.getActivity(this, 0, new Intent(this, Launcher.class), PendingIntent.FLAG_IMMUTABLE);
         shown = new Notification.Builder(this, CHANNEL)
                 .setSmallIcon(android.R.drawable.stat_sys_download)
-                .setContentTitle("Building " + name)
+                .setContentTitle("Building games")
                 .setContentIntent(open)
                 .setOngoing(true)
                 .setOnlyAlertOnce(true);
         startForeground(SHOWN, shown.build(), ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC);
-        Uri rom = intent.getData();
         String keys = intent.getStringExtra("keys");
         int jobs = intent.getIntExtra("jobs", 1);
         File games = new File(intent.getStringExtra("games"));
         new Thread(() -> {
-            String error = run(rom, name, keys, jobs, games);
+            int built = 0;
+            StringBuilder failed = new StringBuilder();
+            try {
+                games.mkdirs();
+                log = new FileWriter(new File(games, "build.log"));
+            } catch (IOException ignored) {
+            }
+            for (index = 0; index < count; index++) {
+                name = names.get(index);
+                shown.setContentTitle("Building " + name + (count > 1 ? " (" + (index + 1) + " of " + count + ")" : ""));
+                note("== " + name);
+                String error = run(Uri.parse(roms.get(index)), name, keys, jobs, games);
+                if (error == null) {
+                    built++;
+                } else {
+                    failed.append(name).append(": ").append(error).append('\n');
+                }
+                Bundle done = said();
+                done.putString("error", error);
+                tell(GAME_DONE, done);
+            }
+            try {
+                if (log != null) {
+                    log.close();
+                }
+            } catch (IOException ignored) {
+            }
+            String title = built == count ? (count == 1 ? "Built " + name : "Built all " + count + " games") : "Built " + built + " of " + count + " games";
+            String words = failed.length() == 0 ? "Open Pocket Native to play" : failed + "The build's log is build.log beside the games.";
             shown.setOngoing(false).setProgress(0, 0, false).setSmallIcon(android.R.drawable.stat_sys_download_done)
-                    .setContentTitle(error == null ? "Built " + name : "Could not build " + name)
-                    .setContentText(error == null ? "Open Pocket Native to play it" : error)
-                    .setStyle(new Notification.BigTextStyle().bigText(error == null ? "Open Pocket Native to play it" : error + "\nThe build's log is build.log beside the games."));
+                    .setContentTitle(title).setContentText(words).setStyle(new Notification.BigTextStyle().bigText(words));
             stopForeground(STOP_FOREGROUND_DETACH);
             manager.notify(SHOWN, shown.build());
+            Bundle finished = said();
+            finished.putInt("built", built);
+            tell(FINISHED, finished);
             busy = false;
             stopSelf();
         }).start();
         return START_NOT_STICKY;
+    }
+
+    /** what the launcher's build page hears: the game, of how many, and how it goes. */
+    private static final int PROGRESS = 1, GAME_DONE = 2, FINISHED = 3;
+    private ResultReceiver receiver;
+    private volatile int index, count;
+    private volatile String name = "";
+
+    private Bundle said() {
+        Bundle data = new Bundle();
+        data.putInt("index", index);
+        data.putInt("count", count);
+        data.putString("name", name);
+        return data;
+    }
+
+    private void tell(int code, Bundle data) {
+        if (receiver != null) {
+            receiver.send(code, data);
+        }
     }
 
     private String run(Uri rom, String name, String keys, int jobs, File games) {
@@ -109,7 +163,6 @@ public final class Builder extends Service {
             if (!work.mkdirs() || !out.mkdirs()) {
                 return "could not make the folders to build in";
             }
-            log = new FileWriter(new File(games, "build.log"));
             File tools = toolchain();
             try (ParcelFileDescriptor fd = getContentResolver().openFileDescriptor(rom, "r")) {
                 if (fd == null) {
@@ -150,12 +203,6 @@ public final class Builder extends Service {
         } finally {
             Launcher.deleteAll(out);
             Launcher.deleteAll(work);
-            try {
-                if (log != null) {
-                    log.close();
-                }
-            } catch (IOException ignored) {
-            }
         }
     }
 
@@ -249,12 +296,17 @@ public final class Builder extends Service {
 
     private void show(String text, int done, int total) {
         long now = System.currentTimeMillis();
-        if (shown == null || (now - lastShown < 1000 && done != total)) {
+        if (shown == null || (now - lastShown < 500 && done != total && total != 0)) {
             return;
         }
         lastShown = now;
         shown.setContentText(text).setProgress(total, done, total == 0);
         getSystemService(NotificationManager.class).notify(SHOWN, shown.build());
+        Bundle data = said();
+        data.putInt("done", done);
+        data.putInt("of", total);
+        data.putString("note", text);
+        tell(PROGRESS, data);
     }
 
     /** a file the build needs, the system font and the Mii placeholder; null when it can't be had. */
