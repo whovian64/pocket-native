@@ -176,8 +176,10 @@ public final class Builder extends Service {
         } catch (NoSuchAlgorithmException error) {
             throw new IOException(error);
         }
-        HttpURLConnection connection = (HttpURLConnection) new URL(LLVM_URL).openConnection();
-        try (InputStream raw = new DigestInputStream(new BufferedInputStream(connection.getInputStream()), digest);
+        // the zip put in the app's folder by hand, else downloaded
+        File given = new File(getExternalFilesDir(null), "llvm-" + LLVM + "-android.zip");
+        HttpURLConnection connection = given.isFile() ? null : (HttpURLConnection) new URL(LLVM_URL).openConnection();
+        try (InputStream raw = new DigestInputStream(new BufferedInputStream(connection == null ? new java.io.FileInputStream(given) : connection.getInputStream()), digest);
              ZipInputStream zip = new ZipInputStream(raw)) {
             String root = part.getCanonicalPath() + File.separator;
             byte[] buffer = new byte[1 << 16];
@@ -205,7 +207,9 @@ public final class Builder extends Service {
                 // the rest of the download, for its digest
             }
         } finally {
-            connection.disconnect();
+            if (connection != null) {
+                connection.disconnect();
+            }
         }
         StringBuilder hex = new StringBuilder();
         for (byte b : digest.digest()) {
