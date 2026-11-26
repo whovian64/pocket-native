@@ -49,7 +49,7 @@ public final class Builder extends Service {
     static final String LLVM = "18.1.8";
     private static final String LLVM_URL = "https://github.com/whovian64/pocket-native/releases/download/llvm-" + LLVM + "/llvm-" + LLVM + "-android.zip";
     /** the zip's SHA-256, it being a program the app runs. */
-    private static final String LLVM_SHA256 = "bf145018d0a57f2f97f5f79a13dc23e780d7ac786b9e16489e06da3ea0d6c8e5";
+    private static final String LLVM_SHA256 = "081ace64ec1d34f510e39cac291d2a42f6bfe98e775d0bff76002d3d3b876614";
     private static final String CHANNEL = "build";
     private static final int SHOWN = 1;
     private static final long LOG_LIMIT = 4 << 20;
