@@ -2690,7 +2690,10 @@ mod tests {
         };
         let analysis = discover::analyze(&program);
         let units = [Unit { module: None, program: &program, analysis: &analysis }];
-        let root = std::env::temp_dir().join(format!("a64-fixed-{}-{seed}", std::process::id()));
+        // tests at once with the same seed each a folder of their own
+        static RUNS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let run_number = RUNS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let root = std::env::temp_dir().join(format!("a64-fixed-{}-{seed}-{run_number}", std::process::id()));
         let hybrid = generate_with(&units, &[], true);
         assert!(hybrid.iter().any(|(name, text)| name.ends_with(".S") && text.contains("a_00100000:")), "the program isn't translated");
         let expected = run(&root.join("c"), &generate_with(&units, &[], false), 60, BASE);
