@@ -633,12 +633,13 @@ struct Resident {
 /// counted in whole pages.
 const RESIDENT_BYTES: usize = 64 << 20;
 
-/// the memory left, MemAvailable, below which what can be made again goes.
-const LOW_MEMORY_MIB: u64 = 128;
-
-fn memory_available_mib() -> Option<u64> {
+/// the memory left, MemAvailable, and below how much of it what can be made
+/// again goes: a fifth of the memory, 128 to 256 MiB. an RG DS Plus slowed to
+/// 1 fps at 170 MiB left, before the system killed Ocarina of Time 3D.
+fn memory_available_mib() -> Option<(u64, u64)> {
     let text = std::fs::read_to_string("/proc/meminfo").ok()?;
-    text.lines().find_map(|line| line.strip_prefix("MemAvailable:")?.split_whitespace().next()?.parse::<u64>().ok()).map(|kib| kib >> 10)
+    let field = |name: &str| text.lines().find_map(|line| line.strip_prefix(name)?.split_whitespace().next()?.parse::<u64>().ok()).map(|kib| kib >> 10);
+    Some((field("MemAvailable:")?, (field("MemTotal:")? / 5).clamp(128, 256)))
 }
 
 /// how many arrays stay on the GPU before the oldest go, whatever their
@@ -3793,8 +3794,8 @@ impl Gles {
         // whose driver keeps what each new shader took: Miku on an RG DS
         // Plus climbed to 740 MiB over a few songs
         if flushes.is_multiple_of(120) && self.room_made.is_none_or(|at| flushes - at > 600) {
-            if let Some(available) = memory_available_mib().filter(|&mib| mib < LOW_MEMORY_MIB) {
-                self.make_room(&format!("{available} MiB of memory left"));
+            if let Some((available, low)) = memory_available_mib().filter(|&(mib, low)| mib < low) {
+                self.make_room(&format!("{available} MiB of memory left, under {low}"));
             }
         }
         let mut gone = Vec::new();
