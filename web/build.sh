@@ -52,4 +52,7 @@ git -C "$repo" archive HEAD titles scripts/device LICENSE CREDITS.md assets/font
 mkdir -p "$kit/bin/aarch64" && cp "$engine/pocket-native" "$engine/THIRD_PARTY_LICENSES.txt" "$kit/bin/aarch64/"
 (cd "$kit" && pack "$out/kit.pack" . $(find . -type f | sed 's|^\./||' | sort | while read -r file; do echo "$file=$file"; done))
 rm -rf "$kit"
+# the big three gzipped, a quarter of the download, under the file size
+# limits of free static hosts
+gzip -9 -n -f "$out/llvm.wasm" "$out/3dsrecomp.wasm" "$out/kit.pack"
 ls -l "$out"

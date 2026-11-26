@@ -4,7 +4,7 @@
 // around it, and the folder comes back as a zip. The ROM is read a piece at
 // a time and never leaves the machine.
 
-import { Wasi, Dir, File, Outside, lookup, put } from './wasi.js';
+import { Wasi, Dir, File, Outside, Spilling, lookup, put } from './wasi.js';
 
 const FONT_URL = 'https://raw.githubusercontent.com/azahar-emu/azahar/c9e1e946a0b5d30a58ae14dee83c1f203a49622d/externals/open_source_archives/include/shared_font.app.romfs.h';
 const MII_URL = 'https://raw.githubusercontent.com/azahar-emu/azahar/c9e1e946a0b5d30a58ae14dee83c1f203a49622d/externals/open_source_archives/include/mii.app.romfs.h';
@@ -43,6 +43,22 @@ function unpack(buffer) {
   return dir;
 }
 
+// the arena big files go to on disk, a file of this build's own in the
+// origin's private file system, those of builds before cleared; none where
+// the browser has no such storage, everything in memory then
+async function storage() {
+  try {
+    const root = await navigator.storage.getDirectory();
+    for await (const name of root.keys()) {
+      if (name.startsWith('build-')) await root.removeEntry(name).catch(() => {});
+    }
+    const file = await root.getFileHandle(`build-${Date.now()}`, { create: true });
+    return { file, handle: await file.createSyncAccessHandle(), free: [], end: 0 };
+  } catch {
+    return null;
+  }
+}
+
 const fetched = async (url, as = 'arrayBuffer') => {
   const response = await fetch(url);
   if (!response.ok) throw new Error(`could not download ${url}, ${response.status}`);
@@ -57,17 +73,40 @@ onmessage = async ({ data: { rom, keys, precache, jobs } }) => {
   }
 };
 
+// a file the site keeps gzipped, as it is where the host unpacked it on the way
+const unpacked = async (url) => {
+  const packed = await fetched(url);
+  const head = new Uint8Array(packed, 0, 2);
+  if (head[0] !== 0x1f || head[1] !== 0x8b) return packed;
+  return new Response(new Blob([packed]).stream().pipeThrough(new DecompressionStream('gzip'))).arrayBuffer();
+};
+
 async function build(rom, keys, precache, jobs) {
   say('== getting the recompiler, the compiler and the kit');
   const [recomp, llvm, kitPack, includePack, font, mii] = await Promise.all([
-    WebAssembly.compileStreaming(fetch('3dsrecomp.wasm')),
-    WebAssembly.compileStreaming(fetch('llvm.wasm')),
-    fetched('kit.pack'),
+    unpacked('3dsrecomp.wasm.gz').then((bytes) => WebAssembly.compile(bytes)),
+    unpacked('llvm.wasm.gz').then((bytes) => WebAssembly.compile(bytes)),
+    unpacked('kit.pack.gz'),
     fetched('include.pack'),
     fetched(FONT_URL),
     fetched(MII_URL),
   ]);
   const kit = unpack(kitPack);
+  const arena = await storage();
+  say(arena ? 'big files go to this browser\'s storage, cleared at the next build' : 'everything in memory: this browser has no storage for pages');
+  if (arena) {
+    // about one and a half times the game: its copy, the C as it is
+    // compiled and the library
+    const { quota, usage } = await navigator.storage.estimate();
+    const gb = (bytes) => (bytes / 2 ** 30).toFixed(1);
+    if (quota - usage < rom.size * 1.5) say(`this browser has room for ${gb(quota - usage)} GB here and a game this size wants about ${gb(rom.size * 1.5)} GB: free some disk space if the build stops`);
+  }
+  const make = () => (arena ? new Spilling(arena) : new File());
+  const kept = (bytes) => {
+    const file = make();
+    file.write(0, bytes);
+    return file;
+  };
   const work = new Dir();
   put(work, 'shared_font.app.romfs.h', new File(new Uint8Array(font)));
   put(work, 'mii.app.romfs.h', new File(new Uint8Array(mii)));
@@ -90,7 +129,7 @@ async function build(rom, keys, precache, jobs) {
     RECOMP_CFLAGS: '-DRECOMP_FASTMEM -ffreestanding -nostdlibinc -isystem /include',
   };
   const run = (step) => {
-    const wasi = new Wasi({ args: [...args, step], env, preopens, say });
+    const wasi = new Wasi({ args: [...args, step], env, preopens, say, make });
     const code = wasi.start(new WebAssembly.Instance(recomp, wasi.imports()));
     if (code !== 0) throw new Error(`the recompiler stopped (${code}), the lines above say why`);
   };
@@ -132,8 +171,9 @@ async function build(rom, keys, precache, jobs) {
           failures.push(`${source}: ${result.said}`);
           continue;
         }
-        put(work, output(last).replace(/^\/work\//, ''), new File(result.bytes));
+        put(work, output(last).replace(/^\/work\//, ''), kept(result.bytes));
         // the C is done with, and its memory with it
+        take(source).free?.();
         take(source.slice(0, source.lastIndexOf('/'))).entries.delete(source.slice(source.lastIndexOf('/') + 1));
         postMessage({ progress: ++done, of: plan.compile.length });
       }
@@ -149,11 +189,11 @@ async function build(rom, keys, precache, jobs) {
   });
   workers.forEach((worker) => worker.terminate());
   if (linked.code !== 0) throw new Error(`linking failed:\n${linked.said}`);
-  put(work, output(plan.link).replace(/^\/work\//, ''), new File(linked.bytes));
+  put(work, output(plan.link).replace(/^\/work\//, ''), kept(linked.bytes));
 
   run('--finish');
   say('== packing the folder');
-  return zip(preopens['/out']);
+  return zip(preopens['/out'], arena);
 }
 
 // a store-only zip of a folder, ZIP64 where a file or its place passes 4 GiB
@@ -161,47 +201,57 @@ const CRC = new Uint32Array(256).map((_, n) => {
   for (let k = 0; k < 8; k++) n = n & 1 ? 0xedb88320 ^ (n >>> 1) : n >>> 1;
   return n >>> 0;
 });
-function crc32(bytes) {
-  let crc = 0xffffffff;
-  for (let i = 0; i < bytes.length; i++) crc = CRC[(crc ^ bytes[i]) & 0xff] ^ (crc >>> 8);
-  return (crc ^ 0xffffffff) >>> 0;
-}
-function zip(root) {
-  const parts = [], central = [];
+async function zip(root, arena) {
+  const parts = [], central = [], files = [];
   let at = 0;
   const walk = (dir, prefix) => {
     for (const [name, node] of dir.entries) {
-      if (node instanceof Dir) {
-        walk(node, `${prefix}${name}/`);
-        continue;
-      }
-      const bytes = node.bytes ? node.bytes() : node.read(0, node.size);
-      const path = new TextEncoder().encode(prefix + name);
-      const big = bytes.length >= 0xffffffff || at >= 0xffffffff;
-      const crc = crc32(bytes);
-      const extra = big ? 20 : 0;
-      const local = new DataView(new ArrayBuffer(30 + path.length + extra));
-      local.setUint32(0, 0x04034b50, true);
-      local.setUint16(4, big ? 45 : 20, true);
-      local.setUint16(6, 0x0800, true);
-      local.setUint32(14, crc, true);
-      local.setUint32(18, big ? 0xffffffff : bytes.length, true);
-      local.setUint32(22, big ? 0xffffffff : bytes.length, true);
-      local.setUint16(26, path.length, true);
-      local.setUint16(28, extra, true);
-      new Uint8Array(local.buffer).set(path, 30);
-      if (big) {
-        local.setUint16(30 + path.length, 1, true);
-        local.setUint16(32 + path.length, 16, true);
-        local.setBigUint64(34 + path.length, BigInt(bytes.length), true);
-        local.setBigUint64(42 + path.length, BigInt(bytes.length), true);
-      }
-      central.push({ path, crc, size: bytes.length, offset: at, run: /(\.sh|\/pocket-native)$/.test(prefix + name) });
-      parts.push(local.buffer, bytes);
-      at += local.byteLength + bytes.length;
+      if (node instanceof Dir) walk(node, `${prefix}${name}/`);
+      else files.push({ name: prefix + name, node });
     }
   };
   walk(root, '');
+  // the checksums a piece at a time, while the arena is open
+  for (const file of files) {
+    let crc = 0xffffffff;
+    for (let from = 0; from < file.node.size; from += 4 << 20) {
+      const bytes = file.node.read(from, 4 << 20);
+      for (let i = 0; i < bytes.length; i++) crc = CRC[(crc ^ bytes[i]) & 0xff] ^ (crc >>> 8);
+    }
+    file.crc = (crc ^ 0xffffffff) >>> 0;
+  }
+  let stored = null;
+  if (arena) {
+    arena.handle.flush();
+    arena.handle.close();
+    stored = await arena.file.getFile();
+  }
+  for (const { name, node, crc } of files) {
+    const bytes = node instanceof Spilling ? node.blob(stored) : node.bytes ? node.bytes() : node.read(0, node.size);
+    const size = node.size;
+    const path = new TextEncoder().encode(name);
+    const big = size >= 0xffffffff || at >= 0xffffffff;
+    const extra = big ? 20 : 0;
+    const local = new DataView(new ArrayBuffer(30 + path.length + extra));
+    local.setUint32(0, 0x04034b50, true);
+    local.setUint16(4, big ? 45 : 20, true);
+    local.setUint16(6, 0x0800, true);
+    local.setUint32(14, crc, true);
+    local.setUint32(18, big ? 0xffffffff : size, true);
+    local.setUint32(22, big ? 0xffffffff : size, true);
+    local.setUint16(26, path.length, true);
+    local.setUint16(28, extra, true);
+    new Uint8Array(local.buffer).set(path, 30);
+    if (big) {
+      local.setUint16(30 + path.length, 1, true);
+      local.setUint16(32 + path.length, 16, true);
+      local.setBigUint64(34 + path.length, BigInt(size), true);
+      local.setBigUint64(42 + path.length, BigInt(size), true);
+    }
+    central.push({ path, crc, size, offset: at, run: /(\.sh|\/pocket-native)$/.test(name) });
+    parts.push(local.buffer, bytes);
+    at += local.byteLength + size;
+  }
   const start = at;
   for (const { path, crc, size, offset, run } of central) {
     const big = size >= 0xffffffff || offset >= 0xffffffff;

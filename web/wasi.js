@@ -52,6 +52,73 @@ export class File {
   }
 }
 
+// past SPILL bytes a file goes to an arena on disk, the origin's private
+// file system, in chunks of CHUNK: a big game's C and copy of the ROM don't
+// fit in a page's memory. arena: { handle: a FileSystemSyncAccessHandle,
+// free: [], end: 0 }
+const CHUNK = 1 << 20, SPILL = 1 << 20;
+const ZEROS = new Uint8Array(CHUNK);
+
+export class Spilling extends File {
+  constructor(arena) {
+    super();
+    this.arena = arena;
+    this.chunks = null;
+  }
+  read(at, length) {
+    if (!this.chunks) return super.read(at, length);
+    const out = new Uint8Array(Math.max(0, Math.min(this.size, at + length) - at));
+    this.each(at, out.length, (place, from, to) => this.arena.handle.read(out.subarray(from, to), { at: place }));
+    return out;
+  }
+  write(at, bytes) {
+    if (!this.chunks) {
+      if (Math.max(this.size, at + bytes.length) <= SPILL) return super.write(at, bytes);
+      const held = this.data.subarray(0, this.size);
+      this.chunks = [];
+      this.data = new Uint8Array(0);
+      this.size = 0;
+      this.write(0, held);
+    }
+    // a gap written as zeros, so all below size has been written
+    while (this.size < at) this.write(this.size, ZEROS.subarray(0, Math.min(CHUNK, at - this.size)));
+    this.each(at, bytes.length, (place, from, to) => this.arena.handle.write(bytes.subarray(from, to), { at: place }));
+    this.size = Math.max(this.size, at + bytes.length);
+  }
+  // each piece of at..at+length in its chunk, the chunks taken as needed
+  each(at, length, act) {
+    for (let done = 0; done < length; ) {
+      const offset = at + done, index = Math.floor(offset / CHUNK), within = offset % CHUNK;
+      while (this.chunks.length <= index) {
+        this.chunks.push(this.arena.free.length ? this.arena.free.pop() : (this.arena.end += CHUNK) - CHUNK);
+      }
+      const piece = Math.min(CHUNK - within, length - done);
+      act(this.chunks[index] + within, done, done + piece);
+      done += piece;
+    }
+  }
+  truncate(size) {
+    if (!this.chunks || size > this.size) return super.truncate(size);
+    this.arena.free.push(...this.chunks.splice(Math.ceil(size / CHUNK)));
+    this.size = size;
+  }
+  bytes() {
+    return this.chunks ? this.read(0, this.size) : super.bytes();
+  }
+  // its chunks back to the arena, once nothing reads it
+  free() {
+    if (this.chunks) this.arena.free.push(...this.chunks);
+    this.chunks = null;
+    this.data = new Uint8Array(0);
+    this.size = 0;
+  }
+  // the file as pieces of the arena's own File, once the handle is closed
+  blob(arena) {
+    if (!this.chunks) return new Blob([super.bytes()]);
+    return new Blob(this.chunks.map((chunk, i) => arena.slice(chunk, chunk + Math.min(CHUNK, this.size - i * CHUNK))));
+  }
+}
+
 // a read-only file read through its reader, as a person's ROM
 export class Outside {
   constructor(reader) {
@@ -87,7 +154,8 @@ export function put(dir, path, file) {
 export class Wasi {
   // args: the program's arguments, its name first; env: { NAME: value };
   // preopens: { "/work": Dir }; say: what it prints, a line at a time
-  constructor({ args, env = {}, preopens, say = () => {} }) {
+  constructor({ args, env = {}, preopens, say = () => {}, make = () => new File() }) {
+    this.make = make;
     this.args = args;
     this.env = Object.entries(env).map(([key, value]) => `${key}=${value}`);
     this.fds = new Map();
@@ -119,6 +187,10 @@ export class Wasi {
 
   view() {
     return new DataView(this.memory.buffer);
+  }
+  // a file gone from its folder, freed when no fd has it open
+  drop(node) {
+    if (node.free && ![...this.fds.values()].some((file) => file.node === node)) node.free();
   }
   bytes(at, length) {
     return new Uint8Array(this.memory.buffer, at, length);
@@ -369,7 +441,7 @@ export class Wasi {
         if (node && create && exclusive) return E.EXIST;
         if (!node) {
           if (!create) return E.NOENT;
-          node = new File();
+          node = w.make();
           found.dir.entries.set(found.name, node);
         }
         if (directory && !(node instanceof Dir)) return E.NOTDIR;
@@ -411,6 +483,7 @@ export class Wasi {
         if (!found.node) return E.NOENT;
         if (found.node instanceof Dir) return E.ISDIR;
         found.dir.entries.delete(found.name);
+        w.drop(found.node);
         return E.SUCCESS;
       },
       path_rename: (fd, at, length, to_fd, to_at, to_length) => {
@@ -418,6 +491,7 @@ export class Wasi {
         if (from.error || to.error) return from.error || to.error;
         if (!from.node) return E.NOENT;
         from.dir.entries.delete(from.name);
+        if (to.node && to.node !== from.node) w.drop(to.node);
         to.dir.entries.set(to.name, from.node);
         return E.SUCCESS;
       },
