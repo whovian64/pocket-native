@@ -43,6 +43,7 @@ struct Saved {
     out: PathBuf,
     keys: Option<PathBuf>,
     precache: bool,
+    game_only: bool,
 }
 
 impl Saved {
@@ -53,6 +54,7 @@ impl Saved {
             out: value("out=").unwrap_or_else(|| kit.join("build")),
             keys: value("keys=").or_else(|| Some(kit.join("aes_keys.txt")).filter(|keys| keys.is_file())),
             precache: text.lines().any(|line| line == "precache=1"),
+            game_only: text.lines().any(|line| line == "game_only=1"),
         }
     }
 
@@ -63,6 +65,9 @@ impl Saved {
         }
         if self.precache {
             text += "precache=1\n";
+        }
+        if self.game_only {
+            text += "game_only=1\n";
         }
         let _ = std::fs::write(kit.join("kit.txt"), text);
     }
@@ -157,7 +162,7 @@ impl App {
 
     fn start(&mut self, kind: Kind) {
         let roms: Vec<PathBuf> = self.games.iter().filter(|game| game.selected).map(|game| game.path.clone()).collect();
-        match Job::start(&self.kit, kind, &self.saved.out, self.saved.keys.as_deref(), self.saved.precache, &roms) {
+        match Job::start(&self.kit, kind, &self.saved.out, self.saved.keys.as_deref(), self.saved.precache, self.saved.game_only, &roms) {
             Ok(job) => {
                 self.job = Some(job);
                 self.message = None;
@@ -327,6 +332,11 @@ impl eframe::App for App {
             let precache = egui::Checkbox::new(&mut self.saved.precache, "Precache shaders");
             let hint = "Works out the shaders a game's 3D models need from its files, for the handheld to build the first time the game starts instead of while you play. That first start takes longer. Shaders it can't work out are built as the game needs them, as before.";
             if ui.add_enabled(idle, precache).on_hover_text(hint).changed() {
+                self.saved.store(&self.kit);
+            }
+            let game_only = egui::Checkbox::new(&mut self.saved.game_only, "Build games only");
+            let hint = "For a handheld or the Android app that already has Pocket Native: the build has just the games, without Pocket Native itself. Copy the \"Pocket Native\" folder it makes over the one you have; the games go in beside the ones there.";
+            if ui.add_enabled(idle, game_only).on_hover_text(hint).changed() {
                 self.saved.store(&self.kit);
             }
             ui.add_space(4.0);

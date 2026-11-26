@@ -53,7 +53,9 @@ echo "== $id ${name:-(no profile yet)}"
 
 echo "== building the recompiler and Pocket Native"
 cargo build --release --locked -p recomp3ds --bin 3dsrecomp
-cargo build --release --locked --target aarch64-unknown-linux-gnu -p pocket-native
+if [ -z "${PN_GAME_ONLY:-}" ]; then
+    cargo build --release --locked --target aarch64-unknown-linux-gnu -p pocket-native
+fi
 
 echo "== recompiling the game for the handheld"
 # where the handheld had to interpret, which it writes beside the game on
@@ -108,11 +110,16 @@ echo "== putting Pocket Native together"
 top="/out/Pocket Native"
 pn="$top/pocket-native"
 mkdir -p "$pn/games/$id/sysdata"
-aarch64-linux-gnu-strip -o "$pn/pocket-native" "$CARGO_TARGET_DIR/aarch64-unknown-linux-gnu/release/pocket-native"
-rm -rf "$pn/titles" && cp -r titles "$pn/titles"
-cp scripts/device/run.sh scripts/device/power.sh scripts/device/3ds.sh "$pn/"
-cp LICENSE CREDITS.md assets/fonts/OFL.txt "$pn/"
-python3 tools/third_party.py "$pn/THIRD_PARTY_LICENSES.txt" >/dev/null
+# Pocket Native itself, unless only the game is wanted, for a card or the
+# Android app that has it already
+if [ -z "${PN_GAME_ONLY:-}" ]; then
+    aarch64-linux-gnu-strip -o "$pn/pocket-native" "$CARGO_TARGET_DIR/aarch64-unknown-linux-gnu/release/pocket-native"
+    rm -rf "$pn/titles" && cp -r titles "$pn/titles"
+    cp scripts/device/run.sh scripts/device/power.sh scripts/device/3ds.sh "$pn/"
+    cp LICENSE CREDITS.md assets/fonts/OFL.txt "$pn/"
+    python3 tools/third_party.py "$pn/THIRD_PARTY_LICENSES.txt" >/dev/null
+    chmod +x "$pn/run.sh" "$pn/power.sh" "$pn/3ds.sh" "$pn/pocket-native"
+fi
 aarch64-linux-gnu-strip -o "$pn/games/$id/title.so" "/work/recomp/$id/$id.so"
 cp /work/shared_font.bin "$pn/games/$id/sysdata/shared_font.bin"
 # Mii heads, experimental: the console's Mii parts from the kit's folder, a
@@ -157,5 +164,5 @@ rm -f /work/game.*
 # FAT cards and Windows take no colons and a few other characters in a name
 launcher="$top/$(printf %s "${name:-$id}" | sed 's/: / - /g; s/[\\/:*?"<>|]//g').sh"
 printf '#!/bin/bash\nexec "$(dirname "$0")/pocket-native/run.sh" %s\n' "$id" > "$launcher"
-chmod +x "$launcher" "$pn/run.sh" "$pn/power.sh" "$pn/3ds.sh" "$pn/pocket-native"
+chmod +x "$launcher"
 echo "== done: copy \"Pocket Native\" into roms/ports on the handheld's card"

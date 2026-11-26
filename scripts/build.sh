@@ -1,12 +1,14 @@
 #!/bin/bash
-# build.sh <rom>... [--keys aes_keys.txt] [--out dir] [--precache] [--wait]
+# build.sh <rom>... [--keys aes_keys.txt] [--out dir] [--precache] [--game-only] [--wait]
 #
 # Builds Pocket Native and games for the handheld from your own ROMs,
 # .3ds/.cci or .cia files, compressed (.zcci/.zcia) or not, with your
 # console's aes_keys.txt where they are encrypted, on this PC with a kit
 # that carries its programs, else inside a container (podman or docker). With no ROM it asks for them, --precache (or
 # PN_PRECACHE=1) lists the shaders the games' models need for the handheld
-# to build when a game first starts, and --wait waits for Enter at the end.
+# to build when a game first starts, --game-only (or PN_GAME_ONLY=1) leaves
+# Pocket Native itself out, for a card or the Android app that has it
+# already, and --wait waits for Enter at the end.
 # Leaves "Pocket Native" in the output directory, build/ by default, to copy
 # into roms/ports on the card.
 set -euo pipefail
@@ -18,6 +20,7 @@ while [ $# -gt 0 ]; do
         --keys) keys="$(realpath "$2")"; shift 2 ;;
         --out) out="$(realpath -m "$2")"; shift 2 ;;
         --precache) export PN_PRECACHE=1; shift ;;
+        --game-only) export PN_GAME_ONLY=1; shift ;;
         --wait) trap 'code=$?; read -rp "press Enter to close " _ || true; exit $code' EXIT; shift ;;
         -h|--help) sed -n '2,10p' "$0"; exit 0 ;;
         *) roms+=("$(realpath -m "$1")"); shift ;;
@@ -92,7 +95,7 @@ if [ -n "$native" ]; then
     for rom in "${roms[@]}"; do
         keys_for "$rom"
         RECOMP_TARGET=aarch64-linux-gnu CC="$zig" RECOMP_A64=1 RECOMP_CFLAGS=-DRECOMP_FASTMEM \
-            "$repo/bin/3dsrecomp" kit "$rom" "$out" --kit "$repo" --work "$out/.work" ${rom_keys:+--keys "$rom_keys"} ${PN_PRECACHE:+--precache} || failed+=("$rom")
+            "$repo/bin/3dsrecomp" kit "$rom" "$out" --kit "$repo" --work "$out/.work" ${rom_keys:+--keys "$rom_keys"} ${PN_PRECACHE:+--precache} ${PN_GAME_ONLY:+--game-only} || failed+=("$rom")
     done
     roms=()
     if [ ${#failed[@]} -gt 0 ] && [ -n "$engine" ]; then
@@ -120,7 +123,7 @@ for rom in "${roms[@]}"; do
         mounts+=(-v "$(dirname "$rom_keys"):/keys:ro")
         args+=("/keys/$(basename "$rom_keys")")
     fi
-    "$engine" run --rm "${user[@]}" "${mounts[@]}" -e CARGO_HOME=/work/cargo -e CARGO_TARGET_DIR=/work/target -e HOME=/work -e PN_PRECACHE="${PN_PRECACHE:-}" \
+    "$engine" run --rm "${user[@]}" "${mounts[@]}" -e CARGO_HOME=/work/cargo -e CARGO_TARGET_DIR=/work/target -e HOME=/work -e PN_PRECACHE="${PN_PRECACHE:-}" -e PN_GAME_ONLY="${PN_GAME_ONLY:-}" \
         "$image" bash /src/scripts/container/inside.sh "${args[@]}" || failed+=("$rom")
 done
 bash "$repo/scripts/update.sh" --check || true
