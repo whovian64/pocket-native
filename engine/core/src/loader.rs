@@ -36,8 +36,9 @@ pub fn load(path: impl AsRef<std::path::Path>, mut config: Config) -> Result<Sys
     // 3DS has it; a New 3DS is one all the way through
     let n3ds_memory = zakuro_fs::n3ds_application_memory(exheader.n3ds_system_mode);
     // the New 3DS's own games have their unique ids from 0xF7000, as
-    // Xenoblade Chronicles 3D, whose header still says Old 3DS
-    let n3ds_only = (0xF7000..0xF8000).contains(&(title.program_id() >> 8 & 0xF_FFFF));
+    // Xenoblade Chronicles 3D, whose header still says Old 3DS, or a KTR
+    // product code, as Minecraft's, which panics in an Old 3DS's memory
+    let n3ds_only = (0xF7000..0xF8000).contains(&(title.program_id() >> 8 & 0xF_FFFF)) || title.ncch.product_code.starts_with("KTR");
     config.new3ds = title.ncch.platform() == 2 || n3ds_only || config.new3ds && n3ds_memory.is_some();
     if config.new3ds {
         config.model = ConsoleModel::New3ds;

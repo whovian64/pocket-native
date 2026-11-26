@@ -115,9 +115,18 @@ pub fn handle(
                 buffer.reply(&mut system.memory, command, &[]);
                 true
             }
+            // GetUuid(slot, unique id), the account's UUID, which works
+            // offline: Minecraft panics without one
+            0x000E if service.starts_with("act") => {
+                buffer.reply(&mut system.memory, command, &ACCOUNT_UUID);
+                true
+            }
             _ => false,
         },
 
         _ => false,
     }
 }
+
+/// the one account's UUID, the same on every run.
+const ACCOUNT_UUID: [u32; 4] = [0x5A61_6B75, 0x726F_4000, 0x8000_0000, 0x0000_0001];
