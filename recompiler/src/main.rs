@@ -25,7 +25,7 @@ usage, 3dsrecomp analyze <rom>
        3dsrecomp shaders <rom> [<dir> [precache [<title list> [<other titles' lists>...]]]]
        3dsrecomp learn <rom> <a run's shaders.txt> <title list>
        3dsrecomp decrypt <.cia or .3ds> <out.3ds> [--keys <aes_keys.txt>]
-       3dsrecomp kit <rom> <out> [--kit <dir>] [--work <dir>] [--keys <aes_keys.txt>] [--precache]
+       3dsrecomp kit <rom> <out> [--kit <dir>] [--work <dir>] [--keys <aes_keys.txt>] [--precache] [--game-only] [--prepare | --finish]
 
 build without a dir works in the cache and installs the library where
 Zakuro finds it on its own. shaders with precache also lists the shaders
@@ -50,6 +50,10 @@ struct Options {
     kit: Option<PathBuf>,
     work: Option<PathBuf>,
     precache: bool,
+    game_only: bool,
+    /// a kit build in two halves for a host that compiles between them:
+    /// "prepare" writes the C and the commands for it, "finish" the rest.
+    step: Option<&'static str>,
     keys: Option<PathBuf>,
 }
 
@@ -71,6 +75,9 @@ fn main() {
             "--kit" => options.kit = Some(value().into()),
             "--work" => options.work = Some(value().into()),
             "--precache" => options.precache = true,
+            "--game-only" => options.game_only = true,
+            "--prepare" => options.step = Some("prepare"),
+            "--finish" => options.step = Some("finish"),
             "--keys" => options.keys = Some(value().into()),
             other if other.starts_with("--") => {
                 eprintln!("unknown option {other}\n{USAGE}");
@@ -98,8 +105,13 @@ fn main() {
         ["kit", rom, out] => {
             let kit_dir = options.kit.unwrap_or_else(|| PathBuf::from("."));
             let work = options.work.unwrap_or_else(|| build::cache_dir(0).with_file_name("kit"));
-            let kit = kit::Kit { rom: Path::new(rom), out: Path::new(out), kit: &kit_dir, work: &work, precache: options.precache, keys: options.keys.as_deref(), game_only: false, fetch: None };
-            if let Err(error) = kit::run(&kit, &print_event) {
+            let kit = kit::Kit { rom: Path::new(rom), out: Path::new(out), kit: &kit_dir, work: &work, precache: options.precache, keys: options.keys.as_deref(), game_only: options.game_only, fetch: None };
+            let done = match options.step {
+                Some("prepare") => kit::prepare(&kit, &print_event).and_then(|prepared| write_plan(&prepared, &work)),
+                Some(_) => kit::Prepared::load(&work).and_then(|prepared| kit::finish(&kit, &prepared, &print_event)),
+                None => kit::run(&kit, &print_event),
+            };
+            if let Err(error) = done {
                 eprintln!("{error}");
                 exit(1);
             }
@@ -159,6 +171,35 @@ fn print_event(event: Event) {
         Event::Built { library, took } => println!("built {} in {took:.1?}", library.display()),
         Event::Installed(path) => println!("installed {}, which Zakuro runs for the game from now on", path.display()),
     }
+}
+
+/// the commands that compile the prepared C and link it, as plan.json in
+/// work: {"compile": [[program, arguments...], ...], "link": [program, ...]}
+fn write_plan(prepared: &kit::Prepared, work: &Path) -> Result<(), String> {
+    let quoted = |text: &std::ffi::OsStr| {
+        let text = text.to_string_lossy();
+        let mut out = String::from("\"");
+        for c in text.chars() {
+            match c {
+                '"' => out += "\\\"",
+                '\\' => out += "\\\\",
+                c if (c as u32) < 0x20 => out += &format!("\\u{:04x}", c as u32),
+                c => out.push(c),
+            }
+        }
+        out + "\""
+    };
+    let command = |command: &std::process::Command| {
+        let words: Vec<String> = std::iter::once(command.get_program()).chain(command.get_args()).map(quoted).collect();
+        format!("[{}]", words.join(", "))
+    };
+    let mut commands = recomp3ds::compile::plan(&prepared.dir, &prepared.sources, &prepared.library);
+    let link = commands.pop().map(|link| command(&link)).unwrap_or_default();
+    let compiles: Vec<String> = commands.iter().map(command).collect();
+    let path = work.join("plan.json");
+    std::fs::write(&path, format!("{{\"compile\": [\n{}\n], \"link\": {link}}}\n", compiles.join(",\n"))).map_err(|e| format!("{}, {e}", path.display()))?;
+    println!("the commands to compile it are in {}", path.display());
+    Ok(())
 }
 
 /// a Cargo project at dir that builds the title into a program of its own.

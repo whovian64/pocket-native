@@ -131,6 +131,34 @@ pub fn jobs() -> usize {
     available_kib().map_or(cores, |kib| cores.min((kib / COMPILER_KIB).max(1)))
 }
 
+/// the compiler with what every file of dir is compiled with, and more
+/// flags from RECOMP_CFLAGS, -DRECOMP_FASTMEM for code that reaches memory
+/// through the host's view of all of it.
+fn base_command(compiler: &str, dir: &Path) -> Command {
+    let extra = std::env::var("RECOMP_CFLAGS").unwrap_or_default();
+    let mut command = compiler_command(compiler);
+    command.args(FLAGS).args(if for_windows() { &[][..] } else { UNIX_FLAGS }).args(extra.split_whitespace()).arg("-I").arg(dir);
+    command
+}
+
+/// what compile would run, unrun: each file's compile, then the link, for
+/// a host that runs them its own way, a web page's compiler.
+pub fn plan(dir: &Path, sources: &[String], library: &Path) -> Vec<Command> {
+    let compiler = compiler();
+    let objects: Vec<PathBuf> = sources.iter().map(|source| dir.join(source).with_extension("o")).collect();
+    let mut commands: Vec<Command> = sources
+        .iter()
+        .zip(&objects)
+        .map(|(source, object)| {
+            let mut command = base_command(&compiler, dir);
+            command.arg("-c").arg(dir.join(source)).arg("-o").arg(object);
+            command
+        })
+        .collect();
+    commands.push(link_command(&objects, library));
+    commands
+}
+
 /// compiles sources, file names inside dir, each into an object beside it,
 /// stopping when progress says so. another file starts only while memory
 /// has room for it, and one that fails beside others, gcc killed for
@@ -144,15 +172,7 @@ pub fn objects(dir: &Path, sources: &[String], progress: Progress) -> Result<Vec
     let done = AtomicUsize::new(0);
     let stopped = AtomicBool::new(false);
     let failures = Mutex::new(Vec::new());
-    // more flags for the compiler, RECOMP_CFLAGS=-DRECOMP_FASTMEM for code
-    // that reaches memory through the host's view of all of it
-    let extra = std::env::var("RECOMP_CFLAGS").unwrap_or_default();
-    let extra = extra.as_str();
-    let command = || {
-        let mut command = compiler_command(&compiler);
-        command.args(FLAGS).args(if for_windows() { &[][..] } else { UNIX_FLAGS }).args(extra.split_whitespace()).arg("-I").arg(dir);
-        command
-    };
+    let command = || base_command(&compiler, dir);
     let compiles = |source: &String| {
         let path = dir.join(source);
         let object = path.with_extension("o");
@@ -284,15 +304,36 @@ fn assemble_far(compiler: &str, assembly: &Path, object: &Path) -> bool {
 /// links objects into a shared library. on Windows gcc's runtime goes in
 /// with it, so the DLL needs no other DLL beside it.
 pub fn shared(objects: &[PathBuf], library: &Path) -> Result<(), String> {
-    // ld.lld run itself, RECOMP_LD, where the compiler couldn't run it, as
-    // on Android: for the handhelds, nothing left to find at load time
+    let mut command = link_command(objects, library);
+    let first = command.output();
+    if first.as_ref().is_ok_and(|output| output.status.success()) {
+        return Ok(());
+    }
+    // the build image's ld puts no long branch stub in for a call to a
+    // hidden function out of reach, as past 128 MB of a big game's code:
+    // gold does
+    if !for_windows() && std::env::var_os("RECOMP_LD").is_none() && compiler().contains("gcc") && command.arg("-fuse-ld=gold").status().is_ok_and(|status| status.success()) {
+        return Ok(());
+    }
+    match first {
+        Ok(output) => {
+            let said = String::from_utf8_lossy(&output.stderr);
+            let said = said.trim();
+            let from = (said.len().saturating_sub(4000)..=said.len()).find(|&at| said.is_char_boundary(at)).unwrap_or(0);
+            Err(format!("linking failed, {}", &said[from..]))
+        }
+        Err(error) => Err(format!("could not run the linker, {error}")),
+    }
+}
+
+/// the link: ld.lld run itself, RECOMP_LD, where the compiler can't run it,
+/// as on Android, for the handhelds with nothing left to find at load time;
+/// else through the compiler.
+fn link_command(objects: &[PathBuf], library: &Path) -> Command {
     if let Some(ld) = std::env::var_os("RECOMP_LD").filter(|ld| !ld.is_empty()) {
-        let output = program(ld).args(["-shared", "--eh-frame-hdr", "--no-undefined", "-o"]).arg(library).args(objects).output();
-        return match output {
-            Ok(output) if output.status.success() => Ok(()),
-            Ok(output) => Err(format!("linking failed, {}", String::from_utf8_lossy(&output.stderr).trim())),
-            Err(error) => Err(format!("could not run ld.lld, {error}")),
-        };
+        let mut command = program(ld);
+        command.args(["-shared", "--eh-frame-hdr", "--no-undefined", "-o"]).arg(library).args(objects);
+        return command;
     }
     let compiler = compiler();
     let (windows, clang) = (for_windows(), clang(&compiler));
@@ -317,20 +358,7 @@ pub fn shared(objects: &[PathBuf], library: &Path) -> Result<(), String> {
     if !windows && compiler.contains("gcc") {
         command.arg("-lgcc");
     }
-    let first = command.output();
-    if first.as_ref().is_ok_and(|output| output.status.success()) {
-        return Ok(());
-    }
-    // the build image's ld puts no long branch stub in for a call to a
-    // hidden function out of reach, as past 128 MB of a big game's code:
-    // gold does
-    if !windows && compiler.contains("gcc") && command.arg("-fuse-ld=gold").status().is_ok_and(|status| status.success()) {
-        return Ok(());
-    }
-    if let Ok(output) = first {
-        eprint!("{}", String::from_utf8_lossy(&output.stderr));
-    }
-    Err("linking failed".to_owned())
+    command
 }
 
 /// puts objects into a static library.

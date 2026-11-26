@@ -42,6 +42,60 @@ impl Kit<'_> {
 
 /// the build, saying how it goes through events as build::build does.
 pub fn run(kit: &Kit, events: &(dyn Fn(Event) + Sync)) -> Result<(), String> {
+    crate::compile::check()?;
+    let prepared = prepare(kit, events)?;
+    let start = std::time::Instant::now();
+    events(Event::Note(format!("compiling {} files, {} at a time, the longest part", prepared.sources.len(), crate::compile::jobs())));
+    let progress = |done, total| {
+        events(Event::Compiled { done, total });
+        true
+    };
+    crate::compile::compile(&prepared.dir, &prepared.sources, &prepared.library, &progress)?;
+    events(Event::Built { library: prepared.library.clone(), took: start.elapsed() });
+    finish(kit, &prepared, events)
+}
+
+/// what prepare leaves for the compile and finish: the game unpacked, its
+/// title id, and its C, in dir, with the library it compiles to.
+pub struct Prepared {
+    pub game: PathBuf,
+    pub id: String,
+    pub dir: PathBuf,
+    pub sources: Vec<String>,
+    pub library: PathBuf,
+}
+
+impl Prepared {
+    /// kept in the work folder, for a host that compiles between two runs.
+    fn path(work: &Path) -> PathBuf {
+        work.join("prepared.txt")
+    }
+
+    pub fn save(&self, work: &Path) -> Result<(), String> {
+        let mut text = format!("game\t{}\nid\t{}\ndir\t{}\nlibrary\t{}\n", self.game.display(), self.id, self.dir.display(), self.library.display());
+        self.sources.iter().for_each(|source| text += &format!("source\t{source}\n"));
+        std::fs::write(Self::path(work), text).map_err(|e| format!("{}, {e}", Self::path(work).display()))
+    }
+
+    pub fn load(work: &Path) -> Result<Prepared, String> {
+        let text = std::fs::read_to_string(Self::path(work)).map_err(|e| format!("{}, {e}, the game isn't prepared", Self::path(work).display()))?;
+        let mut prepared = Prepared { game: PathBuf::new(), id: String::new(), dir: PathBuf::new(), sources: Vec::new(), library: PathBuf::new() };
+        for (key, value) in text.lines().filter_map(|line| line.split_once('\t')) {
+            match key {
+                "game" => prepared.game = value.into(),
+                "id" => prepared.id = value.into(),
+                "dir" => prepared.dir = value.into(),
+                "library" => prepared.library = value.into(),
+                "source" => prepared.sources.push(value.into()),
+                _ => {}
+            }
+        }
+        Ok(prepared)
+    }
+}
+
+/// the game unpacked and recompiled to C, up to its compile.
+pub fn prepare(kit: &Kit, events: &(dyn Fn(Event) + Sync)) -> Result<Prepared, String> {
     let at = |path: &Path, error: std::io::Error| format!("{}, {error}", path.display());
     let say = |text: String| events(Event::Note(text));
     std::fs::create_dir_all(kit.work).map_err(|e| at(kit.work, e))?;
@@ -58,22 +112,37 @@ pub fn run(kit: &Kit, events: &(dyn Fn(Event) + Sync)) -> Result<(), String> {
         .and_then(|profile| profile.lines().find_map(|line| line.strip_prefix("name = \"")?.strip_suffix('"').map(str::to_owned)));
     say(format!("== {id} {}", name.as_deref().unwrap_or("(no profile yet)")));
 
-    let top = kit.out.join("Pocket Native");
-    let pn = top.join("pocket-native");
-    let games = pn.join("games").join(&id);
-
     say("== recompiling the game for the handheld".to_owned());
     // the places the handheld ran the interpreter at, for the build to take,
     // and none of this PC's own
-    let played = games.join("title.hints");
+    let played = kit.out.join("Pocket Native").join("pocket-native").join("games").join(&id).join("title.hints");
     std::env::set_var("RECOMP_HINTS", &played);
     if std::fs::metadata(&played).is_ok_and(|meta| meta.len() > 0) {
         say("== with the places the handheld interpreted".to_owned());
     }
     let recomp = kit.work.join("recomp").join(&id);
     let overrides = kit.kit.join("titles").join(&id).join("overrides");
-    let options = build::Options { dir: Some(&recomp), overrides: overrides.is_dir().then_some(overrides.as_path()), cancel: None };
-    build::build(&game, &options, events)?;
+    let generated = build::generate(&game, |_| recomp.clone(), overrides.is_dir().then_some(overrides.as_path()), events)?;
+    if let Some(parts) = generated.title.mii_parts() {
+        std::fs::write(generated.dir.join("CFL_Res.dat"), parts).map_err(|error| format!("could not write the Mii parts, {error}"))?;
+        say("the game carries the console's Mii parts, kept for Mii heads (experimental)".to_owned());
+    }
+    let library = generated.dir.join(recomp_abi::library_name(generated.title.program_id()));
+    let prepared = Prepared { game, id, dir: generated.dir, sources: generated.sources, library };
+    prepared.save(kit.work)?;
+    Ok(prepared)
+}
+
+/// what comes after the compile: the shaders, the font, and Pocket Native
+/// put together around the game.
+pub fn finish(kit: &Kit, prepared: &Prepared, events: &(dyn Fn(Event) + Sync)) -> Result<(), String> {
+    let at = |path: &Path, error: std::io::Error| format!("{}, {error}", path.display());
+    let say = |text: String| events(Event::Note(text));
+    let (game, id) = (&prepared.game, &prepared.id);
+    let keys = kit.keys.map(decrypt::load_keys).transpose()?;
+    let top = kit.out.join("Pocket Native");
+    let pn = top.join("pocket-native");
+    let games = pn.join("games").join(id);
 
     say("== finding the game's shaders".to_owned());
     // the title's own list first, with what the handheld built while it
@@ -133,9 +202,9 @@ pub fn run(kit: &Kit, events: &(dyn Fn(Event) + Sync)) -> Result<(), String> {
             copy(&from, &pn.join(from.file_name().unwrap_or_default()))?;
         }
     }
-    stripped(&recomp.join(recomp_abi::library_name(u64::from_str_radix(&id, 16).unwrap_or(0))), &games.join("title.so"))?;
+    stripped(&prepared.library, &games.join("title.so"))?;
     copy(&font, &sysdata.join("shared_font.bin"))?;
-    mii_parts_everywhere(kit, keys.as_ref(), &recomp, &pn, &say)?;
+    mii_parts_everywhere(kit, keys.as_ref(), &prepared.dir, &pn, &say)?;
 
     say("== copying the game".to_owned());
     let size = trimmed_size(&game).map_err(|e| at(&game, e))?;
@@ -154,7 +223,7 @@ pub fn run(kit: &Kit, events: &(dyn Fn(Event) + Sync)) -> Result<(), String> {
             }
         }
     }
-    let _ = std::fs::remove_dir_all(&cache);
+    let _ = std::fs::remove_dir_all(kit.work.join("zig-cache"));
     Ok(())
 }
 
