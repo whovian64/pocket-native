@@ -511,7 +511,7 @@ impl Ring {
                 if !base.is_null() {
                     return Ok(Ring { buffer, size, offset: 0, align, laps: 0, mapped: Some((base, Default::default())) });
                 }
-                log::warn!("could not map a buffer for good, GL error {:#x}, written through GL instead", gl.get_error());
+                log::warn!("could not map a buffer for good, GL error {:#x}, written through GL instead: target {target:#x}, {} KiB", gl.get_error(), size >> 10);
                 gl.delete_buffer(buffer);
                 buffer = gl.create_buffer()?;
                 gl.bind_buffer(target, Some(buffer));
