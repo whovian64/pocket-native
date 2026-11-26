@@ -28,6 +28,7 @@ pub mod discover;
 pub mod image;
 pub mod kit;
 pub mod overrides;
+pub mod phone;
 pub mod port;
 pub mod precache;
 pub mod rom;

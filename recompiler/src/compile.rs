@@ -36,11 +36,25 @@ fn zig(compiler: &str) -> bool {
     Path::new(compiler).file_stem().is_some_and(|stem| stem == "zig")
 }
 
+/// a tool to run, through RECOMP_LOADER when there is one: Android runs no
+/// program an app downloaded, but its loader, /system/bin/linker64, runs
+/// one it is given.
+pub fn program(tool: impl AsRef<std::ffi::OsStr>) -> Command {
+    match std::env::var_os("RECOMP_LOADER").filter(|loader| !loader.is_empty()) {
+        Some(loader) => {
+            let mut command = Command::new(loader);
+            command.arg(tool);
+            command
+        }
+        None => Command::new(tool),
+    }
+}
+
 /// the compiler, given the target when it is clang, which builds for any.
 /// zig's cc checks for undefined behaviour and writes debug information
 /// unless told not to, plain clang doesn't.
 fn compiler_command(compiler: &str) -> Command {
-    let mut command = Command::new(compiler);
+    let mut command = program(compiler);
     if zig(compiler) {
         command.args(["cc", "-fno-sanitize=all", "-g0"]);
     }
@@ -56,7 +70,7 @@ pub type Progress<'a> = &'a (dyn Fn(usize, usize) -> bool + Sync);
 
 /// whether a program runs, asked for its version.
 fn runs(program: &str) -> bool {
-    Command::new(program).arg(if zig(program) { "version" } else { "--version" }).stdout(Stdio::null()).stderr(Stdio::null()).status().is_ok_and(|s| s.success())
+    self::program(program).arg(if zig(program) { "version" } else { "--version" }).stdout(Stdio::null()).stderr(Stdio::null()).status().is_ok_and(|s| s.success())
 }
 
 /// the first of the tools that runs, or the one named in variable.
@@ -109,6 +123,10 @@ fn available_kib() -> Option<usize> {
 /// how many files compile at once to begin with: one a core, as many as
 /// memory has room for, Docker on Windows giving its VM half the PC's.
 pub fn jobs() -> usize {
+    // as many as a phone's fast cores, RECOMP_JOBS, its slow ones not worth one
+    if let Some(jobs) = std::env::var("RECOMP_JOBS").ok().and_then(|jobs| jobs.parse().ok()).filter(|&jobs: &usize| jobs > 0) {
+        return jobs;
+    }
     let cores = std::thread::available_parallelism().map_or(4, |n| n.get());
     available_kib().map_or(cores, |kib| cores.min((kib / COMPILER_KIB).max(1)))
 }
@@ -266,6 +284,16 @@ fn assemble_far(compiler: &str, assembly: &Path, object: &Path) -> bool {
 /// links objects into a shared library. on Windows gcc's runtime goes in
 /// with it, so the DLL needs no other DLL beside it.
 pub fn shared(objects: &[PathBuf], library: &Path) -> Result<(), String> {
+    // ld.lld run itself, RECOMP_LD, where the compiler couldn't run it, as
+    // on Android: for the handhelds, nothing left to find at load time
+    if let Some(ld) = std::env::var_os("RECOMP_LD").filter(|ld| !ld.is_empty()) {
+        let output = program(ld).args(["-shared", "--eh-frame-hdr", "--no-undefined", "-o"]).arg(library).args(objects).output();
+        return match output {
+            Ok(output) if output.status.success() => Ok(()),
+            Ok(output) => Err(format!("linking failed, {}", String::from_utf8_lossy(&output.stderr).trim())),
+            Err(error) => Err(format!("could not run ld.lld, {error}")),
+        };
+    }
     let compiler = compiler();
     let (windows, clang) = (for_windows(), clang(&compiler));
     let mut command = compiler_command(&compiler);
@@ -312,7 +340,7 @@ pub fn archive(objects: &[PathBuf], library: &Path) -> Result<(), String> {
         std::fs::remove_file(library).map_err(|e| format!("could not replace {}, {e}", library.display()))?;
     }
     let ar = tool("AR", &["ar", "llvm-ar"]);
-    let status = Command::new(&ar).arg("rcs").arg(library).args(objects).status();
+    let status = program(&ar).arg("rcs").arg(library).args(objects).status();
     match status {
         Ok(status) if status.success() => Ok(()),
         _ => Err("archiving failed".to_owned()),

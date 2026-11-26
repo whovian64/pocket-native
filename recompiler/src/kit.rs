@@ -26,6 +26,18 @@ pub struct Kit<'a> {
     /// the console's aes_keys.txt, for a game still encrypted and its Mii
     /// parts.
     pub keys: Option<&'a Path>,
+    /// only the game's own folder, as the Android app takes it, without
+    /// the handheld's engine, scripts and titles around it.
+    pub game_only: bool,
+    /// how to download a file, where curl isn't there to: an app's or a
+    /// page's own way.
+    pub fetch: Option<&'a (dyn Fn(&str) -> Result<Vec<u8>, String> + Sync)>,
+}
+
+impl Kit<'_> {
+    fn get(&self, url: &str) -> Result<Vec<u8>, String> {
+        self.fetch.map_or_else(|| fetch(url), |fetch| fetch(url))
+    }
 }
 
 /// the build, saying how it goes through events as build::build does.
@@ -102,22 +114,24 @@ pub fn run(kit: &Kit, events: &(dyn Fn(Event) + Sync)) -> Result<(), String> {
     let font = kit.work.join("shared_font.bin");
     if !font.is_file() {
         say("== making the system font".to_owned());
-        std::fs::write(&font, shared_font(&fetch(FONT_URL)?)?).map_err(|e| at(&font, e))?;
+        std::fs::write(&font, shared_font(&kit.get(FONT_URL)?)?).map_err(|e| at(&font, e))?;
     }
 
     say("== putting Pocket Native together".to_owned());
     let sysdata = games.join("sysdata");
     std::fs::create_dir_all(&sysdata).map_err(|e| at(&sysdata, e))?;
-    copy(&kit.kit.join("bin").join("aarch64").join("pocket-native"), &pn.join("pocket-native"))?;
-    let titles = pn.join("titles");
-    let _ = std::fs::remove_dir_all(&titles);
-    copy_tree(&kit.kit.join("titles"), &titles)?;
-    for script in ["run.sh", "power.sh", "3ds.sh"] {
-        copy(&kit.kit.join("scripts").join("device").join(script), &pn.join(script))?;
-    }
-    for licence in ["LICENSE", "CREDITS.md", "assets/fonts/OFL.txt", "bin/aarch64/THIRD_PARTY_LICENSES.txt"] {
-        let from = kit.kit.join(licence);
-        copy(&from, &pn.join(from.file_name().unwrap_or_default()))?;
+    if !kit.game_only {
+        copy(&kit.kit.join("bin").join("aarch64").join("pocket-native"), &pn.join("pocket-native"))?;
+        let titles = pn.join("titles");
+        let _ = std::fs::remove_dir_all(&titles);
+        copy_tree(&kit.kit.join("titles"), &titles)?;
+        for script in ["run.sh", "power.sh", "3ds.sh"] {
+            copy(&kit.kit.join("scripts").join("device").join(script), &pn.join(script))?;
+        }
+        for licence in ["LICENSE", "CREDITS.md", "assets/fonts/OFL.txt", "bin/aarch64/THIRD_PARTY_LICENSES.txt"] {
+            let from = kit.kit.join(licence);
+            copy(&from, &pn.join(from.file_name().unwrap_or_default()))?;
+        }
     }
     stripped(&recomp.join(recomp_abi::library_name(u64::from_str_radix(&id, 16).unwrap_or(0))), &games.join("title.so"))?;
     copy(&font, &sysdata.join("shared_font.bin"))?;
@@ -149,11 +163,11 @@ pub fn run(kit: &Kit, events: &(dyn Fn(Event) + Sync)) -> Result<(), String> {
 fn stripped(from: &Path, to: &Path) -> Result<(), String> {
     let compiler = PathBuf::from(std::env::var_os("CC").unwrap_or_default());
     let llvm = compiler.with_file_name(if cfg!(windows) { "llvm-strip.exe" } else { "llvm-strip" });
-    let mut strip = std::process::Command::new(&compiler);
+    let mut strip = crate::compile::program(&compiler);
     if compiler.file_stem().is_some_and(|stem| stem == "zig") {
         strip.args(["objcopy", "--strip-all"]).args([from, to]);
     } else if llvm.is_file() {
-        strip = std::process::Command::new(&llvm);
+        strip = crate::compile::program(&llvm);
         strip.arg("-o").args([to, from]);
     } else {
         return copy(from, to);
@@ -171,10 +185,15 @@ fn unpacked(rom: &Path, work: &Path, keys: Option<&Keys>, say: &dyn Fn(String)) 
     let mut game = rom.to_path_buf();
     if extension == "zcci" || extension == "zcia" {
         say(format!("== decompressing the .{extension} (Z3DS)"));
-        let data = std::fs::read(rom).map_err(|e| format!("{}, {e}", rom.display()))?;
-        let header = |at: usize, size: usize| data.get(at..at + size).map(|bytes| bytes.iter().rev().fold(0usize, |value, &byte| value << 8 | byte as usize));
-        let skip = header(10, 2).zip(header(12, 4)).map(|(a, b)| a + b).filter(|&skip| skip <= data.len()).ok_or("the Z3DS header is cut short")?;
-        let mut decoder = ruzstd::decoding::StreamingDecoder::new(&data[skip..]).map_err(|e| format!("the Z3DS data, {e}"))?;
+        // read as it goes, a game being up to 4 GiB and a phone or a page
+        // not having that to spare
+        use std::io::{Read, Seek};
+        let mut data = std::fs::File::open(rom).map_err(|e| format!("{}, {e}", rom.display()))?;
+        let mut head = [0u8; 16];
+        data.read_exact(&mut head).map_err(|_| "the Z3DS header is cut short")?;
+        let skip = u16::from_le_bytes([head[10], head[11]]) as u64 + u32::from_le_bytes(head[12..16].try_into().unwrap()) as u64;
+        data.seek(std::io::SeekFrom::Start(skip)).map_err(|e| format!("{}, {e}", rom.display()))?;
+        let mut decoder = ruzstd::decoding::StreamingDecoder::new(std::io::BufReader::new(data)).map_err(|e| format!("the Z3DS data, {e}"))?;
         game = work.join(format!("game.{}", &extension[1..]));
         let mut file = std::fs::File::create(&game).map_err(|e| format!("{}, {e}", game.display()))?;
         std::io::copy(&mut decoder, &mut file).map_err(|e| format!("decompressing, {e}"))?;
@@ -370,13 +389,13 @@ fn mii_parts_everywhere(kit: &Kit, keys: Option<&Keys>, recomp: &Path, pn: &Path
     if let Some(parts) = own {
         write(&kept, &parts)?;
     } else if !kept.is_file() {
-        if let Some(parts) = std::fs::read(recomp.join("CFL_Res.dat")).ok().or_else(|| keys.and_then(|keys| mii_parts_from_nintendo(keys, say))) {
+        if let Some(parts) = std::fs::read(recomp.join("CFL_Res.dat")).ok().or_else(|| keys.and_then(|keys| mii_parts_from_nintendo(kit, keys, say))) {
             write(&kept, &parts)?;
         }
     }
     let placeholder = kit.work.join("mii_placeholder.dat");
     if !kept.is_file() && !placeholder.is_file() {
-        match fetch(MII_URL).map(|header| mii_parts(&header_bytes(&header))) {
+        match kit.get(MII_URL).map(|header| mii_parts(&header_bytes(&header))) {
             Ok(Some(parts)) => write(&placeholder, &parts)?,
             _ => say("== no Mii placeholder, Mii heads stay blank".to_owned()),
         }
@@ -396,9 +415,9 @@ fn mii_parts_everywhere(kit: &Kit, keys: Option<&Keys>, recomp: &Path, pn: &Path
 /// the console's Mii parts from Nintendo's update servers, the way a 3DS gets
 /// its system data: the Mii data title's ticket, metadata and content, the
 /// title key opened with the keys' common key.
-fn mii_parts_from_nintendo(keys: &Keys, say: &dyn Fn(String)) -> Option<Vec<u8>> {
+fn mii_parts_from_nintendo(kit: &Kit, keys: &Keys, say: &dyn Fn(String)) -> Option<Vec<u8>> {
     const CDN: &str = "http://nus.cdn.c.shop.nintendowifi.net/ccs/download/0004009b00010202/";
-    let (ticket, tmd) = match fetch(&format!("{CDN}cetk")).and_then(|ticket| Ok((ticket, fetch(&format!("{CDN}tmd"))?))) {
+    let (ticket, tmd) = match kit.get(&format!("{CDN}cetk")).and_then(|ticket| Ok((ticket, kit.get(&format!("{CDN}tmd"))?))) {
         Ok(both) => both,
         Err(error) => {
             say(format!("== Nintendo's servers can't be reached for the Mii parts, {error}"));
@@ -410,7 +429,7 @@ fn mii_parts_from_nintendo(keys: &Keys, say: &dyn Fn(String)) -> Option<Vec<u8>>
         return None;
     };
     for (id, index, kind, size) in decrypt::contents(&tmd).ok()? {
-        let mut content = fetch(&format!("{CDN}{id:08x}")).ok()?;
+        let mut content = kit.get(&format!("{CDN}{id:08x}")).ok()?;
         content.truncate(size as usize);
         if kind & 1 != 0 {
             decrypt::cbc(&key, decrypt::content_iv(index), &mut content);
