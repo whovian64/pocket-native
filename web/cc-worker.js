@@ -13,22 +13,25 @@ onmessage = ({ data }) => {
     for (const [name, bytes] of Object.entries(data.include)) put(include, name, new File(bytes));
     return;
   }
-  // a job: arguments, the files it reads by path under /work, and the file
-  // it writes
-  const { id, args, files, output } = data;
+  // a job: its steps' arguments, run in turn, the files it reads by path
+  // under /work, and the file the last one writes
+  const { id, steps, files, output } = data;
   const work = new Dir();
   for (const [name, bytes] of Object.entries(files)) put(work, name.replace(/^\/work\//, ''), new File(bytes));
   const said = [];
-  // a /tmp for what clang makes along the way, as the preprocessed assembly
-  const wasi = new Wasi({ args, env: { TMPDIR: '/tmp' }, preopens: { '/work': work, '/include': include, '/tmp': new Dir() }, say: (line) => said.push(line) });
-  let code;
-  try {
-    // LLVM built for threads it never starts
-    const imports = { ...wasi.imports(), wasi: { 'thread-spawn': () => -1 } };
-    code = wasi.start(new WebAssembly.Instance(llvm, imports));
-  } catch (error) {
-    code = -1;
-    said.push(String(error));
+  let code = 0;
+  for (const args of steps) {
+    // a /tmp for anything clang makes along the way
+    const wasi = new Wasi({ args, env: { TMPDIR: '/tmp' }, preopens: { '/work': work, '/include': include, '/tmp': new Dir() }, say: (line) => said.push(line) });
+    try {
+      // LLVM built for threads it never starts
+      const imports = { ...wasi.imports(), wasi: { 'thread-spawn': () => -1 } };
+      code = wasi.start(new WebAssembly.Instance(llvm, imports));
+    } catch (error) {
+      code = -1;
+      said.push(String(error));
+    }
+    if (code !== 0) break;
   }
   const made = code === 0 && lookup(work, output.replace(/^\/work\//, ''));
   const bytes = made ? made.bytes().slice() : null;

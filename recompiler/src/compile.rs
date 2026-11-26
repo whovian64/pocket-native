@@ -141,22 +141,30 @@ fn base_command(compiler: &str, dir: &Path) -> Command {
     command
 }
 
-/// what compile would run, unrun: each file's compile, then the link, for
-/// a host that runs them its own way, a web page's compiler.
-pub fn plan(dir: &Path, sources: &[String], library: &Path) -> Vec<Command> {
+/// the commands that make a file's object, in turn. with ld.lld run
+/// itself, where no program can start another, an assembly file is
+/// preprocessed and assembled as two: clang's driver runs a compile of
+/// more than one step through programs of its own.
+fn steps(compiler: &str, dir: &Path, source: &str) -> Vec<Command> {
+    let (path, object) = (dir.join(source), dir.join(source).with_extension("o"));
+    let mut command = base_command(compiler, dir);
+    if source.ends_with(".S") && std::env::var_os("RECOMP_LD").is_some_and(|ld| !ld.is_empty()) {
+        let preprocessed = path.with_extension("pre.s");
+        command.arg("-E").arg(&path).arg("-o").arg(&preprocessed);
+        let mut assemble = base_command(compiler, dir);
+        assemble.arg("-c").arg(&preprocessed).arg("-o").arg(&object);
+        return vec![command, assemble];
+    }
+    command.arg("-c").arg(&path).arg("-o").arg(&object);
+    vec![command]
+}
+
+/// what compile would run, unrun: each file's steps, then the link, for a
+/// host that runs them its own way, a web page's compiler.
+pub fn plan(dir: &Path, sources: &[String], library: &Path) -> (Vec<Vec<Command>>, Command) {
     let compiler = compiler();
     let objects: Vec<PathBuf> = sources.iter().map(|source| dir.join(source).with_extension("o")).collect();
-    let mut commands: Vec<Command> = sources
-        .iter()
-        .zip(&objects)
-        .map(|(source, object)| {
-            let mut command = base_command(&compiler, dir);
-            command.arg("-c").arg(dir.join(source)).arg("-o").arg(object);
-            command
-        })
-        .collect();
-    commands.push(link_command(&objects, library));
-    commands
+    (sources.iter().map(|source| steps(&compiler, dir, source)).collect(), link_command(&objects, library))
 }
 
 /// compiles sources, file names inside dir, each into an object beside it,
@@ -176,9 +184,18 @@ pub fn objects(dir: &Path, sources: &[String], progress: Progress) -> Result<Vec
     let compiles = |source: &String| {
         let path = dir.join(source);
         let object = path.with_extension("o");
-        let Ok(output) = command().arg("-c").arg(&path).arg("-o").arg(&object).output() else {
-            return false;
-        };
+        let mut output = None;
+        for mut step in steps(&compiler, dir, source) {
+            match step.output() {
+                Ok(done) if done.status.success() => output = Some(done),
+                Ok(failed) => {
+                    output = Some(failed);
+                    break;
+                }
+                Err(_) => return false,
+            }
+        }
+        let Some(output) = output else { return false };
         if output.status.success() {
             return true;
         }

@@ -174,7 +174,8 @@ fn print_event(event: Event) {
 }
 
 /// the commands that compile the prepared C and link it, as plan.json in
-/// work: {"compile": [[program, arguments...], ...], "link": [program, ...]}
+/// work: {"compile": [[[program, arguments...], a step after...], ...],
+/// "link": [program, ...]}, each file's steps in turn
 fn write_plan(prepared: &kit::Prepared, work: &Path) -> Result<(), String> {
     let quoted = |text: &std::ffi::OsStr| {
         let text = text.to_string_lossy();
@@ -193,9 +194,9 @@ fn write_plan(prepared: &kit::Prepared, work: &Path) -> Result<(), String> {
         let words: Vec<String> = std::iter::once(command.get_program()).chain(command.get_args()).map(quoted).collect();
         format!("[{}]", words.join(", "))
     };
-    let mut commands = recomp3ds::compile::plan(&prepared.dir, &prepared.sources, &prepared.library);
-    let link = commands.pop().map(|link| command(&link)).unwrap_or_default();
-    let compiles: Vec<String> = commands.iter().map(command).collect();
+    let (compiles, link) = recomp3ds::compile::plan(&prepared.dir, &prepared.sources, &prepared.library);
+    let link = command(&link);
+    let compiles: Vec<String> = compiles.iter().map(|steps| format!("[{}]", steps.iter().map(command).collect::<Vec<_>>().join(", "))).collect();
     let path = work.join("plan.json");
     std::fs::write(&path, format!("{{\"compile\": [\n{}\n], \"link\": {link}}}\n", compiles.join(",\n"))).map_err(|e| format!("{}, {e}", path.display()))?;
     println!("the commands to compile it are in {}", path.display());

@@ -1,0 +1,17 @@
+--- a/clang/lib/Driver/Driver.cpp
++++ b/clang/lib/Driver/Driver.cpp
+@@ -4887,9 +4887,11 @@
+                        /*TargetDeviceOffloadKind*/ Action::OFK_None);
+   }
+ 
+-  // If we have more than one job, then disable integrated-cc1 for now. Do this
+-  // also when we need to report process execution statistics.
+-  if (C.getJobs().size() > 1 || CCPrintProcessStats)
++  // Report process execution statistics out of process. A compilation of
++  // more than one job, as an assembly file preprocessed and then assembled,
++  // stays in this process too: Pocket Native runs clang where no other
++  // process can be started, in a web page and an Android app.
++  if (CCPrintProcessStats)
+     for (auto &J : C.getJobs())
+       J.InProcess = false;
+ 

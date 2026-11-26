@@ -102,7 +102,7 @@ async function build(rom, keys, precache, jobs) {
 
   // each file compiled with the headers beside it, by as many workers as
   // the machine has room for
-  const dir = plan.compile[0][plan.compile[0].indexOf('-I') + 1];
+  const dir = plan.compile[0][0][plan.compile[0][0].indexOf('-I') + 1];
   const headers = {};
   for (const [name, node] of take(dir).entries) {
     if (node instanceof File && /\.(h|inc)$/.test(name)) headers[`${dir}/${name}`] = node.bytes();
@@ -115,23 +115,24 @@ async function build(rom, keys, precache, jobs) {
   });
   const started = Date.now();
   say(`== compiling ${plan.compile.length} files, ${workers.length} at a time, the longest part`);
-  const queue = plan.compile.map((command, id) => ({ id, command }));
+  const queue = plan.compile.map((steps, id) => ({ id, steps }));
   let done = 0;
   const failures = [];
   await Promise.all(
     workers.map(async (worker) => {
       for (let job; (job = queue.shift()); ) {
-        const source = job.command[job.command.indexOf('-c') + 1];
+        const first = job.steps[0], last = job.steps[job.steps.length - 1];
+        const source = first[Math.max(first.indexOf('-c'), first.indexOf('-E')) + 1];
         const files = { ...headers, [source]: take(source).bytes().slice() };
         const result = await new Promise((resolve) => {
           worker.onmessage = ({ data }) => resolve(data);
-          worker.postMessage({ id: job.id, args: job.command, files, output: output(job.command) });
+          worker.postMessage({ id: job.id, steps: job.steps, files, output: output(last) });
         });
         if (result.code !== 0) {
           failures.push(`${source}: ${result.said}`);
           continue;
         }
-        put(work, output(job.command).replace(/^\/work\//, ''), new File(result.bytes));
+        put(work, output(last).replace(/^\/work\//, ''), new File(result.bytes));
         // the C is done with, and its memory with it
         take(source.slice(0, source.lastIndexOf('/'))).entries.delete(source.slice(source.lastIndexOf('/') + 1));
         postMessage({ progress: ++done, of: plan.compile.length });
@@ -144,7 +145,7 @@ async function build(rom, keys, precache, jobs) {
   for (const path of plan.link.filter((arg) => arg.endsWith('.o'))) objects[path] = take(path).bytes();
   const linked = await new Promise((resolve) => {
     workers[0].onmessage = ({ data }) => resolve(data);
-    workers[0].postMessage({ id: 'link', args: plan.link, files: objects, output: output(plan.link) });
+    workers[0].postMessage({ id: 'link', steps: [plan.link], files: objects, output: output(plan.link) });
   });
   workers.forEach((worker) => worker.terminate());
   if (linked.code !== 0) throw new Error(`linking failed:\n${linked.said}`);
