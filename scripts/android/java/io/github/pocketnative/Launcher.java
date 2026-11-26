@@ -459,6 +459,8 @@ public final class Launcher extends Activity {
     /** how many files a build compiles at once, from the phone check. */
     private int buildJobs = 1;
     private boolean building;
+    /** the compiler to be downloaded, the person having said so. */
+    private boolean downloadCompiler;
     private Uri buildFolder;
     private final List<Document> foundRoms = new ArrayList<>();
     private final List<CheckBox> romChecks = new ArrayList<>();
@@ -637,6 +639,19 @@ public final class Launcher extends Activity {
 
     /** the ticked games built one after another by Builder, in its own process, its progress coming back here. */
     private void startBuilds() {
+        boolean compiler = new File(getFilesDir(), "llvm-" + Builder.LLVM + "/bin/llvm").isFile()
+                || new File(getExternalFilesDir(null), "llvm-" + Builder.LLVM + "-android.zip").isFile();
+        if (!compiler && !downloadCompiler) {
+            new AlertDialog.Builder(this).setTitle("The C compiler is needed first")
+                    .setMessage("Building needs the C compiler, llvm-" + Builder.LLVM + "-android.zip (36 MB), once. Choose the zip if it's on this phone, or download it.")
+                    .setPositiveButton("Choose the zip", (dialog, which) -> startActivityForResult(openable(), PICK_COMPILER))
+                    .setNeutralButton("Download it", (dialog, which) -> {
+                        downloadCompiler = true;
+                        startBuilds();
+                    })
+                    .setNegativeButton("Cancel", null).show();
+            return;
+        }
         ArrayList<String> uris = new ArrayList<>(), names = new ArrayList<>();
         int cia = 0;
         for (int i = 0; i < romChecks.size(); i++) {

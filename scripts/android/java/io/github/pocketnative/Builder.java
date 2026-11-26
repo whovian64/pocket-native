@@ -99,11 +99,22 @@ public final class Builder extends Service {
                 log = new FileWriter(new File(games, "build.log"));
             } catch (IOException ignored) {
             }
-            for (index = 0; index < count; index++) {
+            File tools = null;
+            try {
+                tools = toolchain();
+            } catch (IOException | ErrnoException error) {
+                note(error.toString());
+                name = "The C compiler";
+                failed.append(name).append(": ").append(error.getMessage()).append('\n');
+                Bundle done = said();
+                done.putString("error", error.getMessage());
+                tell(GAME_DONE, done);
+            }
+            for (index = 0; tools != null && index < count; index++) {
                 name = names.get(index);
                 shown.setContentTitle("Building " + name + (count > 1 ? " (" + (index + 1) + " of " + count + ")" : ""));
                 note("== " + name);
-                String error = run(Uri.parse(roms.get(index)), name, keys, jobs, games);
+                String error = run(Uri.parse(roms.get(index)), name, tools, keys, jobs, games);
                 if (error == null) {
                     built++;
                 } else {
@@ -119,8 +130,9 @@ public final class Builder extends Service {
                 }
             } catch (IOException ignored) {
             }
+            shareLog(new File(games, "build.log"));
             String title = built == count ? (count == 1 ? "Built " + name : "Built all " + count + " games") : "Built " + built + " of " + count + " games";
-            String words = failed.length() == 0 ? "Open Pocket Native to play" : failed + "The build's log is build.log beside the games.";
+            String words = failed.length() == 0 ? "Open Pocket Native to play" : failed + "The build's log is pocket-native-build.log in Downloads.";
             shown.setOngoing(false).setProgress(0, 0, false).setSmallIcon(android.R.drawable.stat_sys_download_done)
                     .setContentTitle(title).setContentText(words).setStyle(new Notification.BigTextStyle().bigText(words));
             stopForeground(STOP_FOREGROUND_DETACH);
@@ -154,7 +166,7 @@ public final class Builder extends Service {
         }
     }
 
-    private String run(Uri rom, String name, String keys, int jobs, File games) {
+    private String run(Uri rom, String name, File tools, String keys, int jobs, File games) {
         File work = new File(getNoBackupFilesDir(), "build");
         File out = new File(games, ".building");
         try {
@@ -163,7 +175,6 @@ public final class Builder extends Service {
             if (!work.mkdirs() || !out.mkdirs()) {
                 return "could not make the folders to build in";
             }
-            File tools = toolchain();
             try (ParcelFileDescriptor fd = getContentResolver().openFileDescriptor(rom, "r")) {
                 if (fd == null) {
                     return "could not open the game";
@@ -226,7 +237,13 @@ public final class Builder extends Service {
         // the zip put in the app's folder by hand, else downloaded
         File given = new File(getExternalFilesDir(null), "llvm-" + LLVM + "-android.zip");
         HttpURLConnection connection = given.isFile() ? null : (HttpURLConnection) new URL(LLVM_URL).openConnection();
-        try (InputStream raw = new DigestInputStream(new BufferedInputStream(connection == null ? new java.io.FileInputStream(given) : connection.getInputStream()), digest);
+        InputStream source;
+        try {
+            source = connection == null ? new java.io.FileInputStream(given) : connection.getInputStream();
+        } catch (IOException error) {
+            throw new IOException("the C compiler couldn't be downloaded (" + error.getClass().getSimpleName() + "). On Build games, use \"Use a compiler zip on this phone\" with llvm-" + LLVM + "-android.zip");
+        }
+        try (InputStream raw = new DigestInputStream(new BufferedInputStream(source), digest);
              ZipInputStream zip = new ZipInputStream(raw)) {
             String root = part.getCanonicalPath() + File.separator;
             byte[] buffer = new byte[1 << 16];
@@ -273,6 +290,36 @@ public final class Builder extends Service {
             throw new IOException("could not put the compiler in place");
         }
         return dir;
+    }
+
+    /** the build's log copied into Downloads as pocket-native-build.log, to send from there. */
+    private void shareLog(File built) {
+        if (!built.isFile()) {
+            return;
+        }
+        android.content.ContentResolver resolver = getContentResolver();
+        android.net.Uri downloads = android.provider.MediaStore.Downloads.EXTERNAL_CONTENT_URI;
+        String where = android.provider.MediaStore.MediaColumns.DISPLAY_NAME + "=?";
+        try {
+            resolver.delete(downloads, where, new String[] {"pocket-native-build.log"});
+        } catch (SecurityException ignored) {
+            // one an earlier install left, which stays beside the new one
+        }
+        android.content.ContentValues values = new android.content.ContentValues();
+        values.put(android.provider.MediaStore.MediaColumns.DISPLAY_NAME, "pocket-native-build.log");
+        values.put(android.provider.MediaStore.MediaColumns.MIME_TYPE, "text/plain");
+        Uri copy = resolver.insert(downloads, values);
+        if (copy == null) {
+            return;
+        }
+        try (InputStream in = new java.io.FileInputStream(built); OutputStream out = resolver.openOutputStream(copy)) {
+            byte[] buffer = new byte[1 << 16];
+            int read;
+            while ((read = in.read(buffer)) > 0) {
+                out.write(buffer, 0, read);
+            }
+        } catch (IOException ignored) {
+        }
     }
 
     /** a line of the build's, for its log and the notification. */
