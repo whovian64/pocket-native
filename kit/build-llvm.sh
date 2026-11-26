@@ -12,9 +12,9 @@
 set -euo pipefail
 out="$(realpath -m "${1:?usage: kit/build-llvm.sh <out dir> [android] [wasi]}")"
 shift
-[ $# -gt 0 ] || set -- android wasi
-# wasi-fast: the page's compiler built for speed, Release with WebAssembly
-# SIMD, where wasi is YoWASP's smaller MinSizeRel
+[ $# -gt 0 ] || set -- android wasi-fast
+# wasi-fast, the page's compiler: Release with WebAssembly SIMD, 15% faster
+# on a DKCR file than wasi, YoWASP's MinSizeRel, for 93 MB against 60
 repo="$(cd "$(dirname "$0")/.." && pwd)"
 jobs=${JOBS:-$(nproc)}
 version=18.1.8
@@ -26,12 +26,16 @@ get() {
     echo "$3  $out/dl/$1" | sha256sum -c --quiet - || { rm -f "$out/dl/$1"; echo "$1 isn't the file it should be"; exit 1; }
 }
 get "llvm-project-$version.src.tar.xz" "https://github.com/llvm/llvm-project/releases/download/llvmorg-$version/llvm-project-$version.src.tar.xz" 0b58557a6d32ceee97c8d533a59b9212d87e0fc4d2833924eb6c611247db2f2a
-if [ ! -f "$src/.patched" ]; then
+if [ ! -f "$src/.unpacked" ]; then
     rm -rf "$out/src" && mkdir -p "$out/src"
     tar -xJf "$out/dl/llvm-project-$version.src.tar.xz" -C "$out/src" "llvm-project-$version.src/"{llvm,clang,lld,cmake,third-party,libunwind}
-    patch -d "$src" -p1 -s < "$repo/kit/llvm/wasi.patch"
-    touch "$src/.patched"
+    touch "$src/.unpacked"
 fi
+# the patches not in yet: WASI support, and every job of a compile in clang's
+# own process
+for change in "$repo/kit/llvm/"*.patch; do
+    patch -d "$src" -p1 -R -s -f --dry-run < "$change" >/dev/null 2>&1 || patch -d "$src" -p1 -s < "$change"
+done
 
 common=(-G Ninja -S "$src/llvm" -DCMAKE_BUILD_TYPE=Release
     -DLLVM_ENABLE_PROJECTS="clang;lld" -DLLVM_TARGETS_TO_BUILD=AArch64 -DLLVM_DEFAULT_TARGET_TRIPLE=aarch64-linux-gnu
