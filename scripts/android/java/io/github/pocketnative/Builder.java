@@ -236,15 +236,16 @@ public final class Builder extends Service {
             if (built == null || built.length != 1) {
                 return "the build left no game";
             }
+            // which Pocket Native built it, for Update games to tell, there
+            // before the launcher can take it
+            try (OutputStream stamp = new FileOutputStream(new File(built[0], "built.txt"))) {
+                stamp.write(getPackageManager().getPackageInfo(getPackageName(), 0).versionName.getBytes(java.nio.charset.StandardCharsets.UTF_8));
+            } catch (android.content.pm.PackageManager.NameNotFoundException ignored) {
+            }
             File settled = new File(games, ".built-" + built[0].getName());
             Launcher.deleteAll(settled);
             if (!built[0].renameTo(settled)) {
                 return "could not move the game into place";
-            }
-            // which Pocket Native built it, for Update games to tell
-            try (OutputStream stamp = new FileOutputStream(new File(settled, "built.txt"))) {
-                stamp.write(getPackageManager().getPackageInfo(getPackageName(), 0).versionName.getBytes(java.nio.charset.StandardCharsets.UTF_8));
-            } catch (android.content.pm.PackageManager.NameNotFoundException ignored) {
             }
             return null;
         } catch (IOException error) {

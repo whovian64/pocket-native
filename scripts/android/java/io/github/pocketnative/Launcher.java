@@ -822,7 +822,7 @@ public final class Launcher extends Activity {
     /** the games built here since, taken in without a dialog, the list refreshed. */
     private void takeBuiltQuietly() {
         new Thread(() -> {
-            synchronized (this) {
+            synchronized (INCOMING) {
                 for (File volume : volumes()) {
                     File[] found = new File(volume, "games").listFiles((dir, name) -> name.startsWith(".built-"));
                     for (File folder : found == null ? new File[0] : found) {
@@ -1101,15 +1101,20 @@ public final class Launcher extends Activity {
 
     /** adding a game, the folder it was coming into gone if it failed. */
     private String withCleanUp(Adding adding) throws IOException {
-        try {
-            return adding.run();
-        } catch (IOException error) {
-            for (File volume : volumes()) {
-                deleteAll(new File(new File(volume, "games"), ".incoming"));
+        synchronized (INCOMING) {
+            try {
+                return adding.run();
+            } catch (IOException error) {
+                for (File volume : volumes()) {
+                    deleteAll(new File(new File(volume, "games"), ".incoming"));
+                }
+                throw error;
             }
-            throw error;
         }
     }
+
+    /** the one .incoming folder, a game coming in at a time. */
+    private static final Object INCOMING = new Object();
 
     /** an empty folder to copy a game into, on the volume games go on. */
     private File incoming() throws IOException {
