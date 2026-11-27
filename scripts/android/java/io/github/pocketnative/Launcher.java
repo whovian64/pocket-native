@@ -807,6 +807,12 @@ public final class Launcher extends Activity {
     @Override
     protected void onResume() {
         super.onResume();
+        // a builder that died never said it finished
+        if (building && !busyBuilding()) {
+            building = false;
+            folderButton.setEnabled(true);
+            updateStart();
+        }
         // while the page builds, it takes each game in as it is done
         if (!building) {
             takeBuilt();
@@ -1124,13 +1130,18 @@ public final class Launcher extends Activity {
         String id = titleId(new File(incoming, "game.3ds"));
         File code = codeFor(id);
         code.getParentFile().mkdirs();
-        code.setWritable(true);
-        code.delete();
+        // the old code stays until the new is all there
+        File part = new File(code.getPath() + ".part");
+        part.delete();
         File copied = new File(incoming, "title.so");
         try (InputStream in = new FileInputStream(copied)) {
-            copy(in, code, "title.so", copied.length(), null);
+            copy(in, part, "title.so", copied.length(), null);
         }
-        code.setReadOnly();
+        part.setReadOnly();
+        if (!part.renameTo(code)) {
+            part.delete();
+            throw new IOException("could not put the game's code in place");
+        }
         copied.delete();
         banner(new File(incoming, "game.3ds"), incoming);
         File folder = new File(incoming.getParentFile(), id);
@@ -1363,9 +1374,76 @@ public final class Launcher extends Activity {
         note.setTextColor(0xFF777777);
         note.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
         note.setPadding(dp(16), dp(20), dp(16), 0);
+        page.addView(button("Copy game logs to Downloads", v -> copyLogs()));
         page.addView(note);
         devicePage.removeAllViews();
         devicePage.addView(page);
+    }
+
+    /**
+     * the last played game's logs, this run's and the one before, with why
+     * Android ended the app's processes lately, into Downloads as
+     * pocket-native-logs.txt, to send from there.
+     */
+    private void copyLogs() {
+        new Thread(() -> {
+            StringBuilder text = new StringBuilder("Pocket Native " + version() + ", " + Build.MANUFACTURER + " " + Build.MODEL + ", Android " + Build.VERSION.RELEASE + "\n");
+            for (android.app.ApplicationExitInfo exit : getSystemService(ActivityManager.class).getHistoricalProcessExitReasons(null, 0, 10)) {
+                text.append(exit.getProcessName()).append(" ended ").append(new java.util.Date(exit.getTimestamp())).append(", reason ").append(exit.getReason())
+                        .append(", status ").append(exit.getStatus()).append(", ").append(exit.getDescription()).append('\n');
+            }
+            File last = null;
+            for (File volume : volumes()) {
+                File[] folders = new File(volume, "games").listFiles();
+                for (File folder : folders == null ? new File[0] : folders) {
+                    if (new File(folder, "data/log.txt").lastModified() > (last == null ? 0 : new File(last, "data/log.txt").lastModified())) {
+                        last = folder;
+                    }
+                }
+            }
+            for (String name : new String[] {"data/panic.txt", "data/log.prev.txt", "data/log.txt"}) {
+                File file = last == null ? null : new File(last, name);
+                if (file == null || !file.isFile()) {
+                    continue;
+                }
+                text.append("\n== ").append(last.getName()).append('/').append(name).append('\n');
+                // the end of a long one, where a crash is
+                try (RandomAccessFile in = new RandomAccessFile(file, "r")) {
+                    long start = Math.max(0, in.length() - (1 << 20));
+                    byte[] bytes = new byte[(int) (in.length() - start)];
+                    in.seek(start);
+                    in.readFully(bytes);
+                    text.append(new String(bytes, StandardCharsets.UTF_8));
+                } catch (IOException e) {
+                    text.append(e).append('\n');
+                }
+            }
+            String said;
+            try {
+                android.content.ContentResolver resolver = getContentResolver();
+                Uri downloads = android.provider.MediaStore.Downloads.EXTERNAL_CONTENT_URI;
+                try {
+                    resolver.delete(downloads, android.provider.MediaStore.MediaColumns.DISPLAY_NAME + "=?", new String[] {"pocket-native-logs.txt"});
+                } catch (SecurityException ignored) {
+                    // one an earlier install left, which stays beside the new one
+                }
+                android.content.ContentValues values = new android.content.ContentValues();
+                values.put(android.provider.MediaStore.MediaColumns.DISPLAY_NAME, "pocket-native-logs.txt");
+                values.put(android.provider.MediaStore.MediaColumns.MIME_TYPE, "text/plain");
+                Uri copy = resolver.insert(downloads, values);
+                if (copy == null) {
+                    throw new IOException("Downloads took no new file");
+                }
+                try (OutputStream out = resolver.openOutputStream(copy)) {
+                    out.write(text.toString().getBytes(StandardCharsets.UTF_8));
+                }
+                said = last == null ? "No game log yet, Android's notes copied to Downloads" : "Logs copied to Downloads as pocket-native-logs.txt";
+            } catch (IOException e) {
+                said = "Could not copy the logs, " + e.getMessage();
+            }
+            String shown = said;
+            runOnUiThread(() -> Toast.makeText(this, shown, Toast.LENGTH_LONG).show());
+        }).start();
     }
 
     private interface Pick {

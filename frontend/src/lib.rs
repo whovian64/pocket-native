@@ -105,7 +105,12 @@ pub fn run(mut args: Vec<String>) {
         let mut logger = env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info"));
         // POCKET_NATIVE_LOG=file logs there in place of standard error, which
         // goes nowhere in an Android app
-        let file = std::env::var_os("POCKET_NATIVE_LOG").and_then(|path| std::fs::File::create(path).ok());
+        // the last run's kept beside it, a crash's lines not lost to a restart
+        let file = std::env::var_os("POCKET_NATIVE_LOG").and_then(|path| {
+            let path = std::path::PathBuf::from(path);
+            let _ = std::fs::rename(&path, path.with_extension("prev.txt"));
+            std::fs::File::create(path).ok()
+        });
         let crash_log = file.as_ref().and_then(|file| file.try_clone().ok()).map(std::os::fd::IntoRawFd::into_raw_fd);
         if let Some(file) = file {
             logger.target(env_logger::Target::Pipe(Box::new(file)));
