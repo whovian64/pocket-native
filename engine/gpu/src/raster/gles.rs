@@ -194,8 +194,8 @@ fn crop(image: Arc<Vec<u8>>, screen: ScreenRef) -> Arc<Vec<u8>> {
     Arc::new(out)
 }
 
-const TIMED: [&str; 21] = ["display_transfer", "picture", "upload", "clear", "read_depth", "write_back", "texture", "upload_tables", "draw", "draw_gl", "surface_rows", "filled", "depth_pass", "stencil_pass", "depth_read", "gpu_pending", "shading_bytes", "push", "gl_draw", "uniform_words", "gl_wait"];
-static TIMES: [std::sync::atomic::AtomicU64; 42] = [const { std::sync::atomic::AtomicU64::new(0) }; 42];
+const TIMED: [&str; 23] = ["display_transfer", "picture", "upload", "clear", "read_depth", "write_back", "texture", "upload_tables", "draw", "draw_gl", "surface_rows", "filled", "depth_pass", "stencil_pass", "depth_read", "gpu_pending", "shading_bytes", "push", "gl_draw", "uniform_words", "gl_wait", "respec_fetched", "respec_resident"];
+static TIMES: [std::sync::atomic::AtomicU64; 46] = [const { std::sync::atomic::AtomicU64::new(0) }; 46];
 
 struct Timed(usize, std::time::Instant);
 
@@ -555,7 +555,11 @@ impl Ring {
                         gl.delete_sync(fence);
                     }
                 }
-                gl.bind_buffer(target, Some(self.buffer));
+                // a uniform ring is bound by range after each push, the bind
+                // only for what reads the buffer bound: pointers, indices
+                if target != glow::UNIFORM_BUFFER {
+                    gl.bind_buffer(target, Some(self.buffer));
+                }
                 std::ptr::copy_nonoverlapping(bytes.as_ptr(), base.add(at), bytes.len());
             }
             self.offset = at + bytes.len();
@@ -976,6 +980,7 @@ impl DrawJob {
                         }
                         let base_vertex = match attributes {
                             Attributes::Fetched { bytes, slots } => {
+                                let _respec = timed(21);
                                 let at = local.inputs.push_aligned(&gl, glow::ARRAY_BUFFER, &bytes, 16)?;
                                 BYTES.give(bytes);
                                 for (slot, attribute) in slots.iter().enumerate() {
@@ -1006,6 +1011,7 @@ impl DrawJob {
                                 let same = local.cache.resident.as_ref().is_some_and(|(last, read)| *last == key && *read == slots)
                                     && arrays.iter().all(|array| local.resident.touch(array));
                                 if !same {
+                                    let _respec = timed(22);
                                     let buffers = arrays.iter().map(|array| local.resident.buffer(&gl, array)).collect::<Result<Vec<_>, String>>()?;
                                     for (slot, (array, attribute)) in slots.iter().enumerate() {
                                         let slot = slot as u32;
