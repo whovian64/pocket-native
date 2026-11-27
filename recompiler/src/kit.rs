@@ -229,9 +229,15 @@ pub fn finish(kit: &Kit, prepared: &Prepared, events: &(dyn Fn(Event) + Sync)) -
     say("== copying the game".to_owned());
     let size = trimmed_size(&game).map_err(|e| at(&game, e))?;
     let mut from = std::fs::File::open(&game).map_err(|e| at(&game, e))?;
+    // beside it first, a build from a built folder's own copy reading it whole
     let target = games.join("game.3ds");
-    let mut to = std::fs::File::create(&target).map_err(|e| at(&target, e))?;
-    std::io::copy(&mut std::io::Read::take(&mut from, size), &mut to).map_err(|e| at(&target, e))?;
+    let part = games.join("game.3ds.part");
+    {
+        let mut to = std::fs::File::create(&part).map_err(|e| at(&part, e))?;
+        std::io::copy(&mut std::io::Read::take(&mut from, size), &mut to).map_err(|e| at(&part, e))?;
+    }
+    drop(from);
+    std::fs::rename(&part, &target).map_err(|e| at(&target, e))?;
     // the unpacked and decrypted copies, up to a card's size each
     for name in ["game.cci", "game.cia", "game.3ds", "game.decrypted.3ds"] {
         let _ = std::fs::remove_file(kit.work.join(name));
