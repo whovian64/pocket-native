@@ -1629,6 +1629,10 @@ pub struct Gles {
     /// the batch room was last made in, and the programs that got a second
     /// try after it.
     room_made: Option<u64>,
+    /// the memory left when room was last made for it, and how many batches
+    /// to wait before the next: longer each time that gave little back.
+    room_left: u64,
+    room_wait: u64,
     /// how many linked programs stay alive at most, ZAKURO_PROGRAM_CAP, none
     /// when 0: Mali-G31's r13p0 driver, on handhelds of 1 GB, fails to link
     /// any more past a few hundred and then draws on the CPU.
@@ -1766,6 +1770,8 @@ impl Gles {
                 program_used: Default::default(),
                 stamped: None,
                 room_made: None,
+                room_left: 0,
+                room_wait: 600,
                 program_cap,
                 retried: Default::default(),
                 crashed: crashed(),
@@ -3793,8 +3799,12 @@ impl Gles {
         // the system near killing the program for its memory, on a handheld
         // whose driver keeps what each new shader took: Miku on an RG DS
         // Plus climbed to 740 MiB over a few songs
-        if flushes.is_multiple_of(120) && self.room_made.is_none_or(|at| flushes - at > 600) {
+        if flushes.is_multiple_of(120) && self.room_made.is_none_or(|at| flushes - at > self.room_wait) {
             if let Some((available, low)) = memory_available_mib().filter(|&(mib, low)| mib < low) {
+                // the driver keeping what it took, a purge gives little back,
+                // and one every few seconds is a hitch every few seconds
+                self.room_wait = if self.room_made.is_some() && available < self.room_left + 32 { (self.room_wait * 2).min(9600) } else { 600 };
+                self.room_left = available;
                 self.make_room(&format!("{available} MiB of memory left, under {low}"));
             }
         }
