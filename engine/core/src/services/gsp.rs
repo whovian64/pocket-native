@@ -406,9 +406,28 @@ fn fill_interrupt(both: bool, bank: u32) -> Option<InterruptId> {
     }
 }
 
+/// a queue header word the game shares, changed from what was read to new
+/// only if it is still that, as the game's own ldrex/strex on it: other cores'
+/// code may run meanwhile. a byte of it at a time, as before, without a view.
+fn swap_header(system: &mut System, at: u32, read: u32, new: u32) -> bool {
+    let base = system.memory.fastmem();
+    if base.is_null() {
+        system.memory.write32(at, new);
+        return true;
+    }
+    // SAFETY: the guest's word at an aligned address in the host's view of it
+    let word = unsafe { std::sync::atomic::AtomicU32::from_ptr(base.add(at as usize) as *mut u32) };
+    let swapped = word.compare_exchange(read, new, std::sync::atomic::Ordering::SeqCst, std::sync::atomic::Ordering::SeqCst);
+    if let Err(now) = swapped {
+        raced(read, now);
+    }
+    swapped.is_ok()
+}
+
 /// a header the game changed between the service reading and writing it,
 /// another core's code running meanwhile: logged, the first and every 1000th.
-fn raced(what: &str, read: u32, now: u32) {
+fn raced(read: u32, now: u32) {
+    let what = "queue header";
     static RACES: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
     if read != now {
         let n = RACES.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
@@ -424,19 +443,20 @@ pub fn signal_interrupt(system: &mut System, interrupt: InterruptId) {
         return;
     };
 
-    let index = system.memory.read8(queue) as u32;
-    let count = system.memory.read8(queue + 1) as u32;
-
-    if count >= 0x34 {
-        // the queue is full, hardware sets the error byte and drops it.
-        system.memory.write8(queue + 2, 1);
-        return;
+    loop {
+        let header = system.memory.read32(queue);
+        let (index, count) = (header & 0xFF, (header >> 8) & 0xFF);
+        if count >= 0x34 {
+            // the queue is full, hardware sets the error byte and drops it.
+            system.memory.write8(queue + 2, 1);
+            return;
+        }
+        let slot = (index + count) % 0x34;
+        system.memory.write8(queue + 0xC + slot, interrupt as u8);
+        if swap_header(system, queue, header, header & !0xFF00 | (count + 1) << 8) {
+            break;
+        }
     }
-
-    let slot = (index + count) % 0x34;
-    system.memory.write8(queue + 0xC + slot, interrupt as u8);
-    raced("interrupt queue", (index | count << 8) as u32, system.memory.read8(queue) as u32 | (system.memory.read8(queue + 1) as u32) << 8);
-    system.memory.write8(queue + 1, (count + 1) as u8);
 
     if let Some(object) = system.services.gsp.interrupt_event_object {
         system.kernel.signal_event(object);
@@ -495,10 +515,10 @@ fn process_command_queue(system: &mut System) {
         // consume it before running, so a command that re-enters GSP sees a
         // consistent ring.
         let next_index = (index + 1) % 15;
-        raced("command ring", control & 0xFFFF, system.memory.read32(ring) & 0xFFFF);
-        system
-            .memory
-            .write32(ring, next_index | ((count - 1) << 8));
+        // its other bytes the game's, kept
+        if !swap_header(system, ring, control, control & !0xFFFF | next_index | ((count - 1) << 8)) {
+            continue;
+        }
 
         execute_command(system, command);
     }
