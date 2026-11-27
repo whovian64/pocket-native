@@ -406,6 +406,18 @@ fn fill_interrupt(both: bool, bank: u32) -> Option<InterruptId> {
     }
 }
 
+/// a header the game changed between the service reading and writing it,
+/// another core's code running meanwhile: logged, the first and every 1000th.
+fn raced(what: &str, read: u32, now: u32) {
+    static RACES: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    if read != now {
+        let n = RACES.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+        if n <= 20 || n % 1000 == 0 {
+            log::warn!("gsp: the {what} changed under the service, read {read:#06x}, now {now:#06x}, {n} so far");
+        }
+    }
+}
+
 /// posts an interrupt to the client and signals its event.
 pub fn signal_interrupt(system: &mut System, interrupt: InterruptId) {
     let Some(queue) = interrupt_queue_address(system) else {
@@ -423,6 +435,7 @@ pub fn signal_interrupt(system: &mut System, interrupt: InterruptId) {
 
     let slot = (index + count) % 0x34;
     system.memory.write8(queue + 0xC + slot, interrupt as u8);
+    raced("interrupt queue", (index | count << 8) as u32, system.memory.read8(queue) as u32 | (system.memory.read8(queue + 1) as u32) << 8);
     system.memory.write8(queue + 1, (count + 1) as u8);
 
     if let Some(object) = system.services.gsp.interrupt_event_object {
@@ -482,6 +495,7 @@ fn process_command_queue(system: &mut System) {
         // consume it before running, so a command that re-enters GSP sees a
         // consistent ring.
         let next_index = (index + 1) % 15;
+        raced("command ring", control & 0xFFFF, system.memory.read32(ring) & 0xFFFF);
         system
             .memory
             .write32(ring, next_index | ((count - 1) << 8));
