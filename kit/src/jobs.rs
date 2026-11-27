@@ -1,7 +1,7 @@
 //! the kit's scripts run from the window: a build, a rebuild of every game,
 //! an update, their lines read as they come for the progress they tell.
 
-use std::io::{BufRead, BufReader};
+use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::mpsc::{channel, Receiver};
@@ -39,6 +39,9 @@ pub struct Job {
     places: (PathBuf, PathBuf),
     lines: Receiver<String>,
     pub log: Vec<String>,
+    /// the log as it comes, in the build folder, which a crash of the PC
+    /// leaves what was said up to it in.
+    file: Option<std::fs::File>,
     pub games: Vec<GameProgress>,
     /// how many games the job was given, when it knows.
     pub expected: usize,
@@ -189,6 +192,7 @@ impl Job {
             places: (kit.to_path_buf(), out.to_path_buf()),
             lines,
             log: Vec::new(),
+            file: std::fs::File::create(out.join("pocket-native-kit-log.txt")).ok(),
             games: Vec::new(),
             expected: if kind == Kind::Build { roms.len() } else { 0 },
             finished: None,
@@ -200,6 +204,9 @@ impl Job {
         let mut changed = false;
         while let Ok(line) = self.lines.try_recv() {
             self.read(&line);
+            if let Some(file) = &mut self.file {
+                let _ = writeln!(file, "{line}");
+            }
             self.log.push(line);
             changed = true;
         }
