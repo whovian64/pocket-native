@@ -114,10 +114,33 @@ pub fn compile(dir: &Path, sources: &[String], library: &Path, progress: Progres
 const COMPILER_KIB: usize = 1280 * 1024;
 
 /// the memory there is room for in, where Linux says.
+#[cfg(not(windows))]
 fn available_kib() -> Option<usize> {
     std::fs::read_to_string("/proc/meminfo")
         .ok()
         .and_then(|info| info.lines().find_map(|line| line.strip_prefix("MemAvailable:"))?.split_whitespace().next()?.parse().ok())
+}
+
+/// the memory there is room for in, the physical memory Windows has free:
+/// without it every core got a compiler, more memory than a PC has on a
+/// big game.
+#[cfg(windows)]
+fn available_kib() -> Option<usize> {
+    #[repr(C)]
+    struct MemoryStatus {
+        length: u32,
+        load: u32,
+        total: u64,
+        available: u64,
+        rest: [u64; 5],
+    }
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GlobalMemoryStatusEx(status: *mut MemoryStatus) -> i32;
+    }
+    let mut status = MemoryStatus { length: std::mem::size_of::<MemoryStatus>() as u32, load: 0, total: 0, available: 0, rest: [0; 5] };
+    // SAFETY: the length is set to the structure's, as the call wants
+    (unsafe { GlobalMemoryStatusEx(&mut status) } != 0).then_some((status.available / 1024) as usize)
 }
 
 /// how many files compile at once to begin with: one a core, as many as
