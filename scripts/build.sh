@@ -98,7 +98,7 @@ if [ -n "$native" ]; then
             "$repo/bin/3dsrecomp" kit "$rom" "$out" --kit "$repo" --work "$out/.work" ${rom_keys:+--keys "$rom_keys"} ${PN_PRECACHE:+--precache} ${PN_GAME_ONLY:+--game-only} || failed+=("$rom")
     done
     roms=()
-    if [ ${#failed[@]} -gt 0 ] && [ -n "$engine" ]; then
+    if [ ${#failed[@]} -gt 0 ] && [ -n "$engine" ] && "$engine" info >/dev/null 2>&1; then
         echo "== building in a container instead: ${failed[*]}"
         roms=("${failed[@]}") failed=()
     fi

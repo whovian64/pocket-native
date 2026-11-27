@@ -92,9 +92,18 @@ if ($native) {
             Remove-Item -Recurse -Force -LiteralPath $part -ErrorAction SilentlyContinue
             New-Item -ItemType Directory -Force -Path $part | Out-Null
             tar.exe -xf $archive -C $part
-            if ($LASTEXITCODE -ne 0) { Expand-Archive -LiteralPath $archive -DestinationPath $part -Force }
-            Move-Item -LiteralPath (Join-Path $part $zigName) -Destination $toolchain
-            Remove-Item -Recurse -Force -LiteralPath $part, $archive
+            $unpacked = $LASTEXITCODE -eq 0
+            if (-not $unpacked) {
+                try { Expand-Archive -LiteralPath $archive -DestinationPath $part -Force -ErrorAction Stop; $unpacked = $true } catch { $unpacked = $false }
+            }
+            # half of it, past a path too long, is no compiler: fetched again next time
+            if ($unpacked -and (Test-Path -LiteralPath (Join-Path $part "$zigName\zig.exe") -PathType Leaf)) {
+                Move-Item -LiteralPath (Join-Path $part $zigName) -Destination $toolchain
+            } else {
+                Write-Host "could not unpack the compiler, the games build in a container"
+                $native = $false
+            }
+            Remove-Item -Recurse -Force -LiteralPath $part, $archive -ErrorAction SilentlyContinue
         }
     }
 }
@@ -119,6 +128,12 @@ if ($native) {
             exit 1
         }
         exit 0
+    }
+    & $container info 2>&1 | Out-Null
+    if ($LASTEXITCODE -ne 0) {
+        Write-Host "== these did not build here, and $container is not running to try them in a container:"
+        $failed | ForEach-Object { Write-Host "   $_" }
+        exit 1
     }
     Write-Host "== building in a container instead: $($failed -join ', ')"
     $Rom = $failed
