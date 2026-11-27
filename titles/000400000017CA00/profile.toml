@@ -3,3 +3,5 @@ name = "Minecraft: New Nintendo 3DS Edition"
 # draws a second picture for the top screen that is not the right eye's
 [advanced]
 skip_right_eye = false
+# its frames wait on the GPU otherwise, slow motion on an R36S
+realtime_gpu = true
