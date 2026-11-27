@@ -138,6 +138,19 @@ static VERSIONS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::ne
 
 /// words as their bytes, which is how the GPU reads them on a little-endian
 /// host.
+/// what tells a draw's uniforms from the last one's on the GL thread, worked
+/// out on the GPU's: comparing them whole there took 3.5% of the GL thread,
+/// which the R36S's waits on.
+fn words_hash(words: &[u32]) -> u64 {
+    use std::hash::Hasher;
+    let mut hasher = rustc_hash::FxHasher::default();
+    hasher.write_usize(words.len());
+    let (pairs, rest) = words.as_chunks::<2>();
+    pairs.iter().for_each(|&[low, high]| hasher.write_u64(low as u64 | (high as u64) << 32));
+    rest.iter().for_each(|&word| hasher.write_u32(word));
+    hasher.finish()
+}
+
 fn word_bytes(words: &[u32]) -> &[u8] {
     // SAFETY: the words' own bytes
     unsafe { std::slice::from_raw_parts(words.as_ptr().cast(), words.len() * 4) }
@@ -472,8 +485,8 @@ struct Cached {
     stride: Option<usize>,
     /// the resident arrays the shaded vertex array reads and how.
     resident: Option<(Vec<usize>, Vec<(usize, Attribute)>)>,
-    uniforms: Vec<u32>,
-    shading: Vec<u32>,
+    uniforms: Option<u64>,
+    shading: Option<u64>,
 }
 
 struct Ring {
@@ -737,7 +750,7 @@ static SLOTS: Pool<(usize, Attribute)> = Pool::new();
 
 enum Submit {
     Triangles { viewport: [i32; 4], vertices: Vec<u8>, count: i32 },
-    Shaded { viewport: [i32; 4], cull: u32, uniforms: Vec<u32>, attributes: Attributes, indices: Vec<u8>, count: i32, range: (u32, u32), resident_indices: Option<Arc<[u8]>> },
+    Shaded { viewport: [i32; 4], cull: u32, uniforms: Vec<u32>, uniforms_hash: u64, attributes: Attributes, indices: Vec<u8>, count: i32, range: (u32, u32), resident_indices: Option<Arc<[u8]>> },
 }
 
 struct DrawJob {
@@ -755,6 +768,7 @@ struct DrawJob {
     /// the units' textures, then ETC1A4's alphas.
     bound: [(glow::Texture, Option<glow::Sampler>); 6],
     uniforms: Vec<u32>,
+    uniforms_hash: u64,
     vertex_array: glow::VertexArray,
     shaded_array: glow::VertexArray,
     geometry: Submit,
@@ -918,13 +932,12 @@ impl DrawJob {
                     }
                     cache.units[unit] = Some((texture, sampler));
                 }
-                if cache.uniforms != self.uniforms {
+                if cache.uniforms != Some(self.uniforms_hash) {
                     let offset = local.uniforms.push(&gl, glow::UNIFORM_BUFFER, word_bytes(&self.uniforms))?;
                     gl.bind_buffer_range(glow::UNIFORM_BUFFER, 3, Some(local.uniforms.buffer), offset as i32, self.uniforms.len() as i32 * 4);
-                    WORDS.give(std::mem::replace(&mut local.cache.uniforms, self.uniforms));
-                } else {
-                    WORDS.give(self.uniforms);
+                    local.cache.uniforms = Some(self.uniforms_hash);
                 }
+                WORDS.give(self.uniforms);
                 if let Some(at) = local.tables_at.filter(|&at| local.cache.tables_bound != Some(at)) {
                     gl.bind_buffer_range(glow::SHADER_STORAGE_BUFFER, 4, Some(local.tables.buffer), at as i32, TABLES_SIZE as i32);
                     local.cache.tables_bound = Some(at);
@@ -948,7 +961,7 @@ impl DrawJob {
                         BYTES.give(vertices);
                         gl.draw_arrays(glow::TRIANGLES, (offset / VERTEX_SIZE) as i32, count);
                     }
-                    Submit::Shaded { viewport, cull, uniforms, attributes, indices, count, range, resident_indices } => {
+                    Submit::Shaded { viewport, cull, uniforms, uniforms_hash, attributes, indices, count, range, resident_indices } => {
                         if cache.viewport != Some(viewport) {
                             gl.viewport(viewport[0], viewport[1], viewport[2], viewport[3]);
                             cache.viewport = Some(viewport);
@@ -966,13 +979,12 @@ impl DrawJob {
                             }
                             cache.cull = Some(cull);
                         }
-                        if cache.shading != uniforms {
+                        if cache.shading != Some(uniforms_hash) {
                             let offset = local.shading.push(&gl, glow::UNIFORM_BUFFER, word_bytes(&uniforms))?;
                             gl.bind_buffer_range(glow::UNIFORM_BUFFER, 6, Some(local.shading.buffer), offset as i32, uniforms.len() as i32 * 4);
-                            WORDS.give(std::mem::replace(&mut local.cache.shading, uniforms));
-                        } else {
-                            WORDS.give(uniforms);
+                            local.cache.shading = Some(uniforms_hash);
                         }
+                        WORDS.give(uniforms);
                         let cache = &mut local.cache;
                         if cache.vertex_array != Some(self.shaded_array) {
                             gl.bind_vertex_array(Some(self.shaded_array));
@@ -4723,7 +4735,7 @@ impl Gles {
                     }
                 };
                 drop(shaded);
-                Submit::Shaded { viewport, cull, uniforms, attributes, indices, count: kept as i32, range, resident_indices }
+                Submit::Shaded { viewport, cull, uniforms_hash: words_hash(&uniforms), uniforms, attributes, indices, count: kept as i32, range, resident_indices }
             }
         };
         static CULL: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -4744,6 +4756,7 @@ impl Gles {
             depth_mask: depth.is_some() && depth_write,
             stencil: stencil_test.then(|| (stencil_compare, r[REG_STENCIL_OP] & 0x777, writable)),
             bound,
+            uniforms_hash: words_hash(&words),
             uniforms: words,
             vertex_array: self.vertex_array,
             shaded_array: self.shaded_array,
@@ -4953,7 +4966,7 @@ mod tests {
                     gl.clear(glow::COLOR_BUFFER_BIT);
                     let prepared = (step > 0).then(|| Arc::<[u8]>::from(index_bytes()));
                     let geometry = Submit::Shaded {
-                        viewport: [0, 0, 1, 1], cull: 0, uniforms: vec![0; 4],
+                        viewport: [0, 0, 1, 1], cull: 0, uniforms: vec![0; 4], uniforms_hash: words_hash(&[0; 4]),
                         attributes: Attributes::Resident { arrays: vec![vertices.clone()], slots: vec![(0, Attribute::Array { offset: 0, ty: 3, count: 4, stride: 16 })] },
                         indices: if prepared.is_none() { index_bytes() } else { Vec::new() },
                         count: 3, range: (0, 2), resident_indices: prepared,
@@ -4961,7 +4974,7 @@ mod tests {
                     let job = DrawJob {
                         occlusion: None, framebuffer, program, depth_range: (0.0, 1.0), scissor: [0, 0, 1, 1], color_mask: 0xF,
                         blend: None, depth: None, depth_mask: false, stencil: None, bound: [(blank, None); 6],
-                        uniforms: vec![0; 4], vertex_array, shaded_array, geometry, targets: [None, None], sources: [None; 3], tables: None,
+                        uniforms: vec![0; 4], uniforms_hash: words_hash(&[0; 4]), vertex_array, shaded_array, geometry, targets: [None, None], sources: [None; 3], tables: None,
                     };
                     job.submit(GlRef(gl)).unwrap();
                     let current = local(|local| local.resident.buffers.get(&key).map(|(buffer, _, used)| (*buffer, *used == local.resident.draws)));
