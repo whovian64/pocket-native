@@ -89,6 +89,8 @@ pub(super) enum Input {
 pub(super) struct FetchedArray {
     pub(super) bytes: std::sync::Arc<[u8]>,
     pub(super) stride: u32,
+    /// rewritten again and again of late, as like as not each frame.
+    pub(super) changed: bool,
 }
 
 pub(super) struct Fetched {

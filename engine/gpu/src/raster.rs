@@ -576,7 +576,7 @@ fn fetch_arrays<M: GpuMemory>(
                                 bytes
                             }
                         };
-                        arrays.push(host::FetchedArray { bytes, stride: loader.stride });
+                        arrays.push(host::FetchedArray { bytes, stride: loader.stride, changed: fast && meshes.rewritten(start, list) });
                         uploaded[l] = Some(arrays.len() - 1);
                         arrays.len() - 1
                     }
@@ -976,8 +976,9 @@ struct MeshCache {
     indices: rustc_hash::FxHashMap<(u32, u32, bool), (Checked, Arc<[u32]>, (u32, u32), Arc<[u32]>, Arc<[u8]>)>,
     arrays: rustc_hash::FxHashMap<(u32, usize), (Checked, Arc<[u8]>)>,
     bytes: usize,
-    /// meshes found changed, by address, and the list they were found in.
-    changed: rustc_hash::FxHashMap<u32, u64>,
+    /// meshes found changed, by address, the list they were last found in
+    /// and how many times running.
+    changed: rustc_hash::FxHashMap<u32, (u64, u32)>,
 }
 
 /// the list a mesh was read in, the journal's stamp when it was last
@@ -1000,7 +1001,7 @@ impl MeshCache {
     /// it was read in the last few hundred lists and is not one found
     /// changed lately.
     fn trusted(&self, addr: u32, len: u32, (checked, stamp, flushed): Checked, list: u64) -> Option<Checked> {
-        if list - checked >= MESH_TRUSTED_LISTS || self.changed.get(&addr).is_some_and(|&at| list - at < MESH_DOUBTED_LISTS) {
+        if list - checked >= MESH_TRUSTED_LISTS || self.changed.get(&addr).is_some_and(|&(at, _)| list - at < MESH_DOUBTED_LISTS) {
             return None;
         }
         let (written, now) = crate::journal::written_since(stamp, addr, len);
@@ -1017,7 +1018,14 @@ impl MeshCache {
         if self.changed.len() >= 1 << 16 {
             self.changed.clear();
         }
-        self.changed.insert(addr, list);
+        let times = self.changed.get(&addr).filter(|&&(at, _)| list - at < MESH_DOUBTED_LISTS).map_or(1, |&(_, times)| times + 1);
+        self.changed.insert(addr, (list, times));
+    }
+
+    /// whether a mesh at this address was found changed again and again of
+    /// late, most likely rewritten every frame.
+    fn rewritten(&self, addr: u32, list: u64) -> bool {
+        self.changed.get(&addr).is_some_and(|&(at, times)| times > 1 && list - at < MESH_DOUBTED_LISTS)
     }
 
     fn make_room(&mut self, more: usize) {

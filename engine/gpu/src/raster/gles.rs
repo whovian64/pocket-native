@@ -665,7 +665,7 @@ enum Attributes {
     Fetched { bytes: Vec<u8>, slots: Vec<Attribute> },
     /// in fast mode, arrays kept in buffers of their own on the GPU while
     /// the mesh cache keeps them, an offset of a slot is into its array.
-    Resident { arrays: Vec<Arc<[u8]>>, slots: Vec<(usize, Attribute)> },
+    Resident { arrays: Vec<Arc<[u8]>>, slots: Vec<(usize, Attribute)>, streamed: u32 },
 }
 
 /// the vertex arrays of meshes the scenery draws every frame, each in a
@@ -676,6 +676,10 @@ struct Resident {
     bytes: usize,
     draws: u64,
 }
+
+/// the most an array rewritten each frame takes through the ring, a bigger
+/// one getting a buffer of its own.
+const STREAMED_BYTES: usize = 512 << 10;
 
 /// how many bytes of arrays stay on the GPU before the oldest go, each
 /// counted in whole pages.
@@ -1042,17 +1046,25 @@ impl DrawJob {
                                 (local.cache.stride, local.cache.resident) = (None, None);
                                 0
                             }
-                            Attributes::Resident { arrays, slots } => {
+                            Attributes::Resident { arrays, slots, streamed } => {
                                 local.resident.draws += 1;
                                 // the draw before's arrays read the same way,
                                 // the vertex array still has them
                                 let at = |array: &Arc<[u8]>| Arc::as_ptr(array) as *const u8 as usize;
-                                let same = local.cache.resident.as_ref().is_some_and(|(last, read)| last.len() == arrays.len() && last.iter().zip(&arrays).all(|(&last, array)| last == at(array)) && *read == slots)
+                                let same = streamed == 0 && local.cache.resident.as_ref().is_some_and(|(last, read)| last.len() == arrays.len() && last.iter().zip(&arrays).all(|(&last, array)| last == at(array)) && *read == slots)
                                     && arrays.iter().all(|array| local.resident.touch(array));
                                 if !same {
                                     let key: Vec<usize> = arrays.iter().map(at).collect();
                                     let _respec = timed(22);
-                                    let buffers = arrays.iter().map(|array| local.resident.buffer(&gl, array)).collect::<Result<Vec<_>, String>>()?;
+                                    // an array rewritten each frame goes through the ring
+                                    // rather than into a buffer of its own made each frame
+                                    let mut buffers = Vec::with_capacity(arrays.len());
+                                    for (index, array) in arrays.iter().enumerate() {
+                                        buffers.push(match streamed & 1 << index {
+                                            0 => (local.resident.buffer(&gl, array)?, 0),
+                                            _ => (local.inputs.buffer, local.inputs.push_aligned(&gl, glow::ARRAY_BUFFER, array, 16)?),
+                                        });
+                                    }
                                     let want = slots.iter().enumerate().fold(0u16, |want, (slot, (_, attribute))| want | (matches!(attribute, Attribute::Array { .. }) as u16) << slot);
                                     enable_slots(&gl, &mut local.cache.enabled, want);
                                     let mut bound = None;
@@ -1061,18 +1073,23 @@ impl DrawJob {
                                         match *attribute {
                                             Attribute::Array { offset, ty, count, stride } => {
                                                 let kind = [glow::BYTE, glow::UNSIGNED_BYTE, glow::SHORT, glow::FLOAT][(ty & 3) as usize];
-                                                if bound != Some(buffers[*array]) {
-                                                    gl.bind_buffer(glow::ARRAY_BUFFER, Some(buffers[*array]));
-                                                    bound = Some(buffers[*array]);
+                                                let (buffer, base) = buffers[*array];
+                                                if bound != Some(buffer) {
+                                                    gl.bind_buffer(glow::ARRAY_BUFFER, Some(buffer));
+                                                    bound = Some(buffer);
                                                 }
-                                                gl.vertex_attrib_pointer_f32(slot, count as i32, kind, false, stride as i32, offset as i32);
+                                                gl.vertex_attrib_pointer_f32(slot, count as i32, kind, false, stride as i32, (base + offset) as i32);
                                                 local.cache.constants[slot as usize] = None;
                                             }
                                             Attribute::Constant(value) => constant(&gl, &mut local.cache.constants, slot, value),
                                         }
                                     }
                                     local.cache.stride = None;
-                                    if let Some((_, old)) = local.cache.resident.replace((key, slots)) {
+                                    let (kept, given) = match streamed {
+                                        0 => (Some((key, slots)), None),
+                                        _ => (None, Some(slots)),
+                                    };
+                                    for old in std::mem::replace(&mut local.cache.resident, kept).map(|(_, old)| old).into_iter().chain(given) {
                                         SLOTS.give(old);
                                     }
                                 } else {
@@ -4718,7 +4735,7 @@ impl Gles {
                         }));
                         let mut arrays = ARRAYS.take(fetched.arrays.len());
                         arrays.extend(fetched.arrays.iter().map(|array| array.bytes.clone()));
-                        Attributes::Resident { arrays, slots }
+                        Attributes::Resident { arrays, slots, streamed: fetched.arrays.iter().enumerate().fold(0, |streamed, (index, array)| streamed | ((array.changed && array.bytes.len() <= STREAMED_BYTES) as u32) << index) }
                     }
                     Some(fetched) => {
                         let mut bytes = BYTES.take(fetched.arrays.iter().map(|array| array.bytes.len() + 16).sum());
@@ -4992,7 +5009,7 @@ mod tests {
                     let prepared = (step > 0).then(|| Arc::<[u8]>::from(index_bytes()));
                     let geometry = Submit::Shaded {
                         viewport: [0, 0, 1, 1], cull: 0, uniforms: vec![0; 4], uniforms_hash: words_hash(&[0; 4]),
-                        attributes: Attributes::Resident { arrays: vec![vertices.clone()], slots: vec![(0, Attribute::Array { offset: 0, ty: 3, count: 4, stride: 16 })] },
+                        attributes: Attributes::Resident { arrays: vec![vertices.clone()], slots: vec![(0, Attribute::Array { offset: 0, ty: 3, count: 4, stride: 16 })], streamed: 0 },
                         indices: if prepared.is_none() { index_bytes() } else { Vec::new() },
                         count: 3, range: (0, 2), resident_indices: prepared,
                     };
