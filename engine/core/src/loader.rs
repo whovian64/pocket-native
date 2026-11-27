@@ -19,6 +19,12 @@ pub enum LoadError {
 /// is what the retail kernel does.
 const STACK_TOP: u32 = SHARED_MEMORY_VADDR;
 
+/// the regions the game's SMDH lets it run in, one bit each from Japan's.
+pub fn region_lockout(path: impl AsRef<std::path::Path>) -> Option<u32> {
+    let title = Title::load(path).ok()?;
+    Some(u32::from_le_bytes(title.exefs_file("icon")?.get(0x2018..0x201C)?.try_into().ok()?))
+}
+
 pub fn load(path: impl AsRef<std::path::Path>, mut config: Config) -> Result<System, LoadError> {
     let title = Title::load(path)?;
     log::info!("loaded {}", title.describe());

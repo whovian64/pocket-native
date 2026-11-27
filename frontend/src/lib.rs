@@ -129,11 +129,22 @@ pub fn run(mut args: Vec<String>) {
     let data = PathBuf::from(std::env::var_os("ZAKURO_DATA").unwrap_or_else(|| ".".into()));
     let game_path = data.join("settings.toml");
     let mut game: GameSettings = settings::load(&game_path);
+    // a game made only for Europe or Australia starts on a console of its own region
+    if !game_path.exists() {
+        if loader::region_lockout(&path).is_some_and(|regions| regions & 2 == 0 && regions & 0xC != 0) {
+            game.region = zakuro_core::services::cfg::REGION_EUROPE;
+            log::info!("a game for Europe, it starts on a European console");
+        }
+    }
     let profile = profile::find(&profile::titles_dir(), title_id_of(&path)).unwrap_or_default();
     let advanced = Advanced::of(&game, &profile);
     advanced.export();
     let settings_path = settings::config_dir().join("settings.toml");
     let mut settings: Settings = settings::load(&settings_path);
+    // the old default, which games put in every name field
+    if settings.name == "Zakuro" {
+        settings.name = "Player".into();
+    }
     // the layout this game was left in, over the one used last
     (settings.layout, settings.swapped) = (game.layout.unwrap_or(settings.layout), game.swapped.unwrap_or(settings.swapped));
     settings.frame_cap = game.frame_cap.unwrap_or(settings.frame_cap);

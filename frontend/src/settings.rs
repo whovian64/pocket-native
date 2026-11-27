@@ -231,7 +231,7 @@ impl Default for Settings {
             reverse_tilt_x: false,
             reverse_tilt_y: false,
             touch_controls: cfg!(target_os = "android"),
-            name: "Zakuro".into(),
+            name: "Player".into(),
         }
     }
 }
