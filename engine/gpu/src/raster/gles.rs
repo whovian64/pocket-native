@@ -483,10 +483,41 @@ struct Cached {
     cull: Option<u32>,
     vertex_array: Option<glow::VertexArray>,
     stride: Option<usize>,
+    /// the shaded vertex array's slots switched on, one bit each.
+    enabled: Option<u16>,
+    /// each slot's constant, as bits, which a slot switched on loses.
+    constants: [Option<[u32; 4]>; 16],
     /// the resident arrays the shaded vertex array reads and how.
     resident: Option<(Vec<usize>, Vec<(usize, Attribute)>)>,
     uniforms: Option<u64>,
     shading: Option<u64>,
+}
+
+/// switches the shaded vertex array's slots in `want` on and the rest off,
+/// calling GL only for those that change.
+///
+/// SAFETY: on the GL thread with the shaded vertex array bound
+unsafe fn enable_slots(gl: &glow::Context, enabled: &mut Option<u16>, want: u16) {
+    let changed = enabled.map_or(u16::MAX, |was| was ^ want);
+    for slot in (0..16).filter(|slot| changed & 1 << slot != 0) {
+        if want & 1 << slot != 0 {
+            gl.enable_vertex_attrib_array(slot);
+        } else {
+            gl.disable_vertex_attrib_array(slot);
+        }
+    }
+    *enabled = Some(want);
+}
+
+/// sets a slot's constant unless it holds it already.
+///
+/// SAFETY: on the GL thread
+unsafe fn constant(gl: &glow::Context, held: &mut [Option<[u32; 4]>; 16], slot: u32, value: [f32; 4]) {
+    let bits = Some(value.map(f32::to_bits));
+    if held[slot as usize] != bits {
+        gl.vertex_attrib_4_f32(slot, value[0], value[1], value[2], value[3]);
+        held[slot as usize] = bits;
+    }
 }
 
 struct Ring {
@@ -839,7 +870,7 @@ impl DrawJob {
                 // what only draws set stays: the uniform blocks and tables
                 // they bound and the shaded vertex array's attributes
                 let old = std::mem::take(&mut local.cache);
-                local.cache = Cached { uniforms: old.uniforms, shading: old.shading, tables_bound: old.tables_bound, stride: old.stride, resident: old.resident, ..Cached::default() };
+                local.cache = Cached { uniforms: old.uniforms, shading: old.shading, tables_bound: old.tables_bound, stride: old.stride, enabled: old.enabled, constants: old.constants, resident: old.resident, ..Cached::default() };
                 if cleared {
                     local.cache.framebuffer = Some(self.framebuffer);
                 }
@@ -995,22 +1026,18 @@ impl DrawJob {
                                 let _respec = timed(21);
                                 let at = local.inputs.push_aligned(&gl, glow::ARRAY_BUFFER, &bytes, 16)?;
                                 BYTES.give(bytes);
+                                let want = slots.iter().enumerate().fold(0u16, |want, (slot, attribute)| want | (matches!(attribute, Attribute::Array { .. }) as u16) << slot);
+                                enable_slots(&gl, &mut local.cache.enabled, want);
                                 for (slot, attribute) in slots.iter().enumerate() {
                                     let slot = slot as u32;
                                     match *attribute {
                                         Attribute::Array { offset, ty, count, stride } => {
                                             let kind = [glow::BYTE, glow::UNSIGNED_BYTE, glow::SHORT, glow::FLOAT][(ty & 3) as usize];
-                                            gl.enable_vertex_attrib_array(slot);
                                             gl.vertex_attrib_pointer_f32(slot, count as i32, kind, false, stride as i32, (at + offset) as i32);
+                                            local.cache.constants[slot as usize] = None;
                                         }
-                                        Attribute::Constant(value) => {
-                                            gl.disable_vertex_attrib_array(slot);
-                                            gl.vertex_attrib_4_f32(slot, value[0], value[1], value[2], value[3]);
-                                        }
+                                        Attribute::Constant(value) => constant(&gl, &mut local.cache.constants, slot, value),
                                     }
-                                }
-                                for slot in slots.len() as u32..16 {
-                                    gl.disable_vertex_attrib_array(slot);
                                 }
                                 (local.cache.stride, local.cache.resident) = (None, None);
                                 0
@@ -1019,29 +1046,30 @@ impl DrawJob {
                                 local.resident.draws += 1;
                                 // the draw before's arrays read the same way,
                                 // the vertex array still has them
-                                let key: Vec<usize> = arrays.iter().map(|array| Arc::as_ptr(array) as *const u8 as usize).collect();
-                                let same = local.cache.resident.as_ref().is_some_and(|(last, read)| *last == key && *read == slots)
+                                let at = |array: &Arc<[u8]>| Arc::as_ptr(array) as *const u8 as usize;
+                                let same = local.cache.resident.as_ref().is_some_and(|(last, read)| last.len() == arrays.len() && last.iter().zip(&arrays).all(|(&last, array)| last == at(array)) && *read == slots)
                                     && arrays.iter().all(|array| local.resident.touch(array));
                                 if !same {
+                                    let key: Vec<usize> = arrays.iter().map(at).collect();
                                     let _respec = timed(22);
                                     let buffers = arrays.iter().map(|array| local.resident.buffer(&gl, array)).collect::<Result<Vec<_>, String>>()?;
+                                    let want = slots.iter().enumerate().fold(0u16, |want, (slot, (_, attribute))| want | (matches!(attribute, Attribute::Array { .. }) as u16) << slot);
+                                    enable_slots(&gl, &mut local.cache.enabled, want);
+                                    let mut bound = None;
                                     for (slot, (array, attribute)) in slots.iter().enumerate() {
                                         let slot = slot as u32;
                                         match *attribute {
                                             Attribute::Array { offset, ty, count, stride } => {
                                                 let kind = [glow::BYTE, glow::UNSIGNED_BYTE, glow::SHORT, glow::FLOAT][(ty & 3) as usize];
-                                                gl.bind_buffer(glow::ARRAY_BUFFER, Some(buffers[*array]));
-                                                gl.enable_vertex_attrib_array(slot);
+                                                if bound != Some(buffers[*array]) {
+                                                    gl.bind_buffer(glow::ARRAY_BUFFER, Some(buffers[*array]));
+                                                    bound = Some(buffers[*array]);
+                                                }
                                                 gl.vertex_attrib_pointer_f32(slot, count as i32, kind, false, stride as i32, offset as i32);
+                                                local.cache.constants[slot as usize] = None;
                                             }
-                                            Attribute::Constant(value) => {
-                                                gl.disable_vertex_attrib_array(slot);
-                                                gl.vertex_attrib_4_f32(slot, value[0], value[1], value[2], value[3]);
-                                            }
+                                            Attribute::Constant(value) => constant(&gl, &mut local.cache.constants, slot, value),
                                         }
-                                    }
-                                    for slot in slots.len() as u32..16 {
-                                        gl.disable_vertex_attrib_array(slot);
                                     }
                                     local.cache.stride = None;
                                     if let Some((_, old)) = local.cache.resident.replace((key, slots)) {
@@ -1059,13 +1087,10 @@ impl DrawJob {
                                 BYTES.give(bytes);
                                 local.cache.resident = None;
                                 if local.cache.stride != Some(stride) {
-                                    for slot in 0..16u32 {
-                                        if (slot as usize) < stride {
-                                            gl.enable_vertex_attrib_array(slot);
-                                            gl.vertex_attrib_pointer_f32(slot, 4, glow::FLOAT, false, (stride * 16) as i32, (slot as usize * 16) as i32);
-                                        } else {
-                                            gl.disable_vertex_attrib_array(slot);
-                                        }
+                                    enable_slots(&gl, &mut local.cache.enabled, (1u32 << stride.min(16)).wrapping_sub(1) as u16);
+                                    for slot in 0..stride.min(16) as u32 {
+                                        gl.vertex_attrib_pointer_f32(slot, 4, glow::FLOAT, false, (stride * 16) as i32, (slot as usize * 16) as i32);
+                                        local.cache.constants[slot as usize] = None;
                                     }
                                     local.cache.stride = Some(stride);
                                 }
