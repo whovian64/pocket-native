@@ -54,7 +54,7 @@ impl std::fmt::Debug for Threads {
 }
 
 type Outlook = (Option<u64>, bool, bool, bool);
-type OutlookFrom = (u64, Option<ThreadId>, u8, bool, usize, bool);
+type OutlookFrom = (u64, Option<ThreadId>, u8, bool, usize, bool, u64, usize);
 
 pub struct Kernel {
     pub objects: ObjectStore,
@@ -114,6 +114,8 @@ pub struct Kernel {
     /// the timers, gone through for the next one due instead of every
     /// object, gathered again each frame.
     pub timers: Vec<ObjectId>,
+    /// a count that moves whenever a timer's next firing does.
+    pub timer_changes: u64,
     /// pulse events and timers signalled since the last schedule, which
     /// clear once it released whatever waited on them.
     pub pulsed: Vec<ObjectId>,
@@ -147,6 +149,7 @@ impl Kernel {
             thread_objects: Default::default(),
             process_object: None,
             timers: Vec::new(),
+            timer_changes: 0,
             pulsed: Vec::new(),
         }
     }
@@ -412,6 +415,7 @@ impl Kernel {
         for &id in &self.timers {
             if let Some(KObject::Timer(timer)) = self.objects.get_mut(id) {
                 let Some(at) = timer.fire_at.filter(|&at| at <= tick) else { continue };
+                self.timer_changes += 1;
                 timer.signaled = true;
                 timer.fire_at = (timer.interval > 0)
                     .then(|| at.saturating_add(timer.interval.saturating_mul((tick - at) / timer.interval + 1)));
@@ -465,8 +469,8 @@ impl Kernel {
     /// on is due, as next_event, and whether another thread of this core, one
     /// of the second core's and one of the third's are ready.
     pub fn outlook(&self) -> Outlook {
-        let key = (self.threads.changes, self.current_thread, self.core, self.two_cores, self.live.len(), crate::dual::active(2));
-        let reuse = self.timers.is_empty() && !crate::dual::any_active();
+        let key = (self.threads.changes, self.current_thread, self.core, self.two_cores, self.live.len(), crate::dual::active(2), self.timer_changes, self.timers.len());
+        let reuse = !crate::dual::any_active();
         if let Some((seen, outlook)) = self.outlook.get().filter(|_| reuse) {
             if seen == key {
                 return outlook;

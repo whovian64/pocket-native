@@ -675,6 +675,7 @@ fn set_timer(system: &mut System) {
     };
     if let Some(KObject::Timer(timer)) = system.kernel.objects.get_mut(object) {
         timer.fire_at = Some(now.saturating_add(nanos_to_ticks(initial)));
+        system.kernel.timer_changes += 1;
         timer.interval = nanos_to_ticks(interval);
         timer.signaled = false;
         system.cpu.regs[0] = 0;
@@ -689,6 +690,7 @@ fn cancel_timer(system: &mut System) {
     if let Some(object) = system.kernel.resolve(handle) {
         if let Some(KObject::Timer(timer)) = system.kernel.objects.get_mut(object) {
             timer.fire_at = None;
+            system.kernel.timer_changes += 1;
         }
     }
     system.cpu.regs[0] = 0;
