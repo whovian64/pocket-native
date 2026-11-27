@@ -547,8 +547,11 @@ fn release_mutex(system: &mut System) {
         mutex.lock_count = mutex.lock_count.saturating_sub(1);
         if mutex.lock_count == 0 {
             mutex.owner = None;
-            system.kernel.reschedule_pending = true;
-            system.kernel.priorities_stale = true;
+            // nobody waiting, nobody to wake or to have lent a priority
+            if system.kernel.waited_on(object, current) {
+                system.kernel.reschedule_pending = true;
+                system.kernel.priorities_stale = true;
+            }
         }
         system.cpu.regs[0] = 0;
     } else {

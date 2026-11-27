@@ -603,10 +603,21 @@ impl Kernel {
             Some(KObject::Mutex(mutex)) => {
                 mutex.owner = Some(waiter);
                 mutex.lock_count += 1;
-                self.priorities_stale = true;
+                // only another waiter lends the new owner its priority
+                if self.waited_on(object, Some(waiter)) {
+                    self.priorities_stale = true;
+                }
             }
             _ => {}
         }
+    }
+
+    /// whether a live thread besides `except` waits on the object.
+    pub(super) fn waited_on(&self, object: ObjectId, except: Option<ThreadId>) -> bool {
+        self.live.iter().any(|&id| {
+            let thread = &self.threads[id as usize];
+            Some(id) != except && thread.status == ThreadStatus::WaitSync && thread.wait_objects.contains(&object)
+        })
     }
 
     /// blocks the current thread on a set of objects.
