@@ -232,6 +232,10 @@ pub fn finish(kit: &Kit, prepared: &Prepared, events: &(dyn Fn(Event) + Sync)) -
     let target = games.join("game.3ds");
     let mut to = std::fs::File::create(&target).map_err(|e| at(&target, e))?;
     std::io::copy(&mut std::io::Read::take(&mut from, size), &mut to).map_err(|e| at(&target, e))?;
+    // the unpacked and decrypted copies, up to a card's size each
+    for name in ["game.cci", "game.cia", "game.3ds", "game.decrypted.3ds"] {
+        let _ = std::fs::remove_file(kit.work.join(name));
+    }
     let kept = games.join("vertex");
     let _ = std::fs::remove_dir_all(&kept);
     if vertex.join("vertex.txt").is_file() {
