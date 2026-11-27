@@ -352,6 +352,7 @@ pub fn shared(objects: &[PathBuf], library: &Path) -> Result<(), String> {
 /// as on Android, for the handhelds with nothing left to find at load time;
 /// else through the compiler.
 fn link_command(objects: &[PathBuf], library: &Path) -> Command {
+    let objects = &linker_objects(objects, library);
     if let Some(ld) = std::env::var_os("RECOMP_LD").filter(|ld| !ld.is_empty()) {
         let mut command = program(ld);
         command.args(["-shared", "--eh-frame-hdr", "--no-undefined", "-o"]).arg(library).args(objects);
@@ -381,6 +382,20 @@ fn link_command(objects: &[PathBuf], library: &Path) -> Command {
         command.arg("-lgcc");
     }
     command
+}
+
+/// the objects, in a file the linker reads for an @ argument when there are
+/// more than a Windows command line holds
+fn linker_objects(objects: &[PathBuf], library: &Path) -> Vec<std::ffi::OsString> {
+    let length: usize = objects.iter().map(|object| object.as_os_str().len() + 1).sum();
+    let list = library.with_extension("objects");
+    let quoted = |object: &PathBuf| format!("\"{}\"\n", object.to_string_lossy().replace('\\', if cfg!(windows) { "/" } else { "\\\\" }).replace('"', "\\\""));
+    if length > 30_000 && std::fs::write(&list, objects.iter().map(quoted).collect::<String>()).is_ok() {
+        let mut at = std::ffi::OsString::from("@");
+        at.push(&list);
+        return vec![at];
+    }
+    objects.iter().map(|object| object.clone().into_os_string()).collect()
 }
 
 /// puts objects into a static library.
