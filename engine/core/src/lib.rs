@@ -758,12 +758,17 @@ impl System {
 
     /// the scheduling pass a step makes first when it is due.
     fn reschedule(&mut self) {
+        let changes = dual::any_active().then(|| self.kernel.changes());
         self.kernel.reschedule_pending = false;
         let tick = self.cpu.cycles;
         self.kernel.schedule(&mut self.cpu, tick);
         // a thread released here that keeps the core gets its result
         // too, before it runs on, not over whatever it does next
         self.apply_wait_result();
+        // a timeout or timer it fired may have readied another core's thread
+        if changes.is_some_and(|changes| changes != self.kernel.changes()) {
+            dual::touched();
+        }
     }
 
     /// notes where a step runs the guest from, for fault reports and the

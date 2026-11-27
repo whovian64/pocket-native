@@ -20,6 +20,12 @@ pub trait Bus {
     fn write16(&mut self, addr: u32, value: u16);
     fn write32(&mut self, addr: u32, value: u32);
 
+    /// a store-exclusive of size (0 a word, 1 a doubleword, 2 a byte, 3 a
+    /// halfword), done only if what is there is still expected, whether it was.
+    fn store_exclusive(&mut self, addr: u32, size: u32, expected: u64, value: u64) -> bool {
+        store_exclusive_plain(self, addr, size, expected, value)
+    }
+
     /// instruction fetch.
     #[inline(always)]
     fn fetch32(&mut self, addr: u32) -> u32 {
@@ -30,6 +36,29 @@ pub trait Bus {
     fn fetch16(&mut self, addr: u32) -> u16 {
         self.read16(addr)
     }
+}
+
+/// Bus::store_exclusive as one core needs it: read, compare, write.
+pub fn store_exclusive_plain<B: Bus + ?Sized>(bus: &mut B, addr: u32, size: u32, expected: u64, value: u64) -> bool {
+    let now = match size {
+        0 => bus.read32(addr) as u64,
+        1 => bus.read32(addr) as u64 | (bus.read32(addr.wrapping_add(4)) as u64) << 32,
+        2 => bus.read8(addr) as u64,
+        _ => bus.read16(addr) as u64,
+    };
+    if now != expected {
+        return false;
+    }
+    match size {
+        0 => bus.write32(addr, value as u32),
+        1 => {
+            bus.write32(addr, value as u32);
+            bus.write32(addr.wrapping_add(4), (value >> 32) as u32);
+        }
+        2 => bus.write8(addr, value as u8),
+        _ => bus.write16(addr, value as u16),
+    }
+    true
 }
 
 /// why [Cpu::run] returned.
@@ -70,6 +99,8 @@ pub struct Cpu {
 
     /// address reserved by LDREX, or None.
     pub exclusive_addr: Option<u32>,
+    /// what that LDREX read, which STREX finds there still or fails.
+    pub exclusive_value: u64,
 
     /// set by a handler when it writes r15, so the fetch loop knows not to
     /// advance the PC itself.
@@ -99,6 +130,7 @@ impl Cpu {
             vfp: Vfp::new(),
             cp15: Cp15::new(),
             exclusive_addr: None,
+            exclusive_value: 0,
             branched: false,
             halted: false,
             cycles: 0,

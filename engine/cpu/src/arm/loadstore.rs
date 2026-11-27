@@ -312,6 +312,7 @@ pub fn exclusive<B: Bus>(cpu: &mut Cpu, bus: &mut B, op: u32) -> Option<Exit> {
                 // LDREXD
                 let lo = bus.read32(addr);
                 let hi = bus.read32(addr.wrapping_add(4));
+                cpu.exclusive_value = lo as u64 | (hi as u64) << 32;
                 cpu.regs[rd] = lo;
                 cpu.set_reg(rd + 1, hi);
                 return None;
@@ -319,27 +320,18 @@ pub fn exclusive<B: Bus>(cpu: &mut Cpu, bus: &mut B, op: u32) -> Option<Exit> {
             0b10 => bus.read8(addr) as u32,
             _ => bus.read16(addr) as u32,
         };
+        cpu.exclusive_value = value as u64;
         cpu.set_reg(rd, value);
     } else {
         let rd = bits(op, 12, 15) as usize;
         let rm = (op & 0xF) as usize;
         let value = cpu.regs[rm];
 
-        // with a single emulated core the reservation can only be lost to a
-        // context switch, which the kernel signals by clearing it.
-        let succeeded = cpu.exclusive_addr == Some(addr);
-        if succeeded {
-            match size {
-                0b00 => bus.write32(addr, value),
-                0b01 => {
-                    bus.write32(addr, cpu.regs[rm]);
-                    bus.write32(addr.wrapping_add(4), cpu.regs[rm + 1]);
-                }
-                0b10 => bus.write8(addr, value as u8),
-                _ => bus.write16(addr, value as u16),
-            }
-            cpu.exclusive_addr = None;
-        }
+        // the reservation lost to a context switch, which the kernel signals
+        // by clearing it, or the word changed since, by another core
+        let value = if size == 0b01 { value as u64 | (cpu.regs[rm + 1] as u64) << 32 } else { value as u64 };
+        let succeeded = cpu.exclusive_addr == Some(addr) && bus.store_exclusive(addr, size, cpu.exclusive_value, value);
+        cpu.exclusive_addr = None;
         cpu.set_reg(rd, !succeeded as u32);
     }
     None

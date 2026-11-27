@@ -78,11 +78,10 @@ struct Own {
 static OWNER: AtomicU8 = AtomicU8::new(0);
 /// the other cores' parts, while not in the system.
 static PARKED: [Mutex<Option<Own>>; CORES] = [const { Mutex::new(None) }; CORES];
-/// a core waiting for the lock, which the first lets go of at the next
-/// chance: it holds it but while its code runs then.
-static WANT: [AtomicBool; CORES] = [const { AtomicBool::new(false) }; CORES];
 /// a core another may have woken threads for, which schedules first.
 static KICK: [AtomicBool; CORES] = [const { AtomicBool::new(false) }; CORES];
+/// the threads waiting for the lock.
+static WAITERS: AtomicU8 = AtomicU8::new(0);
 
 /// the first core's time each core has caught up to.
 static BASE: [AtomicU64; CORES] = [const { AtomicU64::new(0) }; CORES];
@@ -133,9 +132,9 @@ pub fn acquire(system: &mut System) {
     let guard = match LOCK.try_lock() {
         Ok(guard) => guard,
         Err(_) => {
-            WANT[me as usize].store(true, Ordering::Relaxed);
+            WAITERS.fetch_add(1, Ordering::SeqCst);
             let guard = LOCK.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-            WANT[me as usize].store(false, Ordering::Relaxed);
+            WAITERS.fetch_sub(1, Ordering::SeqCst);
             guard
         }
     };
@@ -179,29 +178,30 @@ pub fn release(_system: &mut System) {
     HELD.with(|held| held.borrow_mut().take());
 }
 
-/// whether this core lets the lock go while its code runs: the others
-/// always, the first when another waits for it.
+/// whether this core lets the lock go while its code runs: every core,
+/// the lock kept for the kernel's work, so none waits out another's code.
 pub fn lets_go() -> bool {
-    any_active() && (core() != 0 || wanted())
+    any_active()
 }
 
-fn wanted() -> bool {
-    WANT[1].load(Ordering::Relaxed) || WANT[2].load(Ordering::Relaxed)
-}
-
-/// the first core looks at what the others did, and hands the lock over if
-/// one waits for it.
+/// the first core looks at what the others did, and between its steps lets
+/// a core waiting for the lock have it, as stretches it interprets hold it.
 pub fn first_step(system: &mut System) {
+    if WAITERS.load(Ordering::SeqCst) > 0 {
+        release(system);
+        std::thread::yield_now();
+        acquire(system);
+    }
     if KICK[0].swap(false, Ordering::Relaxed) {
         system.kernel.reschedule_pending = true;
     }
-    if wanted() {
-        release(system);
-        while wanted() && !STOP.load(Ordering::Relaxed) {
-            std::hint::spin_loop();
-        }
-        acquire(system);
-    }
+}
+
+/// how long a waiting thread spins before it sleeps: not at all with four
+/// host cores or fewer, where a spin takes one from the game or the GPU.
+fn spin_budget(most: u32) -> u32 {
+    static CORES_HERE: OnceLock<usize> = OnceLock::new();
+    if *CORES_HERE.get_or_init(|| std::thread::available_parallelism().map_or(4, |n| n.get())) <= 4 { 0 } else { most }
 }
 
 /// notes that this core ran an svc or raised an interrupt, which may have
@@ -230,7 +230,7 @@ pub fn caught_up(core: u8, now: u64, cycles: u64) {
 
 /// windows core has not done yet.
 pub fn pending(core: u8) -> u64 {
-    PENDING[core as usize].load(Ordering::Acquire)
+    PENDING[core as usize].load(Ordering::SeqCst)
 }
 
 /// hands core a window, up to the first core's time now.
@@ -251,7 +251,7 @@ pub fn wait_for(system: &mut System, core: u8, why: usize) {
     if pending(core) <= most {
         return;
     }
-    WAITING.store(true, Ordering::Relaxed);
+    WAITING.store(true, Ordering::SeqCst);
     let started = std::time::Instant::now();
     release(system);
     if let Some(thread) = THREADS[core as usize].get() {
@@ -260,13 +260,13 @@ pub fn wait_for(system: &mut System, core: u8, why: usize) {
     let mut spins = 0u32;
     while pending(core) > left && !STOP.load(Ordering::Relaxed) {
         spins += 1;
-        if spins < 256 {
+        if spins < spin_budget(256) {
             std::hint::spin_loop();
         } else {
             std::thread::park_timeout(std::time::Duration::from_micros(100));
         }
     }
-    WAITING.store(false, Ordering::Relaxed);
+    WAITING.store(false, Ordering::SeqCst);
     WAITS[core as usize][why].fetch_add(started.elapsed().as_nanos() as u64, Ordering::Relaxed);
     acquire(system);
 }
@@ -359,7 +359,7 @@ fn core_thread(system: *mut System, core: u8) {
         }
         let Some(now) = WINDOWS[index].lock().unwrap().front().copied() else {
             spins += 1;
-            if spins < 512 {
+            if spins < spin_budget(512) {
                 std::hint::spin_loop();
             } else {
                 IDLE[index].store(true, Ordering::Relaxed);
@@ -387,8 +387,8 @@ fn core_thread(system: *mut System, core: u8) {
         WINDOWS_RUN[index][1].fetch_add(started.elapsed().as_nanos() as u64, Ordering::Relaxed);
         release(system);
         WINDOWS[index].lock().unwrap().pop_front();
-        PENDING[index].fetch_sub(1, Ordering::Release);
-        if WAITING.load(Ordering::Relaxed) {
+        PENDING[index].fetch_sub(1, Ordering::SeqCst);
+        if WAITING.load(Ordering::SeqCst) {
             if let Some(first) = THREADS[0].get() {
                 first.unpark();
             }

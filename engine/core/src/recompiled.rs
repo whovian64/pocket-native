@@ -103,37 +103,40 @@ unsafe fn machine<'a>(ctx: *mut Context) -> &'a mut Machine<'a> {
     unsafe { &mut *((*ctx).user as *mut Machine) }
 }
 
-/// the memory the code runs on.
-///
-/// # Safety
-///
-/// as for machine, and nothing else may hold the system.
-unsafe fn memory<'a>(ctx: *mut Context) -> &'a mut Memory {
-    unsafe { &mut (*machine(ctx).system).memory }
+/// a slow access, past the host's view: under the lock while other cores'
+/// threads run, as they may change the memory's other parts meanwhile.
+unsafe fn locked<T>(ctx: *mut Context, access: impl FnOnce(&mut Memory) -> T) -> T {
+    unsafe {
+        let system = &mut *machine(ctx).system;
+        crate::dual::acquire(system);
+        let value = access(&mut system.memory);
+        crate::dual::release(system);
+        value
+    }
 }
 
 unsafe extern "C" fn read8(ctx: *mut Context, address: u32) -> u8 {
-    unsafe { memory(ctx).read8(address) }
+    unsafe { locked(ctx, |memory| memory.read8(address)) }
 }
 
 unsafe extern "C" fn read16(ctx: *mut Context, address: u32) -> u16 {
-    unsafe { memory(ctx).read16(address) }
+    unsafe { locked(ctx, |memory| memory.read16(address)) }
 }
 
 unsafe extern "C" fn read32(ctx: *mut Context, address: u32) -> u32 {
-    unsafe { memory(ctx).read32(address) }
+    unsafe { locked(ctx, |memory| memory.read32(address)) }
 }
 
 unsafe extern "C" fn write8(ctx: *mut Context, address: u32, value: u8) {
-    unsafe { memory(ctx).write8(address, value) }
+    unsafe { locked(ctx, |memory| memory.write8(address, value)) }
 }
 
 unsafe extern "C" fn write16(ctx: *mut Context, address: u32, value: u16) {
-    unsafe { memory(ctx).write16(address, value) }
+    unsafe { locked(ctx, |memory| memory.write16(address, value)) }
 }
 
 unsafe extern "C" fn write32(ctx: *mut Context, address: u32, value: u32) {
-    unsafe { memory(ctx).write32(address, value) }
+    unsafe { locked(ctx, |memory| memory.write32(address, value)) }
 }
 
 fn ctx_thumb(ctx: *mut Context) -> u32 {
@@ -201,16 +204,11 @@ unsafe extern "C" fn interpret(ctx: *mut Context, address: u32, _opcode: u32) {
         load(ctx, &mut system.cpu);
         system.cpu.regs[15] = address;
         let fpscr = system.cpu.vfp.fpscr;
-        let reserved = system.cpu.exclusive_addr;
         let exit = system.cpu.step(&mut system.memory);
         if system.cpu.vfp.fpscr != fpscr {
             float_mode(system.cpu.vfp.fpscr);
         }
         store(&system.cpu, ctx);
-        // an ldrex the interpreter ran, what it read for the strex after
-        if let Some(address) = system.cpu.exclusive_addr.filter(|&address| Some(address) != reserved) {
-            ctx.exclusive_value = system.memory.read32(address) as u64 | (system.memory.read32(address.wrapping_add(4)) as u64) << 32;
-        }
         crate::dual::release(system);
         let step = if ctx.thumb != 0 { 2 } else { 4 };
         if exit.is_some() || ctx.r[15] != address.wrapping_add(step) {
@@ -294,6 +292,7 @@ fn load(ctx: &Context, cpu: &mut Cpu) {
     cpu.cpsr.ge = ctx.ge;
     cpu.cpsr.thumb = ctx.thumb != 0;
     cpu.exclusive_addr = (ctx.exclusive != 0).then_some(ctx.exclusive_address);
+    cpu.exclusive_value = ctx.exclusive_value;
 }
 
 fn store(cpu: &Cpu, ctx: &mut Context) {
@@ -307,6 +306,7 @@ fn store(cpu: &Cpu, ctx: &mut Context) {
     ctx.thumb = cpu.cpsr.thumb as u8;
     ctx.exclusive = cpu.exclusive_addr.is_some() as u8;
     ctx.exclusive_address = cpu.exclusive_addr.unwrap_or(0);
+    ctx.exclusive_value = cpu.exclusive_value;
     ctx.tls = cpu.cp15.thread_id_ro;
 }
 
@@ -445,6 +445,13 @@ impl Library {
             Machine { system, library: self, pending: None, cycles, budget, ran: 0, deadline, event, left: false, went_on: false };
         ctx.user = &mut machine as *mut Machine as *mut c_void;
 
+        // the other cores may have the system while the code runs, which
+        // reaches it only through the callbacks, under the lock
+        let lets_go = crate::dual::lets_go();
+        if lets_go {
+            // SAFETY: the system, out of the code's hands here
+            unsafe { crate::dual::release(&mut *system) };
+        }
         let stop = loop {
             if ctx.budget <= 0 {
                 break Stop::Left;
@@ -454,19 +461,9 @@ impl Library {
             };
             ctx.exit = 0;
             ctx.depth = 0;
-            // the other core may have the system while the code runs
-            let lets_go = crate::dual::lets_go();
-            if lets_go {
-                // SAFETY: the system, out of the code's hands here
-                unsafe { crate::dual::release(&mut *system) };
-            }
             // SAFETY: the code came from the library and ctx is set up the
             // way it expects, with user pointing at machine
             unsafe { code(&mut ctx) };
-            if lets_go {
-                // SAFETY: as above
-                unsafe { crate::dual::acquire(&mut *system) };
-            }
             if let Some(exit) = machine.pending.take() {
                 break Stop::Exit(exit);
             }
@@ -481,6 +478,10 @@ impl Library {
                 _ => {}
             }
         };
+        if lets_go {
+            // SAFETY: as above
+            unsafe { crate::dual::acquire(&mut *system) };
+        }
 
         // SAFETY: the code is done with the system
         let cpu = unsafe { &mut (*system).cpu };

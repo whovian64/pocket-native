@@ -491,6 +491,26 @@ impl Memory {
 // ---------------------------------------------------------------------------
 
 impl Bus for Memory {
+    /// other cores' code running beside, unlocked: the host's own atomics on
+    /// the view, as the recompiled code's strex.
+    fn store_exclusive(&mut self, addr: u32, size: u32, expected: u64, value: u64) -> bool {
+        use std::sync::atomic::{AtomicU16, AtomicU32, AtomicU64, AtomicU8, Ordering::SeqCst};
+        let base = self.fastmem();
+        if !crate::dual::any_active() || base.is_null() || addr % [4, 8, 1, 2][size as usize & 3] != 0 {
+            return zakuro_cpu::store_exclusive_plain(self, addr, size, expected, value);
+        }
+        // SAFETY: an aligned guest address in the host's view of it
+        unsafe {
+            let at = base.add(addr as usize);
+            match size {
+                0 => AtomicU32::from_ptr(at as *mut u32).compare_exchange(expected as u32, value as u32, SeqCst, SeqCst).is_ok(),
+                1 => AtomicU64::from_ptr(at as *mut u64).compare_exchange(expected, value, SeqCst, SeqCst).is_ok(),
+                2 => AtomicU8::from_ptr(at).compare_exchange(expected as u8, value as u8, SeqCst, SeqCst).is_ok(),
+                _ => AtomicU16::from_ptr(at as *mut u16).compare_exchange(expected as u16, value as u16, SeqCst, SeqCst).is_ok(),
+            }
+        }
+    }
+
     #[inline(always)]
     fn read8(&mut self, addr: u32) -> u8 {
         match self.page_read(addr) {

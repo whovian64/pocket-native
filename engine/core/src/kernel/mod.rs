@@ -612,6 +612,11 @@ impl Kernel {
         }
     }
 
+    /// a count that moves whenever a thread's state does.
+    pub(crate) fn changes(&self) -> u64 {
+        self.threads.changes
+    }
+
     /// whether a live thread besides `except` waits on the object.
     pub(super) fn waited_on(&self, object: ObjectId, except: Option<ThreadId>) -> bool {
         self.live.iter().any(|&id| {

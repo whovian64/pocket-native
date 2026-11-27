@@ -38,9 +38,19 @@ pub fn in_place(number: u32) -> bool {
     matches!(number, 0x02 | 0x0A..=0x0C | 0x11 | 0x13..=0x1D | 0x21..=0x25 | 0x27 | 0x28 | 0x2A | 0x2B | 0x35 | 0x37..=0x3A | 0x3D | 0x54..=0x56)
 }
 
-/// runs one supervisor call.
+/// runs one supervisor call, the other cores told when it changed a thread.
 pub fn dispatch(system: &mut System, number: u32) {
-    crate::dual::touched();
+    if !crate::dual::any_active() {
+        return run(system, number);
+    }
+    let (changes, event) = (system.kernel.threads.changes, system.kernel.next_event());
+    run(system, number);
+    if system.kernel.threads.changes != changes || system.kernel.reschedule_pending || system.kernel.next_event() != event {
+        crate::dual::touched();
+    }
+}
+
+fn run(system: &mut System, number: u32) {
     if log::log_enabled!(log::Level::Trace) {
         let thread = system
             .kernel
