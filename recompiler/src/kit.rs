@@ -276,16 +276,34 @@ fn unpacked(rom: &Path, work: &Path, keys: Option<&Keys>, say: &dyn Fn(String)) 
         say(format!("== decompressing the .{extension} (Z3DS)"));
         // read as it goes, a game being up to 4 GiB and a phone or a page
         // not having that to spare
-        use std::io::{Read, Seek};
+        use std::io::{BufRead, Read, Seek};
+        use ruzstd::decoding::errors::{FrameDecoderError, ReadFrameHeaderError};
         let mut data = std::fs::File::open(rom).map_err(|e| format!("{}, {e}", rom.display()))?;
-        let mut head = [0u8; 16];
+        let mut head = [0u8; 32];
         data.read_exact(&mut head).map_err(|_| "the Z3DS header is cut short")?;
         let skip = u16::from_le_bytes([head[10], head[11]]) as u64 + u32::from_le_bytes(head[12..16].try_into().unwrap()) as u64;
+        let size = u64::from_le_bytes(head[24..32].try_into().unwrap());
         data.seek(std::io::SeekFrom::Start(skip)).map_err(|e| format!("{}, {e}", rom.display()))?;
-        let mut decoder = ruzstd::decoding::StreamingDecoder::new(std::io::BufReader::new(data)).map_err(|e| format!("the Z3DS data, {e}"))?;
+        let mut data = std::io::BufReader::new(data);
         game = work.join(format!("game.{}", &extension[1..]));
         let mut file = std::fs::File::create(&game).map_err(|e| format!("{}, {e}", game.display()))?;
-        std::io::copy(&mut decoder, &mut file).map_err(|e| format!("decompressing, {e}"))?;
+        let failed = |e: std::io::Error| format!("decompressing, {e}");
+        // zstd's seekable format: a frame for each piece, the seek table in a frame to skip
+        let mut written = 0;
+        while !data.fill_buf().map_err(failed)?.is_empty() {
+            let skipped = match ruzstd::decoding::StreamingDecoder::new(&mut data) {
+                Ok(mut frame) => {
+                    written += std::io::copy(&mut frame, &mut file).map_err(failed)?;
+                    0
+                }
+                Err(FrameDecoderError::ReadFrameHeaderError(ReadFrameHeaderError::SkipFrame { length, .. })) => length as u64,
+                Err(e) => return Err(format!("the Z3DS data, {e}")),
+            };
+            std::io::copy(&mut (&mut data).take(skipped), &mut std::io::sink()).map_err(failed)?;
+        }
+        if size != 0 && written != size {
+            return Err(format!("the Z3DS game came out {written} bytes, its header says {size}"));
+        }
     }
     if game.extension().is_some_and(|e| e.eq_ignore_ascii_case("cia")) {
         say("== decrypting the .cia".to_owned());
@@ -578,8 +596,14 @@ mod tests {
         let mut file = vec![0u8; 0x20];
         file[10..12].copy_from_slice(&0x20u16.to_le_bytes());
         file[12..16].copy_from_slice(&8u32.to_le_bytes());
+        file[24..32].copy_from_slice(&(game.len() as u64).to_le_bytes());
         file.extend([0xAA; 8]);
-        file.extend(ruzstd::encoding::compress_to_vec(&game[..], ruzstd::encoding::CompressionLevel::Fastest));
+        for piece in game.chunks(40_000) {
+            file.extend(ruzstd::encoding::compress_to_vec(piece, ruzstd::encoding::CompressionLevel::Fastest));
+        }
+        file.extend(0x184D2A5Eu32.to_le_bytes());
+        file.extend(4u32.to_le_bytes());
+        file.extend([1, 2, 3, 4]);
         std::fs::write(dir.join("game.zcci"), &file).unwrap();
         let unpacked = unpacked(&dir.join("game.zcci"), &dir, None, &|_| {}).unwrap();
         assert_eq!(std::fs::read(unpacked).unwrap(), game);
