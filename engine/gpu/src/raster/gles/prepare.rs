@@ -58,6 +58,12 @@ impl Gles {
         let mut units: HashMap<u64, Option<ShaderUnit>> = HashMap::new();
         let mut count = 0;
         for line in text.lines().skip(1) {
+            // past the driver's cap the rest build as they're drawn
+            let prepared = self.programs.len() + self.compiler.as_ref().map_or(0, |compiler| compiler.pending.len());
+            if self.program_cap != 0 && prepared >= self.program_cap * 4 / 5 {
+                log::info!("{prepared} programs prepared, the most this driver keeps, the rest build as they're drawn");
+                break;
+            }
             let mut fields = line.split_whitespace();
             let vertex = match fields.next() {
                 Some("0") => 0,
