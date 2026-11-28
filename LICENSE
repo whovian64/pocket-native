@@ -20,3 +20,21 @@ AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
 LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
+
+---
+
+The Pocket Native logos are not under the MIT License above.
+
+The Pocket Native logo and icon, in every form and size (the files in
+assets/logo/ and scripts/android/res/mipmap-*/, and the same pictures built
+into the kit, the engine, the Android app and the AppImage), are
+Copyright (c) 2026 whovian. All rights reserved.
+
+They may be used only in Pocket Native releases published by whovian at
+https://github.com/whovian64/pocket-native, and in forks that whovian has
+approved in writing. Anyone else who distributes Pocket Native or a fork of
+it must leave the logos out and use a logo of their own. The MIT License
+still covers everything else, so a fork can keep all of the code.
+
+Naming Pocket Native in text, for example to say a fork is based on it,
+needs no permission.
