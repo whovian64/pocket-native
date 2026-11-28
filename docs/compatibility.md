@@ -86,6 +86,7 @@ an RX6H. From 0.5.0 such a crash names the shader in the game's
 | Mario Kart 7 | Playable | R36S, PC | Tuned on the US version. Races run well once a track's shaders are built, the first race on a track stutters. Some testers report it slower than that. On 0.5.5 races run at full speed on my R36S on the default settings, dipping at the countdown. Since 0.4.3 a first start goes straight to the menus, where it used to stop at "There are currently no Mii characters" |
 | Metroid Prime: Federation Force | Slow | PC, R36S sim | The opening plays into the training. About 6 fps in the R36S sim, its GPU flat out |
 | Metroid: Samus Returns | Starts | R36S, PC | The intro plays into the game. The black frames between its intro pictures are the game's own fades. About 60% of full speed on the R36S on 0.4.3, against about a third on 0.4.0 |
+| Minecraft: New Nintendo 3DS Edition | Playable | R36S, PC, S25 (Android) | A New 3DS title. On 0.6.5 it runs at full speed in a world at around 14 fps on my R36S. Its profile turns on Real-time GPU and turns frame skip off, which took it from slow motion to full speed. Building new terrain is slower |
 | Mom Hid My Game! | Plays well | Reported: H700 (knulli), 0.6 test | Full speed |
 | Monster Hunter 3 Ultimate | Slow | Reported: Mali-G31 handheld (ArkOS), 0.5.0 | Full speed in places, then 13% in a video, where it ran out of memory. Asks for an SD card that isn't there when you pick Yes, pick No. 0.5.5 should fix the memory and the SD card |
 | My Hero Academia: Battle for All | Starts | PC, R36S sim | Japanese version. The opening plays into the first tutorial. About 15 fps in the R36S sim |
@@ -124,5 +125,4 @@ These have a profile in `titles/` with their name, and some with
 settings from other emulators' experience, but nobody has reported on
 them yet: Luigi's Mansion 2, Mario &
 Luigi: Paper Jam, Mario & Luigi: Superstar Saga + Bowser's Minions,
-Mario & Luigi: Bowser's Inside Story + Bowser Jr.'s Journey, Minecraft:
-New Nintendo 3DS Edition.
+Mario & Luigi: Bowser's Inside Story + Bowser Jr.'s Journey.

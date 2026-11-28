@@ -41,7 +41,7 @@ pull requests:
   Stretch filling both displays on two-screen handhelds ([#32](https://github.com/whovian64/pocket-native/pull/32))
   the device's motion sensors on Android ([#53](https://github.com/whovian64/pocket-native/pull/53))
   and texture packs ([#52](https://github.com/whovian64/pocket-native/pull/52))
-- **kxn203**: game profiles ([#3](https://github.com/whovian64/pocket-native/pull/3))
+- **kxn203**: game profiles ([#3](https://github.com/whovian64/pocket-native/pull/3), [#97](https://github.com/whovian64/pocket-native/pull/97))
   the script that rebuilds every game built before ([#34](https://github.com/whovian64/pocket-native/pull/34))
   and Bravely Default's real-time GPU ([#67](https://github.com/whovian64/pocket-native/pull/67))
 - **Kvn0l**: the Monster Hunter 4 Ultimate profile
