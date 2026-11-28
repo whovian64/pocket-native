@@ -37,7 +37,7 @@ Before you start, check [which games work](docs/compatibility.md),
 ## 1. Get the kit
 
 Open the [latest release](https://github.com/whovian64/pocket-native/releases/latest),
-download **Source code (zip)** under Assets, and unzip it somewhere.
+download **pocket-native-kit-*version*.zip** under Assets, and unzip it somewhere.
 The folder you get is the kit: everything below happens in it. You only
 do this once, later versions come in through the updater.
 
@@ -45,8 +45,7 @@ do this once, later versions come in through the updater.
 
 This step is the same for every device.
 
-**Windows:** start Docker Desktop (or Podman Desktop) and let it finish
-starting. Then drag your games onto `Build a game.bat`, or double-click
+**Windows:** drag your games onto `Build a game.bat`, or double-click
 it and pick them.
 
 **Linux:** drag your games onto `Build a game`, or open it and pick
@@ -78,9 +77,12 @@ everyone's first start of that game has them, and other games' too where
 they use the same shaders.
 
 A window shows the build as it goes and stays open at the end so you
-can read how it went. The very first build sets up the build container,
-which downloads a few hundred MB and takes a while. After that, each
-game takes a few minutes, most of it recompiling the game's code.
+can read how it went, and the log is also saved as
+`pocket-native-kit-log.txt` in the build folder. The very first build
+downloads a small C compiler once (44 MB on Linux, 75 MB on Windows). No
+Docker or Podman needed; a game that won't build that way falls back to
+one if it's running. After that, each game takes a few minutes, most of
+it recompiling the game's code.
 
 When it's done, the kit's `build` folder holds a `Pocket Native` folder
 with your games in it. Building more games later adds them to the same
