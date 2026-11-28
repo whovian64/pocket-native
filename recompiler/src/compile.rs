@@ -113,6 +113,10 @@ pub fn compile(dir: &Path, sources: &[String], library: &Path, progress: Progres
 /// heaviest took 980 MiB.
 const COMPILER_KIB: usize = 1280 * 1024;
 
+/// memory short enough for the newest file compiling to give way, before a
+/// PC without room for them all swaps itself to a standstill.
+const SHORT_KIB: usize = 512 * 1024;
+
 /// the memory there is room for in, where Linux says.
 #[cfg(not(windows))]
 fn available_kib() -> Option<usize> {
@@ -198,7 +202,8 @@ pub fn plan(dir: &Path, sources: &[String], library: &Path) -> (Vec<Vec<Command>
 /// compiles sources, file names inside dir, each into an object beside it,
 /// stopping when progress says so. another file starts only while memory
 /// has room for it, and one that fails beside others, gcc killed for
-/// memory, goes again with fewer at once from then on.
+/// memory, or the newest when memory runs short, goes again with fewer at
+/// once from then on.
 pub fn objects(dir: &Path, sources: &[String], progress: Progress) -> Result<Vec<PathBuf>, String> {
     let compiler = compiler();
     let jobs = jobs();
@@ -208,26 +213,46 @@ pub fn objects(dir: &Path, sources: &[String], progress: Progress) -> Result<Vec
     let done = AtomicUsize::new(0);
     let stopped = AtomicBool::new(false);
     let failures = Mutex::new(Vec::new());
+    // the files compiling by when they started, the newest the one to give way
+    let started = Mutex::new(std::collections::BTreeSet::new());
+    let next = AtomicUsize::new(0);
     let command = || base_command(&compiler, dir);
-    let compiles = |source: &String| {
+    // None when it gave way for memory
+    let compiles = |source: &String, mine: usize| -> Option<bool> {
         let path = dir.join(source);
         let object = path.with_extension("o");
-        let mut output = None;
+        let said = path.with_extension("err");
+        let (mut success, mut stderr) = (false, Vec::new());
         for mut step in steps(&compiler, dir, source) {
-            match step.output() {
-                Ok(done) if done.status.success() => output = Some(done),
-                Ok(failed) => {
-                    output = Some(failed);
-                    break;
+            let Ok(mut child) = std::fs::File::create(&said).and_then(|file| step.stdout(Stdio::null()).stderr(file).spawn()) else { return Some(false) };
+            success = loop {
+                match child.try_wait() {
+                    Ok(Some(status)) => break status.success(),
+                    Ok(None) => {}
+                    Err(_) => break false,
                 }
-                Err(_) => return false,
+                let newest = {
+                    let started = started.lock().unwrap();
+                    started.len() > 1 && started.last() == Some(&mine)
+                };
+                if newest && available_kib().is_some_and(|kib| kib < SHORT_KIB) {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    let _ = std::fs::remove_file(&said);
+                    return None;
+                }
+                std::thread::sleep(Duration::from_millis(50));
+            };
+            stderr = std::fs::read(&said).unwrap_or_default();
+            if !success {
+                break;
             }
         }
-        let Some(output) = output else { return false };
-        if output.status.success() {
-            return true;
+        let _ = std::fs::remove_file(&said);
+        if success {
+            return Some(true);
         }
-        let errors = String::from_utf8_lossy(&output.stderr);
+        let errors = String::from_utf8_lossy(&stderr);
         // the assembly gcc makes of C, or the .S preprocessed, with no line
         // markers so the assembler's line numbers are its own. a name of its
         // own, Windows' x.s being x.S
@@ -237,10 +262,10 @@ pub fn objects(dir: &Path, sources: &[String], progress: Progress) -> Result<Vec
             && command().args(to_assembly).arg(&path).arg("-o").arg(&assembly).status().is_ok_and(|s| s.success())
             && assemble_far(&compiler, &assembly, &object)
         {
-            return true;
+            return Some(true);
         }
         eprint!("{errors}");
-        false
+        Some(false)
     };
     std::thread::scope(|scope| {
         for _ in 0..jobs {
@@ -258,14 +283,22 @@ pub fn objects(dir: &Path, sources: &[String], progress: Progress) -> Result<Vec
                     guard = changed.wait_timeout(guard, Duration::from_millis(250)).unwrap().0;
                 };
                 drop(guard);
-                let compiled = compiles(source);
+                let mine = next.fetch_add(1, Ordering::Relaxed);
+                started.lock().unwrap().insert(mine);
+                let compiled = compiles(source, mine);
+                started.lock().unwrap().remove(&mine);
                 let mut guard = queue.lock().unwrap();
                 let (left, limit, running) = &mut *guard;
-                if !compiled && *running > 1 {
+                if compiled.is_none() {
+                    *limit = (*running - 1).clamp(1, *limit);
+                    left.push_back(source);
+                    eprintln!("{source} gave way, memory ran short: it goes again, {limit} at a time from here");
+                } else if compiled == Some(false) && *running > 1 {
                     *limit = (*running - 1).min(*limit);
                     left.push_back(source);
                     eprintln!("{source} failed beside others, most likely out of memory: it goes again, {limit} at a time from here");
                 } else {
+                    let compiled = compiled == Some(true);
                     if !compiled {
                         failures.lock().unwrap().push(source.clone());
                     }
