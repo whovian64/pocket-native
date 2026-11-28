@@ -1,4 +1,6 @@
 name = "Super Smash Bros. for Nintendo 3DS"
 
+# a skipped frame is one its next picture is drawn in
 [advanced]
 realtime_gpu = true
+frame_skip = 0

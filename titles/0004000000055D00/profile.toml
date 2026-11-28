@@ -1,6 +1,8 @@
 name = "Pokémon X"
 
 # waiting for each GPU list held the game to ~23 fps, time going on
-# while the GPU draws keeps it at 30
+# while the GPU draws keeps it at 30, and a skipped frame is one its
+# next picture is drawn in
 [advanced]
 realtime_gpu = true
+frame_skip = 0
