@@ -12,31 +12,29 @@ instead of emulated.
 [![Discord](https://img.shields.io/badge/Discord-join-5865F2?logo=discord&logoColor=white)](https://discord.gg/fZ7Q9hmWCd)
 [![Ko-fi](https://img.shields.io/badge/Ko--fi-support-FF5E5B?logo=ko-fi&logoColor=white)](https://ko-fi.com/whovian64)
 
-## Now on ROCKNIX, and on muOS
+## New in 0.6.5
 
-From 0.5.0 Pocket Native runs under ROCKNIX, the RG DS on both of its
-screens included. muOS on the H700 handhelds works too: testers have
-played Super Mario 3D Land at about full speed there, Smash, A Link
-Between Worlds, both Project X Zones and more. See [Systems](#systems).
+- **No Docker or Podman any more.** The kit builds games on your PC by
+  itself, on Windows or Linux, and on Windows on Arm laptops in my testing.
+- **Build games on your phone.** The Android app has a Build games page:
+  pick a folder with your games and it builds them right there (hardware
+  limitations may prevent your device from recompiling).
+- **Minecraft: New Nintendo 3DS Edition** has improved a lot.
+- Faster on Mali handhelds like the R36S, a few percent up to around 10 in
+  my testing, depending on the game.
 
-## Now on Android
-
-Pocket Native now runs on Android too, on one screen or two, thanks to
-[gopnikcosmoslav2077](https://github.com/gopnikcosmoslav2077), who
-brought up the Android port almost single-handedly
-([#8](https://github.com/whovian64/pocket-native/pull/8)). It's been
-tested on Samsung and Google phones, the AYN Thor and Anbernic's RG DS
-running Android. Your PC still builds the games and the app plays them.
+The full list is in the [release notes](https://github.com/whovian64/pocket-native/releases/latest).
 
 ## How it works
 
 An emulator translates a game's code while you play, and a $40 handheld
 doesn't have the power to spare for that on top of a 3DS game. Pocket
-Native does the translating once, on your PC. It recompiles each game's
-code ahead of time into a native program for the handheld's CPU. What
-runs on the handheld is that program, plus the parts of an emulator the
-game still needs: the 3DS's system services, its GPU redone in OpenGL
-ES, sound, and a frontend made for handhelds.
+Native does the translating once, ahead of time: the kit on your PC, or the
+Android app on your phone, recompiles each game's code into a native
+program for the handheld's CPU, mostly straight to ARM64. What runs on the
+handheld is that program, plus the parts of an emulator the game still
+needs: the 3DS's system services, its GPU redone in OpenGL ES, sound, and a
+frontend made for handhelds.
 
 That's enough even for an R36S, a quad Cortex-A35 with a Mali-G31 and
 1 GB of RAM.
@@ -51,46 +49,54 @@ a 3DS emulator built to run recompiled code, and
 [3dsrecomp](https://github.com/fearkov/3dsrecomp), its recompiler, both
 by fearkov. On top of them it adds:
 
-- an OpenGL ES 3.1 renderer, tuned for Mali GPUs with no Vulkan driver
+- an OpenGL ES 3.1 renderer, tuned for Mali GPUs
+- a recompiler that writes most of a game's code as ARM64 itself, with C
+  for the rest
 - a frontend for handhelds with no desktop: KMS or the framebuffer for
   the screens, evdev for the buttons, ALSA for sound
 - an in-game menu for layouts, frame cap, power, controls and per-game
   settings
 - per-game profiles in `titles/`, and a probe mode for trying games
-- a kit that builds your games on Windows or Linux with one drop on
-  `Build a game`, and updates itself
+- a kit with a window that builds your games on Windows or Linux with no
+  container, works out their shaders ahead of time
+- an Android app that plays the games and can build them on the phone
 - a lot of performance work for low-powered handhelds and Android
 
 ## Games
 
-Pokémon Omega Ruby and Alpha Sapphire are the showcase and play well,
+Pokémon Omega Ruby and Alpha Sapphire are the showcase and play well.
 Pokémon X and Y, Sun and Moon, Animal Crossing: New Leaf, Mario Kart 7,
-Smash, A Link Between Worlds and both Project X Zones are playable, and
-plenty more get somewhere. It's early days: a game nobody has tried may
-not boot at all, or it might run at 60 fps, we won't know till you try it.
+Smash, A Link Between Worlds, both Project X Zones and Minecraft: New
+Nintendo 3DS Edition are playable, and plenty more get somewhere. It's
+still early days: a game nobody has tried may not boot at all, or it might
+run at 60 fps, we won't know till you try it.
 
 The [compatibility list](docs/compatibility.md) has what's known for
-each game. Tried one that isn't on it? Please
+each game, and the kit's window shows it next to each game you add. Tried
+one that isn't on it? Please
 [open an issue](https://github.com/whovian64/pocket-native/issues),
-working or not.
+working or not, with the game's `log.txt`.
 
 ## Handhelds
 
 | Handheld | Chip | Systems | State |
 |---|---|---|---|
 | R36S and its clones | RK3326, Mali-G31 | ArkOS, dArkOS, dArkOSRE, ArkOS and dArkOS for clones, ROCKNIX | The main target, developed and tested on an R36S with ArkOS |
-| Powkiddy RX6H | RK3326, Mali-G31 | dArkOS for clones | Played by testers. No FN button: L3 does its job. Its Mali driver crashes while building some games' shaders: from 0.5.0 the game notes the shader and gets past it on its next start |
-| Anbernic RG351P and RG351M | RK3326, Mali-G31 | ArkOS, ROCKNIX | The OSH PB board's buttons and sticks are mapped, under ROCKNIX from 0.6.0 |
-| Anbernic H700 handhelds: RG35XX and RG40XX families, RG CubeXX | H700, Mali-G31 | Knulli, muOS | Played by testers: Super Mario 3D Land, A Link Between Worlds, Smash, Project X Zone 1 and 2, Shantae and the Pirate's Curse, Dragon Ball Z: Extreme Butoden, Kingdom Hearts 3D, Pokémon Omega Ruby, Donkey Kong Country Returns 3D |
+| Powkiddy RX6H | RK3326, Mali-G31 | dArkOS for clones | Played by testers. No FN button: L3 does its job. Its Mali driver crashes while building some games' shaders: the game notes the shader and gets past it on its next start |
+| Anbernic RG351P and RG351M | RK3326, Mali-G31 | ArkOS, ROCKNIX | The OSH PB board's buttons and sticks are mapped, under ROCKNIX too |
+| Anbernic H700 handhelds: RG35XX and RG40XX families, RG CubeXX | H700, Mali-G31 | Knulli, muOS | Played by testers: Super Mario 3D Land, A Link Between Worlds, Smash, Project X Zone 1 and 2, Shantae and the Pirate's Curse, Dragon Ball Z: Extreme Butoden, Kingdom Hearts 3D, Pokémon Omega Ruby, Donkey Kong Country Returns 3D, Bravely Default |
 | Anbernic RG353 and RG503 | RK3566, Mali-G52 | ArkOS, ROCKNIX | Buttons mapped, no tester report yet |
 | Miyoo Flip | RK3566, Mali-G52 | spruceOS 4.2 | Played: Ocarina of Time 3D, Majora's Mask 3D, Pokémon Omega Ruby/Sun/Y, Metroid: Samus Returns, Mario Kart 7, NSMB2, SM3DL, ALBW. Pad `MIYOO Player1`; spruce leaves two cores offline, `run.sh` wakes them |
 | Anbernic RG52 Mini | RK3562 | dArkOS | Played by testers |
-| Anbernic RG DS | RK3568, Mali-G52, two screens | ROCKNIX, Android | Both screens and both touch screens. Played under ROCKNIX: Pokémon Alpha Sapphire at full speed. Anbernic's own Linux not yet: one screen only, buttons not found. Banana OS: from 0.5.5 the bottom panel gets its own mode, where it stayed dark, not yet confirmed |
+| Anbernic RG DS and RG DS Plus | RK3568, Mali-G52, two screens | ROCKNIX, BananaOS, Android | Both screens and both touch screens. Played under ROCKNIX: Pokémon Alpha Sapphire at full speed. Anbernic's own Linux not yet: one screen only, buttons not found |
+| TrimUI handhelds | PowerVR | TrimUI's own firmware | Draws on the PowerVR GPU since 0.6.0 ([#70](https://github.com/whovian64/pocket-native/pull/70), AleWiccan) |
+| MagicX Zero 40 | | | Its portrait panel is handled, both screens using the whole of it ([#88](https://github.com/whovian64/pocket-native/issues/88)) |
+| One-stick handhelds (Dgame, Miniloong Pocket 1 ...) | | | **Controls > Left stick > Touch cursor** puts the touch cursor on the only stick |
 | AYN Thor | Snapdragon 8 Gen 2, two screens | Android | Works, both screens |
 | Android phones | | Android | Works, with touch controls or a gamepad |
 
 Screens other than the R36S's 640x480 work: the layouts follow the
-panel's shape (16:9, square, 720x480, 1024x768), and **Display >
+panel's shape (16:9, square, portrait, 720x480, 1024x768), and **Display >
 Rotation** turns the picture for a panel mounted sideways.
 
 ## Systems
@@ -99,13 +105,14 @@ Rotation** turns the picture for a panel mounted sideways.
 |---|---|
 | ArkOS | The main target. Its EmulationStation lists the `Pocket Native` folder under Ports only with **Scan Ports folder on boot** on (Start > UI Settings) |
 | dArkOS, dArkOSRE, ArkOS and dArkOS for clones | Played by testers on R36S clones, the RX6H and the RG52 Mini |
-| Knulli | Played by testers on H700 handhelds. Ports run as root, with no sudo. From 0.5.5 **Power**'s Balanced and Performance should hold the H700's GPU at its top speed, where it stayed at 240 MHz, and the game's log says what it got |
-| muOS | Played by testers on H700 handhelds. The screens go through `/dev/fb0`, muOS having no `libgbm`, and both of muOS's pads are read: its kernel's `muOS-Keys` and the one muOS makes itself. From 0.5.0 **Power**'s Balanced and Performance raise the H700's GPU clock as well as the CPU's |
-| spruceOS 4.2 | Played on the Miyoo Flip. From 0.5.5 the TrimUI Smart Pro's pad is found under it too |
-| ROCKNIX | Played on the RG DS, with Mali's own driver. The launcher hands sway's panels to the game and back. Pads numbering their buttons the usual way are read (the R36S's `r36s_Gamepad` among them), and from 0.5.0 the PS5 pad InputPlumber stands in for the RK3566 handhelds' own from ROCKNIX 20261101. On the R36S, its Mali driver crashed before the first picture until the 0.4.9 test build, Panfrost worked: not confirmed since |
-| Android 11 or newer, 64-bit | Works on phones, the AYN Thor and the RG DS, with one screen or two. On one RK3566 handheld 0.4.7 drew on the CPU, its driver refusing a kind of buffer: 0.5.0 uses the GPU there. From 0.5.5 the device's motion sensors stand in for the console's |
-| BananaOS | Played by testers on the RG DS, the bottom panel staying dark. From 0.6.0 both panels should be lit, with the picture stacked as under ROCKNIX |
-| nuubOS | Not yet. Its desktop keeps the panel while a port runs: from 0.6.0 the screens should go to a Wayland window there instead, slowly so far |
+| Knulli | Played by testers on H700 handhelds. Ports run as root, with no sudo. **Power**'s Balanced and Performance hold the H700's GPU at its top speed, and the game's log says what it got |
+| muOS | Played by testers on H700 handhelds. The screens go through `/dev/fb0`, muOS having no `libgbm`, and both of muOS's pads are read: its kernel's `muOS-Keys` and the one muOS makes itself. **Power**'s Balanced and Performance raise the H700's GPU clock as well as the CPU's |
+| spruceOS 4.2 | Played on the Miyoo Flip. The TrimUI Smart Pro's pad is found under it too |
+| ROCKNIX | Played on the RG DS, with Mali's own driver. The launcher hands sway's panels to the game and back. Pads numbering their buttons the usual way are read (the R36S's `r36s_Gamepad` among them), and the PS5 pad InputPlumber stands in for the RK3566 handhelds' own from ROCKNIX 20261101 |
+| BananaOS | Played by testers on the RG DS and the RG DS Plus. Both panels are lit since 0.6.0, the picture stacked as under ROCKNIX |
+| TrimUI's own firmware | Draws on the PowerVR GPU since 0.6.0 |
+| nuubOS | Its desktop keeps the panel while a port runs, so the screens go to a Wayland window there instead, slowly so far |
+| Android 11 or newer, 64-bit | Works on phones, the AYN Thor and the RG DS, with one screen or two. The device's motion sensors stand in for the console's, and the app can build games itself on a phone with 4 GB of memory or more (8 GB for big games) |
 | AmberELEC | Not yet |
 
 ### The RG DS under ROCKNIX
@@ -140,11 +147,11 @@ report.
 | A / B / X / Y | A / B / X / Y |
 | L1 / R1 | L / R |
 | D-pad | D-pad |
-| Left stick | Circle pad, or the D-pad (Controls in the menu) |
+| Left stick | Circle pad, or the D-pad or the touch cursor (**Controls > Left stick**) |
 | Right stick | Moves the touch cursor |
 | R2 | Touches the bottom screen under the cursor |
 | R3 | Switches the right stick to the C-stick, with L2 and R2 as ZL and ZR, and back |
-| Touch screen | Touches the bottom screen where it is shown (RG DS under ROCKNIX) |
+| Touch screen | Touches the bottom screen where it is shown (RG DS under ROCKNIX, Android) |
 | L2 held + right stick | Tilts the console, for games that use motion. On Android, tilting the device does too |
 | Start / Select | Start / Select |
 
@@ -158,10 +165,14 @@ report.
 
 On a handheld with no FN button, L3 does what FN does.
 
+**Controls > Button mapping** puts any of your handheld's buttons on each
+3DS button, for each game.
+
 On Android, the touch controls cover all of this, with a Menu button in
-place of FN, and hide while you use a gamepad. **Controls > Edit touch
-controls** in the menu moves and resizes them, separately for holding
-the device upright and sideways.
+place of FN, and a C-stick with ZL and ZR for New 3DS games. They hide
+while you use a gamepad. **Controls > Edit touch controls** in the menu
+moves and resizes them, separately for holding the device upright and
+sideways.
 
 ## The menu
 
@@ -171,19 +182,19 @@ Every setting has a line of help at the bottom of the menu.
   and more), aspect ratio, render resolution, smooth scaling, frame
   interpolation, fps counter, clock and battery, shader and saving popups,
   rotation
-- **Performance:** frame cap (20, 30 or 60) and power (saver, balanced,
-  performance)
+- **Performance:** frame cap (20, 30 or 60, kept per game) and power
+  (saver, balanced, performance)
 - **This game:** options from the game's profile, where it has some
 - **Controls:** touch cursor speed, the touch cursor shown or hidden
   (on two screens Auto shows it only while the stick moves it), Nintendo
-  or Xbox A/B, left stick as
-  circle pad or D-pad, the D-pad's job, tilt directions, the touch
-  controls on Android, and **Button mapping**: which of the handheld's
-  buttons press the 3DS's, for each game
+  or Xbox A/B, the left stick as circle pad, D-pad or touch cursor, the
+  D-pad's job, the right stick as touch cursor or C-stick, tilt
+  directions, the touch controls on Android, and **Button mapping**
 - **Game:** resume, advanced settings, reset, quit
 
 The layout and which screen is on top are kept per game, a game played
-for the first time starting with the last one used.
+for the first time starting with the last one used. Strong devices (PCs,
+strong phones) start at 2x resolution and 60 fps.
 
 **Advanced settings** are saved per game. They switch the engine's speed
 hacks and its graphics, CPU and loading options for a game that doesn't
@@ -191,7 +202,14 @@ run or look right, and set the language and region the game is told,
 and **Your name**, which every game is told.
 **Most compatible** turns off every speed hack at once: if that fixes a
 game, turn them back on one at a time to find the one it trips over.
-Settings under a "requires restart" heading need **Restart game**.
+Settings under a "requires restart" heading need **Restart game**, and
+**Reset to defaults** puts a game back to what it starts with.
+
+**Experimental cores.** **Advanced > CPU** has **3DS second core** and
+**New 3DS third core**, which run those cores on threads of their own.
+They're off by default. They can help on devices with 6 or more cores; on
+4-core handhelds like the R36S the second core is about even in my testing
+and the third core is a bit slower.
 
 **Aspect ratio > Crop** shows the top screen's 4:3 middle, its sides cut
 off, a little bigger than the whole of it would be: on a 4:3 panel the
@@ -220,10 +238,12 @@ much for a handheld with 1 GB.
 | `engine/` | The Zakuro emulator: CPU, GPU, file systems, system services |
 | `engine/gpu/src/raster/gles.rs` | The OpenGL ES renderer: surfaces, textures, draws and transfers |
 | `engine/gpu/src/raster/gles/` | Its parts: the GLSL (`sources.rs`), building programs and the compiler threads (`programs.rs`), getting pictures onto the panels (`display.rs`) |
-| `recompiler/` | 3dsrecomp, which turns a game's code into C |
+| `recompiler/` | 3dsrecomp, which turns a game's code into ARM64 and C, and the kit's build (`kit.rs`, `compile.rs`) |
 | `frontend/` | The `pocket-native` program: panel, input, sound, menu, probe |
-| `titles/<title id>/` | Per-game profiles and hand-written code overrides |
-| `scripts/` | The kit's build (`build.sh`, `container/`) and what runs on the handheld (`device/`) |
+| `android/` | The Android app's native side, the build on the phone included |
+| `kit/` | The kit's window |
+| `titles/<title id>/` | Per-game profiles, shader lists and hand-written code overrides |
+| `scripts/` | The kit's build scripts (`build.sh`, `build.ps1`, `container/`), the Android build (`android/`) and what runs on the handheld (`device/`) |
 | `tools/` | Build helpers: title IDs, `.cia` and `.3ds` decryption, the system font, licenses |
 
 Pocket Native builds and runs on a Linux PC too, with Mesa's OpenGL ES:
