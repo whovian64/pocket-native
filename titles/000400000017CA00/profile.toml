@@ -1,5 +1,7 @@
 name = "Minecraft: New Nintendo 3DS Edition"
 
-# its frames wait on the GPU otherwise, slow motion on an R36S
+# its frames wait on the GPU otherwise, slow motion on an R36S, and a
+# frame skipped there is the one its next picture is drawn in
 [advanced]
 realtime_gpu = true
+frame_skip = 0
