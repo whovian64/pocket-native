@@ -808,7 +808,8 @@ fn prepare_shaders(system: &mut System, font: &Font, settings: &Settings, pad: &
         let screen = (elapsed >= Duration::from_millis(250)).then(|| {
             let remaining = from.filter(|&(_, then)| done > then).map(|(at, then)| (elapsed - at).mul_f64(left as f64 / (done - then) as f64));
             let mut canvas = Canvas::new(font, PANEL);
-            menu::preparing(&mut canvas, PANEL, done, total, remaining);
+            let loading = done > 0 && zakuro_gpu::loaded_programs() * 10 >= done * 9;
+            menu::preparing(&mut canvas, PANEL, done, total, remaining, loading);
             Arc::new(canvas.finish())
         });
         system.present_panel(layout::shown(settings), None, overlays(&screen, &None), settings.smooth, false);

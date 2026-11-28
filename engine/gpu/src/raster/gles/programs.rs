@@ -49,6 +49,14 @@ pub fn compiling() -> usize {
     BUILDING.load(std::sync::atomic::Ordering::Relaxed)
 }
 
+/// the programs loaded as the driver saved them rather than built, for the
+/// start's screen to say it's loading them, not building.
+pub fn loaded_programs() -> usize {
+    LOADED.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+static LOADED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
 /// the programs the start handed out: the game's list, the vertex list's
 /// and the stand-ins.
 pub(super) static PREPARING: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
@@ -345,6 +353,9 @@ pub(super) fn stage_program(gl: &glow::Context, stage: u32, source: &str) -> Res
             gl.program_binary(program, &glow::ProgramBinary { buffer: bytes[4..].to_vec(), format });
             gl.get_program_link_status(program)
         });
+        if loaded {
+            LOADED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
         if !loaded {
             let (shader, kept) = match compiled_shader(stage, source) {
                 Some(shader) => (shader, true),
@@ -615,6 +626,9 @@ pub(super) fn build_program(gl: &glow::Context, vertex: &str, fragment: &str, ca
             gl.program_binary(program, &glow::ProgramBinary { buffer: bytes[4..].to_vec(), format });
             gl.get_program_link_status(program)
         });
+        if loaded {
+            LOADED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
         let waited = started.elapsed();
         if !loaded {
             let mut stages = [std::time::Duration::ZERO; 3];

@@ -106,7 +106,7 @@ const TOGGLES: [(&str, fn(&mut Advanced) -> &mut bool, [&str; 2], &str); 36] = [
     ("Compressed alpha textures", |a| &mut a.etc1a4, ON_OFF, "Keeps see-through compressed textures compressed too. Try Off if a game runs slower than on 0.4.0."),
     ("New 3DS mode", |a| &mut a.new3ds, ON_OFF, "Runs a game that has a New 3DS mode in it, with its extra memory and effects. Slower on most handhelds."),
     ("While shaders build", |a| &mut a.stand_ins, ["Leave out", "Stand-in"], "Stand-in draws new things plainly at once while their shaders build, no pop-in. Leave out keeps frames faster."),
-    ("New 3DS third core", |a| &mut a.third_core, ON_OFF, "A New 3DS game's third core on a core of its own. Faster on a PC in tests, a bit slower on 4-core handhelds and phones: try both."),
+    ("New 3DS third core", |a| &mut a.third_core, ON_OFF, "A New 3DS game's third core on a core of its own. Helps with 6 or more cores, a bit slower on 4: try both."),
     ("3DS second core", |a| &mut a.second_core, ON_OFF, "A game's second core on a core of its own. About even for most games in tests, a few may gain: try it on a slow one."),
 ];
 
@@ -658,12 +658,12 @@ impl Menu {
 /// the screen a start shows while it builds the shaders the game's list
 /// and the kit's precache list hold, how many of how many and about how
 /// long is left, before the game itself.
-pub fn preparing(canvas: &mut Canvas, (width, height): (u32, u32), done: usize, total: usize, remaining: Option<std::time::Duration>) {
+pub fn preparing(canvas: &mut Canvas, (width, height): (u32, u32), done: usize, total: usize, remaining: Option<std::time::Duration>, loading: bool) {
     let (width, height) = (width as f32, height as f32);
     let centred = |canvas: &mut Canvas, size: usize, text: &str, y: f32, color: [u8; 3]| canvas.text(size, text, (width - canvas.measure(size, text)) / 2.0, y, rgba(color, 255), false);
     let [logo_width, logo_height] = Canvas::logo_size();
     canvas.logo(((width - logo_width) / 2.0).round(), height / 2.0 - 52.0 - logo_height, rgba(TEXT, 255));
-    centred(canvas, BIG, "Preparing shaders", height / 2.0 - 40.0, TEXT);
+    centred(canvas, BIG, if loading { "Loading shaders" } else { "Preparing shaders" }, height / 2.0 - 40.0, TEXT);
     let (left, right, top) = (width * 0.2, width * 0.8, height / 2.0);
     canvas.fill([left, top, right, top + 10.0], rgba([32, 48, 72], 255));
     canvas.fill([left, top, left + (right - left) * done as f32 / total.max(1) as f32, top + 10.0], rgba(TEXT, 255));
@@ -673,8 +673,13 @@ pub fn preparing(canvas: &mut Canvas, (width, height): (u32, u32), done: usize, 
         None => format!("{done} of {total}"),
     };
     centred(canvas, SMALL, &count, top + 22.0, DIM);
-    centred(canvas, SMALL, "Only on a first start, or when the game used new ones last time", top + 44.0, DIM);
-    centred(canvas, SMALL, "Press B to skip the rest, which build as you play", top + 80.0, TEXT);
+    if loading {
+        centred(canvas, SMALL, "The ones built before, a few seconds every start", top + 44.0, DIM);
+        centred(canvas, SMALL, "Press B to skip the rest, which load as you play", top + 80.0, TEXT);
+    } else {
+        centred(canvas, SMALL, "Only on a first start, or when the game used new ones last time", top + 44.0, DIM);
+        centred(canvas, SMALL, "Press B to skip the rest, which build as you play", top + 80.0, TEXT);
+    }
 }
 
 /// what the bottom corners show while the game runs: the frame rate and the
