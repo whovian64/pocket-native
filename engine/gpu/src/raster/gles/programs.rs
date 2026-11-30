@@ -612,7 +612,7 @@ pub(super) fn build_program(gl: &glow::Context, vertex: &str, fragment: &str, ca
     // one the driver turned down before isn't built again, the driver's own
     // version in the saved copy's name
     let refused = cached.map(|path| path.with_extension("refused"));
-    if refused.as_deref().is_some_and(std::path::Path::exists) {
+    if refused.as_deref().and_then(|path| std::fs::read_to_string(path).ok()).is_some_and(|why| !unexplained(&why)) {
         return Err(REFUSED.to_owned());
     }
     let _compiling = compiler_lock();
@@ -705,11 +705,16 @@ pub(super) fn build_program(gl: &glow::Context, vertex: &str, fragment: &str, ca
 }
 
 /// remembers a program the driver turned down, so that the next starts
-/// don't build it again, unless it was short of memory, which may pass.
+/// don't build it again, unless it was short of memory, which may pass, or
+/// gave no reason, as Mali r13p0 does when short of memory.
 fn refuse(path: Option<&std::path::Path>, error: &str) {
-    if let Some(path) = path.filter(|_| !error.to_lowercase().contains("memory")) {
+    if let Some(path) = path.filter(|_| !error.to_lowercase().contains("memory") && !unexplained(error)) {
         let _ = path.parent().map_or(Ok(()), std::fs::create_dir_all).and_then(|()| std::fs::write(path, error));
     }
+}
+
+fn unexplained(error: &str) -> bool {
+    error.split_once(", ").is_some_and(|(_, why)| why.trim().is_empty())
 }
 
 /// a program for the compiler thread to make.

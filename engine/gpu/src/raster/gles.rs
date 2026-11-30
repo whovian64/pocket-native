@@ -5088,6 +5088,8 @@ mod tests {
         assert!(build().is_err());
         assert!(cached.with_extension("refused").exists());
         assert_eq!(build().unwrap_err(), REFUSED);
+        std::fs::write(cached.with_extension("refused"), "could not link a program, ").unwrap();
+        assert_ne!(build().unwrap_err(), REFUSED);
         let _ = std::fs::remove_dir_all(dir);
     }
 
