@@ -41,7 +41,16 @@ impl Kit<'_> {
         if let Ok(kept) = std::fs::read(self.work.join(url.rsplit('/').next().unwrap_or_default())) {
             return Ok(kept);
         }
-        self.fetch.map_or_else(|| fetch(url), |fetch| fetch(url))
+        let download = |url: &str| self.fetch.map_or_else(|| fetch(url), |fetch| fetch(url));
+        download(url).or_else(|error| {
+            // a network that can't reach GitHub's raw files often reaches
+            // jsDelivr's copy of the same commit
+            let mut parts = url.strip_prefix("https://raw.githubusercontent.com/").map(|rest| rest.splitn(4, '/'));
+            let Some((Some(owner), Some(repo), Some(commit), Some(path))) = parts.as_mut().map(|parts| (parts.next(), parts.next(), parts.next(), parts.next())) else {
+                return Err(error);
+            };
+            download(&format!("https://cdn.jsdelivr.net/gh/{owner}/{repo}@{commit}/{path}")).map_err(|mirror| format!("{error}, and from jsDelivr, {mirror}"))
+        })
     }
 }
 
@@ -387,7 +396,7 @@ fn trimmed_size(game: &Path) -> std::io::Result<u64> {
 
 /// the file at url, through curl, which Windows and Linux both have.
 fn fetch(url: &str) -> Result<Vec<u8>, String> {
-    let output = std::process::Command::new("curl").args(["-sSfL", url]).output().map_err(|e| format!("could not run curl, {e}"))?;
+    let output = std::process::Command::new("curl").args(["-sSfL", "--connect-timeout", "30", url]).output().map_err(|e| format!("could not run curl, {e}"))?;
     if !output.status.success() {
         return Err(format!("could not download {url}, {}", String::from_utf8_lossy(&output.stderr).trim()));
     }
@@ -591,6 +600,19 @@ fn copy_tree(from: &Path, to: &Path) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_github_file_comes_from_jsdelivr_when_github_is_out_of_reach() {
+        let asked = std::sync::Mutex::new(Vec::new());
+        let fetch = |url: &str| {
+            asked.lock().unwrap().push(url.to_owned());
+            if url.starts_with("https://cdn.jsdelivr.net/") { Ok(b"font".to_vec()) } else { Err("blocked".to_owned()) }
+        };
+        let none = Path::new("/nonexistent-pocket-native-test");
+        let kit = Kit { rom: none, out: none, kit: none, work: none, precache: false, keys: None, game_only: true, fetch: Some(&fetch) };
+        assert_eq!(kit.get(FONT_URL).unwrap(), b"font");
+        assert_eq!(asked.lock().unwrap()[1], "https://cdn.jsdelivr.net/gh/azahar-emu/azahar@c9e1e946a0b5d30a58ae14dee83c1f203a49622d/externals/open_source_archives/include/shared_font.app.romfs.h");
+    }
 
     #[test]
     fn lz11_takes_literals_and_back_references() {

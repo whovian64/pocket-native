@@ -393,6 +393,7 @@ public final class Builder extends Service {
     byte[] fetch(String url) {
         try {
             HttpURLConnection connection = (HttpURLConnection) new URL(url).openConnection();
+            connection.setConnectTimeout(30000);
             try (InputStream in = connection.getInputStream()) {
                 java.io.ByteArrayOutputStream bytes = new java.io.ByteArrayOutputStream();
                 byte[] buffer = new byte[1 << 16];
