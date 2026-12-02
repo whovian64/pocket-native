@@ -57,13 +57,17 @@ impl Gles {
         let (mut translating, mut programs) = (std::time::Duration::ZERO, std::time::Duration::ZERO);
         let mut units: HashMap<u64, Option<ShaderUnit>> = HashMap::new();
         let mut count = 0;
+        // a program built again after it was let go was written in again by
+        // earlier versions: the list is kept with each program once
+        let (mut kept, mut repeated, mut capped) = (vec![MANIFEST_HEADER], 0, false);
         for line in text.lines().skip(1) {
             // past the driver's cap the rest build as they're drawn
             let prepared = self.programs.len() + self.compiler.as_ref().map_or(0, |compiler| compiler.pending.len());
-            if self.program_cap != 0 && prepared >= self.program_cap * 4 / 5 {
+            if !capped && self.program_cap != 0 && prepared >= self.program_cap * 4 / 5 {
                 log::info!("{prepared} programs prepared, the most this driver keeps, the rest build as they're drawn");
-                break;
+                capped = true;
             }
+            kept.push(line);
             let mut fields = line.split_whitespace();
             let vertex = match fields.next() {
                 Some("0") => 0,
@@ -91,6 +95,14 @@ impl Gles {
                 None => continue,
             };
             let Some((mut constants, writes_depth, mut lighting)) = setup(fields) else { continue };
+            if !self.noted.insert((constants, writes_depth, lighting.clone(), vertex)) {
+                kept.pop();
+                repeated += 1;
+                continue;
+            }
+            if capped {
+                continue;
+            }
             // generic, the draws take the generic program with their vertex
             // program, not the one their setup would have
             if self.generic {
@@ -105,6 +117,14 @@ impl Gles {
             programs += began.elapsed();
         }
         self.preloading = false;
+        if repeated > 0 {
+            let fresh = path.with_extension("txt.new");
+            let written = std::fs::write(&fresh, kept.iter().map(|line| format!("{line}\n")).collect::<String>()).and_then(|()| std::fs::rename(&fresh, &path));
+            match written {
+                Ok(()) => log::info!("{repeated} shaders listed twice in {} left out", path.display()),
+                Err(error) => log::warn!("could not leave out the {repeated} shaders listed twice in {}, {error}", path.display()),
+            }
+        }
         log::info!(
             "{count} shaders from {} to prepare, handed out in {:.1} s: {:.1} s translating vertex programs, {:.1} s handing out programs",
             path.display(),

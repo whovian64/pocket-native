@@ -1705,6 +1705,9 @@ pub struct Gles {
     warned_logic_op: bool,
     preloading: bool,
     precaching: bool,
+    /// the programs the manifest has a line for, so one built again after
+    /// it was let go isn't written in twice.
+    noted: rustc_hash::FxHashSet<ProgramKey>,
     /// the precache list's programs, built at a first start, with the setup
     /// each came from: one the game uses goes into the manifest then, as the
     /// next starts prepare the manifest and leave the list.
@@ -1839,6 +1842,7 @@ impl Gles {
                 warned_logic_op: false,
                 preloading: false,
                 precaching: false,
+                noted: Default::default(),
                 precached: HashMap::new(),
                 precache_stamp: None,
                 precache: None,
@@ -3170,7 +3174,7 @@ impl Gles {
     /// run to prepare at startup.
     fn note_program(&mut self, key: &ProgramKey) {
         let Some(inputs) = self.inputs.remove(key) else { return };
-        if self.preloading || key.0[29] != 0 {
+        if self.preloading || key.0[29] != 0 || !self.noted.insert(key.clone()) {
             return;
         }
         let vertex = key.3;
