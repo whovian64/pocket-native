@@ -1475,6 +1475,193 @@ enum Held {
 /// the lists of draws sent over, handed back empty to be filled again.
 static DRAWN: Pool<Held> = Pool::new();
 
+/// whether a draw can go in with the one before as one: alike in all but
+/// their meshes, whose arrays are read the same way. Mario Kart 7 draws
+/// nearly half its draws so, runs of tiny meshes, and each draw costs the
+/// R36S's driver some 55 us however small.
+fn mergeable(a: &DrawJob, b: &DrawJob) -> bool {
+    let (
+        Submit::Shaded { viewport, cull, uniforms_hash, uniforms, attributes: Attributes::Resident { arrays, slots, streamed: 0 }, count, .. },
+        Submit::Shaded { viewport: other_viewport, cull: other_cull, uniforms_hash: other_hash, uniforms: other_uniforms, attributes: Attributes::Resident { arrays: other_arrays, slots: other_slots, streamed: 0 }, count: other_count, .. },
+    ) = (&a.geometry, &b.geometry)
+    else {
+        return false;
+    };
+    a.occlusion.is_none()
+        && b.occlusion.is_none()
+        && b.tables.is_none()
+        && *count > 0
+        && *other_count > 0
+        && (a.framebuffer, a.program, a.depth_range.0.to_bits(), a.depth_range.1.to_bits(), a.scissor, a.color_mask, a.blend, a.depth, a.depth_mask, a.stencil)
+            == (b.framebuffer, b.program, b.depth_range.0.to_bits(), b.depth_range.1.to_bits(), b.scissor, b.color_mask, b.blend, b.depth, b.depth_mask, b.stencil)
+        && (a.bound, a.vertex_array, a.shaded_array, a.targets, a.sources) == (b.bound, b.vertex_array, b.shaded_array, b.targets, b.sources)
+        && (viewport, cull) == (other_viewport, other_cull)
+        && a.uniforms_hash == b.uniforms_hash
+        && uniforms_hash == other_hash
+        && arrays.len() == other_arrays.len()
+        && slots == other_slots
+        && a.uniforms == b.uniforms
+        && uniforms == other_uniforms
+}
+
+/// ZAKURO_MERGE_DRAWS: runs of draws alike made one. On the S25 it gained
+/// nothing, a draw costing Adreno little; on until measured on a Mali.
+fn merging() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| crate::switch("ZAKURO_MERGE_DRAWS", "draws alike merged into one"))
+}
+
+/// the most a run of merged draws copies, arrays and indices: Mario Kart 7's
+/// runs take 3 KB a mesh.
+const MERGED_BYTES: usize = 128 << 10;
+
+/// each array's stride, from the slots that read it, when every slot's
+/// value lies inside its vertex: then a mesh's vertices can follow another's
+/// in a copy of the array.
+fn array_strides(slots: &[(usize, Attribute)], arrays: usize) -> Option<Vec<usize>> {
+    let mut strides = vec![0; arrays];
+    for (array, attribute) in slots {
+        if let Attribute::Array { offset, ty, count, stride } = *attribute {
+            let size = [1, 1, 2, 4][(ty & 3) as usize] * count as usize;
+            if stride == 0 || offset + size > stride as usize || (strides[*array] != 0 && strides[*array] != stride as usize) {
+                return None;
+            }
+            strides[*array] = stride as usize;
+        }
+    }
+    Some(strides)
+}
+
+/// the runs of mergeable draws in a list made one draw each: the meshes'
+/// arrays copied one after another, each array's copies in a block of its
+/// own, and every mesh's indices moved past the vertices before it.
+fn merge_runs(held: &mut Vec<Held>) {
+    if merging() {
+        merge_alike(held);
+    }
+}
+
+fn merge_alike(held: &mut Vec<Held>) {
+    let mut at = 0;
+    while at < held.len() {
+        let Some(Held::Draw(first, gl)) = held.get(at) else {
+            at += 1;
+            continue;
+        };
+        let (gl, strides) = match &first.geometry {
+            Submit::Shaded { attributes: Attributes::Resident { arrays, slots, .. }, .. } => (*gl, array_strides(slots, arrays.len())),
+            _ => (*gl, None),
+        };
+        let Some(strides) = strides else {
+            at += 1;
+            continue;
+        };
+        // what a mesh adds to the copy, which stays small: the rings take a
+        // quarter of themselves at most, and a big mesh is better left in
+        // its buffer on the GPU than copied every frame
+        let size = |job: &DrawJob| match &job.geometry {
+            Submit::Shaded { count, range, .. } => (range.1 as usize + 1) * strides.iter().sum::<usize>() + *count as usize * 4,
+            _ => usize::MAX,
+        };
+        let mut total = size(first);
+        let mut end = at + 1;
+        while let (Some(Held::Draw(first, _)), Some(Held::Draw(next, _))) = (held.get(at), held.get(end)) {
+            total = total.saturating_add(size(next));
+            if total > MERGED_BYTES || !mergeable(first, next) {
+                break;
+            }
+            end += 1;
+        }
+        if end - at >= 2 {
+            let run: Vec<DrawJob> = held
+                .drain(at..end)
+                .filter_map(|held| match held {
+                    Held::Draw(job, _) => Some(job),
+                    Held::Job(_) => None,
+                })
+                .collect();
+            held.insert(at, Held::Draw(merge(run, &strides), gl));
+        }
+        at += 1;
+    }
+}
+
+fn merge(mut jobs: Vec<DrawJob>, strides: &[usize]) -> DrawJob {
+    let (bytes, starts, packed, count, vertices) = {
+        // each mesh's vertices, from its first to the highest it indexes
+        let meshes: Vec<(&[Arc<[u8]>], &[u8], i32, u32)> = jobs
+            .iter()
+            .filter_map(|job| match &job.geometry {
+                Submit::Shaded { attributes: Attributes::Resident { arrays, .. }, indices, count, range, resident_indices, .. } => Some((&arrays[..], resident_indices.as_deref().unwrap_or(indices), *count, range.1 + 1)),
+                _ => None,
+            })
+            .collect();
+        let vertices: usize = meshes.iter().map(|mesh| mesh.3 as usize).sum();
+        let mut starts = Vec::with_capacity(strides.len());
+        let mut size = 0usize;
+        for &stride in strides {
+            size = size.next_multiple_of(16);
+            starts.push(size);
+            size += vertices * stride;
+        }
+        let mut bytes = BYTES.take(size.max(16));
+        bytes.resize(size.max(16), 0);
+        let mut indices: Vec<u32> = Vec::with_capacity(meshes.iter().map(|mesh| mesh.2 as usize).sum());
+        let mut base = 0;
+        for &(arrays, mesh_indices, count, used) in &meshes {
+            let used = used as usize;
+            for (index, array) in arrays.iter().enumerate() {
+                let stride = strides[index];
+                let length = array.len().min(used * stride);
+                let at = starts[index] + base * stride;
+                bytes[at..at + length].copy_from_slice(&array[..length]);
+            }
+            if mesh_indices.len() == count as usize * 2 {
+                indices.extend(mesh_indices.as_chunks::<2>().0.iter().map(|pair| u16::from_le_bytes(*pair) as u32 + base as u32));
+            } else {
+                indices.extend(mesh_indices.as_chunks::<4>().0.iter().map(|quad| u32::from_le_bytes(*quad) + base as u32));
+            }
+            base += used;
+        }
+        let mut packed = BYTES.take(indices.len() * 4);
+        if vertices <= 0x1_0000 {
+            indices.iter().for_each(|&index| packed.extend_from_slice(&(index as u16).to_le_bytes()));
+        } else {
+            indices.iter().for_each(|&index| packed.extend_from_slice(&index.to_le_bytes()));
+        }
+        (bytes, starts, packed, indices.len() as i32, vertices)
+    };
+    let mut merged = jobs.swap_remove(0);
+    for job in jobs {
+        if let Submit::Shaded { uniforms, attributes: Attributes::Resident { arrays, slots, .. }, indices, .. } = job.geometry {
+            WORDS.give(uniforms);
+            ARRAYS.give(arrays);
+            SLOTS.give(slots);
+            BYTES.give(indices);
+        }
+        WORDS.give(job.uniforms);
+    }
+    if let Submit::Shaded { attributes, indices, count: merged_count, range, resident_indices, .. } = &mut merged.geometry {
+        if let Attributes::Resident { arrays, slots, .. } = std::mem::replace(attributes, Attributes::Packed { bytes: Vec::new(), stride: 0 }) {
+            let fetched = slots
+                .iter()
+                .map(|(array, attribute)| match *attribute {
+                    Attribute::Array { offset, ty, count, stride } => Attribute::Array { offset: starts[*array] + offset, ty, count, stride },
+                    Attribute::Constant(value) => Attribute::Constant(value),
+                })
+                .collect();
+            *attributes = Attributes::Fetched { bytes, slots: fetched };
+            ARRAYS.give(arrays);
+            SLOTS.give(slots);
+        }
+        BYTES.give(std::mem::replace(indices, packed));
+        *merged_count = count;
+        *range = (range.0, vertices as u32 - 1);
+        *resident_indices = None;
+    }
+    merged
+}
+
 impl Worker {
     fn start() -> Result<(Worker, GlRef, Option<Compiler>), String> {
         let (jobs, receiver) = std::sync::mpsc::channel::<(bool, Job)>();
@@ -1571,7 +1758,9 @@ impl Worker {
             *held = DRAWN.take(16);
         }
         held.push(item);
-        if held.len() >= 16 {
+        // a run of draws merged into one goes whole, up to a point
+        let running = || matches!(&held[held.len() - 2..], [Held::Draw(last, _), Held::Draw(next, _)] if mergeable(last, next));
+        if held.len() >= 64 || held.len() >= 16 && !(merging() && running()) {
             let draws = std::mem::take(&mut *held);
             drop(held);
             self.send_draws(draws);
@@ -1586,6 +1775,7 @@ impl Worker {
     }
 
     fn send_draws(&self, mut draws: Vec<Held>) {
+        merge_runs(&mut draws);
         self.jobs
             .send((
                 true,
@@ -5335,6 +5525,58 @@ mod tests {
             failures
         });
         assert!(failures.is_empty(), "pipelines that did not validate: {failures:#?}");
+    }
+
+    #[test]
+    fn draws_alike_but_for_their_meshes_go_as_one() {
+        let name = |n: u32| std::num::NonZeroU32::new(n).unwrap();
+        let mesh = |base: u8, vertices: usize, indices: &[u16], prepared: bool, uniform: u32| {
+            let positions: Arc<[u8]> = (0..vertices * 8).map(|i| base.wrapping_add(i as u8)).collect::<Vec<u8>>().into();
+            let colors: Arc<[u8]> = (0..vertices * 4).map(|i| 200u8.wrapping_add(base).wrapping_add(i as u8)).collect::<Vec<u8>>().into();
+            let bytes: Vec<u8> = indices.iter().flat_map(|index| index.to_le_bytes()).collect();
+            let low = *indices.iter().min().unwrap() as u32;
+            let geometry = Submit::Shaded {
+                viewport: [0, 0, 400, 240], cull: 0, uniforms: vec![uniform; 8], uniforms_hash: words_hash(&[uniform; 8]),
+                attributes: Attributes::Resident {
+                    arrays: vec![positions, colors],
+                    slots: vec![(0, Attribute::Array { offset: 0, ty: 3, count: 2, stride: 8 }), (1, Attribute::Array { offset: 0, ty: 1, count: 4, stride: 4 }), (0, Attribute::Constant([1.0; 4]))],
+                    streamed: 0,
+                },
+                indices: if prepared { Vec::new() } else { bytes.clone() },
+                count: indices.len() as i32,
+                range: (low, vertices as u32 - 1),
+                resident_indices: prepared.then(|| Arc::from(bytes)),
+            };
+            Held::Draw(
+                DrawJob {
+                    occlusion: None, framebuffer: glow::NativeFramebuffer(name(1)), program: glow::NativeProgram(name(2)), depth_range: (0.0, 1.0), scissor: [0, 0, 400, 240], color_mask: 0xF,
+                    blend: None, depth: Some(glow::LESS), depth_mask: true, stencil: None, bound: [(glow::NativeTexture(name(3)), None); 6],
+                    uniforms: vec![7; 4], uniforms_hash: words_hash(&[7; 4]), vertex_array: glow::NativeVertexArray(name(4)), shaded_array: glow::NativeVertexArray(name(5)),
+                    geometry, targets: [None, None], sources: [None; 3], tables: None,
+                },
+                GlRef(std::ptr::null()),
+            )
+        };
+        // a mesh too big to copy each frame stays apart, in its buffer
+        let mut big = vec![mesh(0, 3, &[0, 1, 2], false, 1), mesh(0, MERGED_BYTES / 12, &[0, 1, 2], false, 1)];
+        merge_alike(&mut big);
+        assert_eq!(big.len(), 2);
+        let mut held = vec![mesh(0, 3, &[0, 1, 2], false, 1), mesh(50, 4, &[1, 2, 3], false, 1), mesh(100, 3, &[0, 2, 1], true, 1), mesh(150, 3, &[0, 1, 2], false, 2)];
+        merge_alike(&mut held);
+        assert_eq!(held.len(), 2, "the three alike go as one, the one with other shading stays apart");
+        let Held::Draw(job, _) = &held[0] else { panic!("a draw") };
+        let Submit::Shaded { attributes: Attributes::Fetched { bytes, slots }, indices, count, range, resident_indices, .. } = &job.geometry else { panic!("merged into fetched arrays") };
+        assert_eq!((*count, *range, resident_indices.is_none()), (9, (0, 9), true));
+        let indices: Vec<u16> = indices.as_chunks::<2>().0.iter().map(|pair| u16::from_le_bytes(*pair)).collect();
+        assert_eq!(indices, [0, 1, 2, 4, 5, 6, 7, 9, 8]);
+        // the positions' block, then the colors' at the next 16 bytes past ten vertices of 8
+        assert!(slots[0] == Attribute::Array { offset: 0, ty: 3, count: 2, stride: 8 });
+        assert!(slots[1] == Attribute::Array { offset: 80, ty: 1, count: 4, stride: 4 });
+        assert!(slots[2] == Attribute::Constant([1.0; 4]));
+        let expect_positions: Vec<u8> = (0..24).map(|i| i as u8).chain((0..32).map(|i| 50 + i as u8)).chain((0..24).map(|i| 100 + i as u8)).collect();
+        assert_eq!(&bytes[..80], &expect_positions[..]);
+        let expect_colors: Vec<u8> = (0..12).map(|i| 200 + i as u8).chain((0..16).map(|i| 250u8.wrapping_add(i as u8))).chain((0..12).map(|i| 44 + i as u8)).collect();
+        assert_eq!(&bytes[80..120], &expect_colors[..]);
     }
 
     #[test]
