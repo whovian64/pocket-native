@@ -142,13 +142,17 @@ static VERSIONS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::ne
 /// out on the GPU's: comparing them whole there took 3.5% of the GL thread,
 /// which the R36S's waits on.
 fn words_hash(words: &[u32]) -> u64 {
-    use std::hash::Hasher;
-    let mut hasher = rustc_hash::FxHasher::default();
-    hasher.write_usize(words.len());
-    let (pairs, rest) = words.as_chunks::<2>();
-    pairs.iter().for_each(|&[low, high]| hasher.write_u64(low as u64 | (high as u64) << 32));
-    rest.iter().for_each(|&word| hasher.write_u32(word));
-    hasher.finish()
+    // four lanes, whose multiplies overlap where one chain waited on each
+    let step = |hash: u64, word: u64| (hash.rotate_left(5) ^ word).wrapping_mul(0x517c_c1b7_2722_0a95);
+    let (blocks, rest) = words.as_chunks::<8>();
+    let mut lanes = [words.len() as u64, 1, 2, 3];
+    for block in blocks {
+        for (lane, &[low, high]) in lanes.iter_mut().zip(block.as_chunks::<2>().0) {
+            *lane = step(*lane, low as u64 | (high as u64) << 32);
+        }
+    }
+    let hash = lanes.into_iter().fold(0, step);
+    rest.iter().fold(hash, |hash, &word| step(hash, word as u64))
 }
 
 fn word_bytes(words: &[u32]) -> &[u8] {
