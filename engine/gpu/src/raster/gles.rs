@@ -5334,6 +5334,40 @@ mod tests {
     }
 
     #[test]
+    fn a_separable_stage_goes_with_the_last_program_that_had_it() {
+        let gles = match Gles::new() {
+            Ok(gles) => gles,
+            Err(error) => {
+                eprintln!("no OpenGL ES here, skipped: {error}");
+                return;
+            }
+        };
+        if (0..PIPELINE_FNS.len()).any(|index| pipeline_fn(index) == 0) {
+            eprintln!("no program pipelines here, skipped");
+            return;
+        }
+        let worker = gles.worker.clone();
+        worker.run(|| {
+            let gl = GL_CONTEXT.with(|gl| gl.get()).expect("the GL thread's context");
+            let held = |stage: glow::Program| STAGE_PROGRAMS.lock().unwrap().as_ref().unwrap().iter().any(|(&(group, _, _), &kept)| group == SHARE_GROUP.get() && kept == stage);
+            let tokens: Vec<glow::Program> = [0, 1]
+                .map(|lighting| {
+                    let mut constants = [0u32; FRAGMENT_CONSTANTS];
+                    constants[26] = lighting;
+                    build_separable(gl, VERTEX_SOURCE, &fragment_source(&generic_constants(&constants), false, &[])).expect("the stages build")
+                })
+                .into();
+            let stages: Vec<(glow::Program, glow::Program)> = tokens.iter().map(|token| SEPARATE.lock().unwrap().as_ref().unwrap()[&(SHARE_GROUP.get(), *token)]).collect();
+            assert_eq!(stages[0].0, stages[1].0, "the two share their vertex stage");
+            delete_program(gl, tokens[0]);
+            assert!(held(stages[0].0), "the vertex stage the other program has stays");
+            assert!(!held(stages[0].1), "the fragment stage only the first had goes");
+            delete_program(gl, tokens[1]);
+            assert!(!held(stages[1].0) && !held(stages[1].1), "the last program takes its stages with it");
+        });
+    }
+
+    #[test]
     fn the_compiler_queue_takes_what_draws_need_before_stand_ins() {
         let job = |name: &str, stand_in: bool| {
             let mut constants = [0u32; FRAGMENT_CONSTANTS];

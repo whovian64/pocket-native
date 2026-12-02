@@ -430,11 +430,20 @@ pub(super) fn build_separable(gl: &glow::Context, vertex: &str, fragment: &str) 
     } else {
         vertex.to_owned()
     };
-    let stages = (stage_program(gl, glow::VERTEX_SHADER, &vertex)?, stage_program(gl, glow::FRAGMENT_SHADER, fragment)?);
-    // SAFETY: the context is current on this thread
-    let token = unsafe { gl.create_program()? };
-    SEPARATE.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).get_or_insert_with(Default::default).insert((SHARE_GROUP.get(), token), stages);
-    Ok(token)
+    let keys = [(SHARE_GROUP.get(), glow::VERTEX_SHADER, fnv(&[vertex.as_str()])), (SHARE_GROUP.get(), glow::FRAGMENT_SHADER, fnv(&[fragment]))];
+    for _ in 0..3 {
+        let stages = (stage_program(gl, glow::VERTEX_SHADER, &vertex)?, stage_program(gl, glow::FRAGMENT_SHADER, fragment)?);
+        // a stage whose last program the GL thread let go of meanwhile went
+        // with it, and is loaded again
+        let kept = STAGE_PROGRAMS.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        if kept.as_ref().is_some_and(|kept| kept.get(&keys[0]) == Some(&stages.0) && kept.get(&keys[1]) == Some(&stages.1)) {
+            // SAFETY: the context is current on this thread
+            let token = unsafe { gl.create_program()? };
+            SEPARATE.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).get_or_insert_with(Default::default).insert((SHARE_GROUP.get(), token), stages);
+            return Ok(token);
+        }
+    }
+    Err("a shader stage kept being let go while its program was put together".to_owned())
 }
 
 /// makes a program current to draw with: a linked one as it is, a separable
@@ -467,9 +476,28 @@ pub(super) fn bind_program(gl: &glow::Context, program: glow::Program) {
 }
 
 /// deletes a program a draw used, a separable one's stand-in and pipeline,
-/// its stages kept for others.
+/// and its stages once no other program has them: kept, they held the
+/// driver's memory for good, as the linked programs let go of do not.
 pub(super) fn delete_program(gl: &glow::Context, program: glow::Program) {
-    let separate = SEPARATE.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).as_mut().and_then(|separate| separate.remove(&(SHARE_GROUP.get(), program))).is_some();
+    let group = SHARE_GROUP.get();
+    let mut gone = Vec::new();
+    let separate = {
+        // the stages first, then the programs, as build_separable takes them
+        let mut stages = STAGE_PROGRAMS.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut separate = SEPARATE.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let removed = separate.as_mut().and_then(|separate| separate.remove(&(group, program)));
+        if let (Some((vertex, fragment)), Some(stages)) = (removed, stages.as_mut()) {
+            for stage in [vertex, fragment] {
+                let used = separate.as_ref().is_some_and(|separate| separate.iter().any(|(&(at, _), &(v, f))| at == group && (v == stage || f == stage)));
+                let before = stages.len();
+                stages.retain(|&(at, _, _), &mut kept| used || at != group || kept != stage);
+                if stages.len() < before {
+                    gone.push(stage);
+                }
+            }
+        }
+        removed.is_some()
+    };
     // SAFETY: on the GL thread, after every draw that used it
     unsafe {
         if separate {
@@ -479,6 +507,9 @@ pub(super) fn delete_program(gl: &glow::Context, program: glow::Program) {
             }
         }
         gl.delete_program(program);
+        for stage in gone {
+            gl.delete_program(stage);
+        }
     }
 }
 
