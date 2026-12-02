@@ -1,0 +1,5 @@
+name = "Castlevania: Lords of Shadow - Mirror of Fate"
+
+# the videos run at about 5 fps unless time goes on while the GPU draws
+[advanced]
+realtime_gpu = true
