@@ -100,6 +100,8 @@ extern "system" fn Java_io_github_pocketnative_Builder_build<'a>(mut env: JNIEnv
             game_only: true,
             fetch: Some(&fetch),
         };
+        let read = |path: &str| std::fs::read_to_string(path).unwrap_or_default();
+        tell(format!("this phone: {}", phone::judge(&read("/proc/cpuinfo"), &read("/proc/meminfo")).cores));
         recomp3ds::kit::run(&kit, &events)
     })();
     match outcome {
