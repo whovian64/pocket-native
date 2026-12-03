@@ -1504,11 +1504,23 @@ fn mergeable(a: &DrawJob, b: &DrawJob) -> bool {
         && uniforms == other_uniforms
 }
 
-/// ZAKURO_MERGE_DRAWS: runs of draws alike made one. On the S25 it gained
-/// nothing, a draw costing Adreno little; on until measured on a Mali.
+/// runs of draws alike made one on a Mali, whose driver takes the longest
+/// over each draw (Mario Kart 7 on the R36S +23-36% in a race); on the S25
+/// it gained nothing, a draw costing Adreno little. ZAKURO_MERGE_DRAWS=1
+/// or 0 to choose.
 fn merging() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| crate::switch("ZAKURO_MERGE_DRAWS", "draws alike merged into one"))
+    *ON.get_or_init(|| {
+        let on = match std::env::var("ZAKURO_MERGE_DRAWS").as_deref() {
+            Ok("0") => false,
+            Ok(_) => true,
+            Err(_) => programs::RENDERER.get().is_some_and(|renderer| renderer.contains("Mali")),
+        };
+        if on {
+            log::info!("switch: draws alike merged into one, ZAKURO_MERGE_DRAWS");
+        }
+        on
+    })
 }
 
 /// the most a run of merged draws copies, arrays and indices: Mario Kart 7's
