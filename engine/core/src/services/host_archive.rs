@@ -235,6 +235,9 @@ impl HostArchive {
     /// lists a directory, sorted by name so the order is stable.
     pub fn list(&self, path: &str) -> Result<Vec<DirectoryEntry>, ResultCode> {
         let host = self.resolve(path)?;
+        if host.is_file() {
+            return Err(errors::FS_UNEXPECTED_FILE_OR_DIRECTORY);
+        }
         if !host.is_dir() {
             return Err(errors::FS_PATH_NOT_FOUND);
         }
@@ -401,6 +404,20 @@ mod tests {
         assert_eq!(archive.delete_directory("/dir", false), Err(errors::FS_DIRECTORY_NOT_EMPTY));
         archive.delete_directory("/dir", true).unwrap();
         let _ = std::fs::remove_dir_all(base);
+    }
+
+    #[test]
+    fn opening_a_saved_file_as_a_directory_distinguishes_it_from_a_missing_replay() {
+        let base = scratch("replay");
+        let archive = HostArchive::save_data(&base, 0x0004_0000_0003_0800);
+        archive.format(FormatInfo::default()).unwrap();
+        archive.create_directory("/replay").unwrap();
+        let replay = "//replay/replay04.dat";
+        assert_eq!(archive.list(replay), Err(errors::FS_PATH_NOT_FOUND));
+        archive.create_file(replay, 32).unwrap();
+        assert_eq!(archive.list(replay), Err(errors::FS_UNEXPECTED_FILE_OR_DIRECTORY));
+        assert!(archive.open_file(replay, false).is_ok());
+        std::fs::remove_dir_all(base).unwrap();
     }
 
     #[test]
