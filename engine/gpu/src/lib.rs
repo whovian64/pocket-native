@@ -74,7 +74,7 @@ struct Twins {
     off: bool,
     seen: bool,
     /// twin_ahead's lists, kept from draw to draw rather than made for each
-    scratch: (Vec<(usize, u32)>, Vec<u32>),
+    scratch: (Vec<(usize, u32)>, Vec<u32>, Vec<u16>),
 }
 
 fn overlap(a: Span, b: Span) -> bool {
@@ -1310,10 +1310,15 @@ impl Gpu {
 
     /// the buffers the next draw goes to, when the commands up to it change
     /// nothing else: the same draw into other buffers.
-    fn twin_ahead<M: GpuMemory>(&self, memory: &M, words: &[u32], mut index: usize, draw: usize, (plain, uniform_words): &mut (Vec<(usize, u32)>, Vec<u32>)) -> Option<[Span; 2]> {
+    fn twin_ahead<M: GpuMemory>(&self, memory: &M, words: &[u32], mut index: usize, draw: usize, (plain, uniform_words, places): &mut (Vec<(usize, u32)>, Vec<u32>, Vec<u16>)) -> Option<[Span; 2]> {
         let mut buffers = (self.internal[REG_COLOR_BUFFER_ADDRESS], self.internal[REG_DEPTH_BUFFER_ADDRESS]);
         // what plain registers hold by the next draw, which must be what
-        // they hold now, a register set and set back changing nothing
+        // they hold now, a register set and set back changing nothing; where
+        // each is in plain, one past
+        places.resize(INTERNAL_REGISTER_WORDS, 0);
+        for &(register, _) in plain.iter() {
+            places[register] = 0;
+        }
         plain.clear();
         uniform_words.clear();
         let mut uniforms: Option<u32> = None;
@@ -1362,9 +1367,12 @@ impl Gpu {
                             return None;
                         }
                     }
-                    _ => match plain.iter_mut().find(|(at, _)| *at == register) {
-                        Some((_, held)) => *held = written(*held),
-                        None => plain.push((register, written(self.internal[register]))),
+                    _ => match places[register] {
+                        0 => {
+                            plain.push((register, written(self.internal[register])));
+                            places[register] = plain.len() as u16;
+                        }
+                        place => plain[place as usize - 1].1 = written(plain[place as usize - 1].1),
                     },
                 }
             }
