@@ -782,6 +782,36 @@ impl<T> Pool<T> {
     }
 }
 
+/// word buffers both threads read, handed back as Pool's are by whichever
+/// lets go of one last.
+struct Shared(std::sync::Mutex<Vec<Arc<[u32]>>>);
+
+impl Shared {
+    fn copy(&self, words: &[u32]) -> Arc<[u32]> {
+        let kept = {
+            let mut pool = self.0.lock().unwrap();
+            pool.iter().rposition(|kept| kept.len() == words.len()).map(|at| pool.swap_remove(at))
+        };
+        match kept {
+            Some(mut kept) => {
+                Arc::get_mut(&mut kept).expect("held by the pool alone").copy_from_slice(words);
+                kept
+            }
+            None => Arc::from(words),
+        }
+    }
+
+    fn give(&self, mut words: Arc<[u32]>) {
+        if Arc::get_mut(&mut words).is_some() {
+            let mut pool = self.0.lock().unwrap();
+            if pool.len() < 64 {
+                pool.push(words);
+            }
+        }
+    }
+}
+
+static SHARED: Shared = Shared(std::sync::Mutex::new(Vec::new()));
 static WORDS: Pool<u32> = Pool::new();
 static BYTES: Pool<u8> = Pool::new();
 static ARRAYS: Pool<Arc<[u8]>> = Pool::new();
@@ -976,6 +1006,7 @@ impl DrawJob {
                     gl.bind_buffer_range(glow::UNIFORM_BUFFER, 3, Some(local.uniforms.buffer), offset as i32, self.uniforms.len() as i32 * 4);
                     local.cache.uniforms = Some(self.uniforms_hash);
                 }
+                SHARED.give(self.uniforms);
                 if let Some(at) = local.tables_at.filter(|&at| local.cache.tables_bound != Some(at)) {
                     gl.bind_buffer_range(glow::SHADER_STORAGE_BUFFER, 4, Some(local.tables.buffer), at as i32, TABLES_SIZE as i32);
                     local.cache.tables_bound = Some(at);
@@ -1022,6 +1053,7 @@ impl DrawJob {
                             gl.bind_buffer_range(glow::UNIFORM_BUFFER, 6, Some(local.shading.buffer), offset as i32, uniforms.len() as i32 * 4);
                             local.cache.shading = Some(uniforms_hash);
                         }
+                        SHARED.give(uniforms);
                         let cache = &mut local.cache;
                         if cache.vertex_array != Some(self.shaded_array) {
                             gl.bind_vertex_array(Some(self.shaded_array));
@@ -1557,6 +1589,10 @@ fn merge_alike(held: &mut Vec<Held>) {
             at += 1;
             continue;
         };
+        if !matches!(held.get(at + 1), Some(Held::Draw(next, _)) if mergeable(first, next)) {
+            at += 1;
+            continue;
+        }
         let (gl, strides) = match &first.geometry {
             Submit::Shaded { attributes: Attributes::Resident { arrays, slots, .. }, .. } => (*gl, array_strides(slots, arrays.len())),
             _ => (*gl, None),
@@ -1615,7 +1651,8 @@ fn merge(mut jobs: Vec<DrawJob>, strides: &[usize]) -> DrawJob {
         }
         let mut bytes = BYTES.take(size.max(16));
         bytes.resize(size.max(16), 0);
-        let mut indices: Vec<u32> = Vec::with_capacity(meshes.iter().map(|mesh| mesh.2 as usize).sum());
+        let wide = vertices > 0x1_0000;
+        let mut packed = BYTES.take(meshes.iter().map(|mesh| mesh.2 as usize).sum::<usize>() * if wide { 4 } else { 2 });
         let mut base = 0;
         for &(arrays, mesh_indices, count, used) in &meshes {
             let used = used as usize;
@@ -1625,28 +1662,29 @@ fn merge(mut jobs: Vec<DrawJob>, strides: &[usize]) -> DrawJob {
                 let at = starts[index] + base * stride;
                 bytes[at..at + length].copy_from_slice(&array[..length]);
             }
+            let mut put = |index: u32| match wide {
+                false => packed.extend_from_slice(&(index as u16).to_le_bytes()),
+                true => packed.extend_from_slice(&index.to_le_bytes()),
+            };
             if mesh_indices.len() == count as usize * 2 {
-                indices.extend(mesh_indices.as_chunks::<2>().0.iter().map(|pair| u16::from_le_bytes(*pair) as u32 + base as u32));
+                mesh_indices.as_chunks::<2>().0.iter().for_each(|pair| put(u16::from_le_bytes(*pair) as u32 + base as u32));
             } else {
-                indices.extend(mesh_indices.as_chunks::<4>().0.iter().map(|quad| u32::from_le_bytes(*quad) + base as u32));
+                mesh_indices.as_chunks::<4>().0.iter().for_each(|quad| put(u32::from_le_bytes(*quad) + base as u32));
             }
             base += used;
         }
-        let mut packed = BYTES.take(indices.len() * 4);
-        if vertices <= 0x1_0000 {
-            indices.iter().for_each(|&index| packed.extend_from_slice(&(index as u16).to_le_bytes()));
-        } else {
-            indices.iter().for_each(|&index| packed.extend_from_slice(&index.to_le_bytes()));
-        }
-        (bytes, starts, packed, indices.len() as i32, vertices)
+        let count = packed.len() / if wide { 4 } else { 2 };
+        (bytes, starts, packed, count as i32, vertices)
     };
     let mut merged = jobs.swap_remove(0);
     for job in jobs {
-        if let Submit::Shaded { attributes: Attributes::Resident { arrays, slots, .. }, indices, .. } = job.geometry {
+        if let Submit::Shaded { uniforms, attributes: Attributes::Resident { arrays, slots, .. }, indices, .. } = job.geometry {
+            SHARED.give(uniforms);
             ARRAYS.give(arrays);
             SLOTS.give(slots);
             BYTES.give(indices);
         }
+        SHARED.give(job.uniforms);
     }
     if let Submit::Shaded { attributes, indices, count: merged_count, range, resident_indices, .. } = &mut merged.geometry {
         if let Attributes::Resident { arrays, slots, .. } = std::mem::replace(attributes, Attributes::Packed { bytes: Vec::new(), stride: 0 }) {
@@ -4864,10 +4902,12 @@ impl Gles {
                 }
             }
             let hash = words_hash(&words);
-            let shared: Arc<[u32]> = Arc::from(&words[..]);
+            let shared = SHARED.copy(&words);
             WORDS.give(words);
             if exact {
-                self.fragment = Some((key, shared.clone(), program, hash));
+                if let Some((_, old, ..)) = self.fragment.replace((key, shared.clone(), program, hash)) {
+                    SHARED.give(old);
+                }
             }
             (shared, program, hash)
         };
@@ -5142,9 +5182,14 @@ impl Gles {
         let (words, hash) = match last {
             Some((words, hash)) if words[..floats.len()] == *floats && words[floats.len()..] == rest => (words.clone(), *hash),
             _ => {
-                let words: Arc<[u32]> = floats.iter().chain(&rest).copied().collect();
+                let mut all = [0; FLOAT_UNIFORMS * 4 + 28];
+                all[..floats.len()].copy_from_slice(floats);
+                all[floats.len()..].copy_from_slice(&rest);
+                let words = SHARED.copy(&all);
                 let hash = words_hash(&words);
-                *last = Some((words.clone(), hash));
+                if let Some((old, _)) = last.replace((words.clone(), hash)) {
+                    SHARED.give(old);
+                }
                 (words, hash)
             }
         };

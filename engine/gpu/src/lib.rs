@@ -1707,7 +1707,28 @@ impl Gpu {
         self.internal[register] = new;
         self.resources.fragment_state += (new != old && FRAGMENT[register]) as u64;
         if ACTS[register] {
-            self.act(memory, renderer, register, new);
+            // the vertex shader's registers, written the most, away from
+            // act's long prologue
+            match register.wrapping_sub(REG_VS_BLOCK) {
+                offset @ 0..=VS_BLOCK_LAST => self.configure_vertex_shader(offset, new),
+                _ => self.act(memory, renderer, register, new),
+            }
+        }
+    }
+
+    #[inline(never)]
+    fn configure_vertex_shader(&mut self, offset: usize, new: u32) {
+        configure_shader(&mut self.vertex_shader, offset, new);
+        // the geometry shader unit takes the vertex shader's program
+        // and descriptors as well, unless the title configures it on
+        // its own.
+        let program = matches!(
+            offset,
+            SHADER_PROGRAM_INDEX..=SHADER_PROGRAM_DATA_END
+                | SHADER_DESCRIPTOR_INDEX..=SHADER_DESCRIPTOR_DATA_END
+        );
+        if program && self.internal[REG_VS_COM_MODE] & 1 == 0 {
+            configure_shader(&mut self.geometry_shader, offset, new);
         }
     }
 
@@ -1781,21 +1802,6 @@ impl Gpu {
             REG_GS_BLOCK..=REG_GS_BLOCK_END => {
                 configure_shader(&mut self.geometry_shader, register - REG_GS_BLOCK, new);
             }
-            REG_VS_BLOCK..=REG_VS_BLOCK_END => {
-                let offset = register - REG_VS_BLOCK;
-                configure_shader(&mut self.vertex_shader, offset, new);
-                // the geometry shader unit takes the vertex shader's program
-                // and descriptors as well, unless the title configures it on
-                // its own.
-                let program = matches!(
-                    offset,
-                    SHADER_PROGRAM_INDEX..=SHADER_PROGRAM_DATA_END
-                        | SHADER_DESCRIPTOR_INDEX..=SHADER_DESCRIPTOR_DATA_END
-                );
-                if program && self.internal[REG_VS_COM_MODE] & 1 == 0 {
-                    configure_shader(&mut self.geometry_shader, offset, new);
-                }
-            }
             _ => {}
         }
     }
@@ -1858,6 +1864,8 @@ const ACTS: [bool; INTERNAL_REGISTER_WORDS] = {
     }
     acts
 };
+
+const VS_BLOCK_LAST: usize = REG_VS_BLOCK_END - REG_VS_BLOCK;
 
 /// applies a write to one of a shader unit's configuration registers.
 fn configure_shader(unit: &mut shader::ShaderUnit, offset: usize, value: u32) {

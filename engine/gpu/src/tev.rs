@@ -126,18 +126,18 @@ impl TexEnv {
     pub fn read(registers: &[u32]) -> TexEnv {
         // most draws keep the draw before's combiners
         thread_local! {
-            static LAST: std::cell::Cell<Option<([u32; 32], TexEnv)>> = const { std::cell::Cell::new(None) };
+            static LAST: std::cell::RefCell<Option<([u32; 32], TexEnv)>> = const { std::cell::RefCell::new(None) };
         }
         let mut key = [0; 32];
         for (words, &base) in key.chunks_exact_mut(5).zip(&STAGE_REGISTERS) {
             words.copy_from_slice(&registers[base..base + 5]);
         }
         (key[30], key[31]) = (registers[REG_UPDATE_BUFFER], registers[REG_BUFFER_COLOR]);
-        LAST.with(|last| match last.get() {
-            Some((was, env)) if was == key => env,
+        LAST.with_borrow_mut(|last| match last {
+            Some((was, env)) if *was == key => *env,
             _ => {
                 let env = Self::decode(registers);
-                last.set(Some((key, env)));
+                *last = Some((key, env));
                 env
             }
         })
