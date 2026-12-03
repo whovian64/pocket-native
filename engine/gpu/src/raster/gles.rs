@@ -1481,8 +1481,8 @@ static DRAWN: Pool<Held> = Pool::new();
 /// R36S's driver some 55 us however small.
 fn mergeable(a: &DrawJob, b: &DrawJob) -> bool {
     let (
-        Submit::Shaded { viewport, cull, uniforms_hash, uniforms, attributes: Attributes::Resident { arrays, slots, streamed: 0 }, count, .. },
-        Submit::Shaded { viewport: other_viewport, cull: other_cull, uniforms_hash: other_hash, uniforms: other_uniforms, attributes: Attributes::Resident { arrays: other_arrays, slots: other_slots, streamed: 0 }, count: other_count, .. },
+        Submit::Shaded { viewport, cull, uniforms_hash, attributes: Attributes::Resident { arrays, slots, streamed: 0 }, count, .. },
+        Submit::Shaded { viewport: other_viewport, cull: other_cull, uniforms_hash: other_hash, attributes: Attributes::Resident { arrays: other_arrays, slots: other_slots, streamed: 0 }, count: other_count, .. },
     ) = (&a.geometry, &b.geometry)
     else {
         return false;
@@ -1496,12 +1496,11 @@ fn mergeable(a: &DrawJob, b: &DrawJob) -> bool {
             == (b.framebuffer, b.program, b.depth_range.0.to_bits(), b.depth_range.1.to_bits(), b.scissor, b.color_mask, b.blend, b.depth, b.depth_mask, b.stencil)
         && (a.bound, a.vertex_array, a.shaded_array, a.targets, a.sources) == (b.bound, b.vertex_array, b.shaded_array, b.targets, b.sources)
         && (viewport, cull) == (other_viewport, other_cull)
+        // the uniforms by their hashes alone, as the GL thread takes them
         && a.uniforms_hash == b.uniforms_hash
         && uniforms_hash == other_hash
         && arrays.len() == other_arrays.len()
         && slots == other_slots
-        && a.uniforms == b.uniforms
-        && uniforms == other_uniforms
 }
 
 /// runs of draws alike made one on a Mali, whose driver takes the longest
