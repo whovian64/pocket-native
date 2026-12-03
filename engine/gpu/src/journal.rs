@@ -13,9 +13,16 @@ struct Log {
     writes: Vec<(u32, u32)>,
     /// the stamp of the first write kept.
     start: u64,
+    /// per PAGE bytes, the stamp of the last write under BULK over them,
+    /// so that a check of what none went over since skips the writes
+    pages: Vec<u64>,
+    /// the writes of BULK or more since start, with their stamps.
+    bulk: Vec<(u64, u32, u32)>,
 }
 
-static LOG: Mutex<Log> = Mutex::new(Log { writes: Vec::new(), start: 0 });
+static LOG: Mutex<Log> = Mutex::new(Log { writes: Vec::new(), start: 0, pages: Vec::new(), bulk: Vec::new() });
+
+const PAGE: u32 = 1 << 14;
 
 /// the stamp of now, read without taking the log, which most checks find
 /// unchanged since their last.
@@ -41,9 +48,20 @@ pub fn note(addr: u32, len: u32) {
     if log.writes.len() == KEPT {
         log.start += KEPT as u64;
         log.writes.clear();
+        log.bulk.clear();
     }
     log.writes.push((addr, len));
-    NOW.store(log.start + log.writes.len() as u64, Ordering::Release);
+    let now = log.start + log.writes.len() as u64;
+    if len < BULK {
+        if log.pages.is_empty() {
+            log.pages = vec![0; (u32::MAX / PAGE) as usize + 1];
+        }
+        let last = addr.saturating_add(len - 1) / PAGE;
+        log.pages[(addr / PAGE) as usize..=last as usize].fill(now);
+    } else {
+        log.bulk.push((now, addr, addr.saturating_add(len)));
+    }
+    NOW.store(now, Ordering::Release);
 }
 
 /// the stamp of now, to take before reading what it is to cover.
@@ -62,6 +80,11 @@ pub fn written_since(stamp: u64, addr: u32, len: u32) -> (Written, u64) {
         return (Written::Something, now);
     }
     let end = addr.saturating_add(len);
+    let pages = (addr / PAGE) as usize..=(end.saturating_sub(1) / PAGE) as usize;
+    if len > 0 && log.pages.get(pages).is_none_or(|pages| pages.iter().all(|&page| page <= stamp)) {
+        let bulk = log.bulk.iter().rev().take_while(|&&(at, ..)| at > stamp).any(|&(_, from, to)| from < end && addr < to);
+        return (if bulk { Written::Everything } else { Written::Nothing }, now);
+    }
     let mut written = Written::Nothing;
     for &(at, size) in &log.writes[(stamp - log.start) as usize..] {
         if at < end && addr < at.saturating_add(size) {
@@ -99,5 +122,12 @@ mod tests {
         assert_eq!(written_since(later, 0x7000_0000, 0x100).0, Written::Nothing, "just past it");
         note(0x6F00_0000, BULK + 0x0100_0000);
         assert_eq!(written_since(later, 0x7000_0000, 0x100).0, Written::Everything);
+        // a page written elsewhere, then the range, then past it
+        let later = now();
+        note(0x7100_0000, 4);
+        assert_eq!(written_since(later, 0x7100_0100, 0x100).0, Written::Nothing, "the same page, not the range");
+        assert_eq!(written_since(later, 0x7100_4000, 0x100).0, Written::Nothing, "another page");
+        note(0x7100_4080, 0x10);
+        assert_eq!(written_since(later, 0x70FF_F000, 0x8000).0, Written::Something, "over two pages");
     }
 }
