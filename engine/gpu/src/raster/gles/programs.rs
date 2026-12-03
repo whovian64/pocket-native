@@ -715,6 +715,22 @@ pub(super) fn build_program(gl: &glow::Context, vertex: &str, fragment: &str, ca
             if !linked {
                 let error = format!("could not link a program, {}", gl.get_program_info_log(program));
                 gl.delete_program(program);
+                // no reason given, as Adreno 735's driver does in bursts
+                // (#108): once more from a new program and both stages
+                // compiled again, the kept ones let go
+                if unexplained(&error) && (cached.is_some() || shaders.iter().any(|&(_, kept)| kept)) {
+                    SHADERS.with(|kept| {
+                        for (stage, source) in sources {
+                            if let Some(shader) = kept.borrow_mut().remove(&(stage, fnv(&[source]))) {
+                                gl.delete_shader(shader);
+                            }
+                        }
+                    });
+                    drop(_compiling);
+                    let again = build_program(gl, vertex, fragment, None);
+                    log::warn!("a program the driver turned down with no reason, from fresh stages: {}", if again.is_ok() { "linked" } else { "turned down again" });
+                    return again;
+                }
                 refuse(refused.as_deref(), &error);
                 return Err(error);
             }
