@@ -65,6 +65,8 @@ pub fn run(kit: &Kit, events: &(dyn Fn(Event) + Sync)) -> Result<(), String> {
         true
     };
     crate::compile::compile(&prepared.dir, &prepared.sources, &prepared.library, &progress)?;
+    let (most, gave_way) = (crate::compile::MOST_AT_ONCE.load(std::sync::atomic::Ordering::Relaxed), crate::compile::GAVE_WAY.load(std::sync::atomic::Ordering::Relaxed));
+    events(Event::Note(format!("compiled in {} s, at most {most} at once, {gave_way} gave way for memory", start.elapsed().as_secs())));
     events(Event::Built { library: prepared.library.clone(), took: start.elapsed() });
     finish(kit, &prepared, events)
 }

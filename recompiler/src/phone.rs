@@ -124,8 +124,11 @@ pub fn judge(cpuinfo: &str, meminfo: &str) -> Verdict {
     } else {
         String::new()
     };
+    // a slow core compiles at about a third of a fast one's pace, worth
+    // half a job beside them
     let big = cores.iter().flatten().filter(|core| core.1).count();
-    let jobs = big.min((kib * 2 / (3 * GIB)) as usize).max(1);
+    let little = cores.iter().flatten().filter(|core| !core.1).count();
+    let jobs = (big + little / 2).min((kib * 2 / (3 * GIB)) as usize).max(1);
     Verdict { tier, why, jobs }
 }
 
@@ -148,7 +151,11 @@ mod tests {
         assert_eq!((s25.tier, s25.jobs), (Tier::Fine, 7));
         // Snapdragon 855 (1+3 A76-class, 4 A55), 8 GB: warned for the processor
         let sd855 = judge(&cpus(&[(0x51, 0x804), (0x51, 0x804), (0x51, 0x804), (0x51, 0x804), (0x51, 0x805), (0x51, 0x805), (0x51, 0x805), (0x51, 0x805)]), &memory(75));
-        assert_eq!((sd855.tier, sd855.jobs), (Tier::Warned, 4));
+        assert_eq!((sd855.tier, sd855.jobs), (Tier::Warned, 5));
+        // Dimensity 930 or 7020 (2 A78, 6 A55), 8 GB: fine, 4 at once where
+        // its two fast cores alone gave 2
+        let d930 = judge(&cpus(&[(0x41, 0xd41), (0x41, 0xd41), (0x41, 0xd05), (0x41, 0xd05), (0x41, 0xd05), (0x41, 0xd05), (0x41, 0xd05), (0x41, 0xd05)]), &memory(74));
+        assert_eq!((d930.tier, d930.jobs), (Tier::Fine, 4));
         // Snapdragon 835 or a budget chip of A53s: blocked
         assert_eq!(judge(&cpus(&[(0x51, 0x800), (0x51, 0x801)]), &memory(75)).tier, Tier::Blocked);
         assert_eq!(judge(&cpus(&[(0x41, 0xd03); 8]), &memory(110)).tier, Tier::Blocked);

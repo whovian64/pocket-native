@@ -109,9 +109,17 @@ pub fn compile(dir: &Path, sources: &[String], library: &Path, progress: Progres
     shared(&objects(dir, sources, progress)?, library)
 }
 
-/// what gcc takes for a file of recompiled code, about, at most: MK7's
-/// heaviest took 980 MiB.
-const COMPILER_KIB: usize = 1280 * 1024;
+/// what a compiler takes for a file of recompiled code, about, at most:
+/// gcc 980 MiB over MK7's heaviest, clang on a phone 380 MiB over DKCR's
+/// code files and 640 MiB over its entries.
+fn compiler_kib(compiler: &str) -> usize {
+    if clang(compiler) { 512 * 1024 } else { 1280 * 1024 }
+}
+
+/// the most files compiling at once in the last compile, and how many gave
+/// way for memory, for the build's log.
+pub static MOST_AT_ONCE: AtomicUsize = AtomicUsize::new(0);
+pub static GAVE_WAY: AtomicUsize = AtomicUsize::new(0);
 
 /// memory short enough for the newest file compiling to give way, before a
 /// PC without room for them all swaps itself to a standstill.
@@ -150,12 +158,13 @@ fn available_kib() -> Option<usize> {
 /// how many files compile at once to begin with: one a core, as many as
 /// memory has room for, Docker on Windows giving its VM half the PC's.
 pub fn jobs() -> usize {
-    // as many as a phone's fast cores, RECOMP_JOBS, its slow ones not worth one
+    // a phone sets RECOMP_JOBS from its check, a slow core half a job
     if let Some(jobs) = std::env::var("RECOMP_JOBS").ok().and_then(|jobs| jobs.parse().ok()).filter(|&jobs: &usize| jobs > 0) {
         return jobs;
     }
     let cores = std::thread::available_parallelism().map_or(4, |n| n.get());
-    available_kib().map_or(cores, |kib| cores.min((kib / COMPILER_KIB).max(1)))
+    let per_file = compiler_kib(&compiler());
+    available_kib().map_or(cores, |kib| cores.min((kib / per_file).max(1)))
 }
 
 /// the compiler with what every file of dir is compiled with, and more
@@ -207,6 +216,9 @@ pub fn plan(dir: &Path, sources: &[String], library: &Path) -> (Vec<Vec<Command>
 pub fn objects(dir: &Path, sources: &[String], progress: Progress) -> Result<Vec<PathBuf>, String> {
     let compiler = compiler();
     let jobs = jobs();
+    let per_file = compiler_kib(&compiler);
+    MOST_AT_ONCE.store(0, Ordering::Relaxed);
+    GAVE_WAY.store(0, Ordering::Relaxed);
     // the files left, how many may compile at once, how many are
     let queue = Mutex::new((sources.iter().collect::<VecDeque<_>>(), jobs, 0));
     let changed = Condvar::new();
@@ -276,8 +288,9 @@ pub fn objects(dir: &Path, sources: &[String], progress: Progress) -> Result<Vec
                     if stopped.load(Ordering::Relaxed) || left.is_empty() && *running == 0 {
                         return;
                     }
-                    if !left.is_empty() && *running < *limit && (*running == 0 || available_kib().is_none_or(|kib| kib >= COMPILER_KIB)) {
+                    if !left.is_empty() && *running < *limit && (*running == 0 || available_kib().is_none_or(|kib| kib >= per_file)) {
                         *running += 1;
+                        MOST_AT_ONCE.fetch_max(*running, Ordering::Relaxed);
                         break left.pop_front().unwrap();
                     }
                     guard = changed.wait_timeout(guard, Duration::from_millis(250)).unwrap().0;
@@ -290,10 +303,12 @@ pub fn objects(dir: &Path, sources: &[String], progress: Progress) -> Result<Vec
                 let mut guard = queue.lock().unwrap();
                 let (left, limit, running) = &mut *guard;
                 if compiled.is_none() {
+                    GAVE_WAY.fetch_add(1, Ordering::Relaxed);
                     *limit = (*running - 1).clamp(1, *limit);
                     left.push_back(source);
                     eprintln!("{source} gave way, memory ran short: it goes again, {limit} at a time from here");
                 } else if compiled == Some(false) && *running > 1 {
+                    GAVE_WAY.fetch_add(1, Ordering::Relaxed);
                     *limit = (*running - 1).min(*limit);
                     left.push_back(source);
                     eprintln!("{source} failed beside others, most likely out of memory: it goes again, {limit} at a time from here");
