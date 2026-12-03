@@ -245,6 +245,10 @@ pub fn read_pad(path: String, name: String, pad: Arc<Mutex<Pad>>) {
         // how far each way the left stick has gone, logged as it goes
         // further, for a stick that falls short one way
         let mut furthest = [0i32; 4];
+        // how far each way the left stick of a pad from 0 up has been seen
+        // to go, its full push: the RG DS's under InputPlumber stops at 72 %
+        // of the range down and 75 % left (#110)
+        let mut reach = [0.7f32; 4];
         // InputPlumber's pad, as ROCKNIX gives the RK3566 handhelds from
         // November 2026, a DualSense with sticks from 0 to 255
         if sticks.is_none() && ranges.iter().flatten().any(|&(least, _)| least >= 0) {
@@ -338,7 +342,14 @@ pub fn read_pad(path: String, name: String, pad: Arc<Mutex<Pad>>) {
                 }
                 (3, None) if (code as usize) < pad.axes.len() => {
                     pad.axes[code as usize] = match ranges.get(code as usize).copied().flatten() {
-                        Some((least, most)) if least >= 0 => ((2 * value - least - most) as f32 / (most - least) as f32 * STICK) as i32,
+                        Some((least, most)) if least >= 0 => {
+                            let along = (2 * value - least - most) as f32 / (most - least) as f32;
+                            let side = code as usize * 2 + usize::from(along > 0.0);
+                            if code < 2 {
+                                reach[side] = reach[side].max(along.abs());
+                            }
+                            (along / if code < 2 { reach[side] } else { 1.0 } * STICK) as i32
+                        }
                         _ => value,
                     }
                 }
