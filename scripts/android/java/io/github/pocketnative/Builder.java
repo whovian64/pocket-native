@@ -11,6 +11,7 @@ import android.net.Uri;
 import android.os.IBinder;
 import android.os.Bundle;
 import android.os.ParcelFileDescriptor;
+import android.os.PowerManager;
 import android.os.ResultReceiver;
 import android.os.StatFs;
 import android.system.ErrnoException;
@@ -91,6 +92,9 @@ public final class Builder extends Service {
         int jobs = intent.getIntExtra("jobs", 1);
         precache = intent.getBooleanExtra("precache", true);
         File games = new File(intent.getStringExtra("games"));
+        // without it the phone sleeps with its screen off and the build with it
+        PowerManager.WakeLock awake = getSystemService(PowerManager.class).newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "pocketnative:build");
+        awake.acquire(12 * 60 * 60 * 1000L);
         new Thread(() -> {
             int built = 0;
             StringBuilder failed = new StringBuilder();
@@ -140,6 +144,9 @@ public final class Builder extends Service {
             Bundle finished = said();
             finished.putInt("built", built);
             tell(FINISHED, finished);
+            if (awake.isHeld()) {
+                awake.release();
+            }
             busy = false;
             stopSelf();
         }).start();
