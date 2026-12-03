@@ -298,6 +298,25 @@ saves, settings and hints stay.
 
 ## If something goes wrong
 
+**Pokémon says an imported save is corrupted on a Linux handheld.**
+A backup from a 3DS save manager can contain a single file named
+`main`. Pocket Native also needs the save archive information that the
+game creates on first use.
+
+1. Quit the game. Keep a copy of the imported save on your PC. If the
+   handheld already has progress, back up its whole
+   `pocket-native/games/<title-id>/data/user/` folder first.
+2. In a fresh slot for the same title, start the game and let it
+   initialize its own save. Quit. Under
+   `pocket-native/games/<title-id>/data/user/savedata/`, look for both
+   `<title-id>.format` and the `<title-id>/` directory.
+3. With the game closed, copy the imported `main` into that directory,
+   keeping the game's `.format` file beside the directory. Start the game
+   and check the trainer and location under **Continue**.
+
+When backing up a Pocket Native save, copy the whole `data/user/`
+folder so the archive information travels with the save.
+
 **Windows says it protected your PC, or asks whether to run the file.**
 It does that for anything from the internet. Click **More info**, then
 **Run anyway**.
