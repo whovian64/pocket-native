@@ -161,12 +161,36 @@ report.
 | FN + Start | Quits |
 | Tap L2, or FN + L1 | Swaps the screens |
 | FN + R1 | Switches between both screens and one big screen |
+| FN + Y | Toggles fast-forward (up to 2×, with audio) |
 | FN + Select | Switches the D-pad between D-pad, circle pad and touch cursor |
 
 On a handheld with no FN button, L3 does what FN does.
 
 **Controls > Button mapping** puts any of your handheld's buttons on each
 3DS button, for each game.
+
+**Fast-forward** requests twice the normal game speed; press FN + Y (or
+L3 + Y) again to return to normal. The overlay stays visible while it is
+on. It resets to normal when you restart the game. Audio keeps playing:
+**Performance > Fast-forward audio** defaults to **Normal pitch**, which
+shortens the audio without raising voices or notes. **Sped up** lets pitch
+follow the achieved speed too. Both follow game progress; music advances
+faster with the game rather than playing at its original tempo and drifting
+behind. A short tail
+already in the audio device may finish when you switch; pending software
+audio is discarded on the transition. Interpolation pauses while speeding
+up. The presentation budget scales with **requested** speed: it reaches the
+selected frame cap at 2×, but visible updates fall proportionally if the
+game is slower. For example, fast-forward at an achieved 1× with a 60 fps
+cap presents up to 30 times a second. Game clocks, rendering options and
+native game code are unchanged.
+
+This is a shared Linux/Android runtime feature for all titles, using the
+existing FN/L3 controls; native game libraries do not need recompiling.
+The actual speed depends on spare CPU/GPU capacity in each scene:
+a game already below full speed may gain little or nothing. A 2× target is
+not a measured 2× result on that handheld; check performance, battery use
+and temperatures on your device.
 
 On Android, the touch controls cover all of this, with a Menu button in
 place of FN, and a C-stick with ZL and ZR for New 3DS games. They hide
@@ -182,8 +206,8 @@ Every setting has a line of help at the bottom of the menu.
   and more), aspect ratio, render resolution, smooth scaling, frame
   interpolation, fps counter, clock and battery, shader and saving popups,
   rotation
-- **Performance:** frame cap (20, 30 or 60, kept per game) and power
-  (saver, balanced, performance)
+- **Performance:** frame cap (20, 30 or 60, kept per game), fast-forward
+  audio (normal pitch or sped up) and power (saver, balanced, performance)
 - **This game:** options from the game's profile, where it has some
 - **Controls:** touch cursor speed, the touch cursor shown or hidden
   (on two screens Auto shows it only while the stick moves it), Nintendo
