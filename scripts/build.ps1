@@ -91,8 +91,9 @@ if ($native) {
             $part = Join-Path $toolchain ".part"
             Remove-Item -Recurse -Force -LiteralPath $part -ErrorAction SilentlyContinue
             New-Item -ItemType Directory -Force -Path $part | Out-Null
-            tar.exe -xf $archive -C $part
-            $unpacked = $LASTEXITCODE -eq 0
+            # windows' own tar: a gnu tar first on the path (devkitpro, git) takes C: for a host
+            & (Join-Path $env:SystemRoot "System32\tar.exe") -xf $archive -C $part
+            $unpacked = $? -and $LASTEXITCODE -eq 0
             if (-not $unpacked) {
                 try { Expand-Archive -LiteralPath $archive -DestinationPath $part -Force -ErrorAction Stop; $unpacked = $true } catch { $unpacked = $false }
             }
