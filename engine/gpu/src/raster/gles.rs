@@ -5126,7 +5126,7 @@ impl Gles {
         let registers = || (0..INPUT_REGISTERS).filter(move |r| read & (1 << r) != 0);
         let count = registers().count();
         let mut words = WORDS.take(452);
-        words.extend(unit.float_uniforms.iter().flatten().map(|value| value.to_bits()));
+        words.extend(unit.float_uniforms.as_flattened().iter().map(|value| value.to_bits()));
         for [count, start, step, _] in unit.int_uniforms {
             words.extend([count as u32, start as u32, step as i8 as u32, 0]);
         }

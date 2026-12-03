@@ -597,15 +597,38 @@ fn fetch_arrays<M: GpuMemory>(
 /// the component, the way to_vertex reads them.
 #[cfg(feature = "gles")]
 fn output_semantics(registers: &[u32]) -> [u32; 24] {
+    // the same as the draw before's, most of the time
+    thread_local! {
+        static LAST: std::cell::Cell<([u32; 9], [u32; 24])> = const { std::cell::Cell::new(([u32::MAX; 9], [0; 24])) };
+    }
+    let mut key = [registers[REG_VS_OUTPUT_MASK]; 9];
+    key[..8].copy_from_slice(&registers[REG_SHADER_OUTPUT_TOTAL..REG_SHADER_OUTPUT_MAP + 7]);
+    LAST.with(|last| {
+        let (was, semantics) = last.get();
+        if was == key {
+            return semantics;
+        }
+        let semantics = output_semantics_of(registers);
+        last.set((key, semantics));
+        semantics
+    })
+}
+
+#[cfg(feature = "gles")]
+fn output_semantics_of(registers: &[u32]) -> [u32; 24] {
     let map = read_output_map(registers);
     let mask = registers[REG_VS_OUTPUT_MASK] & 0xFFFF;
     // the output register behind each attribute, as pack_outputs packs them
-    let enabled: Vec<usize> = (0..shader::OUTPUT_REGISTERS).filter(|r| mask == 0 || mask & (1 << r) != 0).collect();
+    let mut enabled = [usize::MAX; shader::OUTPUT_REGISTERS];
+    for (at, register) in (0..shader::OUTPUT_REGISTERS).filter(|r| mask == 0 || mask & (1 << r) != 0).enumerate() {
+        enabled[at] = register;
+    }
     let slot = |slot: Option<(usize, usize)>| match slot {
         None => host::MISSING,
-        Some((attribute, component)) => {
-            enabled.get(attribute).map_or(host::ZERO, |&register| (register * 4 + component) as u32)
-        }
+        Some((attribute, component)) => match enabled.get(attribute) {
+            Some(&register) if register != usize::MAX => (register * 4 + component) as u32,
+            _ => host::ZERO,
+        },
     };
     let [t0, t1, t2] = map.texcoords;
     let slots = map
