@@ -1454,16 +1454,17 @@ impl Gpu {
         if !fast() || !self.skip_bottom || self.both_screens {
             return;
         }
-        let step = |hash: u64, word: u32| (hash.rotate_left(5) ^ word as u64).wrapping_mul(0x517c_c1b7_2722_0a95);
-        let (blocks, rest) = words.as_chunks::<4>();
+        // two words a step
+        let step = |hash: u64, word: u64| (hash.rotate_left(5) ^ word).wrapping_mul(0x517c_c1b7_2722_0a95);
+        let (blocks, rest) = words.as_chunks::<8>();
         let mut lanes = [self.picture_hash, 1, 2, 3];
         for block in blocks {
-            for (lane, &word) in lanes.iter_mut().zip(block) {
-                *lane = step(*lane, word);
+            for (lane, &[low, high]) in lanes.iter_mut().zip(block.as_chunks::<2>().0) {
+                *lane = step(*lane, low as u64 | (high as u64) << 32);
             }
         }
-        let hash = lanes.into_iter().fold(0, |hash, lane| step(hash, lane as u32) ^ lane);
-        self.picture_hash = rest.iter().fold(hash, |hash, &word| step(hash, word));
+        let hash = lanes.into_iter().fold(0, step);
+        self.picture_hash = rest.iter().fold(hash, |hash, &word| step(hash, word as u64));
     }
 
     /// the screen and the buffer of it a range of memory overlaps most, of
