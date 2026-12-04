@@ -37,7 +37,7 @@ use prepare::Precache;
 use programs::*;
 use sources::*;
 pub use display::{layout_scale, layout_size, panel_timing, second_window, set_second_shows_top, set_second_stretched, set_second_window, set_stacked, set_top_crop, set_window, stacked};
-pub use programs::{compiling, compiling_stand_ins, loaded_programs, note_compiler_crash, preparing, skip_preparing, waited_draws};
+pub use programs::{compiling, compiling_stand_ins, note_compiler_crash, preparing, skip_preparing, waited_draws};
 pub(crate) use programs::{COMPILING, WAITED};
 
 const VERTEX_SIZE: usize = 24 * 4;
@@ -3250,18 +3250,28 @@ impl Gles {
         if let Some(&program) = self.programs.get(&key) {
             return Ok(Some(program));
         }
-        if let Some(compiler) = &self.compiler {
+        if let Some(compiler) = self.compiler.as_mut() {
             if let Some(error) = compiler.failed.get(&key) {
                 return Err(error.clone());
             }
             if compiler.pending.contains(&key) {
+                if !self.preloading && compiler.bumped.insert(key.clone()) {
+                    compiler.jobs.bump(&key);
+                }
                 if !wait {
                     return Ok(None);
                 }
                 while self.compiler.as_ref().is_some_and(|compiler| compiler.pending.contains(&key)) {
                     self.take_compiled(true);
                 }
-                return self.programs.get(&key).map(|&program| Some(program)).ok_or_else(|| "the compiler thread stopped".to_owned());
+                if let Some(&program) = self.programs.get(&key) {
+                    return Ok(Some(program));
+                }
+                // one a skip or the precache let go is built here, an error
+                // would leave its vertex program on the CPU for good
+                if let Some(error) = self.compiler.as_ref().map_or(Some("the compiler thread stopped".to_owned()), |compiler| compiler.failed.get(&key).cloned()) {
+                    return Err(error);
+                }
             }
         }
         let mut debug_constants = *constants;
@@ -3289,8 +3299,11 @@ impl Gles {
         if !wait {
             if let Some(compiler) = self.compiler.as_mut() {
                 compiler.pending.insert(key.clone());
-                BUILDING.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                if compiler.jobs.send(Compile { key, vertex: compiled, fragment, cached, preload: self.preloading, saved: self.precaching }).is_err() {
+                let load = !separable() && cached.as_deref().and_then(|path| std::fs::metadata(path).ok()).is_some_and(|meta| meta.len() > 4);
+                if !load {
+                    BUILDING.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                }
+                if compiler.jobs.send(Compile { key, vertex: compiled, fragment, cached, preload: self.preloading, saved: self.precaching, load }).is_err() {
                     BUILDING.store(0, std::sync::atomic::Ordering::Relaxed);
                     BUILDING_STAND_INS.store(0, std::sync::atomic::Ordering::Relaxed);
                     self.compiler = None;
@@ -3369,6 +3382,7 @@ impl Gles {
         for (key, result) in finished {
             let compiler = self.compiler.as_mut().expect("the compiler is still there");
             compiler.pending.remove(&key);
+            compiler.bumped.remove(&key);
             match result {
                 Ok(program) => {
                     self.programs.insert(key.clone(), program);
@@ -5677,7 +5691,7 @@ mod tests {
         let job = |name: &str, stand_in: bool| {
             let mut constants = [0u32; FRAGMENT_CONSTANTS];
             constants[29] = stand_in as u32;
-            Compile { key: (constants, false, Vec::new(), 0), vertex: name.to_owned(), fragment: String::new(), cached: None, preload: false, saved: false }
+            Compile { key: (constants, false, Vec::new(), 0), vertex: name.to_owned(), fragment: String::new(), cached: None, preload: false, saved: false, load: false }
         };
         let queue = Queue::new();
         for (name, stand_in) in [("stand-in 1", true), ("stand-in 2", true), ("draw 1", false), ("stand-in 3", true), ("draw 2", false)] {
@@ -5693,6 +5707,23 @@ mod tests {
         queue.close();
         assert!(queue.take().is_none());
         assert!(queue.send(job("late", false)).is_err());
+    }
+
+    #[test]
+    fn the_start_waits_on_builds_and_loads_go_on_behind_the_game() {
+        let job = |id: u32, preload: bool, load: bool| {
+            let mut constants = [0u32; FRAGMENT_CONSTANTS];
+            constants[0] = id;
+            Compile { key: (constants, false, Vec::new(), 0), vertex: id.to_string(), fragment: String::new(), cached: None, preload, saved: false, load }
+        };
+        let queue = Queue::new();
+        for (id, preload, load) in [(1, true, true), (2, true, false), (3, true, true), (4, true, false), (5, false, false), (6, false, true)] {
+            assert!(queue.send(job(id, preload, load)).is_ok());
+        }
+        // a draw waiting on one the start loads takes it next
+        queue.bump(&job(3, true, true).key);
+        let order: Vec<String> = std::iter::from_fn(|| queue.jobs.lock().unwrap().0.pop_front().map(|job| job.vertex)).collect();
+        assert_eq!(order, ["3", "5", "6", "2", "4", "1"]);
     }
 
     #[test]

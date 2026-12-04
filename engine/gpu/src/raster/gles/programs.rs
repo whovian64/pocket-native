@@ -33,7 +33,8 @@ pub(super) fn program_cache_path(renderer: &str, vertex: &str, fragment: &str) -
 /// vertices then shaded on the CPU.
 pub(crate) const COMPILING: &str = "its program is compiling";
 
-/// programs the compiler thread has yet to build.
+/// programs the compiler thread has yet to build, not those it loads as the
+/// driver saved them, which the start doesn't wait for.
 pub(super) static BUILDING: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
 /// how many programs are still being built, for the screen to say so.
@@ -48,14 +49,6 @@ pub(crate) static WAITED: [std::sync::atomic::AtomicUsize; 2] = [const { std::sy
 pub fn compiling() -> usize {
     BUILDING.load(std::sync::atomic::Ordering::Relaxed)
 }
-
-/// the programs loaded as the driver saved them rather than built, for the
-/// start's screen to say it's loading them, not building.
-pub fn loaded_programs() -> usize {
-    LOADED.load(std::sync::atomic::Ordering::Relaxed)
-}
-
-static LOADED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
 /// the programs the start handed out: the game's list, the vertex list's
 /// and the stand-ins.
@@ -353,9 +346,6 @@ pub(super) fn stage_program(gl: &glow::Context, stage: u32, source: &str) -> Res
             gl.program_binary(program, &glow::ProgramBinary { buffer: bytes[4..].to_vec(), format });
             gl.get_program_link_status(program)
         });
-        if loaded {
-            LOADED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        }
         if !loaded {
             let (shader, kept) = match compiled_shader(stage, source) {
                 Some(shader) => (shader, true),
@@ -657,9 +647,6 @@ pub(super) fn build_program(gl: &glow::Context, vertex: &str, fragment: &str, ca
             gl.program_binary(program, &glow::ProgramBinary { buffer: bytes[4..].to_vec(), format });
             gl.get_program_link_status(program)
         });
-        if loaded {
-            LOADED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        }
         let waited = started.elapsed();
         if !loaded {
             let mut stages = [std::time::Duration::ZERO; 3];
@@ -770,17 +757,25 @@ pub(super) struct Compile {
     pub(super) vertex: String,
     pub(super) fragment: String,
     pub(super) cached: Option<std::path::PathBuf>,
-    /// one the start prepares, which a skip lets go.
+    /// one the start prepares, which a skip lets go unless it loads.
     pub(super) preload: bool,
     /// one from the precache list, wanted for its saved copy alone.
     pub(super) saved: bool,
+    /// one the driver saved before, loaded rather than built.
+    pub(super) load: bool,
+}
+
+/// where a job goes among the others: those a draw needs, then the start's
+/// to build, then the start's to load, which go on behind the game.
+fn rank(job: &Compile) -> u8 {
+    u8::from(job.preload) + u8::from(job.preload && job.load)
 }
 
 /// the programs waiting for a compiler thread: those a draw needs now first,
 /// the generic stand-ins after them, which the driver takes seconds over
 /// each and which draws only use while their own programs build, unless
-/// ZAKURO_STAND_INS has draws use them, when they come first. In arrival
-/// order otherwise.
+/// ZAKURO_STAND_INS has draws use them, when they come first. By rank
+/// otherwise, in arrival order within one.
 pub(super) struct Queue {
     pub(super) jobs: std::sync::Mutex<(std::collections::VecDeque<Compile>, std::collections::VecDeque<Compile>, bool)>,
     pub(super) ready: std::sync::Condvar,
@@ -804,10 +799,23 @@ impl Queue {
         if job.key.0[29] != 0 && !crate::raster::stand_ins() {
             jobs.1.push_back(job);
         } else {
-            jobs.0.push_back(job);
+            let at = jobs.0.iter().position(|queued| rank(queued) > rank(&job)).unwrap_or(jobs.0.len());
+            jobs.0.insert(at, job);
         }
         self.ready.notify_one();
         Ok(())
+    }
+
+    /// a job a draw needs now taken next.
+    pub(super) fn bump(&self, key: &ProgramKey) {
+        let mut guard = self.jobs.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let jobs = &mut *guard;
+        let found = jobs.0.iter().position(|job| job.key == *key).and_then(|at| jobs.0.remove(at)).or_else(|| jobs.1.iter().position(|job| job.key == *key).and_then(|at| jobs.1.remove(at)));
+        if let Some(mut job) = found {
+            // a draw's now, kept through a skip
+            job.preload = false;
+            jobs.0.push_front(job);
+        }
     }
 
     /// the next job, waiting for one, or none once closed.
@@ -838,6 +846,10 @@ impl Jobs {
     pub(super) fn send(&self, job: Compile) -> Result<(), ()> {
         self.0.send(job)
     }
+
+    pub(super) fn bump(&self, key: &ProgramKey) {
+        self.0.bump(key);
+    }
 }
 
 impl Drop for Jobs {
@@ -854,6 +866,8 @@ pub(super) struct Compiler {
     pub(super) thread: thread::JoinHandle<()>,
     pub(super) done: std::sync::mpsc::Receiver<(ProgramKey, Result<glow::Program, String>)>,
     pub(super) pending: rustc_hash::FxHashSet<ProgramKey>,
+    /// those of them a draw moved to the front.
+    pub(super) bumped: rustc_hash::FxHashSet<ProgramKey>,
     pub(super) failed: rustc_hash::FxHashMap<ProgramKey, String>,
 }
 
@@ -891,7 +905,10 @@ impl Compiler {
                     // one job at a time off the shared queue, the lock let go
                     // before the build
                     while let Some(job) = received.take() {
-                        let result = if job.preload && SKIP.load(std::sync::atomic::Ordering::Relaxed) {
+                        // a skip leaves the start's builds, its loads go on
+                        let result = if job.saved && job.load {
+                            Err(SAVED.to_owned())
+                        } else if job.preload && !job.load && SKIP.load(std::sync::atomic::Ordering::Relaxed) {
                             Err(SKIPPED.to_owned())
                         } else {
                             let result = build_program(&gl, &job.vertex, &job.fragment, job.cached.as_deref());
@@ -906,7 +923,9 @@ impl Compiler {
                                 result => result,
                             }
                         };
-                        BUILDING.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+                        if !job.load {
+                            BUILDING.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+                        }
                         if job.key.0[29] != 0 {
                             BUILDING_STAND_INS.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
                         }
@@ -927,6 +946,6 @@ impl Compiler {
             any |= started.recv().unwrap_or(false);
         }
         let thread = (!threads.is_empty()).then(|| threads.remove(0))?;
-        any.then(|| Compiler { jobs, thread, done, pending: Default::default(), failed: Default::default() })
+        any.then(|| Compiler { jobs, thread, done, pending: Default::default(), bumped: Default::default(), failed: Default::default() })
     }
 }
