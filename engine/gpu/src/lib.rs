@@ -81,6 +81,23 @@ fn overlap(a: Span, b: Span) -> bool {
     a.0 < b.0.saturating_add(b.1) && b.0 < a.0.saturating_add(a.1)
 }
 
+/// ZAKURO_LIST_STATS: how many command lists, and the draws in them, came
+/// again word for word from the last two top pictures' (one per eye in
+/// stereo), at most what a replay of what they drew could spare: the data
+/// the words point to isn't looked at.
+#[derive(Default)]
+struct ListStats {
+    last: [rustc_hash::FxHashSet<u64>; 2],
+    now: rustc_hash::FxHashSet<u64>,
+    /// lists, draws, lists again, draws in them.
+    counts: [u64; 4],
+    pictures: u32,
+}
+
+fn fold(hash: u64, words: &[u32]) -> u64 {
+    words.iter().fold(hash, |hash, &word| (hash.rotate_left(5) ^ word as u64).wrapping_mul(0x517c_c1b7_2722_0a95))
+}
+
 /// what one LCD controller holds.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct FramebufferConfig {
@@ -278,6 +295,7 @@ pub struct Gpu {
     /// through, the pictures of the title's that are shown.
     pub top_pictures: u64,
 
+    list_stats: Option<Box<ListStats>>,
     /// counters for the diagnostics overlay.
     pub command_lists: u64,
     pub draw_calls: u64,
@@ -428,6 +446,7 @@ impl Gpu {
             stale: [Vec::new(), Vec::new()],
             fresh: [None, None],
             top_pictures: 0,
+            list_stats: std::env::var_os("ZAKURO_LIST_STATS").map(|_| Box::default()),
             command_lists: 0,
             draw_calls: 0,
             fills: 0,
@@ -749,6 +768,14 @@ impl Gpu {
             }
         }
         if shown_on == Some(0) {
+            if let Some(stats) = self.list_stats.as_mut() {
+                stats.last = [std::mem::take(&mut stats.now), std::mem::take(&mut stats.last[0])];
+                stats.pictures += 1;
+                if stats.pictures.is_multiple_of(300) {
+                    let [lists, draws, again, again_draws] = std::mem::take(&mut stats.counts);
+                    log::info!("command lists {lists}, draws {draws}, sent again word for word {again} lists, {again_draws} draws ({:.0}%)", again_draws as f64 * 100.0 / draws.max(1) as f64);
+                }
+            }
             self.top_sent = true;
             if !self.skipping {
                 self.top_pictures += 1;
@@ -1158,6 +1185,7 @@ impl Gpu {
         let mut words = std::mem::take(&mut self.list);
         read_command_buffer(memory, paddr, size, &mut words);
         self.hash_words(&words);
+        let (drawn, mut hash) = (self.draw_calls, self.list_stats.as_ref().map(|_| fold(0, &words)));
         // buffers jump into each other, and a buffer jumping to itself
         // would never end, real lists stay far below this.
         let mut jumps = 0u32;
@@ -1250,6 +1278,7 @@ impl Gpu {
                 }
                 read_command_buffer(memory, address, size, &mut words);
                 self.hash_words(&words);
+                hash = hash.map(|hash| fold(hash, &words));
                 index = 0;
             }
         }
@@ -1257,6 +1286,14 @@ impl Gpu {
         self.list = words;
         self.flush_immediate(memory);
         self.command_lists += 1;
+        if let (Some(stats), Some(hash)) = (self.list_stats.as_mut(), hash) {
+            let draws = self.draw_calls - drawn;
+            let again = stats.last.iter().any(|last| last.contains(&hash)) as u64;
+            for (count, add) in stats.counts.iter_mut().zip([1, draws, again, again * draws]) {
+                *count += add;
+            }
+            stats.now.insert(hash);
+        }
     }
 
     /// draws a draw of a stereo pair into the first eye and leaves its twin
