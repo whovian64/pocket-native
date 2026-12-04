@@ -261,6 +261,11 @@ pub fn run(mut args: Vec<String>) {
     // a probe timing as a player plays leaves out the unshown frames too
     let as_played = !probing || std::env::var_os("ZAKURO_PROBE_NO_WATCH").is_some();
     let mut skipped = 0;
+    // frames drawn and skipped since the last look, their time and the part
+    // of it waiting on the GPU, which is all a skip gives back: DKCR's video
+    // drew one picture in four and gained nothing
+    let waits = || zakuro_core::GPU_WAITED.load(std::sync::atomic::Ordering::Relaxed) + zakuro_core::PRESENT_WAITED.load(std::sync::atomic::Ordering::Relaxed);
+    let (mut frame_times, mut waited_before, mut waited_at) = ([(0u32, 0u64, 0u64); 2], waits(), Instant::now());
     // interpolation waits for a second without skipping, it has no time then
     let mut last_skip = 0u64;
     // sound mixes beside the title, as on the console's DSP
@@ -540,6 +545,17 @@ pub fn run(mut args: Vec<String>) {
             Some(probe) => probe.behind(),
             None => Instant::now() > next + frame / 2,
         };
+        let waited = waits();
+        let times = &mut frame_times[usize::from(skipped > 0)];
+        *times = (times.0 + 1, times.1 + waited_at.elapsed().as_micros() as u64, times.2 + waited.saturating_sub(waited_before));
+        (waited_before, waited_at) = (waited, Instant::now());
+        if frame_number.is_multiple_of(300) {
+            let times = std::mem::take(&mut frame_times);
+            if times[1].0 > 0 {
+                let [drawn, left_out] = times.map(|(frames, micros, waited)| format!("{frames} at {:.1} ms, {:.0}% waiting on the GPU", micros as f64 / 1000.0 / frames.max(1) as f64, waited as f64 * 100.0 / micros.max(1) as f64));
+                log::info!("frames drawn {drawn}; skipped {left_out}");
+            }
+        }
         let skip = behind && skipped < most_skipped;
         skipped = if skip { skipped + 1 } else { 0 };
         if skip {

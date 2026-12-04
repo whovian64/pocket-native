@@ -11,6 +11,8 @@ pub struct Busy {
     /// the GPU's load summed, how many reads, and its clock summed in MHz,
     /// and whether there is a load, the H700's giving only the clock.
     gpu: Option<(Arc<(AtomicU64, AtomicU64, AtomicU64)>, bool)>,
+    /// the waits on the GPU at the last report, which only grow.
+    waits: [u64; 3],
 }
 
 impl Busy {
@@ -43,7 +45,7 @@ impl Busy {
             });
             (samples, loads)
         });
-        let mut busy = Busy { ticks: HashMap::new(), since: Instant::now(), gpu };
+        let mut busy = Busy { ticks: HashMap::new(), since: Instant::now(), gpu, waits: [0; 3] };
         busy.report();
         busy
     }
@@ -65,9 +67,9 @@ impl Busy {
         }
         used.sort_by_key(|&(ticks, _)| std::cmp::Reverse(ticks));
         let mut out: Vec<String> = used.iter().take(4).map(|(ticks, name)| format!("{name} {:.0}%", *ticks as f64 / seconds)).collect();
-        let waited = zakuro_core::GPU_WAITED.swap(0, Ordering::Relaxed) as f64 / 1e6;
-        let idle = zakuro_core::GPU_IDLE_WAITED.swap(0, Ordering::Relaxed) as f64 / 1e6;
-        let present = zakuro_core::PRESENT_WAITED.swap(0, Ordering::Relaxed) as f64 / 1e6;
+        let waits = [&zakuro_core::GPU_WAITED, &zakuro_core::GPU_IDLE_WAITED, &zakuro_core::PRESENT_WAITED].map(|waited| waited.load(Ordering::Relaxed));
+        let [waited, idle, present] = std::array::from_fn(|i| waits[i].saturating_sub(self.waits[i]) as f64 / 1e6);
+        self.waits = waits;
         let panel = zakuro_gpu::PANEL_HELD.swap(0, Ordering::Relaxed) as f64 / 1e6;
         out.push(format!("waiting on gpu {:.0}% (idle {:.0}%, present {:.0}%, gpu on panel {:.0}%)", waited / seconds * 100.0, idle / seconds * 100.0, present / seconds * 100.0, panel / seconds * 100.0));
         if let Some((gpu, loads)) = &self.gpu {
