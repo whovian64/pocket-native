@@ -55,6 +55,7 @@ const BUILTINS: &[(&str, &str)] = &[
     ("quat_mtx34", include_str!("builtins/quat_mtx34.c")),
     ("mtx44_mul", include_str!("builtins/mtx44_mul.c")),
     ("mtx34_uniform", include_str!("builtins/mtx34_uniform.c")),
+    ("strcmp", include_str!("builtins/strcmp.c")),
 ];
 
 /// the words a builtin's source gives.
