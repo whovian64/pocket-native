@@ -68,6 +68,9 @@ fn compiler_command(compiler: &str) -> Command {
 /// many, answering whether to go on.
 pub type Progress<'a> = &'a (dyn Fn(usize, usize) -> bool + Sync);
 
+/// where a build's notes go, a phone's build log has no stderr.
+pub type Say<'a> = &'a (dyn Fn(String) + Sync);
+
 /// whether a program runs, asked for its version.
 fn runs(program: &str) -> bool {
     self::program(program).arg(if zig(program) { "version" } else { "--version" }).stdout(Stdio::null()).stderr(Stdio::null()).status().is_ok_and(|s| s.success())
@@ -104,9 +107,10 @@ pub fn check() -> Result<(), String> {
 }
 
 /// compiles sources, file names inside dir, and links them into library,
-/// telling progress how many of them are done after each one.
-pub fn compile(dir: &Path, sources: &[String], library: &Path, progress: Progress) -> Result<(), String> {
-    shared(&objects(dir, sources, progress)?, library)
+/// telling progress how many of them are done after each one and say
+/// what goes wrong or slow.
+pub fn compile(dir: &Path, sources: &[String], library: &Path, progress: Progress, say: Say) -> Result<(), String> {
+    shared(&objects(dir, sources, progress, say)?, library)
 }
 
 /// what a compiler takes for a file of recompiled code, about, at most:
@@ -213,7 +217,7 @@ pub fn plan(dir: &Path, sources: &[String], library: &Path) -> (Vec<Vec<Command>
 /// has room for it, and one that fails beside others, gcc killed for
 /// memory, or the newest when memory runs short, goes again with fewer at
 /// once from then on.
-pub fn objects(dir: &Path, sources: &[String], progress: Progress) -> Result<Vec<PathBuf>, String> {
+pub fn objects(dir: &Path, sources: &[String], progress: Progress, say: Say) -> Result<Vec<PathBuf>, String> {
     let compiler = compiler();
     let jobs = jobs();
     let per_file = compiler_kib(&compiler);
@@ -261,7 +265,7 @@ pub fn objects(dir: &Path, sources: &[String], progress: Progress) -> Result<Vec
                 let minutes = began.elapsed().as_secs() / 60;
                 if [5, 15, 30, 60].iter().any(|&at| minutes >= at && told < at) {
                     told = minutes;
-                    eprintln!("{source} still compiling after {minutes} min");
+                    say(format!("{source} still compiling after {minutes} min"));
                 }
                 std::thread::sleep(Duration::from_millis(50));
             };
@@ -287,7 +291,7 @@ pub fn objects(dir: &Path, sources: &[String], progress: Progress) -> Result<Vec
         {
             return Some(true);
         }
-        eprint!("{errors}");
+        say(errors.trim_end().to_owned());
         Some(false)
     };
     std::thread::scope(|scope| {
@@ -317,12 +321,12 @@ pub fn objects(dir: &Path, sources: &[String], progress: Progress) -> Result<Vec
                     GAVE_WAY.fetch_add(1, Ordering::Relaxed);
                     *limit = (*running - 1).clamp(1, *limit);
                     left.push_back(source);
-                    eprintln!("{source} gave way, memory ran short: it goes again, {limit} at a time from here");
+                    say(format!("{source} gave way, memory ran short: it goes again, {limit} at a time from here"));
                 } else if compiled == Some(false) && *running > 1 {
                     GAVE_WAY.fetch_add(1, Ordering::Relaxed);
                     *limit = (*running - 1).min(*limit);
                     left.push_back(source);
-                    eprintln!("{source} failed beside others, most likely out of memory: it goes again, {limit} at a time from here");
+                    say(format!("{source} failed beside others, most likely out of memory: it goes again, {limit} at a time from here"));
                 } else {
                     let compiled = compiled == Some(true);
                     if !compiled {
@@ -345,7 +349,7 @@ pub fn objects(dir: &Path, sources: &[String], progress: Progress) -> Result<Vec
     slowest.sort_unstable_by(|a, b| b.0.cmp(&a.0));
     let slowest: Vec<String> = slowest.iter().take(3).filter(|(took, _)| took.as_secs() >= 60).map(|(took, source)| format!("{source} {} s", took.as_secs())).collect();
     if !slowest.is_empty() {
-        eprintln!("slowest to compile: {}", slowest.join(", "));
+        say(format!("slowest to compile: {}", slowest.join(", ")));
     }
     let failures = failures.into_inner().unwrap();
     if !failures.is_empty() {
@@ -534,7 +538,7 @@ mod tests {
         if std::env::var("CC").is_err() {
             std::env::set_var("CC", "aarch64-linux-gnu-gcc");
         }
-        assert!(objects(&dir, &["a64_000.S".to_owned()], &|_, _| true).is_ok());
+        assert!(objects(&dir, &["a64_000.S".to_owned()], &|_, _| true, &|_| {}).is_ok());
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
@@ -549,7 +553,7 @@ mod tests {
         if std::env::var("CC").is_err() {
             std::env::set_var("CC", "aarch64-linux-gnu-gcc");
         }
-        assert!(objects(&dir, &["far.c".to_owned()], &|_, _| true).is_ok());
+        assert!(objects(&dir, &["far.c".to_owned()], &|_, _| true, &|_| {}).is_ok());
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }

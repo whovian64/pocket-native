@@ -216,7 +216,7 @@ fn port(path: &str, dir: &Path, options: &Options) {
         print_event(Event::Compiled { done, total });
         true
     };
-    let archived = compile::objects(code, &generated.sources, &progress)
+    let archived = compile::objects(code, &generated.sources, &progress, &|text| print_event(Event::Note(text)))
         .and_then(|objects| compile::archive(&objects, &code.join("librecomp.a")));
     if let Err(error) = archived {
         eprintln!("{error}");
