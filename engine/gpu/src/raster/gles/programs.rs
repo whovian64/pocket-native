@@ -765,6 +765,9 @@ pub(super) fn build_program(gl: &glow::Context, vertex: &str, fragment: &str, ca
                     // aborted. Mali r13p0 says nothing when short of memory
                     if again.is_err() && !RENDERER.get().is_some_and(|renderer| renderer.contains("Mali")) {
                         refuse(refused.as_deref(), "could not link a program, turned down twice with no reason");
+                        if crate::raster::first_time("turned down twice") {
+                            log::warn!("the first program turned down twice:\n{vertex}\n{fragment}");
+                        }
                     }
                     return again;
                 }
