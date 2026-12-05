@@ -61,6 +61,7 @@ const BUILTINS: &[(&str, &str)] = &[
     ("mtx34_mulvec", include_str!("builtins/mtx34_mulvec.c")),
     ("mtx34_rotate", include_str!("builtins/mtx34_rotate.c")),
     ("pool_reset", include_str!("builtins/pool_reset.c")),
+    ("triangle_circle", include_str!("builtins/triangle_circle.c")),
 ];
 
 /// the words a builtin's source gives.
