@@ -70,6 +70,8 @@ pub struct Probe {
     /// times it went black for one look between pictures.
     black: [[bool; 2]; 2],
     flashes: [u64; 2],
+    /// for each screen, the hash of the last look and the looks it changed.
+    looks: [(u64, u64); 2],
 }
 
 impl Probe {
@@ -77,7 +79,7 @@ impl Probe {
         let out = PathBuf::from(format!("probe-{title_id:016X}"));
         let _ = std::fs::create_dir_all(&out);
         let speed = std::env::var("ZAKURO_PROBE_SPEED").ok().and_then(|speed| speed.parse().ok()).filter(|&speed: &f64| speed > 0.0);
-        Probe { frames, out, started: Instant::now(), shots: Vec::new(), speed, late: 0.0, skipped: 0, black: [[false; 2]; 2], flashes: [0; 2] }
+        Probe { frames, out, started: Instant::now(), shots: Vec::new(), speed, late: 0.0, skipped: 0, black: [[false; 2]; 2], flashes: [0; 2], looks: [(0, 0); 2] }
     }
 
     /// whether a handheld running at the probe's speed would be behind, as
@@ -108,6 +110,18 @@ impl Probe {
                 log::debug!("black flash on screen {index} before frame {}", FRAME.load(std::sync::atomic::Ordering::Relaxed));
             }
             self.black[index] = [last, black];
+        }
+    }
+
+    /// with ZAKURO_PROBE_LOOKS, looks at both screens every frame, counting
+    /// the frames each changed in.
+    pub fn look(&mut self, system: &mut System) {
+        use std::hash::{Hash, Hasher};
+        for (index, screen) in [zakuro_common::Screen::Top, zakuro_common::Screen::Bottom].into_iter().enumerate() {
+            let mut hasher = std::collections::hash_map::DefaultHasher::new();
+            system.read_screen_scaled(screen).0.hash(&mut hasher);
+            let hash = hasher.finish();
+            self.looks[index] = (hash, self.looks[index].1 + u64::from(hash != self.looks[index].0));
         }
     }
 
@@ -166,6 +180,9 @@ impl Probe {
             let _ = writeln!(report, "- At {:.0}% speed: {} of {ran} frames skipped", speed * 100.0, self.skipped);
         }
         let _ = writeln!(report, "- Black flashes: {} top, {} bottom", self.flashes[0], self.flashes[1]);
+        if self.looks[0].1 + self.looks[1].1 > 0 {
+            let _ = writeln!(report, "- Screen changes: {} top, {} bottom", self.looks[0].1, self.looks[1].1);
+        }
         // how busy the game keeps the console's CPU, which a lower CPU clock
         // only helps near the top of
         let instructions = (system.interpreted_instructions + system.recompiled_instructions) / ran.max(1);

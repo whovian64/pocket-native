@@ -201,6 +201,7 @@ pub fn run(mut args: Vec<String>) {
     let base_drops = std::env::var("ZAKURO_DROP_DRAWS").unwrap_or_default();
     apply_options(&mut system, &game, &profile, &base_drops);
     let mut probe = probing.then(|| probe::Probe::new(title_id, args.get(1).and_then(|frames| frames.parse().ok()).unwrap_or(3600)));
+    let looks = std::env::var_os("ZAKURO_PROBE_LOOKS").is_some();
     if probe.is_none() {
         apply_power(settings.power);
     }
@@ -624,6 +625,9 @@ pub fn run(mut args: Vec<String>) {
             probe.ran(skip);
             if frame_number.is_multiple_of(10) {
                 probe.watch(&mut system);
+            }
+            if looks {
+                probe.look(&mut system);
             }
             if shots.contains(&frame_number) {
                 probe.shoot(&mut system, frame_number);
