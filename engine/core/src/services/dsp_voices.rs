@@ -474,6 +474,15 @@ impl Voice {
 /// plays input into out from where the voice is, as sample and play_frame's
 /// advance do, until out is full or nothing remains: how many it played.
 fn render(out: &mut [[i16; 2]], fraction: &mut u32, remaining: &mut u32, length: u32, interpolate: bool, step: u64, input: impl Fn(usize) -> [i16; 2]) -> usize {
+    // at the DSP's own rate each output sample is the next input one
+    if step == 1 << 32 && *fraction == 0 {
+        let (count, at) = (out.len().min(*remaining as usize), (length - *remaining) as usize);
+        for (index, sample) in out[..count].iter_mut().enumerate() {
+            *sample = input(at + index);
+        }
+        *remaining -= count as u32;
+        return count;
+    }
     let mut played = 0;
     for sample in out.iter_mut() {
         let at = (length - *remaining) as usize;
