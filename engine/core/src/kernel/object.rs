@@ -87,10 +87,14 @@ struct Slot {
 pub struct ObjectStore {
     slots: Vec<Option<Slot>>,
     free: Vec<u32>,
+    /// a count that moves whenever an object a wait could end on may have
+    /// changed.
+    changes: u64,
 }
 
 impl ObjectStore {
     pub fn insert(&mut self, object: KObject) -> ObjectId {
+        self.changes += 1;
         let slot = Slot {
             object,
             refcount: 0,
@@ -112,10 +116,11 @@ impl ObjectStore {
     }
 
     pub fn get_mut(&mut self, id: ObjectId) -> Option<&mut KObject> {
-        self.slots
-            .get_mut(id.0 as usize)
-            .and_then(|s| s.as_mut())
-            .map(|s| &mut s.object)
+        let object = self.slots.get_mut(id.0 as usize).and_then(|s| s.as_mut()).map(|s| &mut s.object);
+        if matches!(object, Some(KObject::Event(_) | KObject::Timer(_) | KObject::Semaphore(_) | KObject::Mutex(_))) {
+            self.changes += 1;
+        }
+        object
     }
 
     /// counts one more holder, which the kernel's own services use to keep an
@@ -133,9 +138,14 @@ impl ObjectStore {
         };
         slot.refcount = slot.refcount.saturating_sub(1);
         if slot.refcount == 0 {
+            self.changes += 1;
             self.slots[id.0 as usize] = None;
             self.free.push(id.0);
         }
+    }
+
+    pub fn changes(&self) -> u64 {
+        self.changes
     }
 
     pub fn iter(&self) -> impl Iterator<Item = (ObjectId, &KObject)> {

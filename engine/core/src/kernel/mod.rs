@@ -119,6 +119,10 @@ pub struct Kernel {
     /// pulse events and timers signalled since the last schedule, which
     /// clear once it released whatever waited on them.
     pub pulsed: Vec<ObjectId>,
+    /// the objects' and threads' counts after the last schedule, and the
+    /// earliest a thread it left waiting times out: until one moves, no wait
+    /// can end.
+    swept: ((u64, u64), u64),
 }
 
 impl Kernel {
@@ -151,6 +155,7 @@ impl Kernel {
             timers: Vec::new(),
             timer_changes: 0,
             pulsed: Vec::new(),
+            swept: ((u64::MAX, u64::MAX), 0),
         }
     }
 
@@ -262,12 +267,18 @@ impl Kernel {
     /// highest-priority runnable thread.
     pub fn schedule(&mut self, cpu: &mut Cpu, tick: u64) -> bool {
         self.fire_timers(tick);
-        let mut live = std::mem::take(&mut self.live);
-        live.retain(|&id| self.threads[id as usize].status != ThreadStatus::Dead);
-        for &id in &live {
-            self.try_satisfy_wait(id, tick);
+        if self.swept.0 != (self.objects.changes(), self.threads.changes) || tick >= self.swept.1 {
+            let mut live = std::mem::take(&mut self.live);
+            live.retain(|&id| self.threads[id as usize].status != ThreadStatus::Dead);
+            let mut until = u64::MAX;
+            for &id in &live {
+                if !self.try_satisfy_wait(id, tick) && self.threads[id as usize].status.is_blocked() {
+                    until = until.min(self.threads[id as usize].wakeup_at.unwrap_or(u64::MAX));
+                }
+            }
+            self.live = live;
+            self.swept.1 = until;
         }
-        self.live = live;
         if std::mem::take(&mut self.priorities_stale) {
             self.lend_priorities();
         }
@@ -330,7 +341,7 @@ impl Kernel {
             }
         }
 
-        match (self.current_thread, next) {
+        let switched = match (self.current_thread, next) {
             (Some(current), Some(next)) if current == next => {
                 self.threads[current as usize].status = ThreadStatus::Running;
                 false
@@ -360,7 +371,9 @@ impl Kernel {
                 true
             }
             (None, None) => false,
-        }
+        };
+        self.swept.0 = (self.objects.changes(), self.threads.changes);
+        switched
     }
 
     /// the most urgent runnable thread besides one, at its priority or below.
@@ -413,6 +426,9 @@ impl Kernel {
         let objects = &self.objects;
         self.timers.retain(|&id| matches!(objects.get(id), Some(KObject::Timer(_))));
         for &id in &self.timers {
+            if !matches!(self.objects.get(id), Some(KObject::Timer(timer)) if timer.fire_at.is_some_and(|at| at <= tick)) {
+                continue;
+            }
             if let Some(KObject::Timer(timer)) = self.objects.get_mut(id) {
                 let Some(at) = timer.fire_at.filter(|&at| at <= tick) else { continue };
                 self.timer_changes += 1;

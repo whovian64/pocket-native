@@ -846,6 +846,10 @@ impl System {
         let Some(id) = self.kernel.current_thread else {
             return;
         };
+        let thread = &self.kernel.threads[id as usize];
+        if thread.wait_result.is_none() && thread.wait_syscall.is_none() {
+            return;
+        }
         let thread = self.kernel.thread_mut(id);
         let (Some(result), Some(syscall)) = (thread.wait_result.take(), thread.wait_syscall.take())
         else {
