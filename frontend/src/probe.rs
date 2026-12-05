@@ -72,6 +72,9 @@ pub struct Probe {
     flashes: [u64; 2],
     /// for each screen, the hash of the last look and the looks it changed.
     looks: [(u64, u64); 2],
+    /// each look's two hashes, a line a frame, kept in looks.txt for
+    /// comparing two runs frame by frame.
+    seen: String,
 }
 
 impl Probe {
@@ -79,7 +82,7 @@ impl Probe {
         let out = PathBuf::from(format!("probe-{title_id:016X}"));
         let _ = std::fs::create_dir_all(&out);
         let speed = std::env::var("ZAKURO_PROBE_SPEED").ok().and_then(|speed| speed.parse().ok()).filter(|&speed: &f64| speed > 0.0);
-        Probe { frames, out, started: Instant::now(), shots: Vec::new(), speed, late: 0.0, skipped: 0, black: [[false; 2]; 2], flashes: [0; 2], looks: [(0, 0); 2] }
+        Probe { frames, out, started: Instant::now(), shots: Vec::new(), speed, late: 0.0, skipped: 0, black: [[false; 2]; 2], flashes: [0; 2], looks: [(0, 0); 2], seen: String::new() }
     }
 
     /// whether a handheld running at the probe's speed would be behind, as
@@ -123,6 +126,7 @@ impl Probe {
             let hash = hasher.finish();
             self.looks[index] = (hash, self.looks[index].1 + u64::from(hash != self.looks[index].0));
         }
+        let _ = writeln!(self.seen, "{:016x} {:016x}", self.looks[0].0, self.looks[1].0);
     }
 
     /// A for twenty frames out of forty, Start in place of every tenth.
@@ -182,6 +186,7 @@ impl Probe {
         let _ = writeln!(report, "- Black flashes: {} top, {} bottom", self.flashes[0], self.flashes[1]);
         if self.looks[0].1 + self.looks[1].1 > 0 {
             let _ = writeln!(report, "- Screen changes: {} top, {} bottom", self.looks[0].1, self.looks[1].1);
+            let _ = std::fs::write(self.out.join("looks.txt"), &self.seen);
         }
         // how busy the game keeps the console's CPU, which a lower CPU clock
         // only helps near the top of
