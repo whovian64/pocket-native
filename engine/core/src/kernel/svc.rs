@@ -35,7 +35,7 @@ fn invalid_handle(system: &mut System, handle: u32, what: &str) -> u32 {
 /// reach services, which load code, or that nothing implements stop the
 /// code, and the step runs them.
 pub fn in_place(number: u32) -> bool {
-    matches!(number, 0x02 | 0x0A..=0x0C | 0x11 | 0x13..=0x1D | 0x21..=0x25 | 0x27 | 0x28 | 0x2A | 0x2B | 0x35 | 0x37..=0x3A | 0x3D | 0x54..=0x56)
+    matches!(number, 0x02 | 0x0A..=0x0C | 0x11 | 0x13..=0x1D | 0x21..=0x25 | 0x27 | 0x28 | 0x2A | 0x2B | 0x35 | 0x37..=0x3A | 0x3D | 0x52..=0x56)
 }
 
 /// runs one supervisor call, the other cores told when it changed a thread.
@@ -108,8 +108,16 @@ fn run(system: &mut System, number: u32) {
         0x3A => get_resource_limit_current_values(system),
         0x3C => svc_break(system),
         0x3D => output_debug_string(system),
-        // cache maintenance.
-        0x54..=0x56 => {
+        // cache maintenance, InvalidateProcessDataCache, Store and Flush.
+        // memory is coherent for us, but a store or flush says the title's
+        // CPU wrote there, which the GPU may have read before
+        0x52..=0x54 => {
+            if number != 0x52 {
+                zakuro_gpu::journal::note(system.cpu.regs[1], system.cpu.regs[2]);
+            }
+            system.cpu.regs[0] = 0;
+        }
+        0x55 | 0x56 => {
             system.cpu.regs[0] = 0;
         }
         _ => {

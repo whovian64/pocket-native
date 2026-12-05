@@ -1700,6 +1700,18 @@ mod tests {
     }
 
     #[test]
+    fn a_cache_flush_svc_tells_the_gpu_what_the_cpu_wrote() {
+        let mut system = System::new(Config::default());
+        for (number, addr) in [(0x53, 0x1450_0000), (0x54, 0x1460_0000)] {
+            let stamp = zakuro_gpu::journal::now();
+            (system.cpu.regs[1], system.cpu.regs[2]) = (addr, 0x400);
+            kernel::svc::dispatch(&mut system, number);
+            assert_eq!(system.cpu.regs[0], 0);
+            assert_eq!(zakuro_gpu::journal::written_since(stamp, addr, 0x400).0, zakuro_gpu::journal::Written::Something, "svc 0x{number:02X}");
+        }
+    }
+
+    #[test]
     fn svc_exit_thread_lets_go_of_the_mutexes() {
         let mut system = System::new(Config::default());
         let threads = holder_and_waiter(&mut system);
