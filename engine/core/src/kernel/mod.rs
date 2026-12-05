@@ -226,7 +226,7 @@ impl Kernel {
             return object;
         }
         let object = self.objects.insert(KObject::Thread(id));
-        // kept for every handle after, closed or not
+        // kept while the thread runs, every handle names the same object
         self.objects.add_ref(object);
         self.thread_objects.insert(id, object);
         object
@@ -782,6 +782,11 @@ impl Kernel {
         thread.status = ThreadStatus::Dead;
         thread.wait_result = None;
         thread.wait_syscall = None;
+        // the kernel's own hold ends with the thread, the object lives on
+        // while the title holds a handle
+        if let Some(object) = self.thread_objects.remove(&id) {
+            self.objects.release(object);
+        }
         let held: Vec<ObjectId> = self
             .objects
             .iter()
@@ -952,6 +957,28 @@ mod tests {
         let Some(KObject::Mutex(mutex)) = kernel.objects.get(object) else { panic!("the mutex is gone") };
         assert_eq!((mutex.owner, mutex.lock_count), (Some(waiter), 1));
     }
+    /// an ended thread's object goes with the last handle to it. Pokémon
+    /// Moon starts a thread every other frame, and every one of them stayed.
+    #[test]
+    fn an_ended_thread_lets_go_of_its_object() {
+        let mut kernel = Kernel::new(0, MemoryRegion::Application, 0x1400_0000);
+        let before = kernel.objects.iter().count();
+        let closed = kernel.create_thread("closed", 0x0010_0000, 0x1000_0000, 0, 0x30, 0);
+        let handle = kernel.thread_handle(closed);
+        assert!(kernel.handles.close(&mut kernel.objects, handle));
+        let held = kernel.create_thread("held", 0x0010_0000, 0x0FF0_0000, 0, 0x30, 0);
+        let handle = kernel.thread_handle(held);
+        assert_eq!(kernel.objects.iter().count(), before + 2);
+
+        kernel.end_thread(closed);
+        kernel.end_thread(held);
+        assert_eq!(kernel.objects.iter().count(), before + 1);
+        let object = kernel.handles.resolve(handle).unwrap();
+        assert!(kernel.is_signaled(object, closed));
+        assert!(kernel.handles.close(&mut kernel.objects, handle));
+        assert_eq!(kernel.objects.iter().count(), before);
+    }
+
     /// a low priority thread holding a mutex a high one waits on runs at the
     /// high one's priority, ahead of a middle one that is ready, and goes
     /// back to its own once it lets go, as on the console.
