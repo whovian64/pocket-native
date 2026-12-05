@@ -58,6 +58,7 @@ const BUILTINS: &[(&str, &str)] = &[
     ("strcmp", include_str!("builtins/strcmp.c")),
     ("command_block", include_str!("builtins/command_block.c")),
     ("mtx34_mulvec", include_str!("builtins/mtx34_mulvec.c")),
+    ("mtx34_rotate", include_str!("builtins/mtx34_rotate.c")),
 ];
 
 /// the words a builtin's source gives.
