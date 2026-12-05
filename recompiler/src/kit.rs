@@ -223,12 +223,14 @@ pub fn finish(kit: &Kit, prepared: &Prepared, events: &(dyn Fn(Event) + Sync)) -
     mii_parts_everywhere(kit, keys.as_ref(), &prepared.dir, &pn, &say)?;
 
     // the handheld's ports list shows the game by its launcher beside
-    // Pocket Native, named as the game, which FAT cards and Windows take
+    // Pocket Native, named as the game, which FAT cards and Windows take,
+    // and with nothing a frontend's quoting trips on: Adventure Time's
+    // "DON'T KNOW!" opened and closed on ROCKNIX with no log
     let name = std::fs::read_to_string(kit.kit.join("titles").join(id).join("profile.toml"))
         .ok()
         .and_then(|profile| profile.lines().find_map(|line| line.strip_prefix("name = \"")?.strip_suffix('"').map(str::to_owned)))
         .unwrap_or_else(|| id.clone());
-    let named: String = name.replace(": ", " - ").chars().filter(|c| !"\\/:*?\"<>|".contains(*c)).collect();
+    let named: String = name.replace(": ", " - ").chars().filter(|c| !"\\/:*?\"<>|'!$`".contains(*c)).collect();
     let launcher = top.join(format!("{named}.sh"));
     std::fs::write(&launcher, format!("#!/bin/bash\nexec \"$(dirname \"$0\")/pocket-native/run.sh\" {id}\n")).map_err(|e| at(&launcher, e))?;
     #[cfg(unix)]
