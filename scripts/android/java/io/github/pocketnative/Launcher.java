@@ -82,6 +82,7 @@ public final class Launcher extends Activity {
     private static final int ADD_PACK = 2;
     private static final int BUILD_FOLDER = 3;
     private static final int PICK_KEYS = 4;
+    private static final int EXPORT_FOLDER = 5;
     /** a shortcut's intent: the game in the "game" extra, played at once. */
     private static final String PLAY_GAME = "io.github.pocketnative.PLAY";
     private static final String RELEASES = "https://api.github.com/repos/whovian64/pocket-native/releases/latest";
@@ -128,7 +129,7 @@ public final class Launcher extends Activity {
         root.addView(body, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1));
 
         empty = new TextView(this);
-        empty.setText("No games yet. Add game builds one on this phone from your own ROM, or adds a folder or pack file that Pocket Native's kit built on a PC.");
+        empty.setText("No games yet. Build games makes one on this phone from your own ROM, Add game adds a folder or pack file that Pocket Native's kit built on a PC.");
         empty.setTextColor(0xFFBBBBBB);
         empty.setTextSize(TypedValue.COMPLEX_UNIT_SP, 16);
         empty.setPadding(dp(16), dp(24), dp(16), dp(16));
@@ -142,7 +143,23 @@ public final class Launcher extends Activity {
         view.setAdapter(list);
         view.setOnItemClickListener((parent, row, position, id) -> play(games.get(position)));
         view.setOnItemLongClickListener((parent, row, position, id) -> {
-            pin(games.get(position));
+            File game = games.get(position);
+            new AlertDialog.Builder(this).setTitle(name(game))
+                    .setItems(new String[] {"Add to the home screen", "Copy to a handheld or another phone"}, (dialog, which) -> {
+                        if (which == 0) {
+                            pin(game);
+                        } else if (gameProcess() != 0 || busyBuilding()) {
+                            Toast.makeText(this, gameProcess() != 0 ? "Close the game first, its saves go too" : "Wait for the build to finish", Toast.LENGTH_LONG).show();
+                        } else {
+                            new AlertDialog.Builder(this).setTitle("Copy to a handheld")
+                                    .setMessage("Pick a folder: the handheld card's ports folder, in a card reader, or any folder to copy from later. A Pocket Native folder goes there as the kit makes it, with this game, its saves, and Pocket Native " + version() + " for handhelds. Another phone adds it with Add a game, A folder the kit built.")
+                                    .setPositiveButton("Pick a folder", (picked, button) -> {
+                                        prefs().edit().putString("exporting", game.getPath()).apply();
+                                        startActivityForResult(new Intent(Intent.ACTION_OPEN_DOCUMENT_TREE), EXPORT_FOLDER);
+                                    })
+                                    .setNegativeButton("Cancel", null).show();
+                        }
+                    }).show();
             return true;
         });
         page.addView(view, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1));
@@ -156,6 +173,14 @@ public final class Launcher extends Activity {
         String game = intent.getStringExtra("game");
         if (PLAY_GAME.equals(intent.getAction()) && game != null) {
             setIntent(new Intent());
+            // a game moved since the shortcut was made, found by its title id
+            for (File volume : new File(game, "game.3ds").isFile() ? new ArrayList<File>() : volumes()) {
+                File moved = new File(new File(volume, "games"), new File(game).getName());
+                if (new File(moved, "game.3ds").isFile()) {
+                    game = moved.getPath();
+                    break;
+                }
+            }
             if (new File(game, "game.3ds").isFile() && intent.getBooleanExtra("again", false)) {
                 playAgain(new File(game));
             } else if (new File(game, "game.3ds").isFile()) {
@@ -225,19 +250,159 @@ public final class Launcher extends Activity {
     // ---- the games
 
     /**
-     * the app's folders on each storage volume, the one with the most room
-     * first, which new games go on: a card's small boot partition is
-     * mounted as a card too.
+     * the folders games are in on each storage volume, the one with the most
+     * room first, which new games go on: a card's small boot partition is
+     * mounted as a card too. once the app may manage all files, a
+     * PocketNative folder a file manager reaches comes before the app's own
+     * on the same volume, where games from before stay until moved.
      */
     private List<File> volumes() {
-        List<File> found = new ArrayList<>();
+        List<File> found = new ArrayList<>(), own = new ArrayList<>();
+        if (Environment.isExternalStorageManager()) {
+            for (android.os.storage.StorageVolume volume : getSystemService(android.os.storage.StorageManager.class).getStorageVolumes()) {
+                File dir = pocketNative(volume);
+                if (dir != null && dir.canWrite()) {
+                    found.add(dir);
+                }
+            }
+            if (!found.isEmpty() && !prefs().getBoolean("pocket_native_folder", false)) {
+                prefs().edit().putBoolean("pocket_native_folder", true).apply();
+            }
+        }
         for (File dir : getExternalFilesDirs(null)) {
             if (dir != null && Environment.MEDIA_MOUNTED.equals(Environment.getExternalStorageState(dir))) {
-                found.add(dir);
+                own.add(dir);
             }
         }
         Collections.sort(found, (a, b) -> Long.compare(b.getUsableSpace(), a.getUsableSpace()));
+        Collections.sort(own, (a, b) -> Long.compare(b.getUsableSpace(), a.getUsableSpace()));
+        found.addAll(own);
         return found;
+    }
+
+    /** a volume's PocketNative folder, made if it isn't there, or null where it can't be. */
+    private static File pocketNative(android.os.storage.StorageVolume volume) {
+        File root = volume == null ? null : volume.getDirectory();
+        if (root == null || !Environment.MEDIA_MOUNTED.equals(volume.getState())) {
+            return null;
+        }
+        File dir = new File(root, "PocketNative");
+        if (dir.mkdirs()) {
+            try {
+                // the games' icons kept out of the gallery
+                new File(dir, ".nomedia").createNewFile();
+            } catch (IOException ignored) {
+            }
+        }
+        return dir.isDirectory() ? dir : null;
+    }
+
+    /** what a game's build puts in its folder, replaced when it is added again: the rest, its saves and settings, stay. */
+    private static final List<String> GAME_FILES = java.util.Arrays.asList("game.3ds", "sysdata", "name.txt", "icon.png", "built.txt");
+
+    /** set while games move, so none starts from a folder half moved. */
+    private static volatile boolean moving;
+
+    /**
+     * the games in the app's own folders moved into the PocketNative folder
+     * on the same storage, each copied whole before the old one goes. one
+     * there already, added again since, takes the old one's saves where it
+     * has none of its own.
+     */
+    private String moveGames(Progress progress) throws IOException {
+        synchronized (INCOMING) {
+            moving = true;
+            try {
+                List<File> volumes = volumes();
+                if (volumes.isEmpty() || !"PocketNative".equals(volumes.get(0).getName())) {
+                    throw new IOException("there's no PocketNative folder to move them to");
+                }
+                int moved = 0, kept = 0;
+                for (File volume : getExternalFilesDirs(null)) {
+                    File[] folders = volume == null ? null : new File(volume, "games").listFiles();
+                    // the same card or storage the game is on, where there's one
+                    File same = volume == null ? null : pocketNative(getSystemService(android.os.storage.StorageManager.class).getStorageVolume(volume));
+                    File to = new File(same != null && same.canWrite() ? same : volumes.get(0), "games");
+                    for (File folder : folders == null ? new File[0] : folders) {
+                        if (folder.getName().startsWith(".") || !new File(folder, "game.3ds").isFile()) {
+                            continue;
+                        }
+                        File target = new File(to, folder.getName());
+                        File from = new File(target, ".moved-from");
+                        if (!target.exists()) {
+                            File part = new File(to, ".moving");
+                            if (!folder.renameTo(target)) {
+                                place(folder, part, progress);
+                                try (OutputStream out = new FileOutputStream(new File(part, ".moved-from"))) {
+                                    out.write(folder.getAbsolutePath().getBytes(StandardCharsets.UTF_8));
+                                }
+                                if (!part.renameTo(target)) {
+                                    throw new IOException("could not put " + folder.getName() + " in place");
+                                }
+                            }
+                        } else if (from.isFile() && folder.getAbsolutePath().equals(new String(readAll(from), StandardCharsets.UTF_8))) {
+                            // moved before, the old one's removal cut short
+                        } else {
+                            File[] inside = folder.listFiles();
+                            boolean both = false;
+                            for (File child : inside == null ? new File[0] : inside) {
+                                both |= !GAME_FILES.contains(child.getName()) && new File(target, child.getName()).exists();
+                            }
+                            if (inside == null || both) {
+                                kept++;
+                                continue;
+                            }
+                            for (File child : inside) {
+                                if (!GAME_FILES.contains(child.getName()) && !child.renameTo(new File(target, child.getName()))) {
+                                    File part = new File(to, ".moving");
+                                    place(child, part, progress);
+                                    if (!part.renameTo(new File(target, child.getName()))) {
+                                        throw new IOException("could not put " + folder.getName() + "'s " + child.getName() + " in place");
+                                    }
+                                }
+                            }
+                        }
+                        deleteAll(folder);
+                        from.delete();
+                        moved++;
+                    }
+                }
+                String said = moved == 0 ? "No games to move" : moved == 1 ? "Moved a game" : "Moved " + moved + " games";
+                return kept == 0 ? said : said + ", " + kept + " left where they were, played in both places";
+            } finally {
+                moving = false;
+            }
+        }
+    }
+
+    /** from copied whole to part, made empty first, part gone again if it fails. */
+    private static void place(File from, File part, Progress progress) throws IOException {
+        deleteAll(part);
+        try {
+            copyTree(from, part, progress);
+        } catch (IOException error) {
+            deleteAll(part);
+            throw error;
+        }
+    }
+
+    private static void copyTree(File from, File to, Progress progress) throws IOException {
+        if (!from.isDirectory()) {
+            try (InputStream in = new FileInputStream(from)) {
+                copy(in, to, from.getName(), from.length(), progress);
+            }
+            return;
+        }
+        if (!to.isDirectory() && !to.mkdirs()) {
+            throw new IOException("could not make " + to);
+        }
+        File[] inside = from.listFiles();
+        if (inside == null) {
+            throw new IOException("could not read " + from);
+        }
+        for (File child : inside) {
+            copyTree(child, new File(to, child.getName()), progress);
+        }
     }
 
     private File codeFor(String id) {
@@ -262,6 +427,9 @@ public final class Launcher extends Activity {
             }
         }
         Collections.sort(games, (a, b) -> name(a).compareToIgnoreCase(name(b)));
+        empty.setText(!Environment.isExternalStorageManager() && prefs().getBoolean("pocket_native_folder", false)
+                ? "Your games are in the PocketNative folder. To see them again, let Pocket Native manage all files: Device, Keep games in a PocketNative folder."
+                : "No games yet. Build games makes one on this phone from your own ROM, Add game adds a folder or pack file that Pocket Native's kit built on a PC.");
         empty.setVisibility(games.isEmpty() ? View.VISIBLE : View.GONE);
         list.notifyDataSetChanged();
         // the games as the app's shortcuts too, for launchers that list them
@@ -358,6 +526,10 @@ public final class Launcher extends Activity {
      * once that one is ended, after asking.
      */
     private void play(File folder) {
+        if (moving) {
+            Toast.makeText(this, "Games are moving, it can start once they're done", Toast.LENGTH_LONG).show();
+            return;
+        }
         int pid = gameProcess();
         String running = null;
         try {
@@ -817,7 +989,20 @@ public final class Launcher extends Activity {
         if (!building) {
             takeBuilt();
         }
+        // back from letting the app manage all files
+        if (askedForFiles) {
+            askedForFiles = false;
+            showDevice(true);
+            refresh();
+            // the games from before go there at once, none left behind to be added twice
+            if (Environment.isExternalStorageManager() && gameProcess() == 0 && !busyBuilding()) {
+                inBackground("Moving", this::moveGames);
+            }
+        }
     }
+
+    /** whether the person went to let the app manage all files. */
+    private boolean askedForFiles;
 
     /** the games built here since, taken in without a dialog, the list refreshed. */
     private void takeBuiltQuietly() {
@@ -876,6 +1061,9 @@ public final class Launcher extends Activity {
         Uri uri = data.getData();
         if (request == ADD_FOLDER) {
             inBackground("Adding", progress -> withCleanUp(() -> added(importFolder(uri, progress))));
+        } else if (request == EXPORT_FOLDER) {
+            File game = new File(prefs().getString("exporting", ""));
+            inBackground("Copying", progress -> exportGame(uri, game, progress));
         } else if (request == ADD_PACK) {
             inBackground("Adding", progress -> withCleanUp(() -> added(importPack(uri, progress))));
         } else if (request == BUILD_FOLDER) {
@@ -1044,6 +1232,137 @@ public final class Launcher extends Activity {
         }
     }
 
+    /**
+     * a game laid out as the kit lays it out: Pocket Native/<name>.sh beside
+     * Pocket Native/pocket-native, this version's Pocket Native for handhelds,
+     * and in its games the game's folder with its code and saves. A handheld
+     * runs it from its ports, another phone adds it as a folder the kit built.
+     * The code is in the app's own storage, a copy of the game's folder alone
+     * never ran
+     */
+    private String exportGame(Uri tree, File game, Progress progress) throws IOException {
+        String id = game.getName();
+        File code = codeFor(id);
+        if (!new File(game, "game.3ds").isFile() || !code.isFile()) {
+            throw new IOException("the game is not all there, build it again");
+        }
+        File engine = handheld(progress);
+        String top = folder(tree, DocumentsContract.getTreeDocumentId(tree), "Pocket Native");
+        String pn = folder(tree, top, "pocket-native");
+        putTree(tree, pn, engine, null, progress);
+        String into = folder(tree, folder(tree, pn, "games"), id);
+        put(tree, into, "title.so", new FileInputStream(code), code.length(), progress);
+        // what the handheld reads, and of the data the saves, the shaders
+        // it learned and its settings, not logs or this phone's leftovers
+        List<String> kept = java.util.Arrays.asList("game.3ds", "sysdata", "vertex", "title.hints", "data", "data/user", "data/shaders.txt", "data/settings.toml");
+        putTree(tree, into, game, kept, progress);
+        String named = name(game).replace(": ", " - ").replaceAll("[\\\\/:*?\"<>|'!$`]", "");
+        byte[] launcher = ("#!/bin/bash\nexec \"$(dirname \"$0\")/pocket-native/run.sh\" " + id + "\n").getBytes(StandardCharsets.UTF_8);
+        put(tree, top, (named.trim().isEmpty() ? id : named.trim()) + ".sh", new java.io.ByteArrayInputStream(launcher), launcher.length, progress);
+        return "Copied, the Pocket Native folder goes in the handheld's ports";
+    }
+
+    /** Pocket Native for handhelds, of this version, from its kit on GitHub once. */
+    private File handheld(Progress progress) throws IOException {
+        String version = version();
+        File dir = new File(getFilesDir(), "handheld-" + version);
+        if (new File(dir, "pocket-native").isFile()) {
+            return dir;
+        }
+        File part = new File(getFilesDir(), "handheld.part");
+        deleteAll(part);
+        String prefix = "pocket-native-kit-" + version + "/";
+        HttpURLConnection connection = (HttpURLConnection) new URL("https://github.com/whovian64/pocket-native/releases/download/v" + version + "/pocket-native-kit-" + version + ".zip").openConnection();
+        if (connection.getResponseCode() != HttpURLConnection.HTTP_OK) {
+            throw new IOException("there's no Pocket Native " + version + " for handhelds to download");
+        }
+        String root = part.getCanonicalPath() + File.separator;
+        try (ZipInputStream zip = new ZipInputStream(new java.io.BufferedInputStream(connection.getInputStream()))) {
+            ZipEntry entry;
+            while ((entry = zip.getNextEntry()) != null) {
+                String name = entry.getName().startsWith(prefix) ? entry.getName().substring(prefix.length()) : "";
+                String to = name.startsWith("titles/") ? name
+                        : name.startsWith("bin/aarch64/") || name.startsWith("scripts/device/") || name.equals("LICENSE") || name.equals("CREDITS.md") || name.equals("assets/fonts/OFL.txt") ? name.substring(name.lastIndexOf('/') + 1)
+                        : "";
+                File file = new File(part, to);
+                if (to.isEmpty() || entry.isDirectory() || !file.getCanonicalPath().startsWith(root)) {
+                    continue;
+                }
+                copy(zip, file, "Pocket Native for handhelds", -1, progress);
+            }
+        }
+        if (!new File(part, "pocket-native").isFile() || !part.renameTo(dir)) {
+            deleteAll(part);
+            throw new IOException("the kit for handhelds came without Pocket Native");
+        }
+        return dir;
+    }
+
+    /** a folder's document in a picked tree, made when it isn't there. */
+    private String folder(Uri tree, String parent, String name) throws IOException {
+        for (Document document : children(tree, parent)) {
+            if (document.folder && name.equals(document.name)) {
+                return document.id;
+            }
+        }
+        Uri made = DocumentsContract.createDocument(getContentResolver(), DocumentsContract.buildDocumentUriUsingTree(tree, parent), DocumentsContract.Document.MIME_TYPE_DIR, name);
+        if (made == null) {
+            throw new IOException("could not make " + name);
+        }
+        return DocumentsContract.getDocumentId(made);
+    }
+
+    /** a file into a picked tree, over the one by its name there. */
+    private void put(Uri tree, String parent, String name, InputStream in, long size, Progress progress) throws IOException {
+        Uri file = null;
+        for (Document document : children(tree, parent)) {
+            if (!document.folder && name.equals(document.name)) {
+                file = DocumentsContract.buildDocumentUriUsingTree(tree, document.id);
+            }
+        }
+        if (file == null) {
+            file = DocumentsContract.createDocument(getContentResolver(), DocumentsContract.buildDocumentUriUsingTree(tree, parent), "application/octet-stream", name);
+        }
+        try (InputStream from = in; OutputStream out = file == null ? null : getContentResolver().openOutputStream(file, "wt")) {
+            if (out == null) {
+                throw new IOException("could not write " + name);
+            }
+            byte[] buffer = new byte[1 << 20];
+            long done = 0, shown = 0;
+            int read;
+            while ((read = from.read(buffer)) > 0) {
+                out.write(buffer, 0, read);
+                done += read;
+                if (done - shown > (8 << 20)) {
+                    progress.at("Copying " + name, done, size);
+                    shown = done;
+                }
+            }
+        }
+    }
+
+    /** a folder's files into a picked tree, those kept alone when kept names them by their path in it. */
+    private void putTree(Uri tree, String parent, File dir, List<String> kept, Progress progress) throws IOException {
+        putTree(tree, parent, dir, "", kept, progress);
+    }
+
+    private void putTree(Uri tree, String parent, File dir, String path, List<String> kept, Progress progress) throws IOException {
+        File[] inside = dir.listFiles();
+        for (File file : inside == null ? new File[0] : inside) {
+            String at = path + file.getName();
+            // a kept folder with none of its own named in kept goes whole
+            boolean within = kept == null || kept.contains(at) || kept.stream().anyMatch(name -> at.startsWith(name + "/") && kept.stream().noneMatch(other -> other.startsWith(name + "/")));
+            if (!within) {
+                continue;
+            }
+            if (file.isDirectory()) {
+                putTree(tree, folder(tree, parent, file.getName()), file, at + "/", kept, progress);
+            } else {
+                put(tree, parent, file.getName(), new FileInputStream(file), file.length(), progress);
+            }
+        }
+    }
+
     private InputStream open(Uri tree, String id) throws IOException {
         InputStream in = getContentResolver().openInputStream(DocumentsContract.buildDocumentUriUsingTree(tree, id));
         if (in == null) {
@@ -1152,7 +1471,7 @@ public final class Launcher extends Activity {
         File folder = new File(incoming.getParentFile(), id);
         if (folder.isDirectory()) {
             // a game added again keeps its saves and settings
-            for (String name : new String[] {"game.3ds", "sysdata", "name.txt", "icon.png", "built.txt"}) {
+            for (String name : GAME_FILES) {
                 File old = new File(folder, name);
                 deleteAll(old);
                 File fresh = new File(incoming, name);
@@ -1175,7 +1494,7 @@ public final class Launcher extends Activity {
         to.getParentFile().mkdirs();
         byte[] buffer = new byte[1 << 20];
         long done = 0, shown = 0;
-        try (OutputStream out = new FileOutputStream(to)) {
+        try (FileOutputStream out = new FileOutputStream(to)) {
             int read;
             while ((read = in.read(buffer)) > 0) {
                 out.write(buffer, 0, read);
@@ -1185,6 +1504,8 @@ public final class Launcher extends Activity {
                     shown = done;
                 }
             }
+            // on the storage before anything it was copied from goes
+            out.getFD().sync();
         }
         if (!(in instanceof ZipInputStream)) {
             in.close();
@@ -1383,6 +1704,21 @@ public final class Launcher extends Activity {
         note.setTextColor(0xFF777777);
         note.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
         note.setPadding(dp(16), dp(20), dp(16), 0);
+        page.addView(Environment.isExternalStorageManager()
+                ? button("Move games into the PocketNative folder", v -> {
+                    if (gameProcess() != 0 || busyBuilding()) {
+                        Toast.makeText(this, gameProcess() != 0 ? "Close the game first, its saves move too" : "Wait for the build to finish", Toast.LENGTH_LONG).show();
+                    } else {
+                        inBackground("Moving", this::moveGames);
+                    }
+                })
+                : button("Keep games in a PocketNative folder", v -> new AlertDialog.Builder(this).setTitle("A PocketNative folder")
+                        .setMessage("Games and their saves go in a PocketNative folder on your storage, where a file manager can reach them. Android asks you to let Pocket Native manage all files for that.")
+                        .setPositiveButton("Continue", (dialog, which) -> {
+                            askedForFiles = true;
+                            startActivity(new Intent(android.provider.Settings.ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION, Uri.parse("package:" + getPackageName())));
+                        })
+                        .setNegativeButton("Cancel", null).show()));
         page.addView(button("Copy game logs to Downloads", v -> copyLogs()));
         page.addView(note);
         devicePage.removeAllViews();
