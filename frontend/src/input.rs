@@ -254,6 +254,13 @@ pub fn read_pad(path: String, name: String, pad: Arc<Mutex<Pad>>) {
         if sticks.is_none() && ranges.iter().flatten().any(|&(least, _)| least >= 0) {
             log::info!("axes from 0 up, taken about their middle: {ranges:?}");
         }
+        // its triggers only on ABS_Z and ABS_RZ, from 0 up, with the right
+        // stick on ABS_RX and ABS_RY: L3+R2 never opened the menu on the
+        // X55 under ROCKNIX (#112)
+        let triggers = miyoo || usual && ranges[3].is_some() && ranges[4].is_some() && [2, 5].iter().all(|&axis| ranges[axis].is_some_and(|(least, _)| least >= 0));
+        if triggers && !miyoo {
+            log::info!("L2 and R2 from ABS_Z and ABS_RZ too");
+        }
         // ROCKNIX's driver for them (the RG DS's too) gives the right stick
         // ABS_RX and ABS_RY, where ArkOS's gives it ABS_Z and ABS_RZ
         let sticks = if rk3566 && ranges[2].is_none() && ranges[5].is_none() && ranges[3].is_some() && ranges[4].is_some() {
@@ -304,7 +311,7 @@ pub fn read_pad(path: String, name: String, pad: Arc<Mutex<Pad>>) {
                         pad.keys.insert(code);
                     }
                 }
-                (3, _) if miyoo && matches!(code, 2 | 5) => {
+                (3, _) if triggers && matches!(code, 2 | 5) => {
                     let key = if code == 2 { L2 } else { R2 };
                     let half = match ranges[code as usize] {
                         Some((least, most)) => least + (most - least) / 2,
