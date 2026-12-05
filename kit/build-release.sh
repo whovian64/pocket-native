@@ -33,6 +33,15 @@ run localhost/pocket-native-kit-windows sh -c 'cd /src && cargo build -q --relea
 cp "$work/bin/linux/aarch64/"* "$work/bin/windows/aarch64/"
 tar -czf "$out/pocket-native-bin-$version-linux.tar.gz" -C "$work/bin/linux" .
 rm -f "$out/pocket-native-bin-$version-windows.zip" && (cd "$work/bin/windows" && zip -qr "$out/pocket-native-bin-$version-windows.zip" .)
+# the handhelds' engine alone, in the layout BananaOS's Store unpacks
+h="$work/handheld/pocket-native"
+rm -rf "$work/handheld" && mkdir -p "$h"
+cp "$work/bin/linux/aarch64/pocket-native" "$work/bin/linux/aarch64/THIRD_PARTY_LICENSES.txt" "$repo/scripts/device/power.sh" "$repo/LICENSE" "$repo/CREDITS.md" "$repo/assets/fonts/OFL.txt" "$h/"
+cp -r "$repo/titles" "$h/titles"
+echo "$version" > "$h/VERSION"
+echo "Pocket Native $version (github.com/whovian64/pocket-native, MIT), commit $(git -C "$repo" rev-parse HEAD)" > "$h/SOURCE.txt"
+chmod 755 "$h/pocket-native" "$h/power.sh"
+rm -f "$out/pocket-native-handheld-$version-aarch64.zip" && (cd "$work/handheld" && find pocket-native | LC_ALL=C sort | zip -q -X -@ "$out/pocket-native-handheld-$version-aarch64.zip")
 
 # the kit as git has it with that system's programs in bin/, carried in the
 # window for when there's no kit around
@@ -57,4 +66,4 @@ pack windows
 POCKET_NATIVE_KIT_PACK=/work/kit-linux.pack run "$linux" sh -c 'cd /src && cargo build -q --release --locked -p pocket-native-kit && strip -o /work/pocket-native-kit $CARGO_TARGET_DIR/release/pocket-native-kit'
 POCKET_NATIVE_KIT_PACK=/work/kit-windows.pack run localhost/pocket-native-kit-windows sh -c 'cd /src && cargo build -q --release --locked --target x86_64-pc-windows-gnu -p pocket-native-kit && x86_64-w64-mingw32-strip -o /work/pocket-native-kit.exe $CARGO_TARGET_DIR/x86_64-pc-windows-gnu/release/pocket-native-kit.exe'
 mv "$work/pocket-native-kit" "$work/pocket-native-kit.exe" "$out/"
-ls -l "$out/pocket-native-kit" "$out/pocket-native-kit.exe" "$out/pocket-native-bin-$version-linux.tar.gz" "$out/pocket-native-bin-$version-windows.zip"
+ls -l "$out/pocket-native-kit" "$out/pocket-native-kit.exe" "$out/pocket-native-bin-$version-linux.tar.gz" "$out/pocket-native-bin-$version-windows.zip" "$out/pocket-native-handheld-$version-aarch64.zip"
