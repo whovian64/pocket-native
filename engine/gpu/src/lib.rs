@@ -711,7 +711,11 @@ impl Gpu {
         };
         let output_end = output_paddr as u64 + (output_dimensions & 0xFFFF) as u64 * (output_dimensions >> 16) as u64 * output_bytes;
         let reached = self.on_screen(memory, output_paddr, (output_end - output_paddr as u64) as u32);
-        if let Some((screen, buffer)) = reached {
+        // a picture copied to the right eye's own buffer, which the panels
+        // never show, as Planet Robobot sends each one to both eyes
+        let top = &self.framebuffers[0];
+        let right_only = fast() && self.skip_right_eye && matches!(reached, Some((0, buffer)) if self.right_buffers.contains(&buffer) && buffer != top.address_a_left && buffer != top.address_b_left);
+        if let Some((screen, buffer)) = reached.filter(|_| !right_only) {
             self.stale[screen].retain(|&stale| stale != buffer);
             if self.skipping {
                 self.stale[screen].push(buffer);
@@ -794,7 +798,7 @@ impl Gpu {
             }
         }
         self.picture_hash = 0;
-        if self.skipping && (screen || from_skipped) {
+        if right_only || self.skipping && (screen || from_skipped) {
             self.transfers += 1;
             return;
         }
