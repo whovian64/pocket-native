@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Condvar, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// floating point has to round exactly the way the interpreter does, so
 /// nothing may be fused into a multiply-add.
@@ -230,7 +230,12 @@ pub fn objects(dir: &Path, sources: &[String], progress: Progress) -> Result<Vec
     let next = AtomicUsize::new(0);
     let command = || base_command(&compiler, dir);
     // None when it gave way for memory
+    // the files that took longest, for the log: MH3U sat at 215 of 218 for
+    // the best part of an hour on a phone
+    let slowest = Mutex::new(Vec::<(Duration, String)>::new());
     let compiles = |source: &String, mine: usize| -> Option<bool> {
+        let began = Instant::now();
+        let mut told = 0;
         let path = dir.join(source);
         let object = path.with_extension("o");
         let said = path.with_extension("err");
@@ -253,6 +258,11 @@ pub fn objects(dir: &Path, sources: &[String], progress: Progress) -> Result<Vec
                     let _ = std::fs::remove_file(&said);
                     return None;
                 }
+                let minutes = began.elapsed().as_secs() / 60;
+                if [5, 15, 30, 60].iter().any(|&at| minutes >= at && told < at) {
+                    told = minutes;
+                    eprintln!("{source} still compiling after {minutes} min");
+                }
                 std::thread::sleep(Duration::from_millis(50));
             };
             stderr = std::fs::read(&said).unwrap_or_default();
@@ -262,6 +272,7 @@ pub fn objects(dir: &Path, sources: &[String], progress: Progress) -> Result<Vec
         }
         let _ = std::fs::remove_file(&said);
         if success {
+            slowest.lock().unwrap().push((began.elapsed(), source.clone()));
             return Some(true);
         }
         let errors = String::from_utf8_lossy(&stderr);
@@ -329,6 +340,12 @@ pub fn objects(dir: &Path, sources: &[String], progress: Progress) -> Result<Vec
     });
     if stopped.into_inner() {
         return Err("stopped".to_owned());
+    }
+    let mut slowest = slowest.into_inner().unwrap();
+    slowest.sort_unstable_by(|a, b| b.0.cmp(&a.0));
+    let slowest: Vec<String> = slowest.iter().take(3).filter(|(took, _)| took.as_secs() >= 60).map(|(took, source)| format!("{source} {} s", took.as_secs())).collect();
+    if !slowest.is_empty() {
+        eprintln!("slowest to compile: {}", slowest.join(", "));
     }
     let failures = failures.into_inner().unwrap();
     if !failures.is_empty() {
