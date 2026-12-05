@@ -546,9 +546,14 @@ fn fetch_arrays<M: GpuMemory>(
                         let len = ((last - first) * loader.stride + loader.size) as usize;
                         let fast = crate::fast_with(crate::speedup::MESHES);
                         let stamp = crate::journal::now();
+                        meshes.settle(list);
                         let cached = meshes.arrays.get(&(start, len)).map(|(checked, bytes)| (*checked, bytes.clone()));
-                        let trusted = match cached {
-                            Some((checked, _)) if fast => meshes.trusted(start, len as u32, checked, list),
+                        // a few spots read again anyway, for a title writing
+                        // meshes without a flush
+                        let trusted = match &cached {
+                            Some((checked, bytes)) if fast => meshes.trusted(start, len as u32, *checked, list).filter(|_| {
+                                memory.slice(start, len).is_some_and(|now| [0, len / 2, len.saturating_sub(16)].iter().all(|&at| now[at..(at + 16).min(len)] == bytes[at..(at + 16).min(len)]))
+                            }),
                             _ => None,
                         };
                         let bytes = match cached {
@@ -567,8 +572,8 @@ fn fetch_arrays<M: GpuMemory>(
                             found => {
                                 let bytes: Arc<[u8]> = Arc::from(memory.slice(start, len)?);
                                 if fast {
-                                    if found.is_some() {
-                                        meshes.found_changed(start, list);
+                                    if let Some((checked, _)) = found {
+                                        meshes.found_changed(start, len as u32, checked, list);
                                     }
                                     meshes.make_room(len);
                                     meshes.arrays.insert((start, len), ((list, stamp, false), bytes.clone()));
@@ -1002,6 +1007,14 @@ struct MeshCache {
     /// meshes found changed, by address, the list they were last found in
     /// and how many times running.
     changed: rustc_hash::FxHashMap<u32, (u64, u32)>,
+    /// meshes found changed with nothing written over them since they were
+    /// read, the list, stamp, address and length, judged a while later as a
+    /// title flushing everything each frame may flush just after, none
+    /// trusted meanwhile
+    suspects: Vec<(u64, u64, u32, u32)>,
+    /// the 64 KiB blocks those still unwritten then were in, a title writing
+    /// meshes without a flush, none trusted past the third
+    unflushed: Vec<u32>,
 }
 
 /// the list a mesh was read in, the journal's stamp when it was last
@@ -1024,7 +1037,7 @@ impl MeshCache {
     /// it was read in the last few hundred lists and is not one found
     /// changed lately.
     fn trusted(&self, addr: u32, len: u32, (checked, stamp, flushed): Checked, list: u64) -> Option<Checked> {
-        if list - checked >= MESH_TRUSTED_LISTS || self.changed.get(&addr).is_some_and(|&(at, _)| list - at < MESH_DOUBTED_LISTS) {
+        if self.unflushed.len() >= 3 || !self.suspects.is_empty() || list - checked >= MESH_TRUSTED_LISTS || self.changed.get(&addr).is_some_and(|&(at, _)| list - at < MESH_DOUBTED_LISTS) {
             return None;
         }
         let (written, now) = crate::journal::written_since(stamp, addr, len);
@@ -1037,7 +1050,23 @@ impl MeshCache {
         (list - checked < lists).then_some((checked, now, flushed))
     }
 
-    fn found_changed(&mut self, addr: u32, list: u64) {
+    fn settle(&mut self, list: u64) {
+        while let Some(&(_, stamp, addr, len)) = self.suspects.first().filter(|&&(at, ..)| list - at >= MESH_FLUSHED_LISTS) {
+            self.suspects.remove(0);
+            if !self.unflushed.contains(&(addr >> 16)) && crate::journal::written_since(stamp, addr, len).0 == crate::journal::Written::Nothing {
+                self.unflushed.push(addr >> 16);
+                if self.unflushed.len() == 3 {
+                    log::info!("switch: meshes checked every draw, the title writes them without a flush ({len} bytes at {addr:08X})");
+                    self.suspects.clear();
+                }
+            }
+        }
+    }
+
+    fn found_changed(&mut self, addr: u32, len: u32, (_, stamp, flushed): Checked, list: u64) {
+        if self.unflushed.len() < 3 && !flushed && self.suspects.len() < 16 && crate::journal::written_since(stamp, addr, len).0 == crate::journal::Written::Nothing {
+            self.suspects.push((list, stamp, addr, len));
+        }
         if self.changed.len() >= 1 << 16 {
             self.changed.clear();
         }
@@ -2308,7 +2337,8 @@ pub fn draw<M: GpuMemory>(
             }
             let found = same.then(|| (indices.clone(), *range, Some((rebased.clone(), bytes.clone()))));
             if !same {
-                meshes.found_changed(index_base, list);
+                let checked = *checked;
+                meshes.found_changed(index_base, index_bytes, checked, list);
             }
             found
         }
