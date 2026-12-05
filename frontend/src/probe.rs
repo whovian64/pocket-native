@@ -139,8 +139,12 @@ impl Probe {
         }
     }
 
-    /// the frames to keep the screens of, eight through the run.
+    /// the frames to keep the screens of, eight through the run, or those
+    /// ZAKURO_PROBE_SHOTS lists (10,20-25)
     pub fn shot_frames(&self) -> HashSet<u64> {
+        if let Ok(list) = std::env::var("ZAKURO_PROBE_SHOTS") {
+            return list.split(',').filter_map(|part| part.split_once('-').map_or_else(|| part.parse().ok().map(|at| at..=at), |(a, b)| Some(a.parse().ok()?..=b.parse().ok()?))).flatten().collect();
+        }
         let every = (self.frames / 8).max(1);
         (1..=8).map(|n| n * every - 1).collect()
     }
