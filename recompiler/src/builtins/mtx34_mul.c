@@ -42,9 +42,14 @@ static inline vector row(Context *ctx, uint32_t address) {
    original's order, rounded and flushed as each is, a row at a time, the
    vmul as a vmla onto -0, which leaves any product as it is. it reads all of
    a and b before it writes, so out may be either, and leaves s0-s11 the
-   product, s12-s15 b's last row, r1 out's second row and r2 past b's second */
+   product, s12-s15 b's last row, r1 out's second row and r2 past b's second.
+   in short vector mode its vmul and vmla work on more, as the original does */
 RECOMP_OVERRIDE(ADDRESS) {
     uint32_t out = ctx->r[0], a = ctx->r[1], b = ctx->r[2], fpscr = *ctx->fpscr;
+    if (UNLIKELY(fpscr & FPSCR_LEN)) {
+        CALL(RECOMP_ORIGINAL(ADDRESS));
+        return;
+    }
     vector b0 = row(ctx, b), b1 = row(ctx, b + 16), b2 = row(ctx, b + 32), m[3];
     for (int i = 0; i < 3; i++)
         m[i] = row(ctx, a + 16 * i);
