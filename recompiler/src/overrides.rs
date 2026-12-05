@@ -51,6 +51,7 @@ const BUILTINS: &[(&str, &str)] = &[
     ("memcpy_w", include_str!("builtins/memcpy_w.c")),
     ("lz", include_str!("builtins/lz.c")),
     ("mtx34_mul", include_str!("builtins/mtx34_mul.c")),
+    ("uncompress_lz", include_str!("builtins/uncompress_lz.c")),
 ];
 
 /// the words a builtin's source gives.
