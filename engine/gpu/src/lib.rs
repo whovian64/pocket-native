@@ -1540,6 +1540,13 @@ impl Gpu {
         if self.right_eye_wrong {
             return;
         }
+        // under four it was still paused and skipped nothing: Shantae and
+        // Mario Party missed thrice in a second at a scene change and drew
+        // both eyes from then on
+        if self.right_eye_seen < 4 {
+            (self.right_eye_seen, self.right_eye_candidate) = (0, false);
+            return;
+        }
         if self.right_eye_seen < 60 {
             self.right_eye_short += 1;
         }
@@ -2246,5 +2253,17 @@ mod tests {
         gpu.right_eye_seen = 5;
         gpu.right_eye_off("a short run broke");
         assert!(gpu.right_eye_wrong, "the third short run turns it off for good");
+    }
+
+    #[test]
+    fn right_eye_misses_while_paused_do_not_count() {
+        let mut gpu = Gpu::new();
+        gpu.right_eye_seen = 195;
+        gpu.right_eye_off("a long run broke");
+        for _ in 0..5 {
+            gpu.right_eye_off("missed again while paused");
+        }
+        assert!(!gpu.right_eye_wrong, "nothing was skipped while paused");
+        assert_eq!(gpu.right_eye_short, 0);
     }
 }
