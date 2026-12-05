@@ -268,13 +268,18 @@ pub fn run(mut args: Vec<String>) {
     // drew one picture in four and gained nothing
     let waits = || zakuro_core::GPU_WAITED.load(std::sync::atomic::Ordering::Relaxed) + zakuro_core::PRESENT_WAITED.load(std::sync::atomic::Ordering::Relaxed);
     let (mut frame_times, mut waited_before, mut waited_at) = ([(0u32, 0u64, 0u64); 2], waits(), Instant::now());
+    // the part of the last half second or so spent waiting on the GPU: a
+    // title held up by its own code gains nothing from a skip and loses the
+    // pictures, as Minecraft and Bravely's video did
+    let mut gpu_share = 1.0;
     // interpolation waits for a second without skipping, it has no time then
     let mut last_skip = 0u64;
     // sound mixes beside the title, as on the console's DSP
     if std::env::var_os("ZAKURO_SYNC_SOUND").is_none() {
         system.enable_async_sound();
     }
-    if std::env::var_os("ZAKURO_SYNC_GPU").is_none() {
+    let async_gpu = std::env::var_os("ZAKURO_SYNC_GPU").is_none();
+    if async_gpu {
         system.enable_async_gpu();
         system.realtime_gpu = std::env::var_os("ZAKURO_GPU_REALTIME").is_some();
         if system.realtime_gpu {
@@ -548,8 +553,10 @@ pub fn run(mut args: Vec<String>) {
             None => Instant::now() > next + frame / 2,
         };
         let waited = waits();
+        let took = waited_at.elapsed().as_micros() as u64;
+        gpu_share += (waited.saturating_sub(waited_before) as f64 / took.max(1) as f64 - gpu_share) / 30.0;
         let times = &mut frame_times[usize::from(skipped > 0)];
-        *times = (times.0 + 1, times.1 + waited_at.elapsed().as_micros() as u64, times.2 + waited.saturating_sub(waited_before));
+        *times = (times.0 + 1, times.1 + took, times.2 + waited.saturating_sub(waited_before));
         (waited_before, waited_at) = (waited, Instant::now());
         if frame_number.is_multiple_of(300) {
             let times = std::mem::take(&mut frame_times);
@@ -558,7 +565,7 @@ pub fn run(mut args: Vec<String>) {
                 log::info!("frames drawn {drawn}; skipped {left_out}");
             }
         }
-        let skip = behind && skipped < most_skipped;
+        let skip = behind && (probe.is_some() || !async_gpu || gpu_share >= 0.15) && skipped < most_skipped;
         skipped = if skip { skipped + 1 } else { 0 };
         if skip {
             last_skip = frame_number;

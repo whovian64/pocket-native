@@ -419,7 +419,7 @@ fn help(field: Field, profile: &Profile) -> &str {
         Field::Reset => "Starts the game again from the beginning.",
         Field::Quit => if cfg!(target_os = "android") { "Back to the game list." } else { "Back to EmulationStation." },
         Field::Toggle(index) => TOGGLES[index].3,
-        Field::FrameSkip => "The most pictures left out in a row while the game is behind. Off is smoother and slower.",
+        Field::FrameSkip => "The most pictures left out in a row while the game is behind waiting on the GPU. Off is smoother and slower.",
         Field::Language => "The console language the game is told. Games without it pick one of their own.",
         Field::Region => "The console region the game is told. A game from another region may want its own.",
         Field::Name => "The console owner's name every game is told, and their Mii's. A save keeps the name it was made with.",
