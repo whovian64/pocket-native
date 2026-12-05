@@ -827,6 +827,8 @@ struct DrawJob {
     occlusion: Option<(u64, u64)>,
     framebuffer: glow::Framebuffer,
     program: glow::Program,
+    /// the program's sources' fingerprint, 0 for one of ours.
+    fingerprint: u64,
     depth_range: (f32, f32),
     scissor: [i32; 4],
     color_mask: u32,
@@ -923,6 +925,8 @@ impl DrawJob {
                     gl.bind_framebuffer(glow::FRAMEBUFFER, Some(self.framebuffer));
                     cache.framebuffer = Some(self.framebuffer);
                 }
+                drawing(self.fingerprint);
+                let _drawing = Drawing;
                 if cache.program != Some(self.program) {
                     bind_program(&gl, self.program);
                     cache.program = Some(self.program);
@@ -1941,6 +1945,9 @@ pub struct Gles {
     retried: rustc_hash::FxHashSet<ProgramKey>,
     /// fingerprints of the sources the driver crashed on before.
     crashed: rustc_hash::FxHashSet<u64>,
+    /// the sources' fingerprints of programs queued, then of those built,
+    /// for a crash in the driver's compiler at a draw to name its program.
+    fingerprints: (rustc_hash::FxHashMap<ProgramKey, u64>, rustc_hash::FxHashMap<glow::Program, u64>),
     /// display transfers so far, the clock occlusion culling keeps time by.
     pictures: u64,
     warned_logic_op: bool,
@@ -2080,6 +2087,7 @@ impl Gles {
                 program_cap,
                 retried: Default::default(),
                 crashed: crashed(),
+                fingerprints: Default::default(),
                 pictures: 0,
                 warned_logic_op: false,
                 preloading: false,
@@ -3289,7 +3297,11 @@ impl Gles {
             hash => self.vertex_sources.get(&hash).cloned().ok_or("a vertex program that was never translated")?,
         };
         let compiled = if crate::fast_with(crate::speedup::PLAIN_MATH) { plain_multiplies(&vertex_source) } else { vertex_source };
-        if [fnv(&[&compiled]), fnv(&[&fragment]), fnv(&[&compiled, &fragment])].iter().any(|fingerprint| self.crashed.contains(fingerprint)) {
+        let fingerprint = fnv(&[&compiled, &fragment]);
+        if [fnv(&[&compiled]), fnv(&[&fragment]), fingerprint].iter().any(|fingerprint| self.crashed.contains(fingerprint)) {
+            if super::first_time(&format!("crashed {fingerprint:x}")) {
+                log::warn!("the driver crashed on this program before, its draws go through the software paths:\n{compiled}\n{fragment}");
+            }
             return Err("the driver crashed on its program before".to_owned());
         }
         let cached = program_cache_path(&self.name, &compiled, &fragment);
@@ -3303,6 +3315,7 @@ impl Gles {
                 if !load {
                     BUILDING.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 }
+                self.fingerprints.0.insert(key.clone(), fingerprint);
                 if compiler.jobs.send(Compile { key, vertex: compiled, fragment, cached, preload: self.preloading, saved: self.precaching, load }).is_err() {
                     BUILDING.store(0, std::sync::atomic::Ordering::Relaxed);
                     BUILDING_STAND_INS.store(0, std::sync::atomic::Ordering::Relaxed);
@@ -3327,6 +3340,7 @@ impl Gles {
             Err(error) => return Err(error),
         };
         self.programs.insert(key.clone(), program);
+        self.fingerprints.1.insert(program, fingerprint);
         self.note_program(&key);
         self.cap_programs(&key);
         Ok(Some(program))
@@ -3356,6 +3370,7 @@ impl Gles {
             }
             if let Some(program) = self.programs.remove(&key) {
                 self.program_used.remove(&program);
+                self.fingerprints.1.remove(&program);
                 programs.push(program);
             }
         }
@@ -3383,9 +3398,13 @@ impl Gles {
             let compiler = self.compiler.as_mut().expect("the compiler is still there");
             compiler.pending.remove(&key);
             compiler.bumped.remove(&key);
+            let fingerprint = self.fingerprints.0.remove(&key);
             match result {
                 Ok(program) => {
                     self.programs.insert(key.clone(), program);
+                    if let Some(fingerprint) = fingerprint {
+                        self.fingerprints.1.insert(program, fingerprint);
+                    }
                     self.note_program(&key);
                     self.cap_programs(&key);
                 }
@@ -4188,6 +4207,7 @@ impl Gles {
         });
         for program in &programs {
             self.program_used.remove(program);
+            self.fingerprints.1.remove(program);
         }
         self.fragment = None;
         self.stamped = None;
@@ -5042,6 +5062,7 @@ impl Gles {
             occlusion: culled.then(|| (mesh as u64 ^ vertex.rotate_left(17) ^ (draw.target as u64) << 32, self.pictures)),
             framebuffer,
             program,
+            fingerprint: self.fingerprints.1.get(&program).copied().unwrap_or(0),
             depth_range,
             scissor: [up(left), up(bottom), up(right) - up(left), up(top) - up(bottom)],
             color_mask,
@@ -5285,7 +5306,7 @@ mod tests {
                         count: 3, range: (0, 2), resident_indices: prepared,
                     };
                     let job = DrawJob {
-                        occlusion: None, framebuffer, program, depth_range: (0.0, 1.0), scissor: [0, 0, 1, 1], color_mask: 0xF,
+                        occlusion: None, framebuffer, program, fingerprint: 0, depth_range: (0.0, 1.0), scissor: [0, 0, 1, 1], color_mask: 0xF,
                         blend: None, depth: None, depth_mask: false, stencil: None, bound: [(blank, None); 6],
                         uniforms: Arc::from([0; 4]), uniforms_hash: words_hash(&[0; 4]), vertex_array, shaded_array, geometry, targets: [None, None], sources: [None; 3], tables: None,
                     };
@@ -5622,7 +5643,7 @@ mod tests {
             };
             Held::Draw(
                 DrawJob {
-                    occlusion: None, framebuffer: glow::NativeFramebuffer(name(1)), program: glow::NativeProgram(name(2)), depth_range: (0.0, 1.0), scissor: [0, 0, 400, 240], color_mask: 0xF,
+                    occlusion: None, framebuffer: glow::NativeFramebuffer(name(1)), program: glow::NativeProgram(name(2)), fingerprint: 0, depth_range: (0.0, 1.0), scissor: [0, 0, 400, 240], color_mask: 0xF,
                     blend: None, depth: Some(glow::LESS), depth_mask: true, stencil: None, bound: [(glow::NativeTexture(name(3)), None); 6],
                     uniforms: Arc::from([7; 4]), uniforms_hash: words_hash(&[7; 4]), vertex_array: glow::NativeVertexArray(name(4)), shaded_array: glow::NativeVertexArray(name(5)),
                     geometry, targets: [None, None], sources: [None; 3], tables: None,

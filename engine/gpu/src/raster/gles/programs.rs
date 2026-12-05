@@ -159,34 +159,66 @@ impl Drop for Watched {
     }
 }
 
+/// the program the GL thread draws with, by its sources' fingerprint, and
+/// that thread: PowerVR's compiler finishes a program at its draws.
+static DRAWING: (std::sync::atomic::AtomicU64, std::sync::atomic::AtomicI64) = (std::sync::atomic::AtomicU64::new(0), std::sync::atomic::AtomicI64::new(0));
+
+/// clears drawing's mark however a draw's submit ends.
+pub(super) struct Drawing;
+
+impl Drop for Drawing {
+    fn drop(&mut self) {
+        drawing(0);
+    }
+}
+
+/// marks the program a draw uses, 0 once it's sent.
+pub(super) fn drawing(fingerprint: u64) {
+    use std::sync::atomic::Ordering::Relaxed;
+    thread_local! {
+        // SAFETY: gettid has no arguments and cannot fail
+        static THREAD: i64 = unsafe { libc::syscall(libc::SYS_gettid) };
+    }
+    if fingerprint != 0 {
+        DRAWING.1.store(THREAD.with(|thread| *thread), Relaxed);
+    }
+    DRAWING.0.store(fingerprint, Relaxed);
+}
+
 /// from a fatal signal's handler: when the crashing thread was in the
 /// driver's compiler, writes what it compiled into the log and its
-/// fingerprint into the list the next runs leave out.
+/// fingerprint into the list the next runs leave out. a draw counts when
+/// the crash is in a library of the driver's compiler.
 ///
 /// # Safety
 ///
-/// on the crashing thread in its signal handler, log a file to write to;
-/// nothing here allocates
-pub unsafe fn note_compiler_crash(log: libc::c_int) {
+/// on the crashing thread in its signal handler, log a file to write to, pc
+/// where it crashed; nothing here allocates
+pub unsafe fn note_compiler_crash(log: libc::c_int, pc: u64) {
     use std::sync::atomic::Ordering::Relaxed;
-    if AT_COMPILER.thread.load(Relaxed) != libc::syscall(libc::SYS_gettid) {
-        return;
-    }
     let write = |file: libc::c_int, bytes: &[u8]| {
         libc::write(file, bytes.as_ptr().cast(), bytes.len());
     };
-    write(log, b"the driver's compiler crashed on this, the next runs draw what needs it in software:\n");
-    for (pointer, len) in &AT_COMPILER.sources {
-        let pointer = pointer.load(Relaxed);
-        if !pointer.is_null() {
-            write(log, std::slice::from_raw_parts(pointer, len.load(Relaxed)));
-            write(log, b"\n");
+    let thread = libc::syscall(libc::SYS_gettid);
+    let fingerprint = if AT_COMPILER.thread.load(Relaxed) == thread {
+        write(log, b"the driver's compiler crashed on this, the next runs draw what needs it in software:\n");
+        for (pointer, len) in &AT_COMPILER.sources {
+            let pointer = pointer.load(Relaxed);
+            if !pointer.is_null() {
+                write(log, std::slice::from_raw_parts(pointer, len.load(Relaxed)));
+                write(log, b"\n");
+            }
         }
-    }
+        AT_COMPILER.fingerprint.load(Relaxed)
+    } else if DRAWING.0.load(Relaxed) != 0 && DRAWING.1.load(Relaxed) == thread && in_compiler(pc) {
+        write(log, b"the driver's compiler crashed at a draw, the next runs draw what needs its program in software\n");
+        DRAWING.0.load(Relaxed)
+    } else {
+        return;
+    };
     let Some(path) = CRASHED_PATH.get() else { return };
     let file = libc::open(path.as_ptr(), libc::O_WRONLY | libc::O_CREAT | libc::O_APPEND, 0o644);
     if file >= 0 {
-        let fingerprint = AT_COMPILER.fingerprint.load(Relaxed);
         let mut line = [b'\n'; 17];
         for (i, digit) in line[..16].iter_mut().enumerate() {
             *digit = b"0123456789abcdef"[(fingerprint >> (60 - i * 4)) as usize & 15];
@@ -194,6 +226,18 @@ pub unsafe fn note_compiler_crash(log: libc::c_int) {
         write(file, &line);
         libc::close(file);
     }
+}
+
+/// whether pc is in a driver's shader compiler library: PowerVR's libusc,
+/// its glslcompiler, Adreno's llvm-glnext.
+unsafe fn in_compiler(pc: u64) -> bool {
+    let mut found: libc::Dl_info = std::mem::zeroed();
+    if libc::dladdr(pc as *const libc::c_void, &mut found) == 0 || found.dli_fname.is_null() {
+        return false;
+    }
+    let name = std::ffi::CStr::from_ptr(found.dli_fname).to_bytes();
+    let name = name.rsplit(|&byte| byte == b'/').next().unwrap_or(name);
+    [&b"libusc"[..], b"glslcompiler", b"llvm-glnext"].iter().any(|part| name.windows(part.len()).any(|window| window == *part))
 }
 
 /// the GPU and its driver as GL names them, set when drawing starts.
