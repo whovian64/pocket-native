@@ -356,7 +356,7 @@ impl System {
         if self.kernel.core == 0 && dual::any_active() {
             dual::first_step(self);
         }
-        if self.kernel.core == 0 && self.kernel.core1_ready() && (self.kernel.current_thread.is_none() || self.cpu.cycles >= self.core1_cycles + CORE1_WINDOW) {
+        if self.kernel.core == 0 && (self.kernel.current_thread.is_none() || self.cpu.cycles >= self.core1_cycles + CORE1_WINDOW) && self.kernel.core1_ready() {
             if dual::active(1) {
                 self.core1_cycles = self.cpu.cycles;
                 self.hand_window(1);
@@ -369,7 +369,7 @@ impl System {
         }
         // a New 3DS title's third core likewise, the whole of its time the
         // title's
-        if self.kernel.core == 0 && dual::active(2) && self.kernel.core2_ready() && (self.kernel.current_thread.is_none() || self.cpu.cycles >= self.core2_cycles + CORE1_WINDOW) {
+        if self.kernel.core == 0 && dual::active(2) && (self.kernel.current_thread.is_none() || self.cpu.cycles >= self.core2_cycles + CORE1_WINDOW) && self.kernel.core2_ready() {
             self.core2_cycles = self.cpu.cycles;
             self.hand_window(2);
             if self.kernel.reschedule_pending || self.kernel.current_thread.is_none() {
