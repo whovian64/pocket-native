@@ -55,10 +55,11 @@ pub fn generate(
     let title = Title::load(rom).map_err(|error| format!("could not load {}, {error}", rom.display()))?;
     let mut programs = crate::programs(&title).map_err(|error| format!("could not read the code, {error}"))?;
     let dir = pick(&title);
-    let files = match overrides {
+    let mut files = match overrides {
         Some(path) => overrides::load(path)?,
         None => Vec::new(),
     };
+    files.extend(overrides::builtins(&programs[0].1.text, &files)?);
     let replaced: Vec<Override> = files.iter().flat_map(|file| file.overrides.iter().cloned()).collect();
     // whatever an override replaces has to be generated too, for it to call
     for item in &replaced {
