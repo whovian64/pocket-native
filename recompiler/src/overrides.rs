@@ -45,27 +45,27 @@ pub fn load(path: &Path) -> Result<Vec<File>, String> {
         .collect()
 }
 
-/// the runtime's own routines, the same words in many titles, each with C
-/// that overrides ADDRESS.
-const BUILTINS: &[(&str, &[u32], &str)] = &[(
-    "memcpy_w",
-    &[
-        0xE92D47F0, 0xE2522020, 0x3A000009, 0xE8B10078, 0xF5D1F040, 0xE8B10780, 0xE8A00078, 0xE2522020, 0xE8A00780, 0x28B10078,
-        0xF5D1F040, 0x28B10780, 0x2AFFFFF8, 0xE1B0CE02, 0x28B15018, 0x28A05018, 0x48B10018, 0x48A00018, 0xE8BD47F0, 0xE1B0CF02,
-        0x24913004, 0x24803004, 0x012FFF1E, 0xE1B02F82, 0x20D130B2, 0x44D12001, 0x20C030B2, 0x44C02001, 0xE12FFF1E,
-    ],
-    include_str!("builtins/memcpy_w.c"),
-)];
+/// the runtime's own routines, the same in many titles, each C that
+/// overrides ADDRESS with the routine's words in a comment.
+const BUILTINS: &[(&str, &str)] = &[("memcpy_w", include_str!("builtins/memcpy_w.c")), ("lz", include_str!("builtins/lz.c"))];
+
+/// the words a builtin's source gives.
+fn words(source: &str) -> Vec<u32> {
+    let start = source.find("words:").map_or(source.len(), |at| at + 6);
+    let end = start + source[start..].find("*/").unwrap_or(0);
+    source[start..end].split_whitespace().map(|word| u32::from_str_radix(word, 16).expect("a word")).collect()
+}
 
 /// the builtins for wherever the executable's code has their words, apart
 /// from what files already override.
 pub fn builtins(text: &crate::image::Segment, files: &[File]) -> Result<Vec<File>, String> {
     let words: Vec<u32> = text.bytes.chunks_exact(4).map(|word| u32::from_le_bytes(word.try_into().unwrap())).collect();
     let mut found = Vec::new();
-    for (name, signature, source) in BUILTINS {
+    for (name, source) in BUILTINS {
+        let signature = self::words(source);
         for (i, window) in words.windows(signature.len()).enumerate() {
             let address = text.base + 4 * i as u32;
-            if window != *signature || files.iter().flat_map(|file| &file.overrides).any(|o| o.module.is_none() && o.address & !1 == address) {
+            if window != signature || files.iter().flat_map(|file| &file.overrides).any(|o| o.module.is_none() && o.address & !1 == address) {
                 continue;
             }
             let source = source.replace("ADDRESS", &format!("0x{address:08X}"));
@@ -225,13 +225,16 @@ mod tests {
 
     #[test]
     fn builtins_are_found_by_their_words() {
-        let (_, words, _) = BUILTINS[0];
         let mut bytes = vec![0; 8];
-        bytes.extend(words.iter().flat_map(|word| word.to_le_bytes()));
+        for (_, source) in BUILTINS {
+            assert!(words(source).len() > 8);
+            bytes.extend(words(source).iter().flat_map(|word| word.to_le_bytes()));
+        }
         let text = crate::image::Segment { base: 0x0010_0000, bytes };
         let found = builtins(&text, &[]).unwrap();
-        assert_eq!(found.len(), 1);
+        assert_eq!(found.len(), BUILTINS.len());
         assert_eq!(found[0].overrides[0].address, 0x0010_0008);
+        assert_eq!(found[1].overrides[0].address, 0x0010_0008 + 4 * words(BUILTINS[0].1).len() as u32);
         assert!(builtins(&text, &found).unwrap().is_empty());
     }
 
