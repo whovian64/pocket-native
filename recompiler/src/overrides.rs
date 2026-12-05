@@ -47,7 +47,11 @@ pub fn load(path: &Path) -> Result<Vec<File>, String> {
 
 /// the runtime's own routines, the same in many titles, each C that
 /// overrides ADDRESS with the routine's words in a comment.
-const BUILTINS: &[(&str, &str)] = &[("memcpy_w", include_str!("builtins/memcpy_w.c")), ("lz", include_str!("builtins/lz.c"))];
+const BUILTINS: &[(&str, &str)] = &[
+    ("memcpy_w", include_str!("builtins/memcpy_w.c")),
+    ("lz", include_str!("builtins/lz.c")),
+    ("mtx34_mul", include_str!("builtins/mtx34_mul.c")),
+];
 
 /// the words a builtin's source gives.
 fn words(source: &str) -> Vec<u32> {
