@@ -911,7 +911,7 @@ pub(super) struct Canvas {
     pub(super) height: i32,
 }
 
-/// which way to turn the canvas onto the panel, 0 clockwise, 1 counter
+/// which way to turn the canvas onto the panel, 0 clockwise, 1 counter, 2 a half turn
 /// clockwise, none when the panel is landscape. ZAKURO_PANEL_ROTATE=0 turns
 /// nothing, 90 turns clockwise, 270 counter clockwise, and unset turns
 /// clockwise on a portrait panel.
@@ -926,8 +926,10 @@ pub(super) fn panel_turn(width: i32, height: i32) -> Option<i32> {
         Some("0") | Some("off") => None,
         Some("90") => Some(0),
         Some("270") => Some(1),
-        // as wlroots turns a panel with its left or right side up
+        Some("180") => Some(2),
+        // as wlroots turns a panel with its left or right side up, or upside down
         _ => match PANEL_ORIENTATION.load(std::sync::atomic::Ordering::Relaxed) {
+            1 => Some(2),
             2 => Some(1),
             3 => Some(0),
             _ => (height > width).then_some(0),
@@ -1214,8 +1216,8 @@ pub(super) fn show(gl: GlRef, parts: Vec<Part>, frames: u32) -> Result<(), Strin
             // into a canvas the panel's size on its side, which is turned
             // onto the panel at the end
             let (width, height, framebuffer) = match turn {
-                Some(_) => {
-                    let (canvas_width, canvas_height) = (panel_height, panel_width);
+                Some(turn) => {
+                    let (canvas_width, canvas_height) = if turn == 2 { (panel_width, panel_height) } else { (panel_height, panel_width) };
                     let canvas = match panel.canvas {
                         Some(canvas) if (canvas.width, canvas.height) == (canvas_width, canvas_height) => canvas,
                         _ => {
@@ -1306,7 +1308,7 @@ pub(super) fn show(gl: GlRef, parts: Vec<Part>, frames: u32) -> Result<(), Strin
                 gl.clear_color(0.0, 0.0, 0.0, 1.0);
                 gl.clear(glow::COLOR_BUFFER_BIT);
                 // the canvas on its side, fitted to the panel and centred
-                let (turned_width, turned_height) = (canvas.height as f32, canvas.width as f32);
+                let (turned_width, turned_height) = if turn == 2 { (canvas.width as f32, canvas.height as f32) } else { (canvas.height as f32, canvas.width as f32) };
                 let scale = (panel_width as f32 / turned_width).min(panel_height as f32 / turned_height);
                 let (rect_width, rect_height) = (turned_width * scale, turned_height * scale);
                 let (left, bottom) = ((panel_width as f32 - rect_width) / 2.0, (panel_height as f32 - rect_height) / 2.0);

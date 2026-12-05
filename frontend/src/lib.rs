@@ -154,6 +154,7 @@ pub fn run(mut args: Vec<String>) {
         Rotation::Auto => None,
         Rotation::Clockwise => Some("90"),
         Rotation::CounterClockwise => Some("270"),
+        Rotation::UpsideDown => Some("180"),
         Rotation::Off => Some("0"),
     };
     if let Some(rotate) = rotate {

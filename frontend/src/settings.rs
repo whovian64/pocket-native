@@ -153,6 +153,7 @@ pub enum Rotation {
     Auto,
     Clockwise,
     CounterClockwise,
+    UpsideDown,
     Off,
 }
 

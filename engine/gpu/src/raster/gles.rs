@@ -1737,7 +1737,7 @@ impl Worker {
                     };
                     if let Some(output) = output {
                         let ((width, height), turn) = panel_shape(&output);
-                        set_layout(if turn.is_some() { (height, width) } else { (width, height) });
+                        set_layout(if turn.is_some_and(|turn| turn != 2) { (height, width) } else { (width, height) });
                         PANEL.with(|screen| *screen.borrow_mut() = Some(Panel { egl, output, program: None, textures: [None, None], empty: None, linear: None, overlay: None, overlay_textures: HashMap::new(), between: Between::default(), canvas: None, second: None }));
                     }
                     // SAFETY: on the GL thread, its context current

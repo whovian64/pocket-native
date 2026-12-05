@@ -810,7 +810,7 @@ void main() {
         color = vec4(0.0, 0.0, 0.0, 1.0);
         return;
     }
-    vec2 uv = turn == 0 ? vec2(1.0 - p.y, p.x) : vec2(p.y, 1.0 - p.x);
+    vec2 uv = turn == 2 ? 1.0 - p : turn == 0 ? vec2(1.0 - p.y, p.x) : vec2(p.y, 1.0 - p.x);
     color = vec4(texture(canvas, uv).rgb, 1.0);
 }
 "#;

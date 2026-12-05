@@ -255,6 +255,7 @@ fn label(field: Field, settings: &Settings, game: &GameSettings, profile: &Profi
                 Rotation::Auto => "Auto",
                 Rotation::Clockwise => "Clockwise",
                 Rotation::CounterClockwise => "Counter clockwise",
+                Rotation::UpsideDown => "Upside down",
                 Rotation::Off => "Off",
             };
             ("Rotation", rotation.into())
@@ -341,7 +342,7 @@ fn change(field: Field, by: isize, settings: &mut Settings, game: &mut GameSetti
         Field::ShowClock => settings.show_clock = !settings.show_clock,
         Field::ShowBuilding => settings.show_building = !settings.show_building,
         Field::ShowSaving => settings.show_saving = !settings.show_saving,
-        Field::Rotation => settings.rotation = step(&[Rotation::Auto, Rotation::Clockwise, Rotation::CounterClockwise, Rotation::Off], settings.rotation, by),
+        Field::Rotation => settings.rotation = step(&[Rotation::Auto, Rotation::Clockwise, Rotation::CounterClockwise, Rotation::UpsideDown, Rotation::Off], settings.rotation, by),
         Field::FrameCap => settings.frame_cap = step(&CAPS, settings.frame_cap, by),
         Field::Power => settings.power = step(&[Power::Saver, Power::Balanced, Power::Performance], settings.power, by),
         Field::Option(index) => {
