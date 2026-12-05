@@ -13,6 +13,8 @@ pub enum LoadError {
     Fs(#[from] zakuro_fs::FsError),
     #[error("the code image is too small for the segments the exheader describes")]
     ShortCodeImage,
+    #[error("{0}")]
+    Library(String),
 }
 
 /// the main thread's stack ends where the shared-memory region begins, which
@@ -118,6 +120,9 @@ pub fn load(path: impl AsRef<std::path::Path>, mut config: Config) -> Result<Sys
                 system.recompiled = Some(std::sync::Arc::new(library));
                 let text = exheader_text(&title);
                 system.hints = Some(crate::hints::Hints::new(&path, text));
+            }
+            Err(error) if error.contains("of the interface") => {
+                return Err(LoadError::Library(format!("could not load {}, {error}", path.display())))
             }
             Err(error) => log::warn!("could not load {}, {error}, interpreting everything", path.display()),
         }
