@@ -84,13 +84,14 @@ fn overlap(a: Span, b: Span) -> bool {
 /// ZAKURO_LIST_STATS: how many command lists, and the draws in them, came
 /// again word for word from the last two top pictures' (one per eye in
 /// stereo), at most what a replay of what they drew could spare: the data
-/// the words point to isn't looked at.
+/// the words point to isn't looked at. the lists a picture starts with in
+/// the same order as one of those are what a replay could put back whole.
 #[derive(Default)]
 struct ListStats {
-    last: [rustc_hash::FxHashSet<u64>; 2],
-    now: rustc_hash::FxHashSet<u64>,
-    /// lists, draws, lists again, draws in them.
-    counts: [u64; 4],
+    last: [Vec<u64>; 2],
+    now: Vec<u64>,
+    /// lists, draws, lists again, draws in them, draws in the same start.
+    counts: [u64; 5],
     pictures: u32,
 }
 
@@ -772,8 +773,9 @@ impl Gpu {
                 stats.last = [std::mem::take(&mut stats.now), std::mem::take(&mut stats.last[0])];
                 stats.pictures += 1;
                 if stats.pictures.is_multiple_of(300) {
-                    let [lists, draws, again, again_draws] = std::mem::take(&mut stats.counts);
-                    log::info!("command lists {lists}, draws {draws}, sent again word for word {again} lists, {again_draws} draws ({:.0}%)", again_draws as f64 * 100.0 / draws.max(1) as f64);
+                    let [lists, draws, again, again_draws, start] = std::mem::take(&mut stats.counts);
+                    let share = |part: u64| part as f64 * 100.0 / draws.max(1) as f64;
+                    log::info!("command lists {lists}, draws {draws}, sent again word for word {again} lists, {again_draws} draws ({:.0}%), {start} as the picture's start ({:.0}%)", share(again_draws), share(start));
                 }
             }
             self.top_sent = true;
@@ -1289,10 +1291,12 @@ impl Gpu {
         if let (Some(stats), Some(hash)) = (self.list_stats.as_mut(), hash) {
             let draws = self.draw_calls - drawn;
             let again = stats.last.iter().any(|last| last.contains(&hash)) as u64;
-            for (count, add) in stats.counts.iter_mut().zip([1, draws, again, again * draws]) {
+            let at = stats.now.len();
+            let start = stats.last.iter().any(|last| last.get(at) == Some(&hash) && last[..at] == stats.now[..]) as u64;
+            for (count, add) in stats.counts.iter_mut().zip([1, draws, again, again * draws, start * draws]) {
                 *count += add;
             }
-            stats.now.insert(hash);
+            stats.now.push(hash);
         }
     }
 
