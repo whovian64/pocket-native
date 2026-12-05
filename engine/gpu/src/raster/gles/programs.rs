@@ -760,6 +760,12 @@ pub(super) fn build_program(gl: &glow::Context, vertex: &str, fragment: &str, ca
                     drop(_compiling);
                     let again = build_program(gl, vertex, fragment, None);
                     log::warn!("a program the driver turned down with no reason, from fresh stages: {}", if again.is_ok() { "linked" } else { "turned down again" });
+                    // twice is the program, not a burst: Dream Team's last
+                    // half on Adreno 735 every start, until the driver
+                    // aborted. Mali r13p0 says nothing when short of memory
+                    if again.is_err() && !RENDERER.get().is_some_and(|renderer| renderer.contains("Mali")) {
+                        refuse(refused.as_deref(), "could not link a program, turned down twice with no reason");
+                    }
                     return again;
                 }
                 refuse(refused.as_deref(), &error);
