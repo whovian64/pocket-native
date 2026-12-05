@@ -96,16 +96,22 @@ impl Mixer {
         for aux in 0..2 {
             let offset = aux as u32 * AUX_MIX_SIZE;
             if self.aux[aux] {
+                // a block each way, rather than a page lookup a sample
+                let mut bytes = [0u8; AUX_MIX_SIZE as usize];
+                memory.read_bytes(from + offset, &mut bytes);
                 for (sample, values) in self.mixes[aux + 1].iter_mut().enumerate() {
                     for (channel, value) in values.iter_mut().enumerate() {
-                        *value = memory.read32(from + offset + sample_at(channel, sample)) as i32;
+                        let at = sample_at(channel, sample) as usize;
+                        *value = i32::from_le_bytes(bytes[at..at + 4].try_into().unwrap());
                     }
                 }
                 for (sample, values) in mixes[aux + 1].iter().enumerate() {
                     for (channel, &value) in values.iter().enumerate() {
-                        memory.write32(to + offset + sample_at(channel, sample), value as u32);
+                        let at = sample_at(channel, sample) as usize;
+                        bytes[at..at + 4].copy_from_slice(&value.to_le_bytes());
                     }
                 }
+                memory.write_bytes(to + offset, &bytes);
             } else {
                 self.mixes[aux + 1] = mixes[aux + 1];
             }
@@ -176,11 +182,12 @@ pub fn final_mix(mixes: &[QuadFrame; 3], levels: Levels) -> Frame {
 
 /// puts what was played where the title can read it, in region write.
 pub fn write_final(memory: &mut Memory, layout: Layout, write: u32, frame: &Frame) {
-    let samples = layout.final_samples + write * REGION_STRIDE;
-    for (i, pair) in frame.iter().enumerate() {
-        memory.write16(samples + i as u32 * 4, pair[0] as u16);
-        memory.write16(samples + i as u32 * 4 + 2, pair[1] as u16);
+    let mut bytes = [0u8; FRAME_SAMPLES * 4];
+    for (to, pair) in bytes.as_chunks_mut::<4>().0.iter_mut().zip(frame) {
+        let ([a, b], [c, d]) = (pair[0].to_le_bytes(), pair[1].to_le_bytes());
+        *to = [a, b, c, d];
     }
+    memory.write_bytes(layout.final_samples + write * REGION_STRIDE, &bytes);
 }
 
 fn downmix(frame: &mut Frame, mix: &QuadFrame, volume: f32, output: Output) {
