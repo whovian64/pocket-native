@@ -1246,7 +1246,7 @@ public final class Launcher extends Activity {
                     int at = 0x8 + language * 0x200;
                     String title = new String(smdh, at, 0x80, StandardCharsets.UTF_16LE).split("\0")[0].trim().replaceAll("\\s+", " ");
                     String full = new String(smdh, at + 0x80, 0x100, StandardCharsets.UTF_16LE).split("\0")[0].trim().replaceAll("\\s+", " ");
-                    if (full.length() > title.length() && full.startsWith(title.replaceAll("…$", ""))) {
+                    if (full.length() > title.length() && full.startsWith(title.replaceAll("\u2026$", ""))) {
                         title = full;
                     }
                     if (!title.isEmpty()) {
