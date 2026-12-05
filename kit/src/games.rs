@@ -98,10 +98,15 @@ fn smdh(path: &Path, header: &NcchHeader, offset: u64) -> Option<(String, Vec<u8
     if &icon[0..4] != b"SMDH" {
         return None;
     }
-    // English is the second of the sixteen titles, its short name first
-    let short = &icon[0x8 + 0x200..0x8 + 0x200 + 0x80];
-    let units: Vec<u16> = short.chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).take_while(|&u| u != 0).collect();
-    let name = String::from_utf16_lossy(&units).replace('\n', " ");
+    // English is the second of the sixteen titles, its short name first,
+    // the long one taken when it goes on from it ("Mario & Luigi" then
+    // "Mario & Luigi: Dream Team")
+    let text = |at: usize, len: usize| {
+        let units: Vec<u16> = icon[at..at + len].chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).take_while(|&u| u != 0).collect();
+        String::from_utf16_lossy(&units).split_whitespace().collect::<Vec<_>>().join(" ")
+    };
+    let (short, long) = (text(0x8 + 0x200, 0x80), text(0x8 + 0x200 + 0x80, 0x100));
+    let name = if long.len() > short.len() && long.starts_with(short.trim_end_matches('…')) { long } else { short };
     Some((name, decode_icon(&icon[0x24C0..0x24C0 + 48 * 48 * 2])))
 }
 

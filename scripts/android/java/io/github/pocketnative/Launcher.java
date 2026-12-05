@@ -1245,6 +1245,10 @@ public final class Launcher extends Activity {
                 for (int language : new int[] {1, 0}) {
                     int at = 0x8 + language * 0x200;
                     String title = new String(smdh, at, 0x80, StandardCharsets.UTF_16LE).split("\0")[0].trim().replaceAll("\\s+", " ");
+                    String full = new String(smdh, at + 0x80, 0x100, StandardCharsets.UTF_16LE).split("\0")[0].trim().replaceAll("\\s+", " ");
+                    if (full.length() > title.length() && full.startsWith(title.replaceAll("…$", ""))) {
+                        title = full;
+                    }
                     if (!title.isEmpty()) {
                         try (OutputStream out = new FileOutputStream(new File(folder, "name.txt"))) {
                             out.write(title.getBytes(StandardCharsets.UTF_8));
