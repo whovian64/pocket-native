@@ -1319,8 +1319,12 @@ impl Gpu {
             return false;
         }
         let here = self.draw_buffers(memory);
+        let maybe = match self.twins.pair {
+            Some((first, other, _)) => here == first || here == other,
+            None => here.iter().all(|&span| self.twins.fresh.iter().any(|&(fill, _)| fill == span)),
+        };
         let mut scratch = std::mem::take(&mut self.twins.scratch);
-        let ahead = self.twin_ahead(memory, words, index, register, &mut scratch);
+        let ahead = maybe.then(|| self.twin_ahead(memory, words, index, register, &mut scratch)).flatten();
         self.twins.scratch = scratch;
         let pair = ahead.and_then(|next| self.twin_pair(here, next));
         let Some((_, _, first)) = pair else {
