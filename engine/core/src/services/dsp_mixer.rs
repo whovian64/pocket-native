@@ -3,7 +3,7 @@
 
 use zakuro_cpu::Bus;
 
-use super::dsp_voices::{Frame, QuadFrame, FRAME_SAMPLES, REGION_STRIDE};
+use super::dsp_voices::{mix, Frame, QuadFrame, VoiceMix, FRAME_SAMPLES, REGION_STRIDE};
 use crate::memory::Memory;
 
 /// bits of the configuration's dirty word.
@@ -51,24 +51,15 @@ pub struct Mixer {
     /// whether mixes 1 and 2 go through the title first, for its effects.
     aux: [bool; 2],
     output: Output,
-    /// the mixes as they reach the output.
-    mixes: [QuadFrame; 3],
 }
 
 impl Default for Mixer {
     fn default() -> Self {
-        Mixer { volume: [0.0; 3], aux: [false; 2], output: Output::Stereo, mixes: [[[0; 4]; FRAME_SAMPLES]; 3] }
+        Mixer { volume: [0.0; 3], aux: [false; 2], output: Output::Stereo }
     }
 }
 
 impl Mixer {
-    /// mixes one frame from what the voices made, with read the region the
-    /// title wrote last, and returns what the speakers play.
-    pub fn tick(&mut self, memory: &mut Memory, layout: Layout, read: u32, mixes: [QuadFrame; 3]) -> Frame {
-        self.read_config(memory, layout, read);
-        self.finish(memory, layout, read, mixes)
-    }
-
     /// reads the configuration the title wrote last, in region read.
     pub fn read_config(&mut self, memory: &mut Memory, layout: Layout, read: u32) {
         self.parse_config(memory, layout.configuration + read * REGION_STRIDE);
@@ -85,26 +76,28 @@ impl Mixer {
         Levels { volume: self.volume, output: self.output }
     }
 
-    /// the rest of tick once the configuration is read.
-    pub fn finish(&mut self, memory: &mut Memory, layout: Layout, read: u32, mixes: [QuadFrame; 3]) -> Frame {
+    /// mixes 1 and 2 go out to the title when it processes them, made from
+    /// the voices into region write, and what it made of the last ones comes
+    /// back from region read: None for a mix it leaves alone.
+    pub fn exchange(&self, memory: &mut Memory, layout: Layout, read: u32, voices: &[VoiceMix]) -> [Option<QuadFrame>; 2] {
+        if !self.uses_aux() {
+            return [None, None];
+        }
         let write = 1 - read;
-
-        // mixes 1 and 2 go out to the title, and what it made of the last
-        // ones comes back
         let (from, to) = (layout.intermediate_samples + read * REGION_STRIDE, layout.intermediate_samples + write * REGION_STRIDE);
-        self.mixes[0] = mixes[0];
-        for aux in 0..2 {
+        let mixes = mix(voices, [false, self.aux[0], self.aux[1]]);
+        std::array::from_fn(|aux| {
             let offset = aux as u32 * AUX_MIX_SIZE;
-            if self.aux[aux] {
+            self.aux[aux].then(|| {
                 // a block each way, rather than a page lookup a sample
                 let mut bytes = [0u8; AUX_MIX_SIZE as usize];
                 memory.read_bytes(from + offset, &mut bytes);
-                for (sample, values) in self.mixes[aux + 1].iter_mut().enumerate() {
-                    for (channel, value) in values.iter_mut().enumerate() {
+                let processed = std::array::from_fn(|sample| {
+                    std::array::from_fn(|channel| {
                         let at = sample_at(channel, sample) as usize;
-                        *value = i32::from_le_bytes(bytes[at..at + 4].try_into().unwrap());
-                    }
-                }
+                        i32::from_le_bytes(bytes[at..at + 4].try_into().unwrap())
+                    })
+                });
                 for (sample, values) in mixes[aux + 1].iter().enumerate() {
                     for (channel, &value) in values.iter().enumerate() {
                         let at = sample_at(channel, sample) as usize;
@@ -112,14 +105,9 @@ impl Mixer {
                     }
                 }
                 memory.write_bytes(to + offset, &bytes);
-            } else {
-                self.mixes[aux + 1] = mixes[aux + 1];
-            }
-        }
-
-        let frame = final_mix(&self.mixes, self.levels());
-        write_final(memory, layout, write, &frame);
-        frame
+                processed
+            })
+        })
     }
 
     fn parse_config(&mut self, memory: &mut Memory, base: u32) {
@@ -171,8 +159,20 @@ pub struct Levels {
     output: Output,
 }
 
+/// what the speakers play of the voices' mixes, with what the title made
+/// of those it processes in their place.
+pub fn final_from(voices: &[VoiceMix], processed: [Option<QuadFrame>; 2], levels: Levels) -> Frame {
+    let mut mixes = mix(voices, [true, processed[0].is_none(), processed[1].is_none()]);
+    for (mix, processed) in mixes[1..].iter_mut().zip(processed) {
+        if let Some(processed) = processed {
+            *mix = processed;
+        }
+    }
+    final_mix(&mixes, levels)
+}
+
 /// what the speakers play of the three intermediate mixes.
-pub fn final_mix(mixes: &[QuadFrame; 3], levels: Levels) -> Frame {
+fn final_mix(mixes: &[QuadFrame; 3], levels: Levels) -> Frame {
     let mut frame = [[0i16; 2]; FRAME_SAMPLES];
     for (volume, mix) in levels.volume.iter().zip(mixes) {
         downmix(&mut frame, mix, *volume, levels.output);

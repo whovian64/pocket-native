@@ -513,11 +513,12 @@ pub struct VoiceMix {
 /// on its way in took a third of Ocarina of Time's game thread.
 type FloatFrame = [[f32; 4]; FRAME_SAMPLES];
 
-/// the three intermediate mixes of what the voices played.
-pub fn mix(voices: &[VoiceMix]) -> [QuadFrame; 3] {
+/// the intermediate mixes of what the voices played, those of the three
+/// which says.
+pub fn mix(voices: &[VoiceMix], which: [bool; 3]) -> [QuadFrame; 3] {
     let mut mixes = [[[0.0; 4]; FRAME_SAMPLES]; 3];
     for voice in voices {
-        for (index, mix) in mixes.iter_mut().enumerate() {
+        for (index, mix) in mixes.iter_mut().enumerate().filter(|&(index, _)| which[index]) {
             mix_frame(&voice.frame, voice.gains[index], voice.from[index], mix);
         }
     }
@@ -1197,10 +1198,10 @@ mod tests {
         voice.frame = [[1000, 1000]; FRAME_SAMPLES];
         voice.ramp[0] = Some([0.0; 4]);
         voice.gain[0] = [1.0; 4];
-        let [mix, ..] = mix(&[voice.take_mix().unwrap()]);
+        let [mix, ..] = mix(&[voice.take_mix().unwrap()], [true; 3]);
         assert_eq!(mix[0], [0; 4]);
         assert_eq!(mix[FRAME_SAMPLES - 1], [1000; 4]);
-        let [again, ..] = super::mix(&[voice.take_mix().unwrap()]);
+        let [again, ..] = super::mix(&[voice.take_mix().unwrap()], [true; 3]);
         assert_eq!(again[0], [1000; 4], "the fade happens once");
     }
 }
