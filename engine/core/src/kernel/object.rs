@@ -90,6 +90,8 @@ pub struct ObjectStore {
     /// a count that moves whenever an object a wait could end on may have
     /// changed.
     changes: u64,
+    /// ended threads whose object went, their places free for new ones
+    pub(crate) ended_threads: Vec<super::thread::ThreadId>,
 }
 
 impl ObjectStore {
@@ -139,7 +141,9 @@ impl ObjectStore {
         slot.refcount = slot.refcount.saturating_sub(1);
         if slot.refcount == 0 {
             self.changes += 1;
-            self.slots[id.0 as usize] = None;
+            if let Some(Slot { object: KObject::Thread(thread), .. }) = self.slots[id.0 as usize].take() {
+                self.ended_threads.push(thread);
+            }
             self.free.push(id.0);
         }
     }

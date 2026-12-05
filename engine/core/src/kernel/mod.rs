@@ -110,6 +110,8 @@ pub struct Kernel {
     /// CUR_THREAD_HANDLE twice yields the same object.
     thread_objects: rustc_hash::FxHashMap<ThreadId, ObjectId>,
     process_object: Option<ObjectId>,
+    /// how many threads were made, the next one's id for the title
+    created: u32,
 
     /// the timers, gone through for the next one due instead of every
     /// object, gathered again each frame.
@@ -152,6 +154,7 @@ impl Kernel {
             priorities_stale: false,
             thread_objects: Default::default(),
             process_object: None,
+            created: 0,
             timers: Vec::new(),
             timer_changes: 0,
             pulsed: Vec::new(),
@@ -180,9 +183,13 @@ impl Kernel {
         priority: u32,
         processor_id: i32,
     ) -> ThreadId {
-        let id = self.threads.len() as ThreadId;
+        // an ended thread nothing names any more gives its place
+        let threads = &self.threads;
+        let id = std::iter::from_fn(|| self.objects.ended_threads.pop())
+            .find(|&id| threads[id as usize].status == ThreadStatus::Dead)
+            .unwrap_or(threads.len() as ThreadId);
         let tls = self.allocate_tls();
-        let thread = Thread::new(
+        let mut thread = Thread::new(
             id,
             name,
             entry,
@@ -196,8 +203,17 @@ impl Kernel {
             "created thread {id} '{}' entry=0x{entry:08X} sp=0x{stack_top:08X} prio={priority}",
             thread.name
         );
-        self.threads.push(thread);
-        self.live.push(id);
+        // ids the title sees are never reused, locks keep them
+        thread.guest_id = self.created;
+        self.created += 1;
+        if id as usize == self.threads.len() {
+            self.threads.push(thread);
+        } else {
+            self.threads[id as usize] = thread;
+        }
+        if !self.live.contains(&id) {
+            self.live.push(id);
+        }
         self.reschedule_pending = true;
         id
     }
@@ -776,7 +792,8 @@ impl Kernel {
     pub fn end_thread(&mut self, id: ThreadId) {
         self.end_wait(id);
         let thread = &mut self.threads[id as usize];
-        if thread.status != ThreadStatus::Dead {
+        let first = thread.status != ThreadStatus::Dead;
+        if first {
             self.free_tls.push(thread.tls);
         }
         thread.status = ThreadStatus::Dead;
@@ -784,8 +801,10 @@ impl Kernel {
         thread.wait_syscall = None;
         // the kernel's own hold ends with the thread, the object lives on
         // while the title holds a handle
-        if let Some(object) = self.thread_objects.remove(&id) {
-            self.objects.release(object);
+        match self.thread_objects.remove(&id) {
+            Some(object) => self.objects.release(object),
+            None if first => self.objects.ended_threads.push(id),
+            None => {}
         }
         let held: Vec<ObjectId> = self
             .objects
@@ -957,8 +976,10 @@ mod tests {
         let Some(KObject::Mutex(mutex)) = kernel.objects.get(object) else { panic!("the mutex is gone") };
         assert_eq!((mutex.owner, mutex.lock_count), (Some(waiter), 1));
     }
-    /// an ended thread's object goes with the last handle to it. Pokémon
-    /// Moon starts a thread every other frame, and every one of them stayed.
+
+    /// an ended thread's object goes with the last handle to it, and its
+    /// place with it. Pokémon Moon starts a thread every other frame, and
+    /// every one of them stayed.
     #[test]
     fn an_ended_thread_lets_go_of_its_object() {
         let mut kernel = Kernel::new(0, MemoryRegion::Application, 0x1400_0000);
@@ -977,6 +998,14 @@ mod tests {
         assert!(kernel.is_signaled(object, closed));
         assert!(kernel.handles.close(&mut kernel.objects, handle));
         assert_eq!(kernel.objects.iter().count(), before);
+
+        // and new threads take their places, with ids of their own
+        let made = kernel.threads.len();
+        let next = [0, 1].map(|_| kernel.create_thread("next", 0x0010_0000, 0x0FE0_0000, 0, 0x30, 0));
+        assert_eq!(kernel.threads.len(), made);
+        assert!(next.contains(&closed) && next.contains(&held));
+        assert_eq!(next.map(|id| kernel.thread(id).guest_id), [2, 3]);
+        assert_eq!(kernel.thread(closed).status, ThreadStatus::Ready);
     }
 
     /// a low priority thread holding a mutex a high one waits on runs at the
