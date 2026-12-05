@@ -435,23 +435,16 @@ impl Voice {
         let played = match (buffer.format, buffer.stereo) {
             (Format::Adpcm, _) => {
                 let decoded = &self.decoded;
-                render(out, fraction, remaining, length, interpolate, step, |index| {
-                    let sample = decoded.get(index.min(last)).copied().unwrap_or(0);
-                    [sample, sample]
-                })
+                render(out, fraction, remaining, length, interpolate, step, |index| [decoded.get(index.min(last)).copied().unwrap_or(0)])
             }
-            (Format::Pcm8, false) => render(out, fraction, remaining, length, interpolate, step, |index| {
-                let sample = data[index.min(last)] as i8 as i16 * 256;
-                [sample, sample]
-            }),
+            (Format::Pcm8, false) => render(out, fraction, remaining, length, interpolate, step, |index| [data[index.min(last)] as i8 as i16 * 256]),
             (Format::Pcm8, true) => render(out, fraction, remaining, length, interpolate, step, |index| {
                 let at = index.min(last) * 2;
                 [data[at] as i8 as i16 * 256, data[at + 1] as i8 as i16 * 256]
             }),
             (Format::Pcm16, false) => render(out, fraction, remaining, length, interpolate, step, |index| {
                 let at = index.min(last) * 2;
-                let sample = i16::from_le_bytes([data[at], data[at + 1]]);
-                [sample, sample]
+                [i16::from_le_bytes([data[at], data[at + 1]])]
             }),
             (Format::Pcm16, true) => render(out, fraction, remaining, length, interpolate, step, |index| {
                 let at = index.min(last) * 4;
@@ -473,12 +466,14 @@ impl Voice {
 
 /// plays input into out from where the voice is, as sample and play_frame's
 /// advance do, until out is full or nothing remains: how many it played.
-fn render(out: &mut [[i16; 2]], fraction: &mut u32, remaining: &mut u32, length: u32, interpolate: bool, step: u64, input: impl Fn(usize) -> [i16; 2]) -> usize {
+/// input gives one sample per channel, a mono one goes to both sides.
+fn render<const N: usize>(out: &mut [[i16; 2]], fraction: &mut u32, remaining: &mut u32, length: u32, interpolate: bool, step: u64, input: impl Fn(usize) -> [i16; N]) -> usize {
     // at the DSP's own rate each output sample is the next input one
     if step == 1 << 32 && *fraction == 0 {
         let (count, at) = (out.len().min(*remaining as usize), (length - *remaining) as usize);
         for (index, sample) in out[..count].iter_mut().enumerate() {
-            *sample = input(at + index);
+            let x = input(at + index);
+            *sample = [x[0], x[N - 1]];
         }
         *remaining -= count as u32;
         return count;
@@ -487,13 +482,13 @@ fn render(out: &mut [[i16; 2]], fraction: &mut u32, remaining: &mut u32, length:
     for sample in out.iter_mut() {
         let at = (length - *remaining) as usize;
         let x0 = input(at);
-        *sample = if !interpolate || *fraction == 0 {
+        let x = if !interpolate || *fraction == 0 {
             x0
         } else {
             let x1 = input(at + 1);
-            let between = |a: i16, b: i16| (a as i64 + (((b as i64 - a as i64) * *fraction as i64) >> 32)) as i16;
-            [between(x0[0], x1[0]), between(x0[1], x1[1])]
+            std::array::from_fn(|c| (x0[c] as i64 + (((x1[c] as i64 - x0[c] as i64) * *fraction as i64) >> 32)) as i16)
         };
+        *sample = [x[0], x[N - 1]];
         played += 1;
         let input = *fraction as u64 + step;
         let consumed = ((input >> 32) as u32).min(*remaining);
