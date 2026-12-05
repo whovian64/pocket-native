@@ -59,7 +59,7 @@ pub fn generate(
         Some(path) => overrides::load(path)?,
         None => Vec::new(),
     };
-    files.extend(overrides::builtins(&programs[0].1.text, &files)?);
+    files.extend(overrides::builtins(&programs, &files)?);
     let replaced: Vec<Override> = files.iter().flat_map(|file| file.overrides.iter().cloned()).collect();
     // whatever an override replaces has to be generated too, for it to call
     for item in &replaced {
