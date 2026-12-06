@@ -221,11 +221,6 @@ fn cia_executable(header: &[u8], mut read: impl FnMut(u64, usize) -> Result<Vec<
         0x0002 | 0x0005 => 0x80,
         _ => return error("the .cia's TMD has an unknown signature"),
     };
-    match be64(signature + 0x4C) >> 32 {
-        0x0004_000E => return error("this .cia is an update, not a game"),
-        0x0004_008C => return error("this .cia is downloadable content, not a game"),
-        _ => {}
-    }
     let mut offset = contents;
     for i in 0..be16(signature + 0x9E) as usize {
         let record = signature + 0xC4 + 64 * 0x24 + i * 0x30;
@@ -284,6 +279,12 @@ impl Title {
             return error("the dump is encrypted, it has to be decrypted first");
         }
         let program_id = u64_at(&header, 0x118);
+        // an update or DLC repacked as a .3ds as well as a .cia
+        match program_id >> 32 {
+            0x0004_000E => return error("this is an update, not a game: build from the game itself"),
+            0x0004_008C => return error("this is downloadable content, not a game: build from the game itself"),
+            _ => {}
+        }
         let exefs = ncch + u32_at(&header, 0x1A0) as u64 * MEDIA_UNIT;
         let romfs_offset = ncch + u32_at(&header, 0x1B0) as u64 * MEDIA_UNIT;
         let romfs_size = u32_at(&header, 0x1B4) as u64 * MEDIA_UNIT;
@@ -465,6 +466,20 @@ pub fn decompress(compressed: &[u8]) -> Result<Vec<u8>, Error> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_update_repacked_as_a_cartridge_is_refused() {
+        let mut image = vec![0; 0x400];
+        image[0x100..0x104].copy_from_slice(b"NCSD");
+        image[0x120] = 1;
+        image[0x300..0x304].copy_from_slice(b"NCCH");
+        image[0x318..0x320].copy_from_slice(&0x0004_000E_001C_7700u64.to_le_bytes());
+        let path = std::env::temp_dir().join(format!("pn-update-{}.3ds", std::process::id()));
+        std::fs::write(&path, &image).unwrap();
+        let refused = Title::load(&path).err().map(|error| error.to_string());
+        std::fs::remove_file(&path).unwrap();
+        assert!(refused.as_deref().is_some_and(|error| error.contains("an update")), "{refused:?}");
+    }
 
     #[test]
     fn mii_parts_are_known_by_their_header() {
