@@ -29,9 +29,12 @@ set_to "$cpu/scaling_max_freq" "$(cat "$cpu/cpuinfo_max_freq")"
 [ -n "$gpu" ] && [ "$3" != - ] && set_to "$gpu/governor" "$3"
 # the GPU's lowest speed raised to its top for the faster settings, which
 # holds it there where its driver gives on demand no load to go by, as the
-# H700's under Knulli stayed at 240 MHz; normal puts the lowest back
+# H700's under Knulli stayed at 240 MHz; normal puts the lowest back. Its
+# older kernel reads no limit as 0, the top then the last of its speeds
+top=$(cat "$gpu/max_freq" 2>/dev/null)
+[ "${top:-0}" = 0 ] && top=$(cat "$gpu/available_frequencies" 2>/dev/null | tr ' ' '\n' | sort -n | tail -1)
 case "$1" in
-    performance|balanced) [ -n "$gpu" ] && set_to "$gpu/min_freq" "$(cat "$gpu/max_freq" 2>/dev/null)" ;;
+    performance|balanced) [ -n "$gpu" ] && [ -n "$top" ] && set_to "$gpu/min_freq" "$top" ;;
     *) [ -n "$gpu" ] && [ "${5:--}" != - ] && set_to "$gpu/min_freq" "$5" ;;
 esac
 [ "$4" = - ] || set_to "$dmc/governor" "$4"
