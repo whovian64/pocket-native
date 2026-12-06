@@ -4398,15 +4398,21 @@ impl Gles {
             gl.color_mask(true, true, true, true);
             gl.clear_buffer_f32_slice(glow::COLOR, 0, &[0.0; 4]);
             gl.tex_parameter_i32(glow::TEXTURE_2D, glow::DEPTH_STENCIL_TEXTURE_MODE, glow::DEPTH_COMPONENT as i32);
+            // the finishes only split the timings: GL keeps the passes in
+            // order and the read waits on them
             let pending = timed(15);
-            gl.finish();
+            if pending.is_some() {
+                gl.finish();
+            }
             drop(pending);
             let pass = timed(12);
             gl.use_program(Some(depth));
             gl.uniform_1_i32(gl.get_uniform_location(depth, "depth").as_ref(), 0);
             gl.color_mask(true, true, true, false);
             gl.draw_arrays(glow::TRIANGLES, 0, 3);
-            gl.finish();
+            if pass.is_some() {
+                gl.finish();
+            }
             drop(pass);
             if with_stencil {
                 gl.tex_parameter_i32(glow::TEXTURE_2D, glow::DEPTH_STENCIL_TEXTURE_MODE, glow::STENCIL_INDEX as i32);
@@ -4416,7 +4422,9 @@ impl Gles {
                 gl.color_mask(false, false, false, true);
                 gl.draw_arrays(glow::TRIANGLES, 0, 3);
                 gl.tex_parameter_i32(glow::TEXTURE_2D, glow::DEPTH_STENCIL_TEXTURE_MODE, glow::DEPTH_COMPONENT as i32);
-                gl.finish();
+                if pass.is_some() {
+                    gl.finish();
+                }
                 drop(pass);
             }
             let _pass = timed(14);
@@ -5608,6 +5616,31 @@ mod tests {
         gles.surfaces[picture].dirty = Some((160, 240));
         assert!(gles.fill_takes_rows(picture, base, base as u64 + 512 * 4 * 304));
         assert_eq!(gles.surfaces[picture].dirty, None);
+    }
+
+    #[test]
+    fn a_depth_buffer_from_memory_goes_back_to_it_as_it_came() {
+        let mut gles = match Gles::new() {
+            Ok(gles) => gles,
+            Err(error) => {
+                eprintln!("no OpenGL ES here, skipped: {error}");
+                return;
+            }
+        };
+        let (addr, width, height) = (0x1000u32, 32u32, 16u32);
+        let len = (width * height * 4) as usize;
+        let mut memory = Flat(vec![0; 0x10000]);
+        for (i, byte) in memory.0[addr as usize..addr as usize + len].iter_mut().enumerate() {
+            *byte = (i * 37 + i / 5) as u8;
+        }
+        let came = memory.0.clone();
+        let depth = gles.surface_rows(&mut memory, addr, (width, height), Kind::Depth(4), true, None).unwrap();
+        gles.surfaces[depth].drew((0, height));
+        // only the GPU has it now
+        memory.0[addr as usize..addr as usize + len].fill(0);
+        gles.surfaces[depth].shadow.fill(0);
+        gles.write_back(&mut memory, vec![depth]).unwrap();
+        assert!(memory.0 == came, "depth and stencil came back changed");
     }
 
     #[test]
