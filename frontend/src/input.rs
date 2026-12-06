@@ -245,8 +245,8 @@ pub fn read_pad(path: String, name: String, pad: Arc<Mutex<Pad>>) {
         // how far each way the left stick has gone, logged as it goes
         // further, for a stick that falls short one way
         let mut furthest = [0i32; 4];
-        // how far each way the left stick of a pad from 0 up has been seen
-        // to go, its full push: the RG DS's under InputPlumber stops at 72 %
+        // how far each way the left stick has been seen to go, its full
+        // push: the RG DS's under InputPlumber stops at 72 %
         // of the range down and 75 % left (#110)
         let mut reach = [0.7f32; 4];
         // InputPlumber's pad, as ROCKNIX gives the RK3566 handhelds from
@@ -344,6 +344,11 @@ pub fn read_pad(path: String, name: String, pad: Arc<Mutex<Pad>>) {
                                 furthest[side] = pad.axes[axis].abs();
                                 log::info!("left stick {} as far as {:.0}%", ["left", "right", "up", "down"][side], pad.axes[axis].abs() as f32 / STICK * 100.0);
                             }
+                            // the RG DS's under BananaOS goes 84-92 % of its
+                            // range left and up, a run in Zelda a walk (#99)
+                            if !miyoo {
+                                pad.axes[axis] = (reached(&mut reach, axis, pad.axes[axis] as f32 / STICK) * STICK) as i32;
+                            }
                         }
                     }
                 }
@@ -351,11 +356,7 @@ pub fn read_pad(path: String, name: String, pad: Arc<Mutex<Pad>>) {
                     pad.axes[code as usize] = match ranges.get(code as usize).copied().flatten() {
                         Some((least, most)) if least >= 0 => {
                             let along = (2 * value - least - most) as f32 / (most - least) as f32;
-                            let side = code as usize * 2 + usize::from(along > 0.0);
-                            if code < 2 {
-                                reach[side] = reach[side].max(along.abs());
-                            }
-                            (along / if code < 2 { reach[side] } else { 1.0 } * STICK) as i32
+                            (if code < 2 { reached(&mut reach, code as usize, along) } else { along } * STICK) as i32
                         }
                         _ => value,
                     }
@@ -640,6 +641,15 @@ pub fn to_3ds([x, y, z]: [f32; 3], rotation: u8, portrait: bool) -> [f32; 3] {
     if portrait { [-across, z, up] } else { [across, z, -up] }
 }
 
+/// a left stick axis's position from -1 to 1 over how far that side has
+/// been seen to go, from 70 %, so a stick that falls short one way still
+/// gives a full push.
+fn reached(reach: &mut [f32; 4], axis: usize, along: f32) -> f32 {
+    let side = axis * 2 + usize::from(along > 0.0);
+    reach[side] = reach[side].max(along.abs());
+    along / reach[side]
+}
+
 /// a stick's position from -1 to 1, nothing near the middle.
 pub fn stick(value: i32) -> f32 {
     if value.abs() < 200 { 0.0 } else { (value as f32 / STICK).clamp(-1.0, 1.0) }
@@ -754,7 +764,7 @@ pub fn cursor_step(speed: Speed) -> f32 {
 
 #[cfg(test)]
 mod tests {
-    use super::{exit_combo, osh_pb_axis, osh_pb_button, osh_pb_pad, pad_among, set_hat_dpad, sticks_in_order, A, B, DOWN, FN, L1, L2, L3, LEFT, RIGHT, R1, R2, R3, SELECT, START, UP, X, Y};
+    use super::{exit_combo, osh_pb_axis, osh_pb_button, osh_pb_pad, pad_among, reached, set_hat_dpad, sticks_in_order, A, B, DOWN, FN, L1, L2, L3, LEFT, RIGHT, R1, R2, R3, SELECT, START, UP, X, Y};
     use std::collections::HashSet;
 
     #[test]
@@ -856,6 +866,17 @@ mod tests {
         assert_eq!(to_3ds([9.8, 0.0, 0.0], 3, false), [0.0, 0.0, -9.8]);
         // as Azahar has a phone in portrait
         assert_eq!(to_3ds([1.0, 2.0, 3.0], 0, true), [-1.0, 3.0, 2.0]);
+    }
+
+    #[test]
+    fn a_stick_short_one_way_reaches_a_full_push_there() {
+        let mut reach = [0.7f32; 4];
+        assert!((reached(&mut reach, 0, -0.35) + 0.5).abs() < 1e-6);
+        assert_eq!(reached(&mut reach, 0, -0.84), -1.0);
+        assert!((reached(&mut reach, 0, -0.42) + 0.5).abs() < 1e-6);
+        assert_eq!(reached(&mut reach, 0, 1.0), 1.0);
+        assert_eq!(reached(&mut reach, 1, 0.0), 0.0);
+        assert_eq!(reach, [0.84, 1.0, 0.7, 0.7]);
     }
 
     #[test]
