@@ -2277,10 +2277,12 @@ impl Gles {
                         let row = offset / tile_rows * 8;
                         // a power-of-two texture over a smaller drawing, as a
                         // 512 row texture over 400 drawn rows, repeats the
-                        // last row past it unless another drawing is there
+                        // last row past it unless another drawing of its kind
+                        // is there: Smash's small colour and depth buffers
+                        // below its picture would read as noise
                         let below = s.addr as u64 + s.size() as u64;
                         row + texture.height <= s.height
-                            || (past && matches!(s.kind, Kind::Color(_)) && row < s.height && !self.surfaces.iter().any(|o| o.dirty.is_some() && below < o.addr as u64 + o.size() as u64 && (o.addr as u64) < end))
+                            || (past && matches!(s.kind, Kind::Color(_)) && row < s.height && !self.surfaces.iter().any(|o| o.dirty.is_some() && o.kind == s.kind && below < o.addr as u64 + o.size() as u64 && (o.addr as u64) < end))
                     })
                 }
             })
@@ -2323,8 +2325,7 @@ impl Gles {
     /// tiles no drawing holds, which come from memory at the console's size.
     /// the copy takes the drawings' tiles over a run at a time on the GPU
     /// rather than reading them back. RGBA8 alone, which a blit leaves as it
-    /// is. drawings of other kinds inside the rows from memory, as Smash's
-    /// small buffers below the picture it reads as 512x512, are written
+    /// is. drawings of other kinds inside the rows from memory are written
     /// back first, those alone.
     fn retiled_sources(&self, texture: &DrawnTexture) -> Option<(Vec<(Option<usize>, i64, i64, i64)>, Vec<usize>)> {
         let kind = Kind::Color(ColorFormat::Rgba8);
@@ -5507,7 +5508,7 @@ mod tests {
             gles.surfaces[index].drew((0, h));
         }
         // and on past them into rows nothing drew, from memory, a small
-        // drawing of another kind there written back first, as Smash's
+        // drawing of another kind there written back first
         let small = gles.surface_rows(&mut memory, top + 256 * 112 * 4, (64, 16), Kind::Color(ColorFormat::Rgb5A1), true, None).unwrap();
         gles.surfaces[small].drew((0, 16));
         for (height, pieces, apart) in [(96, 2, 0), (128, 3, 1)] {
@@ -5525,6 +5526,31 @@ mod tests {
             assert_eq!(read_copy(&mut gles, &texture), expected, "256x{height} over two drawings");
         }
         assert!(gles.surfaces[small].dirty.is_none(), "the small drawing was written back");
+    }
+
+    #[test]
+    fn a_texture_past_a_drawing_leaves_drawings_of_other_kinds_below_it_alone() {
+        let mut gles = match Gles::new() {
+            Ok(gles) => gles,
+            Err(error) => {
+                eprintln!("no OpenGL ES here, skipped: {error}");
+                return;
+            }
+        };
+        let (base, width, format) = (0x1000u32, 64u32, ColorFormat::Rgba8);
+        let mut memory = Flat(vec![0; 0x20000]);
+        let index = gles.surface_rows(&mut memory, base, (width, 40), Kind::Color(format), true, None).unwrap();
+        gles.surfaces[index].drew((0, 40));
+        // Smash's small colour and depth buffers below the picture it reads as 512x512
+        let below = base + width * 48 * 4;
+        let small = gles.surface_rows(&mut memory, below, (16, 16), Kind::Color(ColorFormat::Rgb5A1), true, None).unwrap();
+        gles.surfaces[small].drew((0, 16));
+        let depth = gles.surface_rows(&mut memory, below + 16 * 16 * 2, (16, 16), Kind::Depth(4), true, None).unwrap();
+        gles.surfaces[depth].drew((0, 16));
+        let texture = DrawnTexture { addr: base, width, height: 64, format };
+        assert_eq!(gles.texture_source(&texture), Some((index, 0)));
+        gles.copy_texture(&mut memory, &texture).unwrap();
+        assert!(gles.surfaces[small].dirty.is_some() && gles.surfaces[depth].dirty.is_some(), "nothing was written back");
     }
 
     #[test]
