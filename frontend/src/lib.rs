@@ -130,11 +130,21 @@ pub fn run(mut args: Vec<String>) {
     let data = PathBuf::from(std::env::var_os("ZAKURO_DATA").unwrap_or_else(|| ".".into()));
     let game_path = data.join("settings.toml");
     let mut game: GameSettings = settings::load(&game_path);
-    // a game made only for Europe or Australia starts on a console of its own region
-    if !game_path.exists() {
-        if loader::region_lockout(&path).is_some_and(|regions| regions & 2 == 0 && regions & 0xC != 0) {
-            game.region = zakuro_core::services::cfg::REGION_EUROPE;
-            log::info!("a game for Europe, it starts on a European console");
+    // a game made only for Europe or Australia starts on a console of its own
+    // region, one only for Korea, China or Taiwan in its language too
+    if let (false, Some(regions)) = (game_path.exists(), loader::region_lockout(&path)) {
+        let (region, language, name) = match regions {
+            _ if regions & 2 != 0 => (game.region, game.language, ""),
+            _ if regions & 0xC != 0 => (zakuro_core::services::cfg::REGION_EUROPE, game.language, "Europe"),
+            _ if regions & 1 != 0 => (game.region, game.language, ""),
+            _ if regions & 0x20 != 0 => (5, 7, "Korea"),
+            _ if regions & 0x10 != 0 => (4, 6, "China"),
+            _ if regions & 0x40 != 0 => (6, 11, "Taiwan"),
+            _ => (game.region, game.language, ""),
+        };
+        if !name.is_empty() {
+            (game.region, game.language) = (region, language);
+            log::info!("a game for {name}, it starts on a console of its region");
         }
     }
     let profile = profile::find(&profile::titles_dir(), title_id_of(&path)).unwrap_or_default();
