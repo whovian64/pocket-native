@@ -881,6 +881,9 @@ pub(super) unsafe fn draw_overlay(gl: &glow::Context, panel: &mut Panel, overlay
     gl.active_texture(glow::TEXTURE0);
     gl.bind_sampler(0, None);
     gl.enable(glow::BLEND);
+    // the game's last draw may have subtracted or taken the least: black
+    // menu text after Digimon's intro
+    gl.blend_equation(glow::FUNC_ADD);
     gl.blend_func(glow::ONE, glow::ONE_MINUS_SRC_ALPHA);
     gl.enable(glow::SCISSOR_TEST);
     for mesh in &overlay.meshes {
