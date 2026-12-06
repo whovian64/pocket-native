@@ -231,6 +231,11 @@ struct Voice {
     playing: Option<Buffer>,
     /// an ADPCM buffer, decoded when it started.
     decoded: Vec<i16>,
+    /// what it was decoded from: address, length, the history and
+    /// coefficients it started with, its bytes, and the history after. a
+    /// looping buffer comes round again the same, half of what Ocarina of
+    /// Time decoded.
+    decoded_from: Option<(u32, u32, [i16; 2], [i16; 16], Box<[u8]>, [i16; 2])>,
     /// samples left in the buffer being played, and how long it is.
     remaining: u32,
     length: u32,
@@ -267,6 +272,7 @@ impl Default for Voice {
             queue: Vec::new(),
             playing: None,
             decoded: Vec::new(),
+            decoded_from: None,
             remaining: 0,
             length: 0,
             fraction: 0,
@@ -306,12 +312,24 @@ impl Voice {
         if let Some(history) = buffer.adpcm {
             self.history = history;
         }
-        self.decoded.clear();
         if buffer.format == Format::Adpcm {
             let bytes = buffer.length.div_ceil(14) * 8;
-            match memory.physical(buffer.address & !3, bytes) {
-                Some(data) => self.decoded = decode_adpcm(data, buffer.length as usize, &self.coefficients, &mut self.history),
-                None => log::debug!("dsp: an ADPCM buffer at 0x{:08X} is not in memory", buffer.address),
+            let from = (buffer.address, buffer.length, self.history, self.coefficients);
+            match (memory.physical(buffer.address & !3, bytes), &self.decoded_from) {
+                (Some(data), Some((address, length, history, coefficients, raw, after)))
+                    if (*address, *length, *history, *coefficients) == from && **raw == *data =>
+                {
+                    self.history = *after;
+                }
+                (Some(data), _) => {
+                    self.decoded = decode_adpcm(data, buffer.length as usize, &self.coefficients, &mut self.history);
+                    self.decoded_from = Some((from.0, from.1, from.2, from.3, data.into(), self.history));
+                }
+                (None, _) => {
+                    self.decoded.clear();
+                    self.decoded_from = None;
+                    log::debug!("dsp: an ADPCM buffer at 0x{:08X} is not in memory", buffer.address);
+                }
             }
         }
         self.playing = Some(buffer);
@@ -1062,6 +1080,33 @@ mod tests {
         }
         assert!(voice.enabled);
         assert_eq!(voice.current_buffer_id, 9);
+    }
+
+    /// a looping ADPCM buffer decoded once comes out as decoding it every
+    /// time round would, and is decoded again once its bytes change.
+    #[test]
+    fn a_looping_adpcm_buffer_plays_as_decoded_every_time() {
+        let mut memory = silence();
+        memory.0[..16].copy_from_slice(&[0x10, 0x12, 0x30, 0xF1, 0x07, 0x7F, 0x80, 0x01, 0x21, 0x9A, 0x00, 0x45, 0xE3, 0x10, 0x02, 0x6C]);
+        let mut voice = voice_with(&[]);
+        voice.coefficients[2] = 1 << 11;
+        voice.coefficients[4] = 3 << 10;
+        voice.coefficients[5] = -(1 << 9);
+        // 20 samples, eight times round a frame
+        voice.queue.push(Buffer { format: Format::Adpcm, length: 20, looping: true, adpcm: Some([100, 0]), ..buffer(9, 20) });
+        // the first frame starts it
+        voice.play_frame(&mut memory);
+        for change in [false, true] {
+            if change {
+                memory.0[3] ^= 0x5A;
+            }
+            let lap = decode_adpcm(&memory.0[..16], 20, &voice.coefficients, &mut [100, 0]);
+            for _ in 0..3 {
+                voice.play_frame(&mut memory);
+                let expected: Vec<[i16; 2]> = lap.iter().cycle().take(FRAME_SAMPLES).map(|&sample| [sample, sample]).collect();
+                assert_eq!(voice.frame[..], expected[..]);
+            }
+        }
     }
 
     /// a ramp of PCM16 samples, played at half speed, comes out with the
