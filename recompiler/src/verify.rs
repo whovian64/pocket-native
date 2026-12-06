@@ -517,6 +517,8 @@ pub fn verify(name: &str, pristine: &Memory, library: &Library, functions: &[u32
             fpscr: &mut b.cpu.vfp.fpscr,
             host: &HOST,
             user: &mut b as *mut Run as *mut c_void,
+            fastmem: std::ptr::null_mut(),
+            exclusive_value: 0,
         };
         store(&cpu, &mut ctx);
 

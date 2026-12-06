@@ -239,7 +239,7 @@ fn port(path: &str, dir: &Path, options: &Options) {
 #[cfg(feature = "verify")]
 fn check(path: &str, library: &Path, count: usize) {
     let (title, programs) = load(path);
-    let mut library = abi::Library::open(library).unwrap_or_else(|error| {
+    let library = abi::Library::open(library).unwrap_or_else(|error| {
         eprintln!("could not open {}, {error}", library.display());
         exit(1);
     });
