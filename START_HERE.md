@@ -181,6 +181,16 @@ The `.sh` files are the launchers, one per game, and `pocket-native`
 holds the program and the games. They only work together, so copy the
 folder as it is: don't rename anything or move files between the two.
 
+If the games don't show up under Ports (dArkOS lists only what is right
+in `ports`, ArkOS needs **Scan Ports folder on boot** for folders), move
+what's inside `Pocket Native` up one level instead, the launchers and
+`pocket-native` side by side:
+
+```
+roms/ports/Pokémon Omega Ruby.sh
+roms/ports/pocket-native/
+```
+
 Put the card back, restart the handheld's frontend (EmulationStation on
 ArkOS), and your games are under Ports.
 
