@@ -314,11 +314,18 @@ fn scatter(system: &mut System, to: Buffer, bytes: &[u8]) {
 /// one pixel's red, green and blue from its Y, U and V, bit for bit what the
 /// hardware gives.
 fn rgb(c: &[i32; 8], y: i32, u: i32, v: i32) -> [u8; 3] {
+    pixel(c, y, chroma(c, u, v))
+}
+
+/// what U and V add to each channel, for the pixels that share them. the
+/// hardware's ((x >> 3) + k) >> 5 is (x + 8k) >> 8, the offsets go in here
+fn chroma(c: &[i32; 8], u: i32, v: i32) -> [i32; 3] {
+    [c[1] * v + ((c[5] + 0x18) << 3), -c[2] * v - c[3] * u + ((c[6] + 0x18) << 3), c[4] * u + ((c[7] + 0x18) << 3)]
+}
+
+fn pixel(c: &[i32; 8], y: i32, chroma: [i32; 3]) -> [u8; 3] {
     let luma = c[0] * y;
-    let r = ((luma + c[1] * v) >> 3) + c[5] + 0x18;
-    let g = ((luma - c[2] * v - c[3] * u) >> 3) + c[6] + 0x18;
-    let b = ((luma + c[4] * u) >> 3) + c[7] + 0x18;
-    [r, g, b].map(|channel| (channel >> 5).clamp(0, 0xFF) as u8)
+    chroma.map(|channel| ((luma + channel) >> 8).clamp(0, 0xFF) as u8)
 }
 
 /// runs the conversion the title set up.
@@ -389,6 +396,8 @@ fn converted(format: u32, width: usize, lines: usize, [luma, chroma_u, chroma_v,
     // eight lines at a time across the worker threads: on the game's
     // alone, the conversions took a tenth of DKCR's video time
     out.par_chunks_mut(width * 8 * bytes).enumerate().for_each(|(number, out)| {
+        // a copy the pixels written can't alias, read once instead of per pixel
+        let c = &{ *c };
         let mut strip = vec![[0u8; 3]; width * 8];
         let rows = out.len() / (width * bytes);
         for (row, line) in strip.chunks_exact_mut(width).take(rows).enumerate() {
@@ -398,32 +407,45 @@ fn converted(format: u32, width: usize, lines: usize, [luma, chroma_u, chroma_v,
                 let chroma = if format & 1 == 0 { at * width / 2 } else { at / 2 * width / 2 };
                 let (y, u, v) = (&luma[at * width..][..width], &chroma_u[chroma..][..width / 2], &chroma_v[chroma..][..width / 2]);
                 for ((pixels, y), (&u, &v)) in line.as_chunks_mut::<2>().0.iter_mut().zip(y.as_chunks::<2>().0).zip(u.iter().zip(v)) {
-                    pixels[0] = rgb(c, y[0] as i32, u as i32, v as i32);
-                    pixels[1] = rgb(c, y[1] as i32, u as i32, v as i32);
+                    let shared = self::chroma(c, u as i32, v as i32);
+                    pixels[0] = pixel(c, y[0] as i32, shared);
+                    pixels[1] = pixel(c, y[1] as i32, shared);
                 }
             } else {
                 for (pixels, yuyv) in line.as_chunks_mut::<2>().0.iter_mut().zip(interleaved[at * width * 2..][..width * 2].as_chunks::<4>().0) {
-                    pixels[0] = rgb(c, yuyv[0] as i32, yuyv[1] as i32, yuyv[3] as i32);
-                    pixels[1] = rgb(c, yuyv[2] as i32, yuyv[1] as i32, yuyv[3] as i32);
+                    let shared = chroma(c, yuyv[1] as i32, yuyv[3] as i32);
+                    pixels[0] = pixel(c, yuyv[0] as i32, shared);
+                    pixels[1] = pixel(c, yuyv[2] as i32, shared);
                 }
             }
         }
-        let strip = &strip;
-        let order = (0..rows * width).map(|i| if tiled { let (x, y) = tile[i % 64]; strip[y * width + i / 64 * 8 + x] } else { strip[i] });
+        let tile = tiled.then(|| tile.map(|(x, y)| y * width + x));
+        let tile = tile.as_ref();
         match color {
-            ColorFormat::Rgba8 => put::<4>(out, order, alpha, ColorFormat::Rgba8),
-            ColorFormat::Rgb8 => put::<3>(out, order, alpha, ColorFormat::Rgb8),
-            ColorFormat::Rgb5A1 => put::<2>(out, order, alpha, ColorFormat::Rgb5A1),
-            _ => put::<2>(out, order, alpha, ColorFormat::Rgb565),
+            ColorFormat::Rgba8 => put::<4>(out, &strip, width, tile, alpha, ColorFormat::Rgba8),
+            ColorFormat::Rgb8 => put::<3>(out, &strip, width, tile, alpha, ColorFormat::Rgb8),
+            ColorFormat::Rgb5A1 => put::<2>(out, &strip, width, tile, alpha, ColorFormat::Rgb5A1),
+            _ => put::<2>(out, &strip, width, tile, alpha, ColorFormat::Rgb565),
         }
     });
     out
 }
 
-/// pixels encoded one after another, a format a loop of its own
-fn put<const N: usize>(out: &mut [u8], pixels: impl Iterator<Item = [u8; 3]>, alpha: u8, color: zakuro_gpu::format::ColorFormat) {
-    for (to, [r, g, b]) in out.as_chunks_mut::<N>().0.iter_mut().zip(pixels) {
-        color.encode([r, g, b, alpha], to);
+/// a strip's pixels encoded one after another, or in 8x8 tiles, where in
+/// the strip each of a tile's pixels is, a format a loop of its own
+fn put<const N: usize>(out: &mut [u8], strip: &[[u8; 3]], width: usize, tile: Option<&[usize; 64]>, alpha: u8, color: zakuro_gpu::format::ColorFormat) {
+    let out = out.as_chunks_mut::<N>().0;
+    let Some(tile) = tile else {
+        for (to, &[r, g, b]) in out.iter_mut().zip(strip) {
+            color.encode([r, g, b, alpha], to);
+        }
+        return;
+    };
+    for (tiles, left) in out.chunks_mut(64).zip((0..width).step_by(8)) {
+        for (to, &at) in tiles.iter_mut().zip(tile) {
+            let [r, g, b] = strip[left + at];
+            color.encode([r, g, b, alpha], to);
+        }
     }
 }
 
@@ -443,6 +465,24 @@ mod tests {
         // pure red in YUV
         let red = rgb(c, 76, 85, 255);
         assert!(red[0] > 240 && red[1] < 15 && red[2] < 15, "{red:?}");
+    }
+
+    /// the offsets folded into the chroma terms give the hardware's
+    /// arithmetic, every Y, U and V, every standard's coefficients
+    #[test]
+    fn folded_arithmetic_is_the_hardwares() {
+        for c in &STANDARD {
+            let hardware = |y: i32, u: i32, v: i32| {
+                let luma = c[0] * y;
+                let r = ((luma + c[1] * v) >> 3) + c[5] + 0x18;
+                let g = ((luma - c[2] * v - c[3] * u) >> 3) + c[6] + 0x18;
+                let b = ((luma + c[4] * u) >> 3) + c[7] + 0x18;
+                [r, g, b].map(|channel| (channel >> 5).clamp(0, 0xFF) as u8)
+            };
+            for (y, u, v) in (0..256).flat_map(|y| (0..256).flat_map(move |u| (0..256).map(move |v| (y, u, v)))) {
+                assert_eq!(rgb(c, y, u, v), hardware(y, u, v), "{c:?} {y} {u} {v}");
+            }
+        }
     }
 
     /// a line at a time gives what a pixel at a time gave, every input and
