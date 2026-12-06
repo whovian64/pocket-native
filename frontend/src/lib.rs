@@ -227,6 +227,12 @@ pub fn run(mut args: Vec<String>) {
     };
     let (sound, samples) = mpsc::channel();
     sound::play(samples);
+    // cheats.txt beside the game, as Citra and Azahar write them
+    let cheats = std::fs::read_to_string(data.parent().unwrap_or(&data).join("cheats.txt")).map(|text| zakuro_core::cheats::parse(&text)).unwrap_or_default();
+    if !cheats.is_empty() {
+        log::info!("{} cheats in cheats.txt", cheats.len());
+    }
+    menu::set_cheats(cheats.iter().map(|cheat| (cheat.name.clone(), cheat.enabled)).collect());
 
     let font = Font::load();
     let mut menu = Menu::default();
@@ -620,6 +626,9 @@ pub fn run(mut args: Vec<String>) {
             system.set_input(InputState { buttons, circle_x, circle_y, c_stick_x, c_stick_y, touch: touching.then_some((cursor.0 as u16, cursor.1 as u16)), tilt, motion: motion.filter(|_| tilt == (0.0, 0.0)) });
         } else {
             system.set_input(scripted_input(&script, frame_number));
+        }
+        for cheat in cheats.iter().filter(|cheat| menu::cheat_on(&game, &cheat.name, cheat.enabled)) {
+            zakuro_core::cheats::run(&cheat.lines, &mut system.memory, buttons.bits());
         }
         if let Some((from, frames)) = host_profile {
             if frame_number == from {

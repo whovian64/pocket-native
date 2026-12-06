@@ -64,6 +64,9 @@ enum Field {
     Mapping,
     Map(usize),
     Unmap,
+    /// the game's cheats page and a cheat on it.
+    Cheats,
+    Cheat(usize),
 }
 
 const ON_OFF: [&str; 2] = ["Off", "On"];
@@ -116,12 +119,30 @@ enum Page {
     Main,
     Advanced,
     Buttons,
+    Cheats,
+}
+
+/// the game's cheats from its cheats.txt, by name, and whether the file
+/// has each on.
+static CHEATS: std::sync::OnceLock<Vec<(String, bool)>> = std::sync::OnceLock::new();
+
+pub fn set_cheats(cheats: Vec<(String, bool)>) {
+    let _ = CHEATS.set(cheats);
+}
+
+fn cheats() -> &'static [(String, bool)] {
+    CHEATS.get().map_or(&[], Vec::as_slice)
+}
+
+/// whether a cheat is on: as the player left it, else as the file has it.
+pub fn cheat_on(game: &GameSettings, name: &str, default: bool) -> bool {
+    game.cheats.get(name).copied().unwrap_or(default)
 }
 
 impl Field {
     /// picked with A rather than changed with left and right.
     fn action(self) -> bool {
-        matches!(self, Field::Resume | Field::Advanced | Field::Reset | Field::Quit | Field::Restart | Field::Compatible | Field::Defaults | Field::Back | Field::EditControls | Field::Name | Field::Mapping | Field::Unmap)
+        matches!(self, Field::Resume | Field::Advanced | Field::Reset | Field::Quit | Field::Restart | Field::Compatible | Field::Defaults | Field::Back | Field::EditControls | Field::Name | Field::Mapping | Field::Unmap | Field::Cheats)
     }
 }
 
@@ -177,6 +198,7 @@ fn useful(field: Field) -> bool {
         Field::Stretch => zakuro_gpu::second_window() || zakuro_gpu::stacked(),
         Field::Rotation => crate::input::shared().is_none(),
         Field::Power => std::env::var_os("POCKET_NATIVE_POWER").is_some(),
+        Field::Cheats => !cheats().is_empty(),
         _ => true,
     }
 }
@@ -190,7 +212,7 @@ fn sections(page: Page, profile: &Profile) -> Vec<(&'static str, Vec<Field>)> {
             ("Performance", only(vec![Field::FrameCap, Field::Power])),
             ("This game", (0..profile.options.len()).map(Field::Option).collect()),
             ("Controls", only(vec![Field::TouchSpeed, Field::Cursor, Field::Buttons, Field::LeftStick, Field::Dpad, Field::RightStick, Field::ReverseTiltX, Field::ReverseTiltY, Field::TouchControls, Field::EditControls, Field::Mapping])),
-            ("Game", vec![Field::Resume, Field::Advanced, Field::Reset, Field::Quit]),
+            ("Game", only(vec![Field::Resume, Field::Advanced, Field::Cheats, Field::Reset, Field::Quit])),
         ],
         Page::Advanced => vec![
             ("Applies at once", vec![Field::Toggle(0), Field::Toggle(29), Field::Toggle(30), Field::FrameSkip]),
@@ -202,6 +224,7 @@ fn sections(page: Page, profile: &Profile) -> Vec<(&'static str, Vec<Field>)> {
             ("", vec![Field::Restart, Field::Compatible, Field::Defaults, Field::Back]),
         ],
         Page::Buttons => vec![("The handheld's button for each 3DS one", (0..MAPPED.len()).map(Field::Map).collect()), ("", vec![Field::Unmap, Field::Back])],
+        Page::Cheats => vec![("From cheats.txt in the game's folder", (0..cheats().len()).map(Field::Cheat).collect()), ("", vec![Field::Back])],
     }
 }
 
@@ -318,6 +341,11 @@ fn label(field: Field, settings: &Settings, game: &GameSettings, profile: &Profi
             return (format!("3DS {name}"), game.buttons.get(name).map_or("Default".into(), |&key| key_name(key).into()));
         }
         Field::Unmap => ("Every button as it was", String::new()),
+        Field::Cheats => ("Cheats", format!("{} on →", cheats().iter().filter(|(name, on)| cheat_on(game, name, *on)).count())),
+        Field::Cheat(index) => {
+            let (name, on) = &cheats()[index];
+            return (name.clone(), ON_OFF[cheat_on(game, name, *on) as usize].to_owned());
+        }
     };
     (name.to_owned(), value)
 }
@@ -383,7 +411,11 @@ fn change(field: Field, by: isize, settings: &mut Settings, game: &mut GameSetti
             };
         }
         Field::Unmap => game.buttons.clear(),
-        Field::Resume | Field::Advanced | Field::Reset | Field::Quit | Field::Restart | Field::Back | Field::EditControls | Field::Name | Field::Mapping => {}
+        Field::Cheat(index) => {
+            let (name, on) = &cheats()[index];
+            game.cheats.insert(name.clone(), !cheat_on(game, name, *on));
+        }
+        Field::Resume | Field::Advanced | Field::Reset | Field::Quit | Field::Restart | Field::Back | Field::EditControls | Field::Name | Field::Mapping | Field::Cheats => {}
     }
 }
 
@@ -430,6 +462,8 @@ fn help(field: Field, profile: &Profile) -> &str {
         Field::Mapping => "Which of the handheld's buttons press the 3DS's, for this game.",
         Field::Map(_) => "The handheld button that presses this 3DS button in this game. Default follows the A/B layout.",
         Field::Unmap => "Every button back as the controls set them.",
+        Field::Cheats => "Codes in Citra's or Azahar's cheats.txt, put in the game's folder. Ones that change the game's own code do nothing.",
+        Field::Cheat(_) => "On writes this cheat into the game's memory every frame. Some only work while a button is held.",
     }
 }
 
@@ -482,7 +516,11 @@ impl Menu {
 
     /// back from the advanced settings to the entry that opened them.
     fn back(&mut self, profile: &Profile) -> Action {
-        let from = if self.page == Page::Buttons { Field::Mapping } else { Field::Advanced };
+        let from = match self.page {
+            Page::Buttons => Field::Mapping,
+            Page::Cheats => Field::Cheats,
+            _ => Field::Advanced,
+        };
         let fields: Vec<Field> = sections(Page::Main, profile).into_iter().flat_map(|(_, fields)| fields).collect();
         (self.page, self.confirm) = (Page::Main, None);
         self.cursor = fields.iter().position(|&field| field == from).unwrap_or(0);
@@ -538,6 +576,10 @@ impl Menu {
                 (self.page, self.cursor) = (Page::Buttons, 0);
                 Action::Redraw
             }
+            Field::Cheats => {
+                (self.page, self.cursor) = (Page::Cheats, 0);
+                Action::Redraw
+            }
             Field::Back => self.back(profile),
             Field::EditControls => {
                 self.open = false;
@@ -567,6 +609,7 @@ impl Menu {
             Page::Main => ("Pocket Native", "Paused"),
             Page::Advanced => ("Advanced", "This game"),
             Page::Buttons => ("Buttons", "This game"),
+            Page::Cheats => ("Cheats", "This game"),
         };
         canvas.text(BIG, heading, x0 + 14.0, y0 + 7.0, rgba(TEXT, 255), false);
         let mut left = x0 + 14.0 + canvas.measure(BIG, heading) + 16.0;
@@ -798,7 +841,7 @@ mod tests {
         let font = Font::load();
         let canvas = Canvas::new(&font, (640, 480));
         let profile = Profile::default();
-        let long: Vec<String> = [Page::Main, Page::Advanced, Page::Buttons]
+        let long: Vec<String> = [Page::Main, Page::Advanced, Page::Buttons, Page::Cheats]
             .into_iter()
             .flat_map(|page| sections(page, &profile).into_iter().flat_map(|(_, fields)| fields))
             .filter_map(|field| {
@@ -863,5 +906,26 @@ mod tests {
         menu.back(&profile);
         let fields: Vec<Field> = sections(Page::Main, &profile).into_iter().flat_map(|(_, fields)| fields).collect();
         assert_eq!(fields[menu.cursor], Field::Mapping);
+    }
+
+    /// a cheat goes from the file's state to the player's, the page's help
+    /// fits, and back lands on the row that opened it.
+    #[test]
+    fn the_cheats_page_switches_them_and_goes_back() {
+        set_cheats(vec![("Max money".into(), true), ("Moon jump".into(), false)]);
+        let (mut settings, mut game, profile) = (Settings::default(), GameSettings::default(), Profile::default());
+        assert!(cheat_on(&game, "Max money", true) && !cheat_on(&game, "Moon jump", false));
+        change(Field::Cheat(0), 1, &mut settings, &mut game, &profile);
+        change(Field::Cheat(1), 1, &mut settings, &mut game, &profile);
+        assert!(!cheat_on(&game, "Max money", true) && cheat_on(&game, "Moon jump", false));
+        let font = Font::load();
+        let canvas = Canvas::new(&font, (640, 480));
+        for field in [Field::Cheats, Field::Cheat(0)] {
+            assert!(wrap(&canvas, SMALL, help(field, &profile), 400.0 - 28.0).len() <= 2, "{field:?}");
+        }
+        let mut menu = Menu { page: Page::Cheats, ..Menu::default() };
+        menu.back(&profile);
+        let fields: Vec<Field> = sections(Page::Main, &profile).into_iter().flat_map(|(_, fields)| fields).collect();
+        assert_eq!(fields[menu.cursor], Field::Cheats);
     }
 }
