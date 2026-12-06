@@ -4398,15 +4398,16 @@ impl Gles {
     }
 
     fn write_back<M: GpuMemory>(&mut self, memory: &mut M, dirty: Vec<usize>) -> Result<(), String> {
+        // nothing to write, the GL thread's work needn't be waited on
+        if dirty.is_empty() {
+            return Ok(());
+        }
         if !self.worker.here() {
             let worker = self.worker.clone();
             wait_from("write_back");
             return worker.run(|| self.write_back(memory, dirty));
         }
         let _timed = timed(5);
-        if dirty.is_empty() {
-            return Ok(());
-        }
         sim_wait(&self.gl);
         self.current()?;
         for index in dirty {
