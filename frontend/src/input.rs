@@ -713,25 +713,27 @@ pub fn controls(keys: &HashSet<u16>, axes: &[i32; 8], settings: &Settings, mappi
             buttons |= button;
         }
     }
-    let (x, y) = match dpad(keys) {
-        (across, down) if settings.dpad == Dpad::CirclePad && (across, down) != (0.0, 0.0) => (across, -down),
-        _ if RADIAL.load(std::sync::atomic::Ordering::Relaxed) => {
-            let (x, y) = circle(axes[0], axes[1]);
-            (x, -y)
-        }
-        _ => (stick(axes[0]), -stick(axes[1])),
+    let (x, y) = if RADIAL.load(std::sync::atomic::Ordering::Relaxed) {
+        let (x, y) = circle(axes[0], axes[1]);
+        (x, -y)
+    } else {
+        (stick(axes[0]), -stick(axes[1]))
     };
-    match settings.left_stick {
-        Stick::CirclePad => (buttons, x, y),
+    let (x, y) = match settings.left_stick {
+        Stick::CirclePad => (x, y),
         Stick::Dpad => {
             for (pushed, button) in [(x < -0.5, PadState::LEFT), (x > 0.5, PadState::RIGHT), (y > 0.5, PadState::UP), (y < -0.5, PadState::DOWN)] {
                 if pushed {
                     buttons |= button;
                 }
             }
-            (buttons, 0.0, 0.0)
+            (0.0, 0.0)
         }
-        Stick::Touch => (buttons, 0.0, 0.0),
+        Stick::Touch => (0.0, 0.0),
+    };
+    match dpad(keys) {
+        (across, down) if settings.dpad == Dpad::CirclePad && (across, down) != (0.0, 0.0) => (buttons, across, -down),
+        _ => (buttons, x, y),
     }
 }
 
@@ -892,5 +894,17 @@ mod tests {
         assert_eq!(pressed(&[START]), PadState::empty());
         // B as the controls have it, from the handheld's A under Xbox
         assert_eq!(pressed(&[A]), PadState::B);
+    }
+
+    /// the d-pad as the circle pad works whatever the left stick is set to
+    #[test]
+    fn the_dpad_moves_the_circle_pad_with_the_stick_elsewhere() {
+        use crate::settings::{Dpad, Settings, Stick};
+        use zakuro_core::services::hid::PadState;
+        for left_stick in [Stick::CirclePad, Stick::Dpad, Stick::Touch] {
+            let settings = Settings { dpad: Dpad::CirclePad, left_stick, ..Settings::default() };
+            let (buttons, x, y) = super::controls(&[RIGHT, UP].into_iter().collect(), &[0; 8], &settings, &Default::default());
+            assert_eq!((buttons, x, y), (PadState::empty(), 1.0, 1.0), "{left_stick:?}");
+        }
     }
 }
