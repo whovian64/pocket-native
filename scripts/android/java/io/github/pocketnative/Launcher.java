@@ -145,11 +145,19 @@ public final class Launcher extends Activity {
         view.setOnItemLongClickListener((parent, row, position, id) -> {
             File game = games.get(position);
             new AlertDialog.Builder(this).setTitle(name(game))
-                    .setItems(new String[] {"Add to the home screen", "Copy to a handheld or another phone"}, (dialog, which) -> {
+                    .setItems(new String[] {"Add to the home screen", "Copy to a handheld or another phone", "Delete"}, (dialog, which) -> {
                         if (which == 0) {
                             pin(game);
                         } else if (gameProcess() != 0 || busyBuilding()) {
                             Toast.makeText(this, gameProcess() != 0 ? "Close the game first, its saves go too" : "Wait for the build to finish", Toast.LENGTH_LONG).show();
+                        } else if (which == 2) {
+                            new AlertDialog.Builder(this).setTitle("Delete " + name(game) + "?")
+                                    .setMessage("The game and its saves go from this phone. To keep the saves, copy it to a handheld or a folder first.")
+                                    .setPositiveButton("Delete", (picked, button) -> {
+                                        deleteAll(game);
+                                        refresh();
+                                    })
+                                    .setNegativeButton("Cancel", null).show();
                         } else {
                             new AlertDialog.Builder(this).setTitle("Copy to a handheld")
                                     .setMessage("Pick a folder: the handheld card's ports folder, in a card reader, or any folder to copy from later. A Pocket Native folder goes there as the kit makes it, with this game, its saves, and Pocket Native " + version() + " for handhelds. Another phone adds it with Add a game, A folder the kit built.")
