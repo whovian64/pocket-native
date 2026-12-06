@@ -1,6 +1,7 @@
 //! the emulated console, CPU, memory, HLE kernel, HLE services and GPU, and
 //! the loop that drives them.
 
+pub mod cheats;
 pub mod cro;
 pub mod dual;
 pub mod hints;
