@@ -132,7 +132,7 @@ fn pad_among(devices: &str) -> Option<(String, String)> {
     blocks.into_iter().find_map(|block| {
         // the name comes in quotes
         let name = block.lines().find_map(|line| line.strip_prefix("N: Name="))?.trim_matches('"');
-        if !name.contains("Gamepad") && !name.contains("Controller") && !name.contains("Joypad") && !name.contains("joypad") && !h700_pad(name) && !rk3562_pad(name) && !miyoo_pad(name) && name != "muOS-Keys" {
+        if !name.contains("Gamepad") && !name.contains("Controller") && !name.contains("Joypad") && !name.contains("joypad") && name != "play_joystick" && !h700_pad(name) && !rk3562_pad(name) && !miyoo_pad(name) && name != "muOS-Keys" {
             return None;
         }
         let handlers = block.lines().find_map(|line| line.strip_prefix("H: Handlers="))?;
@@ -767,6 +767,18 @@ mod tests {
             .collect::<Vec<_>>()
             .join("\n");
         assert_eq!(pad_among(&devices), Some(("/dev/input/event4".to_owned(), "TRIMUI Player1".to_owned())));
+    }
+
+    #[test]
+    fn an_r36s_clones_play_joystick_is_found() {
+        // the devices an R36S clone listed in #126
+        let devices = ["rk805 pwrkey", "headset-keys", "rockchip-rk817 Headset", "adc-keys", "play_joystick", "zed_keyboard"]
+            .iter()
+            .enumerate()
+            .map(|(i, name)| format!("I: Bus=0019 Vendor=0001 Product=0001 Version=0100\nN: Name=\"{name}\"\nH: Handlers=event{i}\n"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert_eq!(pad_among(&devices), Some(("/dev/input/event4".to_owned(), "play_joystick".to_owned())));
     }
 
     #[test]
