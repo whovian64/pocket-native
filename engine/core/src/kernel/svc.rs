@@ -823,6 +823,9 @@ fn arbitrate_address(system: &mut System) {
     };
     thread.status = ThreadStatus::WaitArbiter;
     thread.wait_syscall = Some(WaitSyscall::ArbitrateAddress);
+    if let Some(at) = thread.wakeup_at {
+        system.kernel.timeout_at(at);
+    }
     system.kernel.reschedule_pending = true;
 }
 

@@ -121,10 +121,14 @@ pub struct Kernel {
     /// pulse events and timers signalled since the last schedule, which
     /// clear once it released whatever waited on them.
     pub pulsed: Vec<ObjectId>,
-    /// the objects' and threads' counts after the last schedule, and the
+    /// the objects' count and the waits' after the last schedule, and the
     /// earliest a thread it left waiting times out: until one moves, no wait
     /// can end.
     swept: ((u64, u64), u64),
+    /// counts waits begun and threads ended, either can end a wait at once.
+    /// a sleep only moves the earliest timeout: Kirby: Planet Robobot's
+    /// threads sleep 100 us at a time, every one swept them all.
+    waits: u64,
 }
 
 impl Kernel {
@@ -159,6 +163,7 @@ impl Kernel {
             timer_changes: 0,
             pulsed: Vec::new(),
             swept: ((u64::MAX, u64::MAX), 0),
+            waits: 0,
         }
     }
 
@@ -283,12 +288,14 @@ impl Kernel {
     /// highest-priority runnable thread.
     pub fn schedule(&mut self, cpu: &mut Cpu, tick: u64) -> bool {
         self.fire_timers(tick);
-        if self.swept.0 != (self.objects.changes(), self.threads.changes) || tick >= self.swept.1 {
+        // with neither moved only a timeout can end a wait
+        let moved = self.swept.0 != (self.objects.changes(), self.waits);
+        if moved || tick >= self.swept.1 {
             let mut live = std::mem::take(&mut self.live);
             live.retain(|&id| self.threads[id as usize].status != ThreadStatus::Dead);
             let mut until = u64::MAX;
             for &id in &live {
-                if !self.try_satisfy_wait(id, tick) && self.threads[id as usize].status.is_blocked() {
+                if !self.try_satisfy_wait(id, tick, moved) && self.threads[id as usize].status.is_blocked() {
                     until = until.min(self.threads[id as usize].wakeup_at.unwrap_or(u64::MAX));
                 }
             }
@@ -388,7 +395,7 @@ impl Kernel {
             }
             (None, None) => false,
         };
-        self.swept.0 = (self.objects.changes(), self.threads.changes);
+        self.swept.0 = (self.objects.changes(), self.waits);
         switched
     }
 
@@ -533,8 +540,9 @@ impl Kernel {
         outlook
     }
 
-    /// checks one blocked thread's condition and unblocks it if satisfied.
-    fn try_satisfy_wait(&mut self, id: ThreadId, tick: u64) -> bool {
+    /// checks one blocked thread's condition and unblocks it if satisfied,
+    /// what it waits on only when something moved that could signal it.
+    fn try_satisfy_wait(&mut self, id: ThreadId, tick: u64, moved: bool) -> bool {
         let thread = &self.threads[id as usize];
         if !thread.status.is_blocked() {
             return false;
@@ -553,7 +561,7 @@ impl Kernel {
             ThreadStatus::WaitSync => {
                 let wait_all = thread.wait_all;
                 let mut objects = thread.wait_objects.iter();
-                let satisfied = if wait_all {
+                let satisfied = moved && if wait_all {
                     objects.all(|&object| self.is_signaled(object, id))
                 } else {
                     objects.any(|&object| self.is_signaled(object, id))
@@ -681,6 +689,7 @@ impl Kernel {
         thread.wakeup_at = timeout_ticks.map(|t| tick.saturating_add(t));
         thread.wait_result = None;
         thread.status = ThreadStatus::WaitSync;
+        self.waits += 1;
         self.reschedule_pending = true;
         self.priorities_stale = true;
     }
@@ -783,13 +792,21 @@ impl Kernel {
         thread.clear_wait();
         thread.wakeup_at = Some(tick.saturating_add(ticks));
         thread.status = ThreadStatus::Sleeping;
+        self.timeout_at(tick.saturating_add(ticks));
         self.reschedule_pending = true;
     }
 
     /// ends a thread, which gives back every mutex it holds, all the way
     /// down, the way the console's kernel does. one held by a dead thread
     /// would block whoever waits on it next forever.
+    /// a thread waiting no longer than tick, which the next schedule wakes
+    /// once it passes.
+    pub(crate) fn timeout_at(&mut self, tick: u64) {
+        self.swept.1 = self.swept.1.min(tick);
+    }
+
     pub fn end_thread(&mut self, id: ThreadId) {
+        self.waits += 1;
         self.end_wait(id);
         let thread = &mut self.threads[id as usize];
         let first = thread.status != ThreadStatus::Dead;
