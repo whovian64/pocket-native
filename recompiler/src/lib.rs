@@ -38,7 +38,7 @@ pub mod thumb;
 pub mod verify;
 
 use discover::Program;
-use rom::{DirEntry, Error, FileEntry, RomFs, Title};
+use rom::{u32_at, DirEntry, Error, FileEntry, RomFs, Title};
 
 /// the title's programs, the executable first and then its modules, each
 /// named and ready for discovery.
@@ -86,16 +86,39 @@ pub fn module_files(title: &Title) -> Vec<(cro::Module, Vec<u8>)> {
     }
     files
         .into_iter()
-        .filter_map(|file| {
-            let bytes = title.read_romfs(&file, 0, file.data_size as usize)?;
-            Some((cro::parse(&bytes)?, bytes))
+        .filter(|file| !file.name.to_ascii_lowercase().ends_with(".sarc") || title.read_romfs(file, 0, 12).is_some_and(|head| packed(&head).is_some()))
+        .filter_map(|file| title.read_romfs(&file, 0, file.data_size as usize))
+        .flat_map(|bytes| match packed(&bytes) {
+            Some(count) => unpack(&bytes, count),
+            None => vec![bytes],
+        })
+        .filter_map(|bytes| Some((cro::parse(&bytes)?, bytes)))
+        .collect()
+}
+
+/// how many files a "SARC" archive with a "CRC" table holds, Smash Bros.
+/// keeps its modules in one
+fn packed(bytes: &[u8]) -> Option<usize> {
+    (bytes.get(..4)? == b"SARC" && bytes.get(8..12)? == b"CRC\0").then(|| u32_at(bytes, 4) as usize)
+}
+
+/// the files of such an archive: from +0x10 each one's hash, offset, size
+/// and size packed, packed with zlib
+fn unpack(bytes: &[u8], count: usize) -> Vec<Vec<u8>> {
+    (0..count)
+        .filter_map(|i| {
+            let entry = bytes.get(0x10 + 16 * i..0x20 + 16 * i)?;
+            let (offset, size, packed) = (u32_at(entry, 4) as usize, u32_at(entry, 8) as usize, u32_at(entry, 12) as usize);
+            let out = miniz_oxide::inflate::decompress_to_vec_zlib_with_limit(bytes.get(offset..offset.checked_add(packed)?)?, size).ok()?;
+            (out.len() == size).then_some(out)
         })
         .collect()
 }
 
 fn find_modules(romfs: &RomFs, dir: &DirEntry, files: &mut Vec<FileEntry>) {
     for (_, file) in romfs.files(dir) {
-        if file.name.to_ascii_lowercase().ends_with(".cro") {
+        let name = file.name.to_ascii_lowercase();
+        if name.ends_with(".cro") || name.ends_with(".sarc") {
             files.push(file);
         }
     }
