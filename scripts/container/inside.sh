@@ -10,6 +10,8 @@ FONT_URL=https://raw.githubusercontent.com/azahar-emu/azahar/c9e1e946a0b5d30a58a
 # and their open-source Mii parts, heads with no faces, for Mii heads where
 # the console's own aren't given
 MII_URL=https://raw.githubusercontent.com/azahar-emu/azahar/c9e1e946a0b5d30a58ae14dee83c1f203a49622d/externals/open_source_archives/include/mii.app.romfs.h
+# from GitHub, else jsDelivr's copy of the same commit
+get() { curl -sSfL "$1" -o "$2" || curl -sSfL "$(sed 's#^https://raw.githubusercontent.com/\([^/]*\)/\([^/]*\)/\([^/]*\)/#https://cdn.jsdelivr.net/gh/\1/\2@\3/#' <<< "$1")" -o "$2"; }
 
 rom="$1"
 keys="${2:-}"
@@ -102,7 +104,7 @@ fi
 
 if [ ! -f /work/shared_font.bin ]; then
     echo "== making the system font"
-    curl -sSfL "$FONT_URL" -o /work/shared_font.app.romfs.h
+    get "$FONT_URL" /work/shared_font.app.romfs.h
     python3 tools/make_shared_font.py /work/shared_font.app.romfs.h /work/shared_font.bin
 fi
 
@@ -134,7 +136,7 @@ if [ ! -f /work/mii_parts.dat ] && [ -n "$keys" ]; then
     python3 tools/mii_download.py "$keys" /work/mii_parts.dat || true
 fi
 if [ ! -f /work/mii_parts.dat ] && [ ! -f /work/mii_placeholder.dat ]; then
-    curl -sSfL "$MII_URL" -o /work/mii.app.romfs.h && python3 tools/mii_parts.py /work/mii.app.romfs.h /work/mii_placeholder.dat || echo "== no Mii placeholder, Mii heads stay blank"
+    get "$MII_URL" /work/mii.app.romfs.h && python3 tools/mii_parts.py /work/mii.app.romfs.h /work/mii_placeholder.dat || echo "== no Mii placeholder, Mii heads stay blank"
 fi
 for sysdata in "$pn"/games/*/sysdata; do
     if [ -f /work/mii_parts.dat ]; then
