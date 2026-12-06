@@ -72,6 +72,13 @@ fn shared_font(system: &mut System) -> Option<(u32, u32)> {
         .map(std::path::PathBuf::from)
         .chain(SHARED_FONT_PATHS.iter().filter_map(|path| Some(data_dir.as_ref()?.join(path))))
         .find_map(|path| std::fs::read(path).ok());
+    // a bare .bcfnt gets the header the system keeps before the font: the
+    // font's kind (standard, Chinese, Korean, Taiwanese) and its size
+    let kind = match system.config.region { 4 => 2, 5 => 3, 6 => 4, _ => 1 };
+    let dump = dump.map(|data| match &data.get(..4) {
+        Some(b"CFNT" | b"CFNU") => [&[0; 4][..], &u32::to_le_bytes(kind), &(data.len() as u32).to_le_bytes(), &[0; 0x74], &data].concat(),
+        _ => data,
+    });
 
     let data = match dump {
         Some(mut data) if data.len() > 0x84 && matches!(&data[0x80..0x84], b"CFNU" | b"CFNT") => {
