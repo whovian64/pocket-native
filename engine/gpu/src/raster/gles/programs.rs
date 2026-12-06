@@ -759,7 +759,7 @@ pub(super) fn build_program(gl: &glow::Context, vertex: &str, fragment: &str, ca
                     });
                     drop(_compiling);
                     let again = build_program(gl, vertex, fragment, None);
-                    log::warn!("a program the driver turned down with no reason, from fresh stages: {}", if again.is_ok() { "linked" } else { "turned down again" });
+                    log::warn!("a program the driver turned down with no reason, from fresh stages: {}, on {}", if again.is_ok() { "linked" } else { "turned down again" }, std::thread::current().name().unwrap_or("?"));
                     // twice is the program, not a burst: Dream Team's last
                     // half on Adreno 735 every start, until the driver
                     // aborted. Mali r13p0 says nothing when short of memory
