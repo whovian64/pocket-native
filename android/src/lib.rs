@@ -301,7 +301,18 @@ fn button(key: Keycode) -> Option<u16> {
         Keycode::ButtonSelect => SELECT,
         Keycode::ButtonStart => START,
         // Back too, which a phone has in place of FN
-        Keycode::ButtonMode | Keycode::Menu | Keycode::Back => FN,
+        Keycode::ButtonMode | Keycode::Menu | Keycode::Back | Keycode::Escape => FN,
+        // a keyboard's, laid out as Citra's and Azahar's, its arrows coming as the d-pad
+        Keycode::A => A,
+        Keycode::S => B,
+        Keycode::Z => X,
+        Keycode::X => Y,
+        Keycode::Q => L1,
+        Keycode::W => R1,
+        Keycode::Keycode1 => L2,
+        Keycode::Keycode2 => R2,
+        Keycode::M | Keycode::Enter => START,
+        Keycode::N => SELECT,
         Keycode::DpadUp | Keycode::DpadDown | Keycode::DpadLeft | Keycode::DpadRight => {
             HATS_AS_KEYS.store(true, Ordering::Relaxed);
             match key {
