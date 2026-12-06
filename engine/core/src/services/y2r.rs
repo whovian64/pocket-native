@@ -313,6 +313,7 @@ fn scatter(system: &mut System, to: Buffer, bytes: &[u8]) {
 
 /// one pixel's red, green and blue from its Y, U and V, bit for bit what the
 /// hardware gives.
+#[cfg(test)]
 fn rgb(c: &[i32; 8], y: i32, u: i32, v: i32) -> [u8; 3] {
     pixel(c, y, chroma(c, u, v))
 }
