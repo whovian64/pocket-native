@@ -368,6 +368,13 @@ fn title_id(game: &Path) -> Result<String, String> {
         return Err(format!("{} is not a .3ds/.cci image", game.display()));
     }
     let id = u64::from_le_bytes(header[0x108..0x110].try_into().unwrap());
+    // an update or DLC alone has the code but little of the game's files:
+    // white screens and nothing on the bottom one
+    match id >> 32 {
+        0x0004_000E => return Err(format!("{id:016X} is an update, not the game: build from the game's own .3ds/.cia")),
+        0x0004_008C => return Err(format!("{id:016X} is DLC, not the game: build from the game's own .3ds/.cia")),
+        _ => {}
+    }
     let first = u32::from_le_bytes(header[0x120..0x124].try_into().unwrap()) as u64 * 0x200;
     let mut ncch = [0u8; 0x200];
     file.seek(SeekFrom::Start(first)).and_then(|_| file.read_exact(&mut ncch)).map_err(|_| "the image's first partition is cut short")?;
