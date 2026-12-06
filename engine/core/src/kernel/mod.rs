@@ -62,6 +62,8 @@ pub struct Kernel {
     pub threads: Threads,
     /// what outlook found, and what it found it from.
     outlook: std::cell::Cell<Option<(OutlookFrom, Outlook)>>,
+    /// what core1_ready found, and from what.
+    core1: std::cell::Cell<Option<((u64, usize, bool), bool)>>,
     /// the threads not dead yet, in the order they were made.
     live: Vec<ThreadId>,
     pub current_thread: Option<ThreadId>,
@@ -138,6 +140,7 @@ impl Kernel {
             handles: HandleTable::default(),
             threads: Threads::default(),
             outlook: std::cell::Cell::new(None),
+            core1: std::cell::Cell::new(None),
             live: Vec::new(),
             current_thread: None,
             next_tls_slot: 0,
@@ -753,7 +756,17 @@ impl Kernel {
 
     /// whether a thread of the second core's is ready to run.
     pub fn core1_ready(&self) -> bool {
-        self.two_cores && self.live.iter().map(|&id| &self.threads[id as usize]).any(|t| core_of(t) == 1 && t.is_runnable())
+        // the step asks on every idle turn, the answer kept until a thread
+        // changes
+        let key = (self.threads.changes, self.live.len(), self.two_cores);
+        if let Some((seen, ready)) = self.core1.get().filter(|_| !crate::dual::any_active()) {
+            if seen == key {
+                return ready;
+            }
+        }
+        let ready = self.two_cores && self.live.iter().map(|&id| &self.threads[id as usize]).any(|t| core_of(t) == 1 && t.is_runnable());
+        self.core1.set(Some((key, ready)));
+        ready
     }
 
     /// whether a thread of the third core's is ready to run, on its own
