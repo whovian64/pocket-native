@@ -496,27 +496,29 @@ fn render<const N: usize>(out: &mut [[i16; 2]], fraction: &mut u32, remaining: &
         *remaining -= count as u32;
         return count;
     }
-    let mut played = 0;
-    for sample in out.iter_mut() {
-        let at = (length - *remaining) as usize;
-        let x0 = input(at);
-        let x = if !interpolate || *fraction == 0 {
-            x0
+    // each output sample k falls at from + k step, in 2^-32 input samples
+    // past the whole one the voice is at, those short of the end play
+    let (at, from, left) = ((length - *remaining) as usize, *fraction as u64, (*remaining as u64) << 32);
+    let count = if step == 0 { out.len() } else { ((left - from).div_ceil(step) as usize).min(out.len()) };
+    for (k, sample) in out[..count].iter_mut().enumerate() {
+        let position = from + k as u64 * step;
+        let (index, part) = (at + (position >> 32) as usize, position as u32 as i64);
+        let x0 = input(index);
+        let x = if interpolate && part != 0 {
+            let x1 = input(index + 1);
+            std::array::from_fn(|c| (x0[c] as i64 + (((x1[c] as i64 - x0[c] as i64) * part) >> 32)) as i16)
         } else {
-            let x1 = input(at + 1);
-            std::array::from_fn(|c| (x0[c] as i64 + (((x1[c] as i64 - x0[c] as i64) * *fraction as i64) >> 32)) as i16)
+            x0
         };
         *sample = [x[0], x[N - 1]];
-        played += 1;
-        let input = *fraction as u64 + step;
-        let consumed = ((input >> 32) as u32).min(*remaining);
-        *fraction = (input - ((consumed as u64) << 32)).min(u32::MAX as u64) as u32;
-        *remaining -= consumed;
-        if *remaining == 0 {
-            break;
-        }
     }
-    played
+    let end = from.saturating_add((count as u64).saturating_mul(step));
+    if end >= left {
+        (*fraction, *remaining) = ((end - left).min(u32::MAX as u64) as u32, 0);
+    } else {
+        (*fraction, *remaining) = (end as u32, *remaining - (end >> 32) as u32);
+    }
+    count
 }
 
 /// what one voice adds to the mixes in a frame, all that mixing needs, so
