@@ -3638,17 +3638,21 @@ impl Gles {
         let mut others = self.adopt_all(index, from, to)?;
         // a depth buffer a colour buffer is drawn over is another buffer's
         // memory by now, as one a fill runs over is: Kid Icarus draws a small
-        // colour buffer where its scene's depth was, every frame
-        if matches!(self.surfaces[index].kind, Kind::Color(_)) && crate::fast_with(crate::speedup::CLEARS) {
-            for &other in &others {
+        // colour buffer where its scene's depth was, every frame. and a
+        // colour buffer inside a depth buffer drawn over it, shown by then:
+        // Smash draws its top screen's depth where its bottom screen was
+        if crate::fast_with(crate::speedup::CLEARS) {
+            let target = &self.surfaces[index];
+            let (depth, start, end) = (matches!(target.kind, Kind::Depth(_)), target.addr as u64, target.addr as u64 + target.size() as u64);
+            let gone = |s: &Surface| matches!(s.kind, Kind::Depth(_)) != depth && (!depth || (start <= s.addr as u64 && s.addr as u64 + s.size() as u64 <= end));
+            let (dropped, kept): (Vec<usize>, Vec<usize>) = others.into_iter().partition(|&other| gone(&self.surfaces[other]));
+            for other in dropped {
                 let s = &mut self.surfaces[other];
-                if matches!(s.kind, Kind::Depth(_)) {
-                    s.shadow.resize(s.size() as usize, 0);
-                    memory.read(s.addr, &mut s.shadow);
-                    (s.dirty, s.checked, s.picture) = (None, false, None);
-                }
+                s.shadow.resize(s.size() as usize, 0);
+                memory.read(s.addr, &mut s.shadow);
+                (s.dirty, s.checked, s.picture) = (None, false, None);
             }
-            others.retain(|&other| !matches!(self.surfaces[other].kind, Kind::Depth(_)));
+            others = kept;
         }
         if !others.is_empty() {
             self.write_back(memory, others)?;
