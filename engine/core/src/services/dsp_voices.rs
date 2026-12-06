@@ -476,7 +476,8 @@ impl Voice {
     /// what mixing needs of what the voice played this frame, which takes
     /// its gains' fades.
     fn take_mix(&mut self) -> Option<VoiceMix> {
-        let from = [0, 1, 2].map(|index| self.ramp[index].take());
+        // gains set again unchanged, as OoT does every frame, need no fade
+        let from = [0, 1, 2].map(|index| self.ramp[index].take().filter(|from| *from != self.gain[index]));
         (self.enabled && (from.iter().any(Option::is_some) || self.gain.iter().any(|gains| *gains != [0.0; 4])))
             .then_some(VoiceMix { frame: self.frame, gains: self.gain, from })
     }
