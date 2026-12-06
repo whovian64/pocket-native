@@ -743,7 +743,9 @@ pub fn run(mut args: Vec<String>) {
             break;
         }
         next += frame;
-        if probe.is_some() {
+        // ZAKURO_PROBE_PACED keeps a probe to the panel's pace, for loads that take real time
+        static PACED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        if probe.is_some() && !*PACED.get_or_init(|| std::env::var_os("ZAKURO_PROBE_PACED").is_some()) {
             continue;
         }
         // a frame lasts as long as the panel's refresh, and the frames move
