@@ -248,7 +248,9 @@ pub(super) static RENDERER: std::sync::OnceLock<String> = std::sync::OnceLock::n
 /// not all do. One with the older Malis on Linux, the RX6H's having crashed
 /// with two, and on four cores; more with more cores, and at least three on
 /// Android, where the RG DS's Mali-G52 built its stand-ins in 15 s rather
-/// than 36 with them.
+/// than 36 with them. One on Adreno, whose driver turned down one link in
+/// three with no reason and then aborted in a compiler thread with three
+/// (#108).
 pub(super) fn compilers() -> usize {
     static COUNT: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
     *COUNT.get_or_init(|| {
@@ -258,6 +260,7 @@ pub(super) fn compilers() -> usize {
         // busy
         let spare = std::thread::available_parallelism().map_or(1, |cores| cores.get()).saturating_sub(2) / 2;
         let default = match () {
+            _ if renderer.contains("Adreno") => 1,
             _ if cfg!(target_os = "android") => spare.clamp(3, 4),
             _ if bifrost => 1,
             _ => spare.clamp(1, 4),
