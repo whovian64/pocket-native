@@ -119,18 +119,26 @@ impl Pacer {
         if behind > self.over {
             self.dropped += self.stretch.skip((behind - self.to) as usize);
         }
-        // short, by what the device holds and twice as hard: by all that's
-        // behind, a title at 60% settled with the device under a period
-        let wanted = if queued < self.target { 1.0 + 2.0 * (self.target - queued) / self.target } else { 1.0 + (self.target - behind) / self.target };
-        let wanted = wanted.clamp(0.75, 2.5);
-        self.ratio += (wanted - self.ratio) * 0.1;
-        // within half the target either way the sound goes out as it came:
-        // every stretched segment is a splice, and a steady one every 23 ms
-        // made a game's square waves choppy. below, only what the device
-        // holds counts, so a title kept slow, a video, is stretched before
-        // the device runs dry, and above, what the stretcher holds back too
-        let near = queued >= self.target / 2.0 && behind <= self.target * 1.5 + (SEGMENT + SEEK) as f64;
-        let ratio = if near { 1.0 } else { self.ratio };
+        // short, by what the device holds, harder the emptier it is: a title
+        // kept slow, a video, settles at a steady ratio with the device over
+        // half full. over, by all that's behind, what the stretcher holds
+        // back too. between, the sound goes out as it came: every stretched
+        // segment is a splice, and a steady one every 23 ms made a game's
+        // square waves choppy
+        let (low, high) = (self.target * 0.6, self.target * 1.5 + (SEGMENT + SEEK) as f64);
+        let wanted = if queued < low {
+            1.0 + 4.0 * (low - queued) / self.target
+        } else if behind > high {
+            1.0 - (behind - high) / self.target
+        } else {
+            1.0
+        };
+        self.ratio += (wanted.clamp(0.75, 2.5) - self.ratio) * 0.1;
+        // applied once well off one and left once back near it: switched by
+        // the device's level, a title at 75% went from one to the other 15
+        // times a second
+        let off = (self.ratio - 1.0).abs();
+        let ratio = if off > 0.05 || (self.applied != 1.0 && off > 0.01) { self.ratio } else { 1.0 };
         self.applied = ratio;
         self.chunk.clear();
         self.stretch.stretch(ratio, &mut self.chunk);
@@ -387,6 +395,9 @@ struct Stretch {
     input: Vec<[f32; 2]>,
     at: f64,
     tail: Vec<[f32; 2]>,
+    /// the last segment moved off where it was due, stretched or after a
+    /// skip, so the next one looks for where it continues it.
+    moved: bool,
 }
 
 impl Stretch {
@@ -405,6 +416,7 @@ impl Stretch {
     fn skip(&mut self, frames: usize) -> usize {
         let frames = frames.min(self.pending());
         self.at += frames as f64;
+        self.moved |= frames > 0;
         frames
     }
 
@@ -417,7 +429,7 @@ impl Stretch {
                 break;
             }
             let mut best = (f32::MIN, base);
-            if self.tail.is_empty() || ratio == 1.0 {
+            if self.tail.is_empty() || (ratio == 1.0 && !self.moved) {
                 best.1 = base;
             } else {
                 for start in (base.saturating_sub(SEEK)..=base + SEEK).step_by(4) {
@@ -445,7 +457,10 @@ impl Stretch {
                 out.push(mixed.map(|value| value.clamp(-32768.0, 32767.0) as i16));
             }
             self.tail = self.input[start + HOP..start + SEGMENT].to_vec();
-            self.at += step;
+            // one to one, on from where the segment really began, so the next
+            // lines up with it exactly
+            self.at = if ratio == 1.0 { (start + HOP) as f64 } else { self.at + step };
+            self.moved = ratio != 1.0;
         }
         let used = (self.at as usize).saturating_sub(SEEK);
         if used > 0 {
@@ -507,6 +522,13 @@ mod tests {
     /// ends, in seconds, counting what waits in the channel, in the pacer and
     /// in the device.
     fn run((capacity, period, target): (usize, usize, f64), speed: f64, minutes: f64, all_at_once: bool) -> (f64, usize) {
+        let (behind, dry, _) = run_counted((capacity, period, target), speed, minutes, all_at_once);
+        (behind, dry)
+    }
+
+    /// run, and how many times the pacer went from leaving the sound as it
+    /// came to stretching it or back.
+    fn run_counted((capacity, period, target): (usize, usize, f64), speed: f64, minutes: f64, all_at_once: bool) -> (f64, usize, usize) {
         let mut device = Simulated { capacity, period, target, queued: 0, played: 0, dry: 0 };
         let mut pacer = Pacer::new(device.target(), device.catch_up());
         let per_frame = (AUDIO_SAMPLE_RATE / 60.0) as usize;
@@ -522,6 +544,7 @@ mod tests {
             }
         };
         let end = (AUDIO_SAMPLE_RATE * 60.0 * minutes) as usize;
+        let mut flips = 0;
         while device.played < end {
             catch_up(device.played, &mut channel);
             let Some(first) = channel.pop_front() else {
@@ -538,10 +561,22 @@ mod tests {
                 input.extend(channel.drain(..).flatten());
             }
             // the write waits for room, and the title goes on meanwhile
+            let was = pacer.applied == 1.0;
             pacer.take(&mut device, &input);
+            flips += usize::from(was != (pacer.applied == 1.0));
         }
         let waiting: usize = channel.iter().map(Vec::len).sum();
-        ((waiting as f64 + pacer.stretch.pending() as f64 + device.queued as f64 / pacer.ratio) / AUDIO_SAMPLE_RATE, device.dry)
+        ((waiting as f64 + pacer.stretch.pending() as f64 + device.queued as f64 / pacer.ratio) / AUDIO_SAMPLE_RATE, device.dry, flips)
+    }
+
+    /// a title kept slow is stretched steadily, not stretched and let
+    /// through by turns: every turn back is a splice
+    #[test]
+    fn a_slow_title_is_stretched_steadily() {
+        for speed in [0.9, 0.75, 0.6, 0.5] {
+            let (_, dry, turns) = run_counted((4909, 1227, 0.15), speed, 2.0, true);
+            assert!(turns <= 10 && dry == 0, "at {speed}, {turns} turns in two minutes, {dry} times dry");
+        }
     }
 
     /// a buffer too small to hold the target, as AAudio's was, must not
@@ -612,6 +647,26 @@ mod tests {
         }
         assert!(device.0.len() > 80_000);
         assert!(device.0 == square[..device.0.len()], "spliced at {:?}", device.0.iter().zip(&square).position(|(a, b)| a != b));
+    }
+
+    /// back to one to one after stretching, the sound goes on from where
+    /// the last stretched segment left it: a square wave's crossfade there
+    /// mixes it with itself, not with its opposite
+    #[test]
+    fn stretching_then_not_leaves_no_splice() {
+        let square: Vec<[i16; 2]> = (0..96_000).map(|i| if (i / 37) % 2 == 0 { [6000; 2] } else { [-6000; 2] }).collect();
+        for chunks in [547, 1000, 2000] {
+            let (mut stretch, mut out, mut turn) = (Stretch::default(), Vec::new(), 0);
+            for (index, chunk) in square.chunks(chunks).enumerate() {
+                if index == 40_000 / chunks {
+                    turn = out.len();
+                }
+                stretch.feed(chunk);
+                stretch.stretch(if turn == 0 { 1.3 } else { 1.0 }, &mut out);
+            }
+            let mixed = out[turn..].iter().filter(|sample| sample[0].abs() < 4000).count();
+            assert!(out.len() - turn > 40_000 && mixed <= 8, "{mixed} samples mixed down after the turn, chunks of {chunks}");
+        }
     }
 
     #[test]
