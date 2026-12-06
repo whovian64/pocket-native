@@ -63,6 +63,7 @@ const BUILTINS: &[(&str, &str)] = &[
     ("pool_reset", include_str!("builtins/pool_reset.c")),
     ("triangle_circle", include_str!("builtins/triangle_circle.c")),
     ("fill_w", include_str!("builtins/fill_w.c")),
+    ("inflate_fast", include_str!("builtins/inflate_fast.c")),
 ];
 
 /// the words a builtin's source gives.
