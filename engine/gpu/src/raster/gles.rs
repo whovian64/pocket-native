@@ -4074,9 +4074,9 @@ impl Gles {
         Ok(())
     }
 
-    pub(crate) fn before_fill<M: GpuMemory>(&mut self, memory: &mut M, addr: u32, len: u32, _width: u32) -> Result<(), String> {
+    pub(crate) fn before_fill<M: GpuMemory>(&mut self, memory: &mut M, addr: u32, len: u32, width: u32) -> Result<(), String> {
         let end = addr as u64 + len as u64;
-        let (dropped, partial): (Vec<usize>, Vec<usize>) = (0..self.surfaces.len())
+        let (dropped, mut partial): (Vec<usize>, Vec<usize>) = (0..self.surfaces.len())
             .filter(|&i| {
                 let s = &self.surfaces[i];
                 s.dirty_overlaps(addr, len) && (s.addr < addr || s.addr as u64 + s.size() as u64 > end)
@@ -4091,10 +4091,38 @@ impl Gles {
             memory.read(s.addr, &mut s.shadow);
             (s.dirty, s.checked, s.picture) = (None, false, None);
         }
+        // a fill the GPU does alone, of a whole surface, takes the first or
+        // last rows of a drawing it runs over from it, rather than the
+        // drawing going to memory first: Smash clears a 256x320 buffer over
+        // its top picture's first 160 rows each frame after a Final Smash
+        if crate::fast_with(crate::speedup::CLEARS) && self.surfaces.iter().any(|s| s.addr == addr && s.size() == len && s.kind.bytes().is_multiple_of(width)) {
+            partial.retain(|&index| !self.fill_takes_rows(index, addr, end));
+        }
         if !partial.is_empty() {
             self.write_back(memory, partial)?;
         }
         Ok(())
+    }
+
+    /// a drawing's dirty rows without those a fill from addr to end covers,
+    /// when they are whole rows (of tiles) at the start or end of them.
+    fn fill_takes_rows(&mut self, index: usize, addr: u32, end: u64) -> bool {
+        let s = &mut self.surfaces[index];
+        let Some((first, last)) = s.dirty else { return false };
+        let (rows, size) = (if s.tiled { 8 } else { 1 }, s.size() as i64);
+        let unit = (s.row_bytes() * rows) as i64;
+        let (from, to) = (addr as i64 - s.addr as i64, end as i64 - s.addr as i64);
+        if !matches!(s.kind, Kind::Color(_)) || (from > 0 && from % unit != 0) || (to < size && to % unit != 0) {
+            return false;
+        }
+        let (from, to) = (from.max(0) as u32 / unit as u32 * rows, if to >= size { s.height } else { to as u32 / unit as u32 * rows });
+        s.dirty = match (from <= first, to >= last) {
+            (true, true) => None,
+            (true, false) if to > first => Some((to, last)),
+            (false, true) if from < last => Some((first, from)),
+            _ => return false,
+        };
+        true
     }
 
     pub(crate) fn before_overwrite<M: GpuMemory>(&mut self, memory: &mut M, addr: u32, len: u32) -> Result<(), String> {
@@ -5552,6 +5580,30 @@ mod tests {
         assert_eq!(gles.texture_source(&texture), Some((index, 0)));
         gles.copy_texture(&mut memory, &texture).unwrap();
         assert!(gles.surfaces[small].dirty.is_some() && gles.surfaces[depth].dirty.is_some(), "nothing was written back");
+    }
+
+    #[test]
+    fn a_fill_over_a_drawings_first_rows_takes_them_from_it() {
+        let mut gles = match Gles::new() {
+            Ok(gles) => gles,
+            Err(error) => {
+                eprintln!("no OpenGL ES here, skipped: {error}");
+                return;
+            }
+        };
+        let base = 0x1000u32;
+        let mut memory = Flat(vec![0; 0x100000]);
+        let picture = gles.surface_rows(&mut memory, base, (512, 400), Kind::Color(ColorFormat::Rgba8), true, None).unwrap();
+        // a 256x320 fill at its start runs over its first 160 rows
+        for (from, len, dirty) in [(0, 256 * 320 * 4, Some((160, 400))), (512 * 4 * 8 * 30, 512 * 4 * 8 * 20, Some((0, 240))), (512 * 4 * 8 * 30, 512 * 4 * 8, None), (4, 256 * 320 * 4, None)] {
+            gles.surfaces[picture].dirty = Some((0, 400));
+            let took = gles.fill_takes_rows(picture, base + from, (base + from + len) as u64);
+            assert_eq!(took, dirty.is_some());
+            assert_eq!(gles.surfaces[picture].dirty, dirty.or(Some((0, 400))));
+        }
+        gles.surfaces[picture].dirty = Some((160, 240));
+        assert!(gles.fill_takes_rows(picture, base, base as u64 + 512 * 4 * 304));
+        assert_eq!(gles.surfaces[picture].dirty, None);
     }
 
     #[test]
