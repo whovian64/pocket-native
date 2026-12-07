@@ -3547,7 +3547,8 @@ impl Gles {
                 let row = self.surfaces[index].row_bytes();
                 let (from, to) = rows.map_or((addr, size), |(start, end)| (addr + start * row, (end - start) * row));
                 // what others drew there comes over without waiting on the GL thread
-                if self.adopt_all(index, from, to)?.is_empty() {
+                let others = self.adopt_all(index, from, to)?;
+                if self.drop_gone(memory, index, others).is_empty() {
                     // memory nothing wrote over since it held the shadow
                     // still does, it is compared again now and then all the
                     // same in case a write went past the journal
@@ -3635,25 +3636,8 @@ impl Gles {
         let size = self.surfaces[index].size();
         let row = self.surfaces[index].row_bytes();
         let (from, to) = rows.map_or((addr, size), |(start, end)| (addr + start * row, (end - start) * row));
-        let mut others = self.adopt_all(index, from, to)?;
-        // a depth buffer a colour buffer is drawn over is another buffer's
-        // memory by now, as one a fill runs over is: Kid Icarus draws a small
-        // colour buffer where its scene's depth was, every frame. and a
-        // colour buffer inside a depth buffer drawn over it, shown by then:
-        // Smash draws its top screen's depth where its bottom screen was
-        if crate::fast_with(crate::speedup::CLEARS) {
-            let target = &self.surfaces[index];
-            let (depth, start, end) = (matches!(target.kind, Kind::Depth(_)), target.addr as u64, target.addr as u64 + target.size() as u64);
-            let gone = |s: &Surface| matches!(s.kind, Kind::Depth(_)) != depth && (!depth || (start <= s.addr as u64 && s.addr as u64 + s.size() as u64 <= end));
-            let (dropped, kept): (Vec<usize>, Vec<usize>) = others.into_iter().partition(|&other| gone(&self.surfaces[other]));
-            for other in dropped {
-                let s = &mut self.surfaces[other];
-                s.shadow.resize(s.size() as usize, 0);
-                memory.read(s.addr, &mut s.shadow);
-                (s.dirty, s.checked, s.picture) = (None, false, None);
-            }
-            others = kept;
-        }
+        let others = self.adopt_all(index, from, to)?;
+        let others = self.drop_gone(memory, index, others);
         if !others.is_empty() {
             self.write_back(memory, others)?;
         }
@@ -3672,6 +3656,29 @@ impl Gles {
         self.surfaces[index].checked = true;
         self.surfaces[index].stale = false;
         Ok(index)
+    }
+
+    /// of the others drawn over a surface's memory, those it leaves as they
+    /// are. a depth buffer a colour buffer is drawn over is another buffer's
+    /// memory by now, as one a fill runs over is: Kid Icarus draws a small
+    /// colour buffer where its scene's depth was, every frame. and a
+    /// colour buffer inside a depth buffer drawn over it, shown by then:
+    /// Smash draws its top screen's depth where its bottom screen was
+    fn drop_gone<M: GpuMemory>(&mut self, memory: &mut M, index: usize, others: Vec<usize>) -> Vec<usize> {
+        if others.is_empty() || !crate::fast_with(crate::speedup::CLEARS) {
+            return others;
+        }
+        let target = &self.surfaces[index];
+        let (depth, start, end) = (matches!(target.kind, Kind::Depth(_)), target.addr as u64, target.addr as u64 + target.size() as u64);
+        let gone = |s: &Surface| matches!(s.kind, Kind::Depth(_)) != depth && (!depth || (start <= s.addr as u64 && s.addr as u64 + s.size() as u64 <= end));
+        let (dropped, kept): (Vec<usize>, Vec<usize>) = others.into_iter().partition(|&other| gone(&self.surfaces[other]));
+        for other in dropped {
+            let s = &mut self.surfaces[other];
+            s.shadow.resize(s.size() as usize, 0);
+            memory.read(s.addr, &mut s.shadow);
+            (s.dirty, s.checked, s.picture) = (None, false, None);
+        }
+        kept
     }
 
     /// the surfaces drawn over a surface's memory from addr for len bytes
