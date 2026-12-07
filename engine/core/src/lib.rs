@@ -164,6 +164,8 @@ pub struct System {
     pub(crate) boot_clock: u64,
     /// cycle count at which the next end-of-frame work is due.
     next_frame_boundary: u64,
+    /// when the frame being run began, in real time and the console's.
+    frame_began: (std::time::Instant, u64),
     /// cycle count at which the DSP next finishes an audio frame.
     next_audio_frame: u64,
     /// cycle count at which the scheduler is next forced to run.
@@ -254,6 +256,7 @@ impl System {
             frames: 0,
             boot_clock,
             next_frame_boundary: CYCLES_PER_FRAME,
+            frame_began: (std::time::Instant::now(), 0),
             next_audio_frame: CYCLES_PER_AUDIO_FRAME,
             next_preempt: PREEMPT_INTERVAL,
             core1_cycles: 0,
@@ -308,6 +311,7 @@ impl System {
         // here, once, instead of again when the next frame's first step
         // finds the boundary passed
         let deadline = self.next_frame_boundary;
+        self.frame_began = (std::time::Instant::now(), self.cpu.cycles);
         while self.cpu.cycles < deadline {
             match self.step(Some(deadline)) {
                 StepOutcome::Ran => {}
@@ -420,10 +424,21 @@ impl System {
             if self.services.dsp.running {
                 limit = limit.min(self.next_audio_frame);
             }
-            match self.kernel.next_event() {
-                Some(tick) if tick > self.cpu.cycles => self.cpu.cycles = tick.min(limit),
-                _ => self.cpu.cycles = limit,
+            let target = match self.kernel.next_event() {
+                Some(tick) if tick > self.cpu.cycles => tick.min(limit),
+                _ => limit,
+            };
+            // the GPU still at work while the console's time is ahead of
+            // real time, it waits for the GPU rather than skipping ahead, so
+            // its interrupt lands when it finished and not a frame on
+            if self.kernel.core == 0 && self.realtime_gpu && target > self.cpu.cycles {
+                if let Some(cycles) = self.wait_gpu_until(target) {
+                    self.cpu.cycles = cycles;
+                    self.kernel.reschedule_pending = true;
+                    return StepOutcome::Ran;
+                }
             }
+            self.cpu.cycles = target;
             self.kernel.reschedule_pending = true;
             return StepOutcome::Ran;
         }
@@ -1019,6 +1034,7 @@ impl System {
             if !interrupts.is_empty() {
                 done.lock().unwrap().extend(interrupts);
                 finished.fetch_add(1, Ordering::AcqRel);
+                waiter.wake();
             }
             if pending.fetch_sub(1, Ordering::SeqCst) == 1 {
                 waiter.wake();
@@ -1038,6 +1054,34 @@ impl System {
     pub fn wait_gpu(&mut self) {
         self.wait_gpu_idle();
         self.gpu_interrupts();
+    }
+
+    /// waits for GPU work with an interrupt to finish while the console's
+    /// time is ahead of real time, counted from where the frame began: done
+    /// by then, time goes on from where it was, else it skips to target as
+    /// before. none when there is no work or real time has caught up.
+    fn wait_gpu_until(&mut self, target: u64) -> Option<u64> {
+        let queue = self.gpu_queue.as_ref()?;
+        if queue.pending.load(Ordering::Acquire) == 0 {
+            return None;
+        }
+        let ((began, at), cycles) = (self.frame_began, self.cpu.cycles);
+        let ahead = (cycles - at) as u128 * 1_000_000_000 / kernel::thread::CPU_CLOCK_HZ as u128;
+        let until = began + std::time::Duration::from_nanos(ahead as u64);
+        if std::time::Instant::now() >= until {
+            return None;
+        }
+        let (finished, pending, waiter) = (queue.finished.clone(), queue.pending.clone(), queue.waiter.clone());
+        let dual = dual::any_active();
+        if dual {
+            dual::release(self);
+        }
+        let done = || finished.load(Ordering::Acquire) > 0 || pending.load(Ordering::Acquire) == 0;
+        waiter.wait_until(done, Some(until));
+        if dual {
+            dual::acquire(self);
+        }
+        Some(if done() { cycles } else { target })
     }
 
     fn wait_gpu_idle(&self) {
@@ -1574,6 +1618,11 @@ struct Waiter {
 
 impl Waiter {
     fn wait(&self, done: impl Fn() -> bool) {
+        self.wait_until(done, None);
+    }
+
+    /// waits for done, or until then.
+    fn wait_until(&self, done: impl Fn() -> bool, until: Option<std::time::Instant>) {
         for _ in 0..16 {
             if done() {
                 return;
@@ -1583,8 +1632,13 @@ impl Waiter {
         *self.thread.lock().unwrap() = Some(std::thread::current());
         self.asleep.store(true, Ordering::SeqCst);
         while !done() {
+            let now = std::time::Instant::now();
+            if until.is_some_and(|until| now >= until) {
+                break;
+            }
             // a wake can't be missed, the timeout is there all the same
-            std::thread::park_timeout(std::time::Duration::from_millis(2));
+            let most = std::time::Duration::from_millis(2);
+            std::thread::park_timeout(until.map_or(most, |until| (until - now).min(most)));
         }
         self.asleep.store(false, Ordering::SeqCst);
     }
