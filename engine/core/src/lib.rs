@@ -307,6 +307,7 @@ impl System {
         // anything
         let input = self.services.hid.input;
         services::hid::update(self, input);
+        services::mic::update(self);
         // run up to the boundary step() would end the frame at, and end it
         // here, once, instead of again when the next frame's first step
         // finds the boundary passed

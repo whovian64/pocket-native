@@ -1,6 +1,7 @@
-//! mic:u, the microphone, which hears nothing: sampling starts and stops, the
-//! title's buffer stays the silence it made it with, and gain, power and
-//! clamp are kept as the title sets them.
+//! mic:u, the microphone, which hears nothing: while sampling, silence goes
+//! into the title's shared block as the console's would, the offset in its
+//! last word moving on, and gain, power and clamp are kept as the title sets
+//! them.
 
 use crate::kernel::ipc::{CommandBuffer, Header};
 use crate::kernel::object::{KObject, ObjectId};
@@ -11,7 +12,18 @@ use crate::System;
 pub struct MicState {
     /// the event a full buffer would signal, the service's to keep.
     event: Option<ObjectId>,
+    /// the shared block and its size, as the title mapped it.
+    memory: Option<(ObjectId, u32)>,
     sampling: bool,
+    /// encoding, sample rate, the samples' start and size in the block,
+    /// looped, how far in, and the bytes of a frame not written yet.
+    encoding: u32,
+    rate: u32,
+    start: u32,
+    size: u32,
+    looped: bool,
+    offset: u32,
+    owed: f64,
     gain: u32,
     power: u32,
     clamp: u32,
@@ -22,13 +34,34 @@ pub fn handle(system: &mut System, buffer: &CommandBuffer, header: Header) -> bo
     let argument = buffer.get(&mut system.memory, 1) & 0xFF;
     let mic = &mut system.services.mic;
     let value = match command {
-        // MapSharedMemory, UnmapSharedMemory, AdjustSampling, SetIirFilterMic,
-        // SetAllowShellClosed and SetClientVersion
-        0x0001 | 0x0002 | 0x0004 | 0x000C | 0x000F | 0x0010 => None,
-        0x0003 | 0x0005 => {
-            mic.sampling = command == 0x0003;
+        // MapSharedMemory(size, handle)
+        0x0001 => {
+            let (size, handle) = (buffer.get(&mut system.memory, 1), buffer.get(&mut system.memory, 3));
+            system.services.mic.memory = system.kernel.resolve(handle).map(|object| (object, size));
             None
         }
+        0x0002 => {
+            mic.memory = None;
+            None
+        }
+        // StartSampling(encoding, rate, offset, size, loop)
+        0x0003 => {
+            let words: Vec<u32> = (1..=5).map(|i| buffer.get(&mut system.memory, i)).collect();
+            let mic = &mut system.services.mic;
+            (mic.encoding, mic.rate, mic.start, mic.size, mic.looped) = (words[0] & 0xFF, words[1] & 0xFF, words[2], words[3], words[4] & 0xFF != 0);
+            (mic.sampling, mic.offset, mic.owed) = (true, 0, 0.0);
+            None
+        }
+        0x0004 => {
+            mic.rate = argument;
+            None
+        }
+        0x0005 => {
+            mic.sampling = false;
+            None
+        }
+        // SetIirFilterMic, SetAllowShellClosed and SetClientVersion
+        0x000C | 0x000F | 0x0010 => None,
         0x0006 => Some(mic.sampling as u32),
         0x0008 => {
             mic.gain = argument;
@@ -63,6 +96,49 @@ pub fn handle(system: &mut System, buffer: &CommandBuffer, header: Header) -> bo
     true
 }
 
+/// a frame's silence into the shared block while sampling: the console
+/// writes every 15 samples, a frame's worth at once does for a title.
+pub fn update(system: &mut System) {
+    let mic = &mut system.services.mic;
+    let Some((object, block)) = mic.memory.filter(|_| mic.sampling) else { return };
+    let Some(paddr) = (match system.kernel.objects.get(object) {
+        Some(KObject::SharedMemory(memory)) => Some(memory.paddr),
+        _ => None,
+    }) else {
+        return;
+    };
+    let room = mic.size.min(block.saturating_sub(mic.start).saturating_sub(4));
+    let wide = mic.encoding & 1 == 1;
+    let hz = [32728.0, 16364.0, 10909.0, 8182.0][mic.rate as usize & 3];
+    mic.owed += hz * if wide { 2.0 } else { 1.0 } / 60.0;
+    let mut bytes = mic.owed as u32 & !(wide as u32);
+    mic.owed -= bytes as f64;
+    // unsigned silence is the middle value, signed zero
+    let silence: &[u8] = match mic.encoding {
+        0 => &[0x80],
+        1 => &[0x00, 0x80],
+        _ => &[0],
+    };
+    while bytes > 0 && room > 0 {
+        if mic.offset >= room {
+            if !mic.looped {
+                break;
+            }
+            mic.offset = 0;
+        }
+        let run = bytes.min(room - mic.offset);
+        let fill: Vec<u8> = silence.iter().copied().cycle().take(run as usize).collect();
+        system.memory.write_physical(paddr + mic.start + mic.offset, &fill);
+        (mic.offset, bytes) = (mic.offset + run, bytes - run);
+    }
+    if mic.looped && mic.offset >= room {
+        mic.offset = 0;
+    }
+    if block >= 4 {
+        system.memory.write_physical(paddr + block - 4, &mic.offset.to_le_bytes());
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -74,7 +150,7 @@ mod tests {
     #[test]
     fn the_event_is_a_live_handle_and_sampling_reads_back() {
         let (mut system, buffer) = system_with_thread();
-        let mut request = |system: &mut System, command: u16, args: &[u32]| {
+        let request = |system: &mut System, command: u16, args: &[u32]| {
             buffer.set(&mut system.memory, 0, Header::new(command, args.len() as u32, 0).0);
             for (i, &arg) in args.iter().enumerate() {
                 buffer.set(&mut system.memory, i as u32 + 1, arg);
@@ -87,5 +163,46 @@ mod tests {
         request(&mut system, 0x0003, &[0, 3, 0, 0x1000, 1]);
         request(&mut system, 0x0006, &[]);
         assert_eq!((buffer.get(&mut system.memory, 1), buffer.get(&mut system.memory, 2)), (0, 1));
+    }
+
+    /// a title polling the offset in the block's last word sees it move on
+    /// while sampling, round its buffer when looped, and stop at its end
+    /// when not.
+    #[test]
+    fn sampling_moves_the_offset_on() {
+        use crate::kernel::object::SharedMemory;
+        let (mut system, buffer) = system_with_thread();
+        let block = system.memory.phys.allocate(crate::memory::MemoryRegion::Base, 0x1000).unwrap();
+        let object = system.kernel.objects.insert(KObject::SharedMemory(SharedMemory { name: "mic".into(), address: 0, size: 0x1000, paddr: block.addr, mapped_at: None }));
+        let handle = system.kernel.handles.create(&mut system.kernel.objects, object, "mic");
+        let request = |system: &mut System, words: &[u32]| {
+            for (i, word) in words.iter().enumerate() {
+                buffer.set(&mut system.memory, i as u32, *word);
+            }
+            handle_request(system, Target::service("mic:u".into(), 0));
+        };
+        let offset = |system: &mut System| {
+            let mut word = [0u8; 4];
+            system.memory.read_physical(block.addr + 0x1000 - 4, &mut word);
+            u32::from_le_bytes(word)
+        };
+        request(&mut system, &[0x0001_0042, 0x1000, 0, handle]);
+        // StartSampling(signed 16-bit, 8182 Hz, at 0, 0x800 bytes, looped)
+        request(&mut system, &[0x0003_0140, 3, 3, 0, 0x800, 1]);
+        update(&mut system);
+        assert_eq!(offset(&mut system), 272);
+        for _ in 0..7 {
+            update(&mut system);
+        }
+        assert_eq!(offset(&mut system), 2180 - 0x800);
+        // not looped, at 32728 Hz unsigned 8-bit it stops at the buffer's end
+        request(&mut system, &[0x0003_0140, 0, 0, 0x10, 0x800, 0]);
+        for _ in 0..10 {
+            update(&mut system);
+        }
+        assert_eq!(offset(&mut system), 0x800);
+        let mut sample = [0u8; 1];
+        system.memory.read_physical(block.addr + 0x10, &mut sample);
+        assert_eq!(sample[0], 0x80);
     }
 }
