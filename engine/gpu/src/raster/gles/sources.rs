@@ -662,6 +662,24 @@ pub(super) fn fragment_source(constants: &[u32; FRAGMENT_CONSTANTS], writes_dept
     if writes_depth {
         out.push_str("#define WRITES_DEPTH\n");
     }
+    // what the program can't reach, left out before the driver reads it:
+    // folding a constant away still costs the driver as much as the code
+    let (dynamic, config) = (constants[29] != 0, constants[25]);
+    let unit = |n: u32| dynamic || config & 1 << n != 0;
+    for (name, on) in [
+        ("DYNAMIC", dynamic),
+        ("LIGHTING", constants[26] != 0),
+        ("PROCTEX", config & 0x400 != 0),
+        ("UNIT0", unit(0)),
+        ("UNIT1", unit(1)),
+        ("UNIT2", unit(2)),
+        ("BORDER", dynamic || (0..3).any(|n| config & 1 << n != 0 && config & 0x10_0000 << n == 0)),
+        ("APART", dynamic || config & 0x700_0000 != 0),
+        ("FOG", dynamic || constants[24] & 7 == 5),
+        ("ALPHA_TEST", dynamic || constants[27] & 1 != 0),
+    ] {
+        out += &format!("#define WITH_{name} {}\n", on as u32);
+    }
     let mut skipping = false;
     for line in FRAGMENT_SOURCE.lines().skip(1) {
         if !lighting.is_empty() && line.starts_with("void shade(") {
@@ -670,7 +688,7 @@ pub(super) fn fragment_source(constants: &[u32; FRAGMENT_CONSTANTS], writes_dept
             continue;
         }
         if skipping {
-            if line.starts_with("precise vec3 color_operand") {
+            if line.starts_with("#endif") {
                 skipping = false;
             } else {
                 continue;

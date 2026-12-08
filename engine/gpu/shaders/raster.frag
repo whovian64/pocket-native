@@ -54,6 +54,7 @@ layout(constant_id = 28) const uint DEPTH_MODE = 0u;
 // without when they are off. it masks the rest as hardware.rs masks the
 // constants, so the two draw the same
 layout(constant_id = 29) const uint DYNAMIC = 0u;
+// what a program can't reach the generator leaves out with the WITH_ switches
 
 layout(set = 0, binding = 0) uniform sampler2D texture0;
 layout(set = 0, binding = 1) uniform sampler2D texture1;
@@ -111,6 +112,7 @@ layout(std140, set = 0, binding = 3) uniform Draw {
     uvec4 fog;
 };
 
+#if WITH_DYNAMIC
 // a combiner stage's source, operand, combiner and scale registers, the
 // pipeline's constants or, generic, the draw's
 uvec4 stage_registers(uint stage, uvec4 constants) {
@@ -120,6 +122,7 @@ uvec4 stage_registers(uint stage, uvec4 constants) {
     uvec4 registers = tev[stage * 2u];
     return uvec4(registers.x & 0x0FFF0FFFu, registers.y & 0x00777FFFu, registers.z & 0x000F000Fu, tev[stage * 2u + 1u].x & 0x00030003u);
 }
+#endif
 
 layout(std430, set = 0, binding = 4) readonly buffer Tables {
     // 24 tables of 256 entries, a value and the step to the next, then the
@@ -163,6 +166,7 @@ vec4 sample_unit(uint unit, vec2 uv) {
     // precise as the combiners are. the coordinate itself the driver may
     // still interpolate a hair apart from one shader to another
     precise vec2 st = vec2(uv.x, in_place ? uv.y : 1.0 - uv.y);
+#if WITH_BORDER
     if (DYNAMIC != 0u || (TEXTURE_CONFIG & (0x100000u << unit)) == 0u) {
         bool border_s = (wrap_s & 3u) == 1u && (st.x < 0.0 || st.x >= 1.0);
         bool border_t = (wrap_t & 3u) == 1u && (st.y < 0.0 || st.y >= 1.0);
@@ -170,6 +174,8 @@ vec4 sample_unit(uint unit, vec2 uv) {
             return unpack_color(units[unit].y);
         }
     }
+#endif
+#if WITH_APART
     // bit 24 on for each unit with its alpha apart
     if (DYNAMIC != 0u ? units[unit].w != 0u : (TEXTURE_CONFIG & (0x1000000u << unit)) != 0u) {
         if (unit == 0u) {
@@ -179,19 +185,32 @@ vec4 sample_unit(uint unit, vec2 uv) {
         }
         return vec4(texture(texture2, st, bias).rgb, texture(alpha2, st, bias).r);
     }
+#endif
+#if WITH_UNIT0
     if (unit == 0u) {
         return texture(texture0, st, bias);
-    } else if (unit == 1u) {
+    }
+#endif
+#if WITH_UNIT1
+    if (unit == 1u) {
         return texture(texture1, st, bias);
     }
+#endif
+#if WITH_UNIT2
     return texture(texture2, st, bias);
+#else
+    return vec4(0.0);
+#endif
 }
 
+#if WITH_LIGHTING
 precise float lookup(uint table, uint entry, float delta) {
     vec2 value = tables[table * 256u + entry];
     return value.x + value.y * delta;
 }
+#endif
 
+#if WITH_PROCTEX
 // a procedural texture map read at a coordinate from 0 to 1
 precise float proctex_lookup(uint map, float coordinate) {
     float at = coordinate * 128.0;
@@ -313,7 +332,9 @@ precise vec4 procedural(vec2 uv) {
     }
     return color;
 }
+#endif
 
+#if WITH_LIGHTING
 precise vec3 rotate(vec4 q, vec3 v) {
     vec3 inner = cross(q.xyz, v);
     return v + 2.0 * cross(q.xyz, inner + v * q.w);
@@ -477,7 +498,9 @@ void shade(vec4 textures[4], out vec4 diffuse_out, out vec4 specular_out) {
     diffuse_out = vec4(quantize(diffuse_sum.r), quantize(diffuse_sum.g), quantize(diffuse_sum.b), quantize(diffuse_sum.a));
     specular_out = vec4(quantize(specular_sum.r), quantize(specular_sum.g), quantize(specular_sum.b), quantize(specular_sum.a));
 }
+#endif
 
+#if WITH_DYNAMIC
 precise vec3 color_operand(vec4 s, uint operand) {
     switch (operand) {
         case 0x1u: return vec3(1.0) - s.rgb;
@@ -557,7 +580,9 @@ float scale_factor(uint raw) {
     uint s = raw & 3u;
     return s == 1u ? 2.0 : s == 2u ? 4.0 : 1.0;
 }
+#endif
 
+#if WITH_ALPHA_TEST
 bool compare(uint function, float value, float reference) {
     switch (function) {
         case 0u: return false;
@@ -570,7 +595,9 @@ bool compare(uint function, float value, float reference) {
         default: return value >= reference;
     }
 }
+#endif
 
+#if WITH_DYNAMIC
 // a source's value for a combiner stage
 vec4 source_value(uint s, vec4 primary, vec4 fragment_primary, vec4 fragment_secondary, vec4 textures[4], vec4 previous, vec4 held, vec4 constant) {
     switch (s) {
@@ -642,6 +669,7 @@ void combine_stage(
         }
     }
 }
+#endif
 
 #ifdef WRITES_DEPTH
 // what the GPU shaded maps z/w itself, which the clipper got exactly.
@@ -673,29 +701,39 @@ void main() {
     // set 1 instead of its own
     uint texture_config = DYNAMIC != 0u ? (misc.w & 0x2307u) | (TEXTURE_CONFIG & 0x400u) : TEXTURE_CONFIG;
     vec4 textures[4] = vec4[4](vec4(0.0, 0.0, 0.0, 1.0), vec4(0.0, 0.0, 0.0, 1.0), vec4(0.0, 0.0, 0.0, 1.0), vec4(0.0, 0.0, 0.0, 1.0));
+#if WITH_UNIT0
     if ((texture_config & 1u) != 0u) {
         // a projected unit 0 divides its coordinates by set 0's w
         bool projected = DYNAMIC != 0u ? ((units[0].x >> 28) & 7u) == 3u : (TEXTURE_CONFIG & 0x10000000u) != 0u;
         textures[0] = sample_unit(0u, projected ? in_texcoords01.xy / in_view.w : in_texcoords01.xy);
     }
+#endif
+#if WITH_UNIT1
     if ((texture_config & 2u) != 0u) {
         textures[1] = sample_unit(1u, in_texcoords01.zw);
     }
+#endif
+#if WITH_UNIT2
     if ((texture_config & 4u) != 0u) {
         textures[2] = sample_unit(2u, (texture_config & (1u << 13)) != 0u ? in_texcoords01.zw : in_texcoord2);
     }
+#endif
+#if WITH_PROCTEX
     if ((texture_config & (1u << 10)) != 0u) {
         uint set = min((texture_config >> 8) & 3u, 2u);
         textures[3] = procedural(set == 0u ? in_texcoords01.xy : (set == 1u ? in_texcoords01.zw : in_texcoord2));
     }
+#endif
 
     // without fragment lighting both are zero: Xenoblade's glow blends
     // towards red by the primary one
     vec4 fragment_primary = vec4(0.0);
     vec4 fragment_secondary = vec4(0.0);
+#if WITH_LIGHTING
     if (LIGHTING != 0u) {
         shade(textures, fragment_primary, fragment_secondary);
     }
+#endif
 
     vec4 previous = primary;
     // the buffer lags a stage behind, the first stage reads zero, the second
@@ -725,15 +763,18 @@ void main() {
     // rounds to the other side of a byte
     precise vec4 color = floor(previous * 255.0);
     uint alpha_test = DYNAMIC != 0u ? misc.z & 0x71u : ALPHA_TEST;
+#if WITH_ALPHA_TEST
     if ((alpha_test & 1u) != 0u && !compare((alpha_test >> 4) & 7u, color.a, reference.x)) {
         discard;
     }
+#endif
     // the fog, by the fragment's depth through its table, the table's factor
     // of the color and the rest of the fog's, which the alpha test came
     // before. 5 turns it on, 7 is gas
     // known when built, as the rest of the update register, so programs
     // without it leave it and its table out
     uint fog_mode = DYNAMIC != 0u ? misc.x : UPDATE;
+#if WITH_FOG
     if ((fog_mode & 7u) == 5u) {
         float depth = fragment_depth();
         precise float index = ((fog_mode & 0x10000u) != 0u ? 1.0 - depth : depth) * 128.0;
@@ -743,6 +784,7 @@ void main() {
         vec3 fog_color = vec3(fog.x & 0xFFu, (fog.x >> 8) & 0xFFu, (fog.x >> 16) & 0xFFu);
         color.rgb = floor(factor * color.rgb + (1.0 - factor) * fog_color);
     }
+#endif
     precise vec4 written = color / 255.0;
     // what nothing reads, as the alpha test constant tells, leaves as zero
     if ((ALPHA_TEST & 0x100u) != 0u) {
