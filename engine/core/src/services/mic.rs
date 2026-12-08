@@ -37,11 +37,21 @@ pub fn handle(system: &mut System, buffer: &CommandBuffer, header: Header) -> bo
         // MapSharedMemory(size, handle)
         0x0001 => {
             let (size, handle) = (buffer.get(&mut system.memory, 1), buffer.get(&mut system.memory, 3));
-            system.services.mic.memory = system.kernel.resolve(handle).map(|object| (object, size));
+            // the service holds on to the block, a title closing its handle
+            // must not hand it to another
+            let memory = system.kernel.resolve(handle).map(|object| (object, size));
+            if let Some((object, _)) = memory {
+                system.kernel.objects.add_ref(object);
+            }
+            if let Some((old, _)) = std::mem::replace(&mut system.services.mic.memory, memory) {
+                system.kernel.objects.release(old);
+            }
             None
         }
         0x0002 => {
-            mic.memory = None;
+            if let Some((old, _)) = mic.memory.take() {
+                system.kernel.objects.release(old);
+            }
             None
         }
         // StartSampling(encoding, rate, offset, size, loop)
@@ -101,8 +111,8 @@ pub fn handle(system: &mut System, buffer: &CommandBuffer, header: Header) -> bo
 pub fn update(system: &mut System) {
     let mic = &mut system.services.mic;
     let Some((object, block)) = mic.memory.filter(|_| mic.sampling) else { return };
-    let Some(paddr) = (match system.kernel.objects.get(object) {
-        Some(KObject::SharedMemory(memory)) => Some(memory.paddr),
+    let Some((paddr, block)) = (match system.kernel.objects.get(object) {
+        Some(KObject::SharedMemory(memory)) => Some((memory.paddr, block.min(memory.size))),
         _ => None,
     }) else {
         return;
