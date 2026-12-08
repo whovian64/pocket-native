@@ -1438,9 +1438,15 @@ unsafe impl Sync for Egl {}
 /// found it.
 pub(super) static DRAW_RANGE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
+/// glFramebufferParameteri, which glow does not wrap either.
+pub(super) static FRAMEBUFFER_PARAMETER: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
 pub(super) fn remember(name: &str, address: *const c_void) -> *const c_void {
     if name == "glDrawRangeElementsBaseVertex" {
         DRAW_RANGE.store(address as usize, std::sync::atomic::Ordering::Relaxed);
+    }
+    if name == "glFramebufferParameteri" {
+        FRAMEBUFFER_PARAMETER.store(address as usize, std::sync::atomic::Ordering::Relaxed);
     }
     if let Some(index) = PIPELINE_NAMES.iter().position(|&wanted| wanted == name) {
         PIPELINE_FNS[index].store(address as usize, std::sync::atomic::Ordering::Relaxed);

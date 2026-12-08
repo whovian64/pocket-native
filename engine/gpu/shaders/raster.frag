@@ -66,6 +66,9 @@ layout(set = 0, binding = 5) uniform sampler2D alpha2;
 #if WITH_CUBE
 layout(set = 0, binding = 6) uniform samplerCube cube0;
 #endif
+#if WITH_SHADOW_WRITE
+layout(binding = 0, r32ui) uniform uimage2D shadow_map;
+#endif
 
 struct Light {
     vec4 specular0;
@@ -674,12 +677,43 @@ void combine_stage(
 }
 #endif
 
+#if WITH_SHADOW
+// a shadow map's word keeps a depth in its top 24 bits, the light let
+// through in front of it in its low 8 (alpha): none where the depth is at
+// or in front of z
+float shadow_texel(ivec2 at, highp uint z) {
+    if (any(lessThan(at, ivec2(0))) || any(greaterThanEqual(at, textureSize(texture0, 0)))) {
+        return 1.0;
+    }
+    uvec4 bytes = uvec4(texelFetch(texture0, at, 0) * 255.0 + 0.5);
+    highp uint depth = bytes.r << 16 | bytes.g << 8 | bytes.b;
+    return depth <= z ? 0.0 : float(bytes.a) / 255.0;
+}
+
+// the light at uv, the four texels nearest compared with w's depth and
+// blended. unit 0's shadow register, bit 0 leaves uv undivided by w, the
+// rest a bias taken off the depth
+float shadow(highp vec2 uv, highp float w) {
+    uint config = fog.y;
+    if ((config & 1u) == 0u) {
+        uv /= w;
+    }
+    highp uint z = uint(max(0, int(min(abs(w), 1.0) * 16777215.0) - int(config & 0xFFFFFEu)));
+    bool in_place = (TEXTURE_CONFIG & 0x10000u) != 0u;
+    highp vec2 at = vec2(textureSize(texture0, 0)) * vec2(uv.x, in_place ? uv.y : 1.0 - uv.y) - 0.5;
+    highp vec2 low = floor(at);
+    vec2 f = at - low;
+    ivec2 i = ivec2(low);
+    return mix(mix(shadow_texel(i, z), shadow_texel(i + ivec2(1, 0), z), f.x), mix(shadow_texel(i + ivec2(0, 1), z), shadow_texel(i + ivec2(1, 1), z), f.x), f.y);
+}
+#endif
+
 #ifdef WRITES_DEPTH
 // what the GPU shaded maps z/w itself, which the clipper got exactly.
 // precise as the combiners are. built so only for a w-buffer and for a
 // depth map the viewport can't hold, the rest leave depth to the
 // rasterizer, which lets the GPU skip what is hidden before shading it
-float fragment_depth() {
+highp float fragment_depth() {
     precise float depth = in_depth;
     uint depth_mode = DYNAMIC != 0u ? flags.x : DEPTH_MODE;
     if ((depth_mode & 2u) != 0u) {
@@ -692,8 +726,45 @@ float fragment_depth() {
 }
 #else
 // the viewport mapped the depth as the PICA does
-float fragment_depth() {
+highp float fragment_depth() {
     return gl_FragCoord.z;
+}
+#endif
+
+#if WITH_SHADOW_WRITE
+// a shadow map keeps the nearest depth, and where something nearer lets
+// light through, the least light let through, dimmed by how far in front
+// of the depth it is
+// the image holds the word as the color's bytes in memory order, reversed
+highp uint swapped(highp uint word) {
+    return word << 24 | (word & 0xFF00u) << 8 | (word >> 8) & 0xFF00u | word >> 24;
+}
+
+void shadow_write(uint light) {
+    highp uint depth = uint(fragment_depth() * 16777215.0);
+    ivec2 at = ivec2(gl_FragCoord.xy);
+    highp uint old = imageLoad(shadow_map, at).x;
+    for (int tries = 0; tries < 64; tries++) {
+        highp uint word = swapped(old);
+        highp uint kept = word >> 8;
+        if (depth >= kept) {
+            return;
+        }
+        highp uint next = depth << 8 | (word & 0xFFu);
+        if (light != 0u) {
+            highp float through = float(light) / (uintBitsToFloat(fog.z) + uintBitsToFloat(fog.w) * float(depth) / float(kept));
+            uint dimmed = uint(clamp(through, 0.0, 255.0));
+            if (dimmed >= (word & 0xFFu)) {
+                return;
+            }
+            next = word & 0xFFFFFF00u | dimmed;
+        }
+        highp uint seen = imageAtomicCompSwap(shadow_map, at, old, swapped(next));
+        if (seen == old) {
+            return;
+        }
+        old = seen;
+    }
 }
 #endif
 
@@ -706,7 +777,10 @@ void main() {
     vec4 textures[4] = vec4[4](vec4(0.0, 0.0, 0.0, 1.0), vec4(0.0, 0.0, 0.0, 1.0), vec4(0.0, 0.0, 0.0, 1.0), vec4(0.0, 0.0, 0.0, 1.0));
 #if WITH_UNIT0
     if ((texture_config & 1u) != 0u) {
-#if WITH_CUBE
+#if WITH_SHADOW
+        // a shadow map, set 0's w the depth its texels are compared with
+        textures[0] = vec4(shadow(in_texcoords01.xy, in_view.w));
+#elif WITH_CUBE
         // a cube map, its face picked by set 0's s, t and w
         textures[0] = texture(cube0, vec3(in_texcoords01.xy, in_view.w), float(int(units[0].z) >> 16) / 256.0);
 #else
@@ -775,6 +849,10 @@ void main() {
     if ((alpha_test & 1u) != 0u && !compare((alpha_test >> 4) & 7u, color.a, reference.x)) {
         discard;
     }
+#endif
+#if WITH_SHADOW_WRITE
+    shadow_write(uint(color.g));
+    return;
 #endif
     // the fog, by the fragment's depth through its table, the table's factor
     // of the color and the rest of the fog's, which the alpha test came

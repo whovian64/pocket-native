@@ -397,8 +397,10 @@ pub(super) fn fragment_constants(r: &[u32], enabled: u32, split: u32, sources: [
     constants[25] |= (enabled & 1 != 0 && r[TEXTURE_UNIT_BASES[0] + 2] >> 28 & 7 == 3) as u32 * PROJECTED;
     // or a cube map, its faces picked by set 0's s, t and w
     constants[25] |= (enabled & 1 != 0 && r[TEXTURE_UNIT_BASES[0] + 2] >> 28 & 7 == 1) as u32 * CUBE;
+    // or a shadow map
+    constants[25] |= (enabled & 1 != 0 && r[TEXTURE_UNIT_BASES[0] + 2] >> 28 & 7 == 2) as u32 * SHADOW;
     constants[26] = lighting.is_some() as u32;
-    constants[27] = r[REG_ALPHA_TEST] & 0x71 | unused_outputs(r);
+    constants[27] = r[REG_ALPHA_TEST] & 0x71 | unused_outputs(r) | (r[REG_COLOR_OPERATION] & 3 == 3) as u32 * SHADOW_WRITE;
     constants[28] = depth_flags | if writes_depth { WRITES_DEPTH } else { 0 };
     (constants, lighting.map_or_else(Vec::new, lighting_shape))
 }
@@ -660,13 +662,18 @@ pub(super) fn combiner_source(constants: &[u32; FRAGMENT_CONSTANTS]) -> String {
 }
 
 pub(super) fn fragment_source(constants: &[u32; FRAGMENT_CONSTANTS], writes_depth: bool, lighting: &[u32]) -> String {
-    let mut out = String::from("#version 310 es\nprecision highp float;\nprecision highp int;\nprecision highp sampler2D;\nprecision mediump samplerCube;\n");
+    let (dynamic, config) = (constants[29] != 0, constants[25]);
+    let shadow_write = !dynamic && constants[27] & SHADOW_WRITE != 0;
+    let mut out = String::from("#version 310 es\n");
+    if shadow_write {
+        out.push_str("#extension GL_OES_shader_image_atomic : require\nprecision highp uimage2D;\n");
+    }
+    out.push_str("precision highp float;\nprecision highp int;\nprecision highp sampler2D;\nprecision mediump samplerCube;\n");
     if writes_depth {
         out.push_str("#define WRITES_DEPTH\n");
     }
     // what the program can't reach, left out before the driver reads it:
     // folding a constant away still costs the driver as much as the code
-    let (dynamic, config) = (constants[29] != 0, constants[25]);
     let unit = |n: u32| dynamic || config & 1 << n != 0;
     for (name, on) in [
         ("DYNAMIC", dynamic),
@@ -680,6 +687,8 @@ pub(super) fn fragment_source(constants: &[u32; FRAGMENT_CONSTANTS], writes_dept
         ("FOG", dynamic || constants[24] & 7 == 5),
         ("ALPHA_TEST", dynamic || constants[27] & 1 != 0),
         ("CUBE", !dynamic && config & CUBE != 0),
+        ("SHADOW", !dynamic && config & SHADOW != 0),
+        ("SHADOW_WRITE", shadow_write),
     ] {
         out += &format!("#define WITH_{name} {}\n", on as u32);
     }

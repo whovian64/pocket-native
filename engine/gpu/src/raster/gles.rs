@@ -42,7 +42,8 @@ pub(crate) use programs::{COMPILING, WAITED};
 
 const VERTEX_SIZE: usize = 24 * 4;
 const PROCTEX_WORDS: usize = 8;
-/// the fog's color, and room.
+/// the fog's color, unit 0's shadow register and the shadow map's
+/// attenuation.
 const FOG_WORDS: usize = 4;
 const UNIFORM_WORDS: usize = 12 * 4 + 4 + 3 * 4 + 4 + 328 + PROCTEX_WORDS + COLOR_WORDS + FOG_WORDS;
 const TABLES_SIZE: usize = (24 * 256 + 3 * proctex::MAP_ENTRIES + 4 * proctex::COLOR_ENTRIES + crate::fog::ENTRIES) * 8;
@@ -51,6 +52,14 @@ const WRITES_DEPTH: u32 = 4;
 /// bit 28 of the texture configuration constant, unit 0 projected.
 const PROJECTED: u32 = 1 << 28;
 const CUBE: u32 = 1 << 29;
+/// unit 0 a shadow map, its texels compared with set 0's depth.
+const SHADOW: u32 = 1 << 30;
+/// in the alpha test's constant, a shadow map drawn rather than colors.
+const SHADOW_WRITE: u32 = 0x400;
+/// the shadow map's attenuation, two 16-bit floats.
+const REG_SHADOW: usize = 0x130;
+/// whether the driver has the image atomics shadow maps are drawn with.
+static SHADOW_WRITES: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 const STAGE_REGISTERS: [usize; 6] = [0x0C0, 0x0C8, 0x0D0, 0x0D8, 0x0F0, 0x0F8];
 const REG_UPDATE_BUFFER: usize = 0x0E0;
@@ -866,6 +875,8 @@ struct DrawJob {
     targets: [Option<glow::Texture>; 2],
     sources: [Option<glow::Texture>; 3],
     tables: Option<(u64, Arc<[u8]>)>,
+    /// the color surface a shadow map is drawn into, as an image.
+    shadow: Option<glow::Texture>,
 }
 
 impl DrawJob {
@@ -879,7 +890,7 @@ impl DrawJob {
 
     fn submit(self, gl: GlRef) -> Result<(), String> {
         let _timed_gl = timed(9);
-        for source in self.sources.into_iter().flatten() {
+        for source in self.sources.into_iter().chain([self.shadow]).flatten() {
             flush_clears(Some(source));
         }
         local(|local| {
@@ -1043,6 +1054,9 @@ impl DrawJob {
                     local.cache.tables_bound = Some(at);
                 }
                 let cache = &mut local.cache;
+                if let Some(texture) = self.shadow {
+                    gl.bind_image_texture(0, Some(texture), 0, false, 0, glow::READ_WRITE, glow::R32UI);
+                }
                 match self.geometry {
                     Submit::Triangles { viewport, vertices, count } => {
                         if cache.viewport != Some(viewport) {
@@ -1213,6 +1227,9 @@ impl DrawJob {
                         }
                         drop(called);
                     }
+                }
+                if self.shadow.is_some() {
+                    gl.memory_barrier(glow::ALL_BARRIER_BITS);
                 }
             }
             Ok(())
@@ -1555,7 +1572,7 @@ fn mergeable(a: &DrawJob, b: &DrawJob) -> bool {
         && *other_count > 0
         && (a.framebuffer, a.program, a.depth_range.0.to_bits(), a.depth_range.1.to_bits(), a.scissor, a.color_mask, a.blend, a.depth, a.depth_mask, a.stencil)
             == (b.framebuffer, b.program, b.depth_range.0.to_bits(), b.depth_range.1.to_bits(), b.scissor, b.color_mask, b.blend, b.depth, b.depth_mask, b.stencil)
-        && (a.bound, a.cube, a.vertex_array, a.shaded_array, a.targets, a.sources) == (b.bound, b.cube, b.vertex_array, b.shaded_array, b.targets, b.sources)
+        && (a.bound, a.cube, a.vertex_array, a.shaded_array, a.targets, a.sources, a.shadow) == (b.bound, b.cube, b.vertex_array, b.shaded_array, b.targets, b.sources, b.shadow)
         && (viewport, cull) == (other_viewport, other_cull)
         // the uniforms by their hashes alone, as the GL thread takes them
         && a.uniforms_hash == b.uniforms_hash
@@ -2052,6 +2069,7 @@ impl Gles {
                 if extensions.contains("GL_ARB_parallel_shader_compile") { "yes" } else { "no" }
             );
             ADRENO.store(name.contains("Adreno"), std::sync::atomic::Ordering::Relaxed);
+            SHADOW_WRITES.store(extensions.contains("GL_OES_shader_image_atomic"), std::sync::atomic::Ordering::Relaxed);
             if gl.supported_extensions().contains("GL_OES_compressed_ETC1_RGB8_texture") && !crate::switch("ZAKURO_NO_ETC1", "ETC1 textures decoded") {
                 crate::raster::SAMPLES_ETC1.store(true, std::sync::atomic::Ordering::Relaxed);
                 let split = !crate::switch("ZAKURO_NO_ETC1A4", "ETC1A4 textures decoded");
@@ -3533,6 +3551,38 @@ impl Gles {
         Ok(framebuffer)
     }
 
+    /// a framebuffer with nothing attached the size of a color surface, for
+    /// drawing a shadow map into it as an image. kept as one that has the
+    /// surface for depth would be, so it goes when the surface does.
+    fn bare_framebuffer(&mut self, color: usize) -> Result<glow::Framebuffer, String> {
+        if let Some(&framebuffer) = self.framebuffers.get(&(None, Some(color))) {
+            return Ok(framebuffer);
+        }
+        let parameter = FRAMEBUFFER_PARAMETER.load(std::sync::atomic::Ordering::Relaxed);
+        if parameter == 0 {
+            return Err("the driver has no glFramebufferParameteri".to_owned());
+        }
+        let framebuffer = self.framebuffer_name()?;
+        let (gl, width, height) = (self.gl, self.up(self.surfaces[color].width) as i32, self.up(self.surfaces[color].height) as i32);
+        self.worker.post_keeping(move || {
+            disturb();
+            // SAFETY: on the GL thread, the address is the loader's
+            // glFramebufferParameteri
+            unsafe {
+                gl.bind_framebuffer(glow::FRAMEBUFFER, Some(framebuffer));
+                let set: extern "C" fn(u32, u32, i32) = std::mem::transmute(parameter);
+                set(glow::FRAMEBUFFER, glow::FRAMEBUFFER_DEFAULT_WIDTH, width);
+                set(glow::FRAMEBUFFER, glow::FRAMEBUFFER_DEFAULT_HEIGHT, height);
+                let status = gl.check_framebuffer_status(glow::FRAMEBUFFER);
+                if status != glow::FRAMEBUFFER_COMPLETE {
+                    log::error!("framebuffer for a shadow map incomplete, 0x{status:X}");
+                }
+            }
+        });
+        self.framebuffers.insert((None, Some(color)), framebuffer);
+        Ok(framebuffer)
+    }
+
     fn texture_name(&mut self) -> Result<glow::Texture, String> {
         // SAFETY: on the GL thread, which makes the names
         pooled(&self.worker, self.gl, (&mut self.texture_names, &mut self.names_coming), |gl| unsafe { gl.create_texture() }.ok(), "texture")
@@ -4882,8 +4932,15 @@ impl Gles {
             return Ok(());
         }
         let rows = ((draw.height as i32 - top) as u32, (draw.height as i32 - bottom) as u32);
+        // a shadow map is drawn into the color buffer as depths, with no
+        // depth buffer. one the driver can't draw stays as it was, lit
+        let shadow_write = r[REG_COLOR_OPERATION] & 3 == 3;
+        if shadow_write && (draw.format != ColorFormat::Rgba8 || !SHADOW_WRITES.load(std::sync::atomic::Ordering::Relaxed) || display::FRAMEBUFFER_PARAMETER.load(std::sync::atomic::Ordering::Relaxed) == 0) {
+            return Ok(());
+        }
+        let draw_depth = draw.depth.filter(|_| !shadow_write);
         let height = self.taller(draw.target, Kind::Color(draw.format), draw.width, draw.height);
-        let height = match draw.depth {
+        let height = match draw_depth {
             Some((addr, bytes)) if self.taller(addr, Kind::Depth(bytes), draw.width, draw.height) != height => draw.height,
             _ => height,
         };
@@ -4891,7 +4948,7 @@ impl Gles {
         let (color, depth) = loop {
             let size = (draw.width, height);
             let color = self.surface_rows(memory, draw.target, size, Kind::Color(draw.format), true, Some(rows))?;
-            let depth = match draw.depth {
+            let depth = match draw_depth {
                 Some((addr, bytes)) => Some(self.surface_rows(memory, addr, size, Kind::Depth(bytes), true, Some(rows))?),
                 None => None,
             };
@@ -4978,7 +5035,8 @@ impl Gles {
             let base = proctex::REG_CONFIG;
             words.extend([r[base], r[base + 1], r[base + 2], r[base + 3], r[base + 4], r[base + 5], 0, 0]);
             words.extend(color_words(r));
-            words.extend([r[crate::fog::REG_COLOR], 0, 0, 0]);
+            let half = |bits: u32| crate::proctex::half_to_f32(bits as u16).to_bits();
+            words.extend([r[crate::fog::REG_COLOR], r[TEXTURE_UNIT_BASES[0] + 10], half(r[REG_SHADOW]), half(r[REG_SHADOW] >> 16)]);
 
             let sources = sources.map(|source| source.is_some());
             let (mut constants, mut lighting) = fragment_constants(r, enabled, split, sources, depth_flags, writes_depth, draw.lighting.map(|_| &words[LIGHTING_BASE..]));
@@ -4996,15 +5054,15 @@ impl Gles {
             let mut exact = true;
             // a stand-in takes a program of its own only when one was built,
             // its own vertex program comes first and makes it needless
-            let built = match draw.stand_in {
+            let built = match draw.stand_in && !shadow_write {
                 true => Ok(self.programs.get(&(constants, writes_depth, lighting.clone(), vertex)).copied()),
-                false => self.program(&constants, writes_depth, &lighting, vertex, draw.small, Some(&inputs)),
+                false => self.program(&constants, writes_depth, &lighting, vertex, draw.small || shadow_write, Some(&inputs)),
             };
             let program = match built {
                 Ok(Some(program)) => program,
                 // with split shaders its vertex stage goes with the generic
                 // fragment stage meanwhile, no link, else shaded on the CPU
-                Ok(None) if vertex != 0 => match separable().then(|| self.program(&generic_constants(&constants), writes_depth, &[], vertex, false, None)) {
+                Ok(None) if vertex != 0 => match (separable() && !shadow_write).then(|| self.program(&generic_constants(&constants), writes_depth, &[], vertex, false, None)) {
                     Some(Ok(Some(program))) => {
                         exact = false;
                         program
@@ -5012,6 +5070,7 @@ impl Gles {
                     _ => return Err(COMPILING.to_owned()),
                 },
                 Ok(None) if draw.skippable => return Ok(()),
+                Ok(None) if shadow_write => return Ok(()),
                 Ok(None) => {
                     exact = false;
                     self.program(&generic_constants(&constants), writes_depth, &[], 0, true, None)?.ok_or("no generic program")?
@@ -5057,7 +5116,7 @@ impl Gles {
         let depth_write = writable && mask & (1 << 12) != 0;
         // the stencil's operations apply with its test's bit clear too, the
         // test then passing always, see Stencil::read
-        let stencil_test = draw.depth.is_some_and(|(_, bytes)| bytes == 4) && super::Stencil::read(r, writable).is_some();
+        let stencil_test = draw_depth.is_some_and(|(_, bytes)| bytes == 4) && super::Stencil::read(r, writable).is_some();
         let stencil_compare = match r[REG_STENCIL_TEST] & 1 {
             0 => r[REG_STENCIL_TEST] & !0x70 | 0x10,
             _ => r[REG_STENCIL_TEST],
@@ -5075,7 +5134,10 @@ impl Gles {
             }
         }
 
-        if color_mask != 0 {
+        if shadow_write {
+            color_mask = 0;
+        }
+        if color_mask != 0 || shadow_write {
             self.surfaces[color].drew(rows);
         }
         if let Some(depth) = depth {
@@ -5083,7 +5145,7 @@ impl Gles {
                 self.surfaces[depth].drew(rows);
             }
         }
-        let framebuffer = self.framebuffer(Some(color), depth)?;
+        let framebuffer = if shadow_write { self.bare_framebuffer(color)? } else { self.framebuffer(Some(color), depth)? };
 
         // the viewport and scissor in the surfaces' pixels
         let k = self.quarters as f32 / 4.0;
@@ -5180,9 +5242,10 @@ impl Gles {
             vertex_array: self.vertex_array,
             shaded_array: self.shaded_array,
             geometry,
-            targets: [Some(self.surfaces[color].texture), depth.map(|depth| self.surfaces[depth].texture)],
+            targets: [(!shadow_write).then_some(self.surfaces[color].texture), depth.map(|depth| self.surfaces[depth].texture)],
             sources,
             tables: self.tables_due.take(),
+            shadow: shadow_write.then_some(self.surfaces[color].texture),
         };
         self.worker.post_draw(job, self.gl);
         Ok(())
@@ -5408,7 +5471,7 @@ mod tests {
                     let job = DrawJob {
                         occlusion: None, framebuffer, program, fingerprint: 0, depth_range: (0.0, 1.0), scissor: [0, 0, 1, 1], color_mask: 0xF,
                         blend: None, depth: None, depth_mask: false, stencil: None, bound: [(blank, None); 6], cube: None,
-                        uniforms: Arc::from([0; 4]), uniforms_hash: words_hash(&[0; 4]), vertex_array, shaded_array, geometry, targets: [None, None], sources: [None; 3], tables: None,
+                        uniforms: Arc::from([0; 4]), uniforms_hash: words_hash(&[0; 4]), vertex_array, shaded_array, geometry, targets: [None, None], sources: [None; 3], tables: None, shadow: None,
                     };
                     job.submit(GlRef(gl)).unwrap();
                     let current = local(|local| local.resident.buffers.get(&key).map(|(buffer, _, used)| (*buffer, *used == local.resident.draws)));
@@ -5820,7 +5883,7 @@ mod tests {
                     occlusion: None, framebuffer: glow::NativeFramebuffer(name(1)), program: glow::NativeProgram(name(2)), fingerprint: 0, depth_range: (0.0, 1.0), scissor: [0, 0, 400, 240], color_mask: 0xF,
                     blend: None, depth: Some(glow::LESS), depth_mask: true, stencil: None, bound: [(glow::NativeTexture(name(3)), None); 6], cube: None,
                     uniforms: Arc::from([7; 4]), uniforms_hash: words_hash(&[7; 4]), vertex_array: glow::NativeVertexArray(name(4)), shaded_array: glow::NativeVertexArray(name(5)),
-                    geometry, targets: [None, None], sources: [None; 3], tables: None,
+                    geometry, targets: [None, None], sources: [None; 3], tables: None, shadow: None,
                 },
                 GlRef(std::ptr::null()),
             )
