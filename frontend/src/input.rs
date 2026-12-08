@@ -161,6 +161,43 @@ fn rk3562_pad(name: &str) -> bool {
     name.trim_matches('"') == "rk3562-joystick"
 }
 
+/// the RG DS and RG DS Plus's pad. Their ADC has four channels, but the
+/// board has one stick: the last two channels are the multiplexer's empty
+/// inputs, reported as ABS_RX and ABS_RY. They drift with the left stick
+/// and with noise, so they are not a right stick. BananaOS masks them in
+/// its menu and PortMaster strips them from its controller database.
+fn one_stick_pad(name: &str, vendor: &str, product: &str) -> bool {
+    name.starts_with("retrogame_joypad")
+        && vendor.trim().eq_ignore_ascii_case("484b")
+        && product.trim().eq_ignore_ascii_case("1101")
+}
+
+/// an RK3566 pad's axes: the left stick on ABS_X and ABS_Y, and a right
+/// stick first on ABS_Z and ABS_RZ, as ArkOS reports it; `rk3566_right_axes`
+/// moves that to ABS_RX and ABS_RY where ROCKNIX reports it. The RG DS has
+/// no right stick and its ABS_RX and ABS_RY are empty ADC channels.
+fn rk3566_axes(one_stick: bool) -> [Option<usize>; 6] {
+    if one_stick {
+        [Some(0), Some(1), None, None, None, None]
+    } else {
+        [Some(0), Some(1), Some(3), None, None, Some(4)]
+    }
+}
+
+/// an RK3566 pad's right stick on ABS_RX and ABS_RY, where the board has
+/// one and the driver reports it there.
+const RK3566_RIGHT_AXES: [Option<usize>; 6] = [Some(0), Some(1), None, Some(3), Some(4), None];
+
+/// what a right stick on an RK3566 pad maps to, if the board has one and
+/// the kernel reports its axes. The RG DS does not: its ABS_RX and ABS_RY
+/// are the empty ADC channels, so they stay unmapped.
+fn rk3566_right_axes(rk3566: bool, one_stick: bool, ranges: &[Option<(i32, i32)>; 6]) -> Option<[Option<usize>; 6]> {
+    if !rk3566 || one_stick || ranges[3].is_none() || ranges[4].is_none() {
+        return None;
+    }
+    Some(RK3566_RIGHT_AXES)
+}
+
 /// the Miyoo Flip's pad under spruceOS: the usual gamepad codes (304 to 318,
 /// no 312/313), the d-pad as a hat, the triggers only as ABS_Z and ABS_RZ.
 /// TrimUI's handhelds (the Smart Pro) give theirs the same way.
@@ -185,12 +222,16 @@ pub fn read_pad(path: String, name: String, pad: Arc<Mutex<Pad>>) {
     // vendor 756d, with the usual gamepad numbers and the d-pad as a hat
     let event = path.rsplit('/').next().unwrap_or_default();
     let vendor = std::fs::read_to_string(format!("/sys/class/input/{event}/device/id/vendor")).unwrap_or_default();
+    let product = std::fs::read_to_string(format!("/sys/class/input/{event}/device/id/product")).unwrap_or_default();
     let muos = name == "muOS-Keys" && vendor.trim() == "756d";
     // they come in as the R36S's
     let h700 = h700_pad(&name) || (name == "muOS-Keys" && !muos);
     // Anbernic's RK3566 handhelds (RG353, RG503) give select, start, the
     // sticks' buttons and the right stick the usual numbers
     let rk3566 = name.starts_with("retrogame_joypad");
+    // the RG DS is one of those, but its second stick's axes are empty ADC
+    // channels that drift: never read them as a pad's right stick
+    let one_stick = one_stick_pad(&name, &vendor, &product);
     // the RK3562 handhelds give them the usual numbers too, with the
     // sticks on the usual axes
     let rk3562 = rk3562_pad(&name);
@@ -202,6 +243,9 @@ pub fn read_pad(path: String, name: String, pad: Arc<Mutex<Pad>>) {
     let osh_pb = osh_pb_pad(&name);
     let usual = rk3566 || !h700 && !rk3562 && !muos && !miyoo && !osh_pb && usual_numbers(&keys);
     pad.lock().unwrap().osh_pb = osh_pb;
+    if one_stick {
+        log::info!("the RG DS's one stick: its empty right axes are ignored");
+    }
     log::info!(
         "buttons from {name}{}",
         if h700 {
@@ -227,7 +271,7 @@ pub fn read_pad(path: String, name: String, pad: Arc<Mutex<Pad>>) {
         // left stick on ABS_Z and ABS_RX, right on ABS_RY and ABS_RZ
         Some([None, None, Some(0), Some(1), Some(3), Some(4)])
     } else if rk3566 {
-        Some([Some(0), Some(1), Some(3), None, None, Some(4)])
+        Some(rk3566_axes(one_stick))
     } else if rk3562 || muos || miyoo {
         // left stick on ABS_X and ABS_Y, right on ABS_RX and ABS_RY, the
         // triggers on ABS_Z and ABS_RZ, which are buttons here
@@ -254,26 +298,16 @@ pub fn read_pad(path: String, name: String, pad: Arc<Mutex<Pad>>) {
         if sticks.is_none() && ranges.iter().flatten().any(|&(least, _)| least >= 0) {
             log::info!("axes from 0 up, taken about their middle: {ranges:?}");
         }
-        // ROCKNIX's driver for them (the RG DS's too) gives the right stick
-        // ABS_RX and ABS_RY, where ArkOS's gives it ABS_Z and ABS_RZ
-        let sticks = if rk3566 && ranges[2].is_none() && ranges[5].is_none() && ranges[3].is_some() && ranges[4].is_some() {
-            log::info!("the right stick on ABS_RX and ABS_RY");
-            Some([Some(0), Some(1), None, Some(3), Some(4), None])
-        } else {
-            sticks
-        };
-        // an H700 pad short of one of ABS_Z to ABS_RZ, as the RG40XXV's
-        // seems to be, has its sticks on the axes it has, in their order, as
-        // RetroArch takes them
+        // ROCKNIX's driver for them gives the right stick ABS_RX and ABS_RY,
+        // where ArkOS's gives it ABS_Z and ABS_RZ; the RG DS's two are its
+        // empty ADC channels, so they are left alone
         let sticks = if h700 && ranges[2..].iter().any(Option::is_none) && ranges.iter().flatten().count() >= 2 {
             let ordered = sticks_in_order(ranges.map(|range| range.is_some()));
             log::info!("sticks from the axes it has, {ordered:?}");
             Some(ordered)
-        } else if rk3566 && ranges[3].is_some() && ranges[4].is_some() {
-            // right stick on ABS_RX and ABS_RY, as on the RK3562 handhelds,
-            // with ABS_Z and ABS_RZ left as the triggers
+        } else if let Some(right) = rk3566_right_axes(rk3566, one_stick, &ranges) {
             log::info!("RK3566 right stick on ABS_RX and ABS_RY");
-            Some([Some(0), Some(1), None, Some(3), Some(4), None])
+            Some(right)
         } else {
             sticks
         };
@@ -745,7 +779,10 @@ pub fn cursor_step(speed: Speed) -> f32 {
 
 #[cfg(test)]
 mod tests {
-    use super::{exit_combo, osh_pb_axis, osh_pb_button, osh_pb_pad, pad_among, set_hat_dpad, sticks_in_order, A, B, DOWN, FN, L1, L2, L3, LEFT, RIGHT, R1, R2, R3, SELECT, START, UP, X, Y};
+    use super::{
+        exit_combo, one_stick_pad, osh_pb_axis, osh_pb_button, osh_pb_pad, pad_among, rk3566_axes, rk3566_right_axes, set_hat_dpad, sticks_in_order, A, B, DOWN, FN, L1, L2, L3, LEFT, RIGHT, R1, R2, R3, SELECT, START,
+        UP, X, Y,
+    };
     use std::collections::HashSet;
 
     #[test]
@@ -803,6 +840,33 @@ mod tests {
     fn recognizes_the_osh_pb_device_name() {
         assert!(osh_pb_pad("OpenSimHardware OSH PB Controller"));
         assert!(!osh_pb_pad("retrogame_joypad"));
+    }
+
+    #[test]
+    fn the_rg_ds_pad_is_one_stick() {
+        // both boards' device trees: vendor 0x484b, product 0x1101
+        assert!(one_stick_pad("retrogame_joypad", "484b\n", "1101\n"));
+        assert!(one_stick_pad("retrogame_joypad", "484B", "1101"));
+        // another RK3566 handheld with the kernel's pad name and a right stick
+        assert!(!one_stick_pad("retrogame_joypad", "0000", "1101"));
+        assert!(!one_stick_pad("retrogame_joypad", "484b", "1102"));
+        assert!(!one_stick_pad("other_joypad", "484b", "1101"));
+    }
+
+    #[test]
+    fn the_rg_ds_maps_no_right_stick_axes() {
+        // ABS_X and ABS_Y are the one stick; ABS_RX and ABS_RY are empty
+        assert_eq!(rk3566_axes(true), [Some(0), Some(1), None, None, None, None]);
+        assert_eq!(rk3566_axes(false), [Some(0), Some(1), Some(3), None, None, Some(4)]);
+        let reported = [Some((-1800, 1800)); 6];
+        assert_eq!(rk3566_right_axes(true, true, &reported), None);
+        // another RK3566 board's right stick still maps
+        assert_eq!(rk3566_right_axes(true, false, &reported), Some([Some(0), Some(1), None, Some(3), Some(4), None]));
+        // no right axes to map
+        let mut missing = reported;
+        missing[4] = None;
+        assert_eq!(rk3566_right_axes(true, false, &missing), None);
+        assert_eq!(rk3566_right_axes(false, false, &reported), None);
     }
 
     #[test]
