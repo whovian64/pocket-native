@@ -549,10 +549,13 @@ fn fetch_arrays<M: GpuMemory>(
                         meshes.settle(list);
                         let cached = meshes.arrays.get(&(start, len)).map(|(checked, bytes)| (*checked, bytes.clone()));
                         // a few spots read again anyway, for a title writing
-                        // meshes without a flush
+                        // meshes without a flush, and a small one whole
                         let trusted = match &cached {
                             Some((checked, bytes)) if fast => meshes.trusted(start, len as u32, *checked, list).filter(|_| {
-                                memory.slice(start, len).is_some_and(|now| [0, len / 2, len.saturating_sub(16)].iter().all(|&at| now[at..(at + 16).min(len)] == bytes[at..(at + 16).min(len)]))
+                                memory.slice(start, len).is_some_and(|now| match len <= SMALL_BYTES {
+                                    true => now == &bytes[..],
+                                    false => [0, len / 2, len.saturating_sub(16)].iter().all(|&at| now[at..(at + 16).min(len)] == bytes[at..(at + 16).min(len)]),
+                                })
                             }),
                             _ => None,
                         };
@@ -1030,6 +1033,9 @@ const MESH_FLUSHED_LISTS: u64 = 64;
 const MESH_BYTES: usize = 32 << 20;
 /// how many command lists a changed mesh stays untrusted.
 const MESH_DOUBTED_LISTS: u64 = 1024;
+/// meshes and textures of this many bytes or fewer are read whole all the
+/// same, a title flushing everything rewrites those each frame.
+const SMALL_BYTES: usize = 1024;
 
 impl MeshCache {
     /// the journal's stamp of now when a mesh read in the list and at the
@@ -1109,9 +1115,12 @@ pub struct TextureCache {
     pack: Option<Arc<crate::pack::Pack>>,
     rows: Vec<u8>,
     /// textures found changed though the journal had no write over them,
-    /// the title writing them without a flush: checked every list, and all
-    /// of them once that is so in three places.
+    /// checked every list from then on; those still unwritten a while later,
+    /// the list, stamp, address and length, as a title flushing everything
+    /// may flush just after, and the 64 KiB blocks they were in, the title
+    /// writing them without a flush, all checked every list past the third.
     unflushed: rustc_hash::FxHashSet<u32>,
+    suspects: Vec<(u64, u64, u32, u32)>,
     regions: Vec<u32>,
 }
 
@@ -1163,6 +1172,15 @@ impl TextureCache {
     pub fn begin_list(&mut self) {
         self.list += 1;
         self.written.clear();
+        while let Some(&(_, stamp, addr, len)) = self.suspects.first().filter(|&&(at, ..)| self.list - at >= TEXTURE_FLUSHED_LISTS) {
+            self.suspects.remove(0);
+            if self.regions.len() < 3 && !self.regions.contains(&(addr >> 16)) && crate::journal::written_since(stamp, addr, len).0 == crate::journal::Written::Nothing {
+                self.regions.push(addr >> 16);
+                if self.regions.len() == 3 {
+                    log::info!("switch: textures checked every list, the title writes them without a flush ({len} bytes at {addr:08X})");
+                }
+            }
+        }
     }
 
     /// a draw writes to size bytes at addr.
@@ -1193,7 +1211,7 @@ impl TextureCache {
         // a flush of everything since leaves it trusted for a few lists, as
         // nothing at all does for a few hundred
         let lists = if flushed { TEXTURE_FLUSHED_LISTS } else { TEXTURE_TRUSTED_LISTS };
-        let trusted = match crate::fast_with(crate::speedup::TEXTURES) && self.regions.len() < 3 && !self.unflushed.contains(&addr) {
+        let trusted = match crate::fast_with(crate::speedup::TEXTURES) && size as usize > SMALL_BYTES && self.regions.len() < 3 && !self.unflushed.contains(&addr) {
             true => list - checked < lists,
             false => checked == list,
         };
@@ -1208,17 +1226,15 @@ impl TextureCache {
         let hit = self.entries.get(&key).is_some_and(|decoded| decoded.hash == hash);
         texture_stats(key, data.len(), hit);
         if let Some(old) = self.entries.get(&key).filter(|_| !hit) {
-            if crate::journal::written_since(old.checked.2, key.0, data.len() as u32).0 != crate::journal::Written::Something {
+            let written = crate::journal::written_since(old.checked.2, key.0, data.len() as u32).0;
+            if written != crate::journal::Written::Something {
                 if self.unflushed.len() >= 4096 {
                     self.unflushed.clear();
                 }
                 self.unflushed.insert(key.0);
-                if self.regions.len() < 3 && !self.regions.contains(&(key.0 >> 16)) {
-                    self.regions.push(key.0 >> 16);
-                    if self.regions.len() == 3 {
-                        log::info!("switch: textures checked every list, the title writes them without a flush ({width}x{height} at {:08X})", key.0);
-                    }
-                }
+            }
+            if written == crate::journal::Written::Nothing && !old.checked.3 && self.regions.len() < 3 && self.suspects.len() < 16 {
+                self.suspects.push((self.list, stamp, key.0, data.len() as u32));
             }
         }
         if let Some(decoded) = self.entries.get_mut(&key).filter(|decoded| decoded.hash == hash) {
@@ -2334,7 +2350,7 @@ pub fn draw<M: GpuMemory>(
     let meshes = &mut resources.meshes;
     let stamp = crate::journal::now();
     let index_bytes = vertex_count * if index_short { 2 } else { 1 };
-    let trusted = meshes.indices.get(&key).and_then(|entry| meshes.trusted(index_base, index_bytes, entry.0, list));
+    let trusted = meshes.indices.get(&key).filter(|_| index_bytes as usize > SMALL_BYTES).and_then(|entry| meshes.trusted(index_base, index_bytes, entry.0, list));
     let cached = match meshes.indices.get_mut(&key) {
         Some((checked, indices, range, rebased, bytes)) if indexed && crate::fast_with(crate::speedup::MESHES) => {
             // trusted while nothing writes over it, then kept as long as the

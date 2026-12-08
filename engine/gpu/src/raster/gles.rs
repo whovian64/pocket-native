@@ -225,19 +225,25 @@ impl Drop for Timed {
 
 /// whether memory still holds what a surface was made from, in fast mode
 /// judged from a few spots, so a buffer the CPU rewrote whole is still seen.
-/// one in 16 that the spots find the same is compared whole too, and once
-/// the spots missed a change all are.
-fn same(bytes: &[u8], shadow: &[u8]) -> bool {
-    static WHOLE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// one in 16 that the spots find the same is compared whole too, picked by
+/// steps of the golden ratio so surfaces checked in turn all are, and once
+/// the spots missed a change at an address it is always, all of them past
+/// the third.
+fn same(bytes: &[u8], shadow: &[u8], addr: u32) -> bool {
+    static WHOLE: std::sync::Mutex<Vec<u32>> = std::sync::Mutex::new(Vec::new());
     static SPOTTED: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
-    if !crate::fast_with(crate::speedup::SPOTS) || bytes.len() != shadow.len() || bytes.len() < 64 * 64 || WHOLE.load(std::sync::atomic::Ordering::Relaxed) {
+    if !crate::fast_with(crate::speedup::SPOTS) || bytes.len() != shadow.len() || bytes.len() < 64 * 64 {
+        return bytes == shadow;
+    }
+    let mut whole = WHOLE.lock().unwrap();
+    if whole.len() >= 3 || whole.contains(&addr) {
         return bytes == shadow;
     }
     let step = (bytes.len() - 64) / 63;
     let spots = (0..64).all(|spot| bytes[spot * step..spot * step + 64] == shadow[spot * step..spot * step + 64]);
-    if spots && SPOTTED.fetch_add(1, std::sync::atomic::Ordering::Relaxed) % 16 == 15 && bytes != shadow {
-        WHOLE.store(true, std::sync::atomic::Ordering::Relaxed);
-        log::info!("switch: surfaces compared whole, the title changes them where the spots miss ({} bytes)", bytes.len());
+    if spots && SPOTTED.fetch_add(0x9E37_79B9, std::sync::atomic::Ordering::Relaxed) < 1 << 28 && bytes != shadow {
+        whole.push(addr);
+        log::info!("switch: surface at {addr:08X} compared whole, the title changes it where the spots miss ({} bytes){}", bytes.len(), if whole.len() == 3 { ", all of them from now on" } else { "" });
         return false;
     }
     spots
@@ -3162,7 +3168,7 @@ impl Gles {
         let s = &self.surfaces[found];
         let first = (addr - s.addr) / row_bytes;
         let shown = s.shadow.get((first * row_bytes) as usize..((first + height) * row_bytes) as usize);
-        if s.dirty.is_none() && !shown.is_some_and(|shown| same(guest, shown)) {
+        if s.dirty.is_none() && !shown.is_some_and(|shown| same(guest, shown, addr)) {
             return None;
         }
         Some(ScreenRef { addr: s.addr, size: (s.width, s.height), format, batch: s.screen_batch, rows: (first, height), columns: width })
@@ -3570,7 +3576,7 @@ impl Gles {
                         return Ok(index);
                     }
                     let same = match memory.slice(addr, size as usize) {
-                        Some(bytes) => same(bytes, &self.surfaces[index].shadow),
+                        Some(bytes) => same(bytes, &self.surfaces[index].shadow, addr),
                         None => {
                             let mut bytes = vec![0; size as usize];
                             memory.read(addr, &mut bytes);
@@ -3651,7 +3657,7 @@ impl Gles {
         if !others.is_empty() {
             self.write_back(memory, others)?;
         }
-        if memory.slice(addr, size as usize).is_some_and(|bytes| same(bytes, &self.surfaces[index].shadow)) {
+        if memory.slice(addr, size as usize).is_some_and(|bytes| same(bytes, &self.surfaces[index].shadow, addr)) {
             self.surfaces[index].checked = true;
             self.surfaces[index].stale = false;
             return Ok(index);
