@@ -1108,6 +1108,11 @@ pub struct TextureCache {
     /// texture is laid out to hash it as Citra did.
     pack: Option<Arc<crate::pack::Pack>>,
     rows: Vec<u8>,
+    /// textures found changed though the journal had no write over them,
+    /// the title writing them without a flush: checked every list, and all
+    /// of them once that is so in three places.
+    unflushed: rustc_hash::FxHashSet<u32>,
+    regions: Vec<u32>,
 }
 
 /// address, format, size, and whether it is packed for a GPU.
@@ -1188,7 +1193,7 @@ impl TextureCache {
         // a flush of everything since leaves it trusted for a few lists, as
         // nothing at all does for a few hundred
         let lists = if flushed { TEXTURE_FLUSHED_LISTS } else { TEXTURE_TRUSTED_LISTS };
-        let trusted = match crate::fast_with(crate::speedup::TEXTURES) {
+        let trusted = match crate::fast_with(crate::speedup::TEXTURES) && self.regions.len() < 3 && !self.unflushed.contains(&addr) {
             true => list - checked < lists,
             false => checked == list,
         };
@@ -1202,6 +1207,20 @@ impl TextureCache {
         let checked = (self.list, self.written.len(), stamp, false);
         let hit = self.entries.get(&key).is_some_and(|decoded| decoded.hash == hash);
         texture_stats(key, data.len(), hit);
+        if let Some(old) = self.entries.get(&key).filter(|_| !hit) {
+            if crate::journal::written_since(old.checked.2, key.0, data.len() as u32).0 != crate::journal::Written::Something {
+                if self.unflushed.len() >= 4096 {
+                    self.unflushed.clear();
+                }
+                self.unflushed.insert(key.0);
+                if self.regions.len() < 3 && !self.regions.contains(&(key.0 >> 16)) {
+                    self.regions.push(key.0 >> 16);
+                    if self.regions.len() == 3 {
+                        log::info!("switch: textures checked every list, the title writes them without a flush ({width}x{height} at {:08X})", key.0);
+                    }
+                }
+            }
+        }
         if let Some(decoded) = self.entries.get_mut(&key).filter(|decoded| decoded.hash == hash) {
             decoded.checked = checked;
             return (decoded.texels.clone(), decoded.packed.clone(), decoded.replacement.clone());

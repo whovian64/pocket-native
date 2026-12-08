@@ -225,12 +225,22 @@ impl Drop for Timed {
 
 /// whether memory still holds what a surface was made from, in fast mode
 /// judged from a few spots, so a buffer the CPU rewrote whole is still seen.
+/// one in 16 that the spots find the same is compared whole too, and once
+/// the spots missed a change all are.
 fn same(bytes: &[u8], shadow: &[u8]) -> bool {
-    if !crate::fast_with(crate::speedup::SPOTS) || bytes.len() != shadow.len() || bytes.len() < 64 * 64 {
+    static WHOLE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    static SPOTTED: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    if !crate::fast_with(crate::speedup::SPOTS) || bytes.len() != shadow.len() || bytes.len() < 64 * 64 || WHOLE.load(std::sync::atomic::Ordering::Relaxed) {
         return bytes == shadow;
     }
     let step = (bytes.len() - 64) / 63;
-    (0..64).all(|spot| bytes[spot * step..spot * step + 64] == shadow[spot * step..spot * step + 64])
+    let spots = (0..64).all(|spot| bytes[spot * step..spot * step + 64] == shadow[spot * step..spot * step + 64]);
+    if spots && SPOTTED.fetch_add(1, std::sync::atomic::Ordering::Relaxed) % 16 == 15 && bytes != shadow {
+        WHOLE.store(true, std::sync::atomic::Ordering::Relaxed);
+        log::info!("switch: surfaces compared whole, the title changes them where the spots miss ({} bytes)", bytes.len());
+        return false;
+    }
+    spots
 }
 
 /// counts draws by what they are, ZAKURO_DRAW_STATS=1 prints the busiest
