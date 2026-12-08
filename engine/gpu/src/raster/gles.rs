@@ -4959,8 +4959,15 @@ impl Gles {
             };
             let program = match built {
                 Ok(Some(program)) => program,
-                // shaded on the CPU meanwhile
-                Ok(None) if vertex != 0 => return Err(COMPILING.to_owned()),
+                // with split shaders its vertex stage goes with the generic
+                // fragment stage meanwhile, no link, else shaded on the CPU
+                Ok(None) if vertex != 0 => match separable().then(|| self.program(&generic_constants(&constants), writes_depth, &[], vertex, false, None)) {
+                    Some(Ok(Some(program))) => {
+                        exact = false;
+                        program
+                    }
+                    _ => return Err(COMPILING.to_owned()),
+                },
                 Ok(None) if draw.skippable => return Ok(()),
                 Ok(None) => {
                     exact = false;
