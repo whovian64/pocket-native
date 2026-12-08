@@ -395,6 +395,8 @@ pub(super) fn fragment_constants(r: &[u32], enabled: u32, split: u32, sources: [
     }
     // unit 0 projected, which divides its coordinates by set 0's w
     constants[25] |= (enabled & 1 != 0 && r[TEXTURE_UNIT_BASES[0] + 2] >> 28 & 7 == 3) as u32 * PROJECTED;
+    // or a cube map, its faces picked by set 0's s, t and w
+    constants[25] |= (enabled & 1 != 0 && r[TEXTURE_UNIT_BASES[0] + 2] >> 28 & 7 == 1) as u32 * CUBE;
     constants[26] = lighting.is_some() as u32;
     constants[27] = r[REG_ALPHA_TEST] & 0x71 | unused_outputs(r);
     constants[28] = depth_flags | if writes_depth { WRITES_DEPTH } else { 0 };
@@ -658,7 +660,7 @@ pub(super) fn combiner_source(constants: &[u32; FRAGMENT_CONSTANTS]) -> String {
 }
 
 pub(super) fn fragment_source(constants: &[u32; FRAGMENT_CONSTANTS], writes_depth: bool, lighting: &[u32]) -> String {
-    let mut out = String::from("#version 310 es\nprecision highp float;\nprecision highp int;\nprecision highp sampler2D;\n");
+    let mut out = String::from("#version 310 es\nprecision highp float;\nprecision highp int;\nprecision highp sampler2D;\nprecision mediump samplerCube;\n");
     if writes_depth {
         out.push_str("#define WRITES_DEPTH\n");
     }
@@ -677,6 +679,7 @@ pub(super) fn fragment_source(constants: &[u32; FRAGMENT_CONSTANTS], writes_dept
         ("APART", dynamic || config & 0x700_0000 != 0),
         ("FOG", dynamic || constants[24] & 7 == 5),
         ("ALPHA_TEST", dynamic || constants[27] & 1 != 0),
+        ("CUBE", !dynamic && config & CUBE != 0),
     ] {
         out += &format!("#define WITH_{name} {}\n", on as u32);
     }

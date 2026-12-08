@@ -50,6 +50,7 @@ const FRAGMENT_CONSTANTS: usize = 30;
 const WRITES_DEPTH: u32 = 4;
 /// bit 28 of the texture configuration constant, unit 0 projected.
 const PROJECTED: u32 = 1 << 28;
+const CUBE: u32 = 1 << 29;
 
 const STAGE_REGISTERS: [usize; 6] = [0x0C0, 0x0C8, 0x0D0, 0x0D8, 0x0F0, 0x0F8];
 const REG_UPDATE_BUFFER: usize = 0x0E0;
@@ -497,6 +498,7 @@ struct Cached {
     depth_mask: Option<bool>,
     stencil: Option<Option<(u32, u32, u32)>>,
     units: [Option<(glow::Texture, Option<glow::Sampler>)>; 6],
+    cube: Option<(glow::Texture, glow::Sampler)>,
     active_unit: Option<usize>,
     tables_bound: Option<usize>,
     viewport: Option<[i32; 4]>,
@@ -854,6 +856,8 @@ struct DrawJob {
     stencil: Option<(u32, u32, bool)>,
     /// the units' textures, then ETC1A4's alphas.
     bound: [(glow::Texture, Option<glow::Sampler>); 6],
+    /// unit 0's cube map, on a unit of its own.
+    cube: Option<(glow::Texture, glow::Sampler)>,
     uniforms: Arc<[u32]>,
     uniforms_hash: u64,
     vertex_array: glow::VertexArray,
@@ -1020,6 +1024,13 @@ impl DrawJob {
                         gl.bind_sampler(unit as u32, sampler);
                     }
                     cache.units[unit] = Some((texture, sampler));
+                }
+                if let Some((texture, sampler)) = self.cube.filter(|&cube| cache.cube != Some(cube)) {
+                    gl.active_texture(glow::TEXTURE0 + 6);
+                    cache.active_unit = Some(6);
+                    gl.bind_texture(glow::TEXTURE_CUBE_MAP, Some(texture));
+                    gl.bind_sampler(6, Some(sampler));
+                    cache.cube = Some((texture, sampler));
                 }
                 if cache.uniforms != Some(self.uniforms_hash) {
                     let offset = local.uniforms.push(&gl, glow::UNIFORM_BUFFER, word_bytes(&self.uniforms))?;
@@ -1544,7 +1555,7 @@ fn mergeable(a: &DrawJob, b: &DrawJob) -> bool {
         && *other_count > 0
         && (a.framebuffer, a.program, a.depth_range.0.to_bits(), a.depth_range.1.to_bits(), a.scissor, a.color_mask, a.blend, a.depth, a.depth_mask, a.stencil)
             == (b.framebuffer, b.program, b.depth_range.0.to_bits(), b.depth_range.1.to_bits(), b.scissor, b.color_mask, b.blend, b.depth, b.depth_mask, b.stencil)
-        && (a.bound, a.vertex_array, a.shaded_array, a.targets, a.sources) == (b.bound, b.vertex_array, b.shaded_array, b.targets, b.sources)
+        && (a.bound, a.cube, a.vertex_array, a.shaded_array, a.targets, a.sources) == (b.bound, b.cube, b.vertex_array, b.shaded_array, b.targets, b.sources)
         && (viewport, cull) == (other_viewport, other_cull)
         // the uniforms by their hashes alone, as the GL thread takes them
         && a.uniforms_hash == b.uniforms_hash
@@ -4583,13 +4594,13 @@ impl Gles {
             Some((Packing::Etc1A4, _)) => Some(self.texture_name()?),
             _ => None,
         };
-        let (gl, texels, packed, width, height, levels) = (self.gl, bound.texels.clone(), bound.packed.clone(), bound.width as i32, bound.height as i32, bound.levels as i32);
+        let (gl, texels, packed, width, height, levels, cube) = (self.gl, bound.texels.clone(), bound.packed.clone(), bound.width as i32, bound.height as i32, bound.levels as i32, bound.cube);
         self.worker.post_keeping(move || {
             disturb();
             // SAFETY: on the GL thread, the name is new and the texels cover
             // the texture
             unsafe {
-                gl.bind_texture(glow::TEXTURE_2D, Some(texture));
+                gl.bind_texture(if cube { glow::TEXTURE_CUBE_MAP } else { glow::TEXTURE_2D }, Some(texture));
                 match packed {
                     Some((packing @ (Packing::Etc1 | Packing::Etc1A4), blocks)) => {
                         // each size's blocks, then with ETC1A4 its alphas.
@@ -4638,6 +4649,18 @@ impl Gles {
                             let size = (width * height) as usize * bytes_each;
                             gl.tex_sub_image_2d(glow::TEXTURE_2D, level, 0, 0, width, height, format, kind, glow::PixelUnpackData::Slice(Some(&bytes[at..at + size])));
                             at += size;
+                        }
+                    }
+                    None if cube => {
+                        gl.tex_storage_2d(glow::TEXTURE_CUBE_MAP, levels, glow::RGBA8, width, height);
+                        let mut at = 0;
+                        for face in 0..6 {
+                            for level in 0..levels {
+                                let (width, height) = (width >> level, height >> level);
+                                let size = (width * height) as usize;
+                                gl.tex_sub_image_2d(glow::TEXTURE_CUBE_MAP_POSITIVE_X + face, level, 0, 0, width, height, glow::RGBA, glow::UNSIGNED_BYTE, glow::PixelUnpackData::Slice(Some(texels[at..at + size].as_flattened())));
+                                at += size;
+                            }
                         }
                     }
                     None => {
@@ -4879,6 +4902,7 @@ impl Gles {
         let (bottom, top) = (bottom + raise, top + raise);
 
         let mut bound = [(self.blank, None); 6];
+        let mut cube = None;
         let mut sources = [None; 3];
         let (mut enabled, mut split) = (0, 0);
         for (unit, texture) in draw.textures.iter().enumerate() {
@@ -4902,7 +4926,10 @@ impl Gles {
                         image
                     }
                 };
-                bound[unit] = (image, Some(sampler));
+                match texture.cube {
+                    true => cube = Some((image, sampler)),
+                    false => bound[unit] = (image, Some(sampler)),
+                }
                 enabled |= 1 << unit;
             }
         }
@@ -5147,6 +5174,7 @@ impl Gles {
             depth_mask: depth.is_some() && depth_write,
             stencil: stencil_test.then(|| (stencil_compare, r[REG_STENCIL_OP] & 0x777, writable)),
             bound,
+            cube,
             uniforms_hash: hash,
             uniforms: words,
             vertex_array: self.vertex_array,
@@ -5379,7 +5407,7 @@ mod tests {
                     };
                     let job = DrawJob {
                         occlusion: None, framebuffer, program, fingerprint: 0, depth_range: (0.0, 1.0), scissor: [0, 0, 1, 1], color_mask: 0xF,
-                        blend: None, depth: None, depth_mask: false, stencil: None, bound: [(blank, None); 6],
+                        blend: None, depth: None, depth_mask: false, stencil: None, bound: [(blank, None); 6], cube: None,
                         uniforms: Arc::from([0; 4]), uniforms_hash: words_hash(&[0; 4]), vertex_array, shaded_array, geometry, targets: [None, None], sources: [None; 3], tables: None,
                     };
                     job.submit(GlRef(gl)).unwrap();
@@ -5520,7 +5548,7 @@ mod tests {
                 return;
             }
         };
-        let bound = |texels: Arc<[[u8; 4]]>| BoundTexture { texels, packed: None, replacement: None, drawn: None, linear: false, wrap_s: Wrap::ClampToEdge, wrap_t: Wrap::ClampToEdge, width: 8, height: 8, border: [0.0; 4], levels: 1, lod: Lod::default() };
+        let bound = |texels: Arc<[[u8; 4]]>| BoundTexture { texels, packed: None, replacement: None, drawn: None, cube: false, linear: false, wrap_s: Wrap::ClampToEdge, wrap_t: Wrap::ClampToEdge, width: 8, height: 8, border: [0.0; 4], levels: 1, lod: Lod::default() };
         // one the cache keeps, and a video's pictures, each held only until
         // the next takes its place
         let kept: Arc<[[u8; 4]]> = vec![[1, 2, 3, 4]; 64].into();
@@ -5790,7 +5818,7 @@ mod tests {
             Held::Draw(
                 DrawJob {
                     occlusion: None, framebuffer: glow::NativeFramebuffer(name(1)), program: glow::NativeProgram(name(2)), fingerprint: 0, depth_range: (0.0, 1.0), scissor: [0, 0, 400, 240], color_mask: 0xF,
-                    blend: None, depth: Some(glow::LESS), depth_mask: true, stencil: None, bound: [(glow::NativeTexture(name(3)), None); 6],
+                    blend: None, depth: Some(glow::LESS), depth_mask: true, stencil: None, bound: [(glow::NativeTexture(name(3)), None); 6], cube: None,
                     uniforms: Arc::from([7; 4]), uniforms_hash: words_hash(&[7; 4]), vertex_array: glow::NativeVertexArray(name(4)), shaded_array: glow::NativeVertexArray(name(5)),
                     geometry, targets: [None, None], sources: [None; 3], tables: None,
                 },

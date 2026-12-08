@@ -63,6 +63,9 @@ layout(set = 0, binding = 2) uniform sampler2D texture2;
 layout(set = 0, binding = 3) uniform sampler2D alpha0;
 layout(set = 0, binding = 4) uniform sampler2D alpha1;
 layout(set = 0, binding = 5) uniform sampler2D alpha2;
+#if WITH_CUBE
+layout(set = 0, binding = 6) uniform samplerCube cube0;
+#endif
 
 struct Light {
     vec4 specular0;
@@ -703,9 +706,14 @@ void main() {
     vec4 textures[4] = vec4[4](vec4(0.0, 0.0, 0.0, 1.0), vec4(0.0, 0.0, 0.0, 1.0), vec4(0.0, 0.0, 0.0, 1.0), vec4(0.0, 0.0, 0.0, 1.0));
 #if WITH_UNIT0
     if ((texture_config & 1u) != 0u) {
+#if WITH_CUBE
+        // a cube map, its face picked by set 0's s, t and w
+        textures[0] = texture(cube0, vec3(in_texcoords01.xy, in_view.w), float(int(units[0].z) >> 16) / 256.0);
+#else
         // a projected unit 0 divides its coordinates by set 0's w
         bool projected = DYNAMIC != 0u ? ((units[0].x >> 28) & 7u) == 3u : (TEXTURE_CONFIG & 0x10000000u) != 0u;
         textures[0] = sample_unit(0u, projected ? in_texcoords01.xy / in_view.w : in_texcoords01.xy);
+#endif
     }
 #endif
 #if WITH_UNIT1

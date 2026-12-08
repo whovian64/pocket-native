@@ -926,6 +926,8 @@ struct BoundTexture {
     /// the texture pack's picture drawn in its place, by a GPU.
     replacement: Option<Arc<crate::pack::Material>>,
     drawn: Option<DrawnTexture>,
+    /// the six faces of a cube map in the texels, unit 0's type 1.
+    cube: bool,
     /// bilinear rather than point sampling when magnifying.
     linear: bool,
     wrap_s: Wrap,
@@ -1122,6 +1124,8 @@ pub struct TextureCache {
     unflushed: rustc_hash::FxHashSet<u32>,
     suspects: Vec<(u64, u64, u32, u32)>,
     regions: Vec<u32>,
+    /// cube maps' faces and the six together, the last few.
+    cubes: Vec<([Arc<[[u8; 4]]>; 6], Arc<[[u8; 4]]>)>,
 }
 
 /// address, format, size, and whether it is packed for a GPU.
@@ -1216,6 +1220,31 @@ impl TextureCache {
             false => checked == list,
         };
         trusted.then(|| (decoded.texels.clone(), decoded.packed.clone(), decoded.replacement.clone()))
+    }
+
+    /// a cube map's faces one after the other, each size's rows from the
+    /// bottom up, as the PICA's coordinates meet a GPU's cube maps.
+    fn cube(&mut self, faces: [Arc<[[u8; 4]]>; 6], width: u32, height: u32, levels: u32) -> Arc<[[u8; 4]]> {
+        if let Some((_, texels)) = self.cubes.iter().find(|(kept, _)| kept.iter().zip(&faces).all(|(a, b)| Arc::ptr_eq(a, b))) {
+            return texels.clone();
+        }
+        let mut texels = Vec::new();
+        for face in &faces {
+            let mut at = 0;
+            for level in 0..levels {
+                let (width, height) = ((width >> level) as usize, (height >> level) as usize);
+                let end = texels.len() + width * height;
+                texels.extend(face.get(at..at + width * height).unwrap_or_default().rchunks(width).flatten());
+                texels.resize(end, [0; 4]);
+                at += width * height;
+            }
+        }
+        let texels: Arc<[[u8; 4]]> = Arc::from(texels);
+        if self.cubes.len() >= 8 {
+            self.cubes.remove(0);
+        }
+        self.cubes.push((faces, texels.clone()));
+        texels
     }
 
     /// the texture decoded from data, which was read after stamp.
@@ -1450,6 +1479,7 @@ fn empty_texture() -> BoundTexture {
         packed: None,
         replacement: None,
         drawn: None,
+        cube: false,
         linear: false,
         wrap_s: Wrap::Repeat,
         wrap_t: Wrap::Repeat,
@@ -1478,8 +1508,17 @@ fn bind_texture<M: GpuMemory>(
     let dimensions = registers[base + 1];
     let height = dimensions & 0x7FF;
     let width = (dimensions >> 16) & 0x7FF;
+    // a cube map, the GPU's alone: six faces of the unit's size and format
+    let cube = packs && unit == 0 && registers[base + 2] >> 28 & 7 == 1;
+    let empty = || match cube {
+        true => {
+            static FACES: std::sync::OnceLock<Arc<[[u8; 4]]>> = std::sync::OnceLock::new();
+            BoundTexture { texels: FACES.get_or_init(|| Arc::from([[0u8; 4]; 6].as_slice())).clone(), cube: true, ..empty_texture() }
+        }
+        false => empty_texture(),
+    };
     if width == 0 || height == 0 {
-        return Some(empty_texture());
+        return Some(empty());
     }
 
     let format_register = if unit == 0 { base + 13 } else { base + 5 };
@@ -1487,7 +1526,7 @@ fn bind_texture<M: GpuMemory>(
     let address = loc_register(registers, base + 4);
     if address == 0 {
         // a unit pointed at nothing.
-        return Some(empty_texture());
+        return Some(empty());
     }
 
     let addr = memory.translate(address);
@@ -1497,21 +1536,31 @@ fn bind_texture<M: GpuMemory>(
     let levels = if packs && drawn.is_none() { level_count(registers, base, width, height) } else { 1 };
     let size = texture_levels(format, width, height, levels + 1).last().map_or(0, |(_, _, end)| end);
 
-    let key = (addr, format, width, height, packs, levels);
-    let (texels, packed, replacement) = match (drawn, cache.checked(key, size as u32)) {
-        (Some(_), _) => (Arc::from([]), None, None),
-        (None, Some(decoded)) => decoded,
-        (None, None) => {
-            let stamp = crate::journal::now();
-            match memory.slice(addr, size) {
-                Some(data) => cache.decoded(key, data, stamp),
-                None => {
-                    let mut data = vec![0u8; size];
-                    memory.read(addr, &mut data);
-                    cache.decoded(key, &data, stamp)
+    let faces: Option<[u32; 6]> = cube.then(|| std::array::from_fn(|face| memory.translate(cube_face(registers, face))));
+    let mut fetch = |addr: u32, packs: bool| {
+        let key = (addr, format, width, height, packs, levels);
+        match cache.checked(key, size as u32) {
+            Some(decoded) => decoded,
+            None => {
+                let stamp = crate::journal::now();
+                match memory.slice(addr, size) {
+                    Some(data) => cache.decoded(key, data, stamp),
+                    None => {
+                        let mut data = vec![0u8; size];
+                        memory.read(addr, &mut data);
+                        cache.decoded(key, &data, stamp)
+                    }
                 }
             }
         }
+    };
+    let (texels, packed, replacement) = match (drawn, faces) {
+        (Some(_), _) => (Arc::from([]), None, None),
+        (None, Some(faces)) => {
+            let faces = faces.map(|addr| fetch(addr, false).0);
+            (cache.cube(faces, width, height, levels), None, None)
+        }
+        (None, None) => fetch(addr, packs),
     };
 
     // filter mode in bit 1 (magnification) and 2 (minification), the wrap
@@ -1524,6 +1573,7 @@ fn bind_texture<M: GpuMemory>(
         packed,
         replacement,
         drawn,
+        cube: cube && drawn.is_none(),
         levels,
         lod: Lod {
             // 13 bits with the sign, 8 of them a fraction
@@ -1541,6 +1591,17 @@ fn bind_texture<M: GpuMemory>(
         // the border color register comes first in each unit's block, RGBA8
         border: registers[base].to_le_bytes().map(|c| c as f32 / 255.0),
     })
+}
+
+/// the address of a face of unit 0's cube map, +X, -X, +Y, -Y, +Z then -Z,
+/// the last five sharing the first's top bits.
+fn cube_face(registers: &[u32], face: usize) -> u32 {
+    let first = registers[TEXTURE_UNIT_BASES[0] + 4] & 0x0FFF_FFFF;
+    let word = match face {
+        0 => first,
+        _ => first & !0x3F_FFFF | registers[TEXTURE_UNIT_BASES[0] + 4 + face] & 0x3F_FFFF,
+    };
+    word << 3
 }
 
 /// a texture unit's texture as rows of a color buffer, when it is on and in
@@ -2601,14 +2662,19 @@ fn rasterize<M: GpuMemory>(registers: &[u32], memory: &mut M, resources: &mut Re
     #[cfg(feature = "gles")]
     if let Some(hardware) = resources.hardware.as_mut() {
         for (unit, drawn) in drawn.iter_mut().enumerate() {
-            *drawn = drawn_texture(registers, memory, unit).filter(|texture| hardware.holds(texture));
+            // a cube map's faces are read from memory, the GPU's drawings there written back
+            let cube = unit == 0 && registers[TEXTURE_UNIT_BASES[0] + 2] >> 28 & 7 == 1;
+            *drawn = drawn_texture(registers, memory, unit).filter(|texture| !cube && hardware.holds(texture));
             if drawn.is_some() {
                 continue;
             }
             if let Some((addr, len)) = texture_range(registers, memory, unit) {
                 let texture = drawn_texture(registers, memory, unit);
-                if let Err(error) = hardware.prepare_read(memory, addr, len, texture.as_ref()) {
-                    log::error!("the GPU could not write back a buffer, {error}");
+                for face in 0..if cube { 6 } else { 1 } {
+                    let addr = if face == 0 { addr } else { memory.translate(cube_face(registers, face)) };
+                    if let Err(error) = hardware.prepare_read(memory, addr, len, texture.as_ref()) {
+                        log::error!("the GPU could not write back a buffer, {error}");
+                    }
                 }
             }
         }
@@ -3193,6 +3259,7 @@ mod tests {
     fn clamp_to_border_reads_the_border_color() {
         let texture = |wrap: Wrap| BoundTexture {
             drawn: None,
+            cube: false,
             packed: None,
             replacement: None,
             texels: vec![[0xFF; 4]; 8 * 8].into(),
