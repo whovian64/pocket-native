@@ -2724,10 +2724,10 @@ impl Gles {
                 let groups = ((width as u32).div_ceil(8), (height as u32).div_ceil(8));
                 let copied = match kind {
                     Kind::Color(_) => {
-                        let values = [("size", width, height), ("base", base, 0), ("opaque", opaque, 0), ("levels_rg", l[0], l[1]), ("levels_ba", l[2], l[3])];
+                        let values: [(&str, &[i32]); 5] = [("size", &[width, height]), ("base", &[base]), ("opaque", &[opaque]), ("levels_rg", &l[..2]), ("levels_ba", &l[2..])];
                         vk(|vk| vk.dispatch(color, [image, copy], &values, groups))
                     }
-                    Kind::Depth(bytes) => vk(|vk| vk.dispatch(depth, [image, copy], &[("size", width, height), ("base", base, 0), ("with_stencil", (bytes == 4) as i32, 0)], groups)),
+                    Kind::Depth(bytes) => vk(|vk| vk.dispatch(depth, [image, copy], &[("size", &[width, height]), ("base", &[base]), ("with_stencil", &[(bytes == 4) as i32])], groups)),
                 };
                 if let Err(error) = copied {
                     log::error!("Vulkan could not copy a drawn texture, {error}");
@@ -3144,18 +3144,18 @@ impl Gles {
         self.worker.post_keeping(move || unsafe {
             #[cfg(feature = "vulkan")]
             if vulkan() {
-                let values = [
-                    ("size", up(t.copy.0) as i32, up(t.copy.1) as i32),
-                    ("scale", t.scale.0 as i32, t.scale.1 as i32),
-                    ("input_height", up(rows) as i32, 0),
-                    ("output_height", up(t.output_height) as i32, 0),
-                    ("flip", t.flip as i32, 0),
-                    ("input_format", format_index(t.input_format), 0),
-                    ("output_format", format_index(t.output_format), 0),
-                    ("source_row", up(row) as i32, 0),
-                    ("source_column", up(t.column) as i32, 0),
-                    ("target_row", 0, 0),
-                    ("source_height", up(input_size.1) as i32, 0),
+                let values: [(&str, &[i32]); 11] = [
+                    ("size", &[up(t.copy.0) as i32, up(t.copy.1) as i32]),
+                    ("scale", &[t.scale.0 as i32, t.scale.1 as i32]),
+                    ("input_height", &[up(rows) as i32]),
+                    ("output_height", &[up(t.output_height) as i32]),
+                    ("flip", &[t.flip as i32]),
+                    ("input_format", &[format_index(t.input_format)]),
+                    ("output_format", &[format_index(t.output_format)]),
+                    ("source_row", &[up(row) as i32]),
+                    ("source_column", &[up(t.column) as i32]),
+                    ("target_row", &[0]),
+                    ("source_height", &[up(input_size.1) as i32]),
                 ];
                 if let Err(error) = vk(|vk| vk.dispatch(program, [source_texture, target_texture], &values, (up(t.copy.0).div_ceil(8), up(t.copy.1).div_ceil(8)))) {
                     log::error!("Vulkan could not run a display transfer, {error}");
@@ -3974,9 +3974,6 @@ impl Gles {
     /// GPU, with the drawing, rather than through memory, when whole rows of
     /// tiles of both line up.
     fn adopt(&mut self, index: usize, other: usize) -> Result<bool, String> {
-        if vulkan() {
-            return Ok(false);
-        }
         let (s, o) = (&self.surfaces[index], &self.surfaces[other]);
         if matches!((s.kind, o.kind), (Kind::Color(_), Kind::Color(_))) && (s.kind != o.kind || s.tiled != o.tiled) && crate::fast_with(crate::speedup::TILES) {
             return self.reinterpret(index, other);
@@ -4014,14 +4011,39 @@ impl Gles {
             Some(_) => return Ok(false),
         };
         let (kind, other_height, height) = (s.kind, o.height as i64, s.height as i64);
-        let (source, target, mask) = match kind {
-            Kind::Color(_) => (self.framebuffer(Some(other), None)?, self.framebuffer(Some(index), None)?, glow::COLOR_BUFFER_BIT),
-            Kind::Depth(_) => (self.framebuffer(None, Some(other))?, self.framebuffer(None, Some(index))?, glow::DEPTH_BUFFER_BIT | glow::STENCIL_BUFFER_BIT),
+        let framebuffers = match kind {
+            _ if vulkan() => None,
+            Kind::Color(_) => Some((self.framebuffer(Some(other), None)?, self.framebuffer(Some(index), None)?, glow::COLOR_BUFFER_BIT)),
+            Kind::Depth(_) => Some((self.framebuffer(None, Some(other))?, self.framebuffer(None, Some(index))?, glow::DEPTH_BUFFER_BIT | glow::STENCIL_BUFFER_BIT)),
         };
-        let (quarters, gl) = (self.quarters as i64, self.gl);
+        // in the surfaces' pixels, whole for tiles at any scale: from x, y,
+        // to x, y, width and height
+        let quarters = self.quarters as i64;
+        let up = |length: i64| (length * quarters / 4) as i32;
+        let rect = |(x, y): (i64, i64), (to_x, to_y): (i64, i64), (wide, high): (i64, i64)| [up(x), up(other_height - y - high), up(to_x), up(height - to_y - high), up(wide), up(high)];
+        let rects: Vec<[i32; 6]> = if across == other_across {
+            vec![rect((0, start / across * 8), (0, (start - offset) / across * 8), (across * 8, (end - start) / across * 8))]
+        } else {
+            let segment = across.min(other_across);
+            (start..end)
+                .step_by(segment as usize)
+                .map(|at| {
+                    let target = at - offset;
+                    rect((at % other_across * 8, at / other_across * 8), (target % across * 8, target / across * 8), (segment * 8, 8))
+                })
+                .collect()
+        };
+        let gl = self.gl;
         let textures = (self.surfaces[other].texture, self.surfaces[index].texture);
         // from the GPU thread as well, the draws before it go first
         self.worker.post_keeping(move || {
+            let Some((source, target, mask)) = framebuffers else {
+                #[cfg(feature = "vulkan")]
+                if let Err(error) = vk(|vk| vk.copy_rects(textures.0, textures.1, &rects)) {
+                    log::error!("Vulkan could not take a drawing's tiles, {error}");
+                }
+                return;
+            };
             // what either was cleared to is in before tiles go over
             flush_clears(Some(textures.0));
             flush_clears(Some(textures.1));
@@ -4035,30 +4057,8 @@ impl Gles {
                 gl.color_mask(true, true, true, true);
                 gl.depth_mask(true);
                 gl.stencil_mask(0xFF);
-                // in the surfaces' pixels, whole for tiles at any scale
-                let up = |length: i64| (length * quarters / 4) as i32;
-                let blit = |(x, y): (i64, i64), (to_x, to_y): (i64, i64), (wide, high): (i64, i64)| {
-                    gl.blit_framebuffer(
-                        up(x),
-                        up(other_height - y - high),
-                        up(x + wide),
-                        up(other_height - y),
-                        up(to_x),
-                        up(height - to_y - high),
-                        up(to_x + wide),
-                        up(height - to_y),
-                        mask,
-                        glow::NEAREST,
-                    )
-                };
-                if across == other_across {
-                    blit((0, start / across * 8), (0, (start - offset) / across * 8), (across * 8, (end - start) / across * 8));
-                } else {
-                    let segment = across.min(other_across);
-                    for at in (start..end).step_by(segment as usize) {
-                        let target = at - offset;
-                        blit((at % other_across * 8, at / other_across * 8), (target % across * 8, target / across * 8), (segment * 8, 8));
-                    }
+                for [x, y, to_x, to_y, wide, high] in rects {
+                    gl.blit_framebuffer(x, y, x + wide, y + high, to_x, to_y, to_x + wide, to_y + high, mask, glow::NEAREST);
                 }
                 gl.bind_framebuffer(glow::FRAMEBUFFER, None);
             }
@@ -4130,6 +4130,14 @@ impl Gles {
         };
         let gl = self.gl;
         self.worker.post_keeping(move || {
+            #[cfg(feature = "vulkan")]
+            if vulkan() {
+                let values: [(&str, &[i32]); 5] = [("target_shape", &target_shape), ("source_shape", &source_shape), ("tiled", &[target_tiled, source_tiled]), ("rows", &[from as i32, (to - from) as i32]), ("delta", &[delta])];
+                if let Err(error) = vk(|vk| vk.dispatch(program, [source, target], &values, ((target_shape[0] as u32).div_ceil(8), (to - from).div_ceil(8)))) {
+                    log::error!("Vulkan could not reinterpret a drawing, {error}");
+                }
+                return;
+            }
             flush_clears(Some(source));
             flush_clears(Some(target));
             disturb();
@@ -4639,16 +4647,16 @@ impl Gles {
             // the shown screens' clears, those of pictures still being drawn
             // wait for their draws
             for part in &mut parts {
-                if let Part::Surface { texture, top, .. } = part {
+                if let Part::Surface { texture, .. } = part {
                     flush_clears(Some(*texture));
-                    // read back into the panel's GL, which has no way into Vulkan's images yet
-                    #[cfg(feature = "vulkan")]
-                    if vulkan() {
-                        // SAFETY: on the GL thread
-                        match unsafe { mirrored(&gl, *texture, !*top as usize) } {
-                            Ok(mirror) => *texture = mirror,
-                            Err(error) => log::error!("Vulkan could not show a screen, {error}"),
-                        }
+                }
+                // read back into the panel's GL, which has no way into Vulkan's images yet
+                #[cfg(feature = "vulkan")]
+                if let (true, Part::Surface { texture, top, .. }) = (vulkan(), part) {
+                    // SAFETY: on the GL thread
+                    match unsafe { mirrored(&gl, *texture, !*top as usize) } {
+                        Ok(mirror) => *texture = mirror,
+                        Err(error) => log::error!("Vulkan could not show a screen, {error}"),
                     }
                 }
             }

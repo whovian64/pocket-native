@@ -382,8 +382,12 @@ void main() {
 fn vulkan_compute(gl: &str) -> (String, Vec<(String, usize, usize)>) {
     let (mut out, mut block, mut constants, mut offset) = (String::new(), String::new(), Vec::new(), 0);
     for line in vulkan_glsl(gl).lines() {
-        if let Some((ty, name)) = line.strip_prefix("uniform ").and_then(|rest| rest.strip_suffix(';')?.split_once(' ')).filter(|(ty, _)| matches!(*ty, "int" | "ivec2")) {
-            let ints = if ty == "int" { 1 } else { 2 };
+        if let Some((ty, name)) = line.strip_prefix("uniform ").and_then(|rest| rest.strip_suffix(';')?.split_once(' ')).filter(|(ty, _)| matches!(*ty, "int" | "ivec2" | "ivec4")) {
+            let ints = match ty {
+                "int" => 1,
+                "ivec2" => 2,
+                _ => 4,
+            };
             offset = (offset as usize).next_multiple_of(ints * 4);
             constants.push((name.to_owned(), offset, ints));
             offset += ints * 4;
@@ -794,7 +798,7 @@ impl VkExec {
     }
 
     /// a compute shader run over groups, reading images[0] and writing images[1].
-    pub(super) fn dispatch(&mut self, program: glow::Program, images: [glow::Texture; 2], values: &[(&str, i32, i32)], groups: (u32, u32)) -> Result<(), String> {
+    pub(super) fn dispatch(&mut self, program: glow::Program, images: [glow::Texture; 2], values: &[(&str, &[i32])], groups: (u32, u32)) -> Result<(), String> {
         for texture in images {
             self.flush_clears(|pending| pending == texture.0);
         }
@@ -803,12 +807,10 @@ impl VkExec {
         let layout = self.compute_layout.as_ref().ok_or("no compute layout")?;
         let push = self.device.push.as_ref().ok_or("no push descriptors")?;
         let mut words = [0i32; 32];
-        for &(name, x, y) in values {
+        for &(name, value) in values {
             let (_, offset, ints) = compute.constants.iter().find(|(known, ..)| known == name).ok_or_else(|| format!("no constant {name}"))?;
-            words[offset / 4] = x;
-            if *ints == 2 {
-                words[offset / 4 + 1] = y;
-            }
+            let ints = value.len().min(*ints);
+            words[offset / 4..offset / 4 + ints].copy_from_slice(&value[..ints]);
         }
         let [Some(source), Some(target)] = images.map(|texture| self.images.get(texture.0)) else { return Err("no such image".to_owned()) };
         let command = self.recorder.command;
@@ -825,6 +827,32 @@ impl VkExec {
             push.cmd_push_descriptor_set(command, vk::PipelineBindPoint::COMPUTE, layout.pipeline, 0, &writes);
             self.device.device.cmd_push_constants(command, layout.pipeline, vk::ShaderStageFlags::COMPUTE, 0, &bytes);
             self.device.device.cmd_dispatch(command, groups.0, groups.1, 1);
+            self.device.barrier(command);
+        }
+        Ok(())
+    }
+
+    /// rectangles of an image copied into another of its format, each from x, y, to x, y, width, height.
+    pub(super) fn copy_rects(&mut self, source: glow::Texture, target: glow::Texture, rects: &[[i32; 6]]) -> Result<(), String> {
+        self.flush_clears(|pending| pending == source.0 || pending == target.0);
+        self.recorder.end_pass(&self.device);
+        let [Some(from), Some(to)] = [source, target].map(|texture| self.images.get(texture.0)) else { return Err("no such texture".to_owned()) };
+        let layers = vk::ImageSubresourceLayers::default().aspect_mask(vulkan::aspect(from.format)).layer_count(1);
+        let regions: Vec<_> = rects
+            .iter()
+            .map(|&[x, y, to_x, to_y, width, height]| {
+                vk::ImageCopy::default()
+                    .src_subresource(layers)
+                    .src_offset(vk::Offset3D { x, y, z: 0 })
+                    .dst_subresource(layers)
+                    .dst_offset(vk::Offset3D { x: to_x, y: to_y, z: 0 })
+                    .extent(vk::Extent3D { width: width as u32, height: height as u32, depth: 1 })
+            })
+            .collect();
+        let command = self.recorder.command;
+        unsafe {
+            self.device.barrier(command);
+            self.device.device.cmd_copy_image(command, from.image, vk::ImageLayout::GENERAL, to.image, vk::ImageLayout::GENERAL, &regions);
             self.device.barrier(command);
         }
         Ok(())
