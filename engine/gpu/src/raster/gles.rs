@@ -1256,6 +1256,36 @@ impl DrawJob {
     }
 }
 
+#[cfg(feature = "vulkan")]
+thread_local! {
+    static MIRRORS: std::cell::RefCell<[Option<(glow::Texture, (u32, u32))>; 2]> = const { std::cell::RefCell::new([None, None]) };
+}
+
+/// a Vulkan screen read back into a GL texture of the top or bottom panel's.
+/// SAFETY: on the GL thread
+#[cfg(feature = "vulkan")]
+unsafe fn mirrored(gl: &glow::Context, texture: glow::Texture, slot: usize) -> Result<glow::Texture, String> {
+    let (pixels, (width, height)) = vk(|vk| vk.picture(texture))?;
+    MIRRORS.with_borrow_mut(|mirrors| {
+        let mirror = match mirrors[slot] {
+            Some((mirror, size)) if size == (width, height) => mirror,
+            made => {
+                if let Some((old, _)) = made {
+                    gl.delete_texture(old);
+                }
+                let mirror = gl.create_texture()?;
+                gl.bind_texture(glow::TEXTURE_2D, Some(mirror));
+                gl.tex_storage_2d(glow::TEXTURE_2D, 1, glow::RGBA8, width as i32, height as i32);
+                mirrors[slot] = Some((mirror, (width, height)));
+                mirror
+            }
+        };
+        gl.bind_texture(glow::TEXTURE_2D, Some(mirror));
+        gl.tex_sub_image_2d(glow::TEXTURE_2D, 0, 0, 0, width as i32, height as i32, glow::RGBA, glow::UNSIGNED_BYTE, glow::PixelUnpackData::Slice(Some(&pixels)));
+        Ok(mirror)
+    })
+}
+
 #[derive(Clone, Copy)]
 struct GlRef(*const glow::Context);
 
@@ -4560,13 +4590,6 @@ impl Gles {
         for (index, item) in shown.into_iter().enumerate() {
             let Some((image, area)) = item else { continue };
             match image {
-                // its picture read back and shown as pixels, the panel's GL
-                // having no way into Vulkan's images yet
-                crate::PanelImage::Gpu(screen) if vulkan() => match self.picture(screen) {
-                    Ok(Some((pixels, _))) => parts.push(Part::Pixels { index, pixels: Arc::unwrap_or_clone(pixels), width: screen.rows.1, height: screen.columns, area, smooth: smooth && index == 0 }),
-                    Ok(None) => {}
-                    Err(error) => log::error!("Vulkan could not show a screen, {error}"),
-                },
                 crate::PanelImage::Gpu(screen) => {
                     let (width, height) = screen.size;
                     let found = self.surfaces.iter().find(|s| {
@@ -4600,11 +4623,21 @@ impl Gles {
         let presenting = self.presenting.clone();
         let gl = self.gl;
         self.worker.post_now(move || {
+            let mut parts = parts;
             // the shown screens' clears, those of pictures still being drawn
             // wait for their draws
-            for part in &parts {
-                if let Part::Surface { texture, .. } = part {
+            for part in &mut parts {
+                if let Part::Surface { texture, top, .. } = part {
                     flush_clears(Some(*texture));
+                    // read back into the panel's GL, which has no way into Vulkan's images yet
+                    #[cfg(feature = "vulkan")]
+                    if vulkan() {
+                        // SAFETY: on the GL thread
+                        match unsafe { mirrored(&gl, *texture, !*top as usize) } {
+                            Ok(mirror) => *texture = mirror,
+                            Err(error) => log::error!("Vulkan could not show a screen, {error}"),
+                        }
+                    }
                 }
             }
             sim_present(&gl);

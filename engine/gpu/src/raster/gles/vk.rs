@@ -876,6 +876,12 @@ impl VkExec {
         Ok(self.read_aspects(texture, &[(vk::ImageAspectFlags::COLOR, bytes_per_pixel)])?.remove(0))
     }
 
+    /// a colour texture's pixels and size.
+    pub(super) fn picture(&mut self, texture: glow::Texture) -> Result<(Vec<u8>, (u32, u32)), String> {
+        let extent = self.images.get(texture.0).ok_or("no such texture")?.extent;
+        Ok((self.read(texture, 4)?, extent))
+    }
+
     /// a depth texture as GL's read_depth gives it: d24 | stencil << 24, little-endian words.
     pub(super) fn read_depth(&mut self, texture: glow::Texture) -> Result<Vec<u8>, String> {
         let float = self.images.get(texture.0).ok_or("no such texture")?.format == vk::Format::D32_SFLOAT_S8_UINT;
