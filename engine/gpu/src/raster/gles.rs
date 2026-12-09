@@ -3267,9 +3267,6 @@ impl Gles {
     }
 
     pub(crate) fn picture(&mut self, screen: ScreenRef) -> Result<Option<Picture>, String> {
-        if vulkan() {
-            return Ok(None);
-        }
         if !self.worker.here() {
             let worker = self.worker.clone();
             wait_from("picture");
@@ -3292,6 +3289,21 @@ impl Gles {
         }
         // the screen's clear only, the others wait for their draws
         flush_clears(Some(self.surfaces[index].texture));
+        #[cfg(feature = "vulkan")]
+        if vulkan() {
+            let surface = &mut self.surfaces[index];
+            let data = vk(|vk| vk.read(surface.texture, 4))?;
+            let mut pixels = vec![0u8; (width * height * 4) as usize];
+            for (r, row) in pixels.chunks_exact_mut(height as usize * 4).enumerate() {
+                for (c, pixel) in row.chunks_exact_mut(4).enumerate() {
+                    let at = ((height as usize - 1 - c) * width as usize + width as usize - 1 - r) * 4;
+                    pixel.copy_from_slice(&data[at..at + 4]);
+                }
+            }
+            let image = Arc::new(pixels);
+            surface.picture = Some((screen.batch, image.clone()));
+            return Ok(Some((crop(image, screen), 1)));
+        }
         self.current()?;
         let program = match self.upright {
             Some(program) => program,
