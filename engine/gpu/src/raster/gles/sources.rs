@@ -864,6 +864,7 @@ pub(super) fn vulkan_glsl(gl: &str) -> String {
         line = line
             .replace("layout(std140, binding = 3) uniform Draw", "layout(std140, set = 0, binding = 8) uniform Draw")
             .replace("layout(std430, binding = 4) readonly buffer Tables", "layout(std430, set = 0, binding = 9) readonly buffer Tables")
+            .replace("layout(std140, binding = 6) uniform Shading", "layout(std140, set = 0, binding = 10) uniform Shading")
             .replace("layout(binding = 0, r32ui) uniform uimage2D shadow_map", "layout(set = 0, binding = 7, r32ui) uniform uimage2D shadow_map");
         out += &line.replace("highp ", "").replace("mediump ", "").replace("lowp ", "");
         out.push('\n');

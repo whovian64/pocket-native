@@ -58,6 +58,18 @@ impl<T> Slab<T> {
         NonZeroU32::new(index as u32 + 1).unwrap()
     }
 
+    fn reserve(&mut self) -> NonZeroU32 {
+        let index = self.free.pop().unwrap_or_else(|| {
+            self.items.push(None);
+            self.items.len() - 1
+        });
+        NonZeroU32::new(index as u32 + 1).unwrap()
+    }
+
+    fn fill(&mut self, id: NonZeroU32, item: T) -> Option<T> {
+        self.items.get_mut(id.get() as usize - 1)?.replace(item)
+    }
+
     fn get(&self, id: NonZeroU32) -> Option<&T> {
         self.items.get(id.get() as usize - 1)?.as_ref()
     }
@@ -81,7 +93,7 @@ impl<T> Slab<T> {
 }
 
 struct Target {
-    color: NonZeroU32,
+    color: Option<NonZeroU32>,
     depth: Option<NonZeroU32>,
     pass: vk::RenderPass,
     framebuffer: vk::Framebuffer,
@@ -95,6 +107,30 @@ struct Program {
     pipelines: HashMap<(Baked, vk::RenderPass, [u8; 16]), vk::Pipeline>,
 }
 
+enum Doomed {
+    Buffer(Buffer),
+    Image(Image),
+    Framebuffer(vk::Framebuffer),
+    Pipeline(vk::Pipeline),
+    Module(vk::ShaderModule),
+    Sampler(vk::Sampler),
+}
+
+impl Doomed {
+    fn destroy(self, device: &Device) {
+        unsafe {
+            match self {
+                Doomed::Buffer(buffer) => device.destroy_buffer(&buffer),
+                Doomed::Image(image) => device.destroy_image(image),
+                Doomed::Framebuffer(framebuffer) => device.device.destroy_framebuffer(framebuffer, None),
+                Doomed::Pipeline(pipeline) => device.device.destroy_pipeline(pipeline, None),
+                Doomed::Module(module) => device.device.destroy_shader_module(module, None),
+                Doomed::Sampler(sampler) => device.device.destroy_sampler(sampler, None),
+            }
+        }
+    }
+}
+
 struct Recorder {
     pool: vk::CommandPool,
     command: vk::CommandBuffer,
@@ -102,7 +138,7 @@ struct Recorder {
     done: u64,
     flying: VecDeque<(u64, vk::Fence, vk::CommandBuffer)>,
     spare: Vec<vk::CommandBuffer>,
-    doomed: VecDeque<(u64, Buffer)>,
+    doomed: VecDeque<(u64, Doomed)>,
     pass: Option<NonZeroU32>,
     pipeline: vk::Pipeline,
     cache: Cache,
@@ -190,8 +226,8 @@ impl Recorder {
             self.flying.pop_front();
         }
         while self.doomed.front().is_some_and(|&(serial, _)| serial <= self.done) {
-            if let Some((_, buffer)) = self.doomed.pop_front() {
-                device.destroy_buffer(&buffer);
+            if let Some((_, doomed)) = self.doomed.pop_front() {
+                doomed.destroy(device);
             }
         }
         Ok(())
@@ -215,6 +251,11 @@ struct VkRing {
 }
 
 impl VkRing {
+    fn touch(&mut self, at: usize, serial: u64) {
+        let quarter = at / (self.buffer.size as usize / 4);
+        self.serials[quarter] = self.serials[quarter].max(serial);
+    }
+
     fn new(device: &Device, size: usize, usage: vk::BufferUsageFlags, align: usize) -> Result<VkRing, String> {
         Ok(VkRing { buffer: device.buffer(size as u64, usage)?, usage, offset: 0, align, laps: 0, serials: [0; 4] })
     }
@@ -239,7 +280,7 @@ impl VkRing {
             self.serials[open] = recorder.serial;
             if self.serials[next] >= recorder.serial {
                 let bigger = device.buffer(size as u64 * 2, self.usage)?;
-                recorder.doomed.push_back((recorder.serial, std::mem::replace(&mut self.buffer, bigger)));
+                recorder.doomed.push_back((recorder.serial, Doomed::Buffer(std::mem::replace(&mut self.buffer, bigger))));
                 (self.offset, self.laps, self.serials) = (0, self.laps + 1, [0; 4]);
                 return self.push(device, recorder, bytes, align);
             }
@@ -259,7 +300,7 @@ pub(super) struct VkExec {
     targets: Slab<Target>,
     samplers: Slab<vk::Sampler>,
     programs: Slab<Program>,
-    passes: HashMap<(vk::Format, Option<vk::Format>), vk::RenderPass>,
+    passes: HashMap<(Option<vk::Format>, Option<vk::Format>), vk::RenderPass>,
     vertices: VkRing,
     uniforms: VkRing,
     shading: VkRing,
@@ -285,6 +326,72 @@ fn attribute_format(key: u8) -> vk::Format {
         2 => [F::R16_SSCALED, F::R16G16_SSCALED, F::R16G16B16_SSCALED, F::R16G16B16A16_SSCALED][count],
         _ => [F::R32_SFLOAT, F::R32G32_SFLOAT, F::R32G32B32_SFLOAT, F::R32G32B32A32_SFLOAT][count],
     }
+}
+
+fn clear_value(kind: Kind, pixel: &[u8]) -> (vk::ImageAspectFlags, vk::ClearValue) {
+    match kind {
+        Kind::Color(format) => {
+            let rgba = format.decode(pixel).map(|c| c as f32 / 255.0);
+            (vk::ImageAspectFlags::COLOR, vk::ClearValue { color: vk::ClearColorValue { float32: rgba } })
+        }
+        Kind::Depth(sample) => {
+            let (depth, stencil) = match sample {
+                2 => (((u16::from_le_bytes([pixel[0], pixel[1]]) as u64 * 0xFF_FFFF + 0x7FFF) / 0xFFFF) as u32, 0),
+                3 => (u32::from_le_bytes([pixel[0], pixel[1], pixel[2], 0]), 0),
+                _ => (u32::from_le_bytes([pixel[0], pixel[1], pixel[2], 0]), pixel[3] as u32),
+            };
+            let value = vk::ClearValue { depth_stencil: vk::ClearDepthStencilValue { depth: depth as f32 / 16_777_215.0, stencil } };
+            (vk::ImageAspectFlags::DEPTH | vk::ImageAspectFlags::STENCIL, value)
+        }
+    }
+}
+
+fn gl_format(device: &Device, internal: u32) -> Result<vk::Format, String> {
+    Ok(match internal {
+        glow::RGBA8 => vk::Format::R8G8B8A8_UNORM,
+        glow::DEPTH24_STENCIL8 => device.depth_format(),
+        glow::RGB565 => vk::Format::R5G6B5_UNORM_PACK16,
+        glow::RGB5_A1 => vk::Format::R5G5B5A1_UNORM_PACK16,
+        glow::RGBA4 => vk::Format::R4G4B4A4_UNORM_PACK16,
+        glow::R8 => vk::Format::R8_UNORM,
+        glow::RG8 => vk::Format::R8G8_UNORM,
+        _ => return Err(format!("no Vulkan format for GL's {internal:#x}")),
+    })
+}
+
+fn gl_swizzle(swizzle: Option<[u32; 4]>) -> vk::ComponentMapping {
+    let one = |source| match source {
+        glow::RED => vk::ComponentSwizzle::R,
+        glow::GREEN => vk::ComponentSwizzle::G,
+        glow::BLUE => vk::ComponentSwizzle::B,
+        glow::ALPHA => vk::ComponentSwizzle::A,
+        glow::ZERO => vk::ComponentSwizzle::ZERO,
+        _ => vk::ComponentSwizzle::ONE,
+    };
+    swizzle.map_or_else(vk::ComponentMapping::default, |[r, g, b, a]| vk::ComponentMapping { r: one(r), g: one(g), b: one(b), a: one(a) })
+}
+
+static VULKAN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+thread_local! {
+    static VK: std::cell::RefCell<Option<VkExec>> = const { std::cell::RefCell::new(None) };
+}
+
+/// whether the draws go through Vulkan, fixed at start.
+pub(super) fn vulkan() -> bool {
+    VULKAN.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// the executor, on the GL thread, which runs every GPU op.
+pub(super) fn vk<R>(f: impl FnOnce(&mut VkExec) -> R) -> R {
+    VK.with(|vk| f(vk.borrow_mut().as_mut().expect("the Vulkan executor, on the GL thread")))
+}
+
+pub(super) fn start() -> Result<(), String> {
+    let exec = VkExec::new()?;
+    VK.with(|vk| *vk.borrow_mut() = Some(exec));
+    VULKAN.store(true, std::sync::atomic::Ordering::Relaxed);
+    Ok(())
 }
 
 fn shaded_input(key: &[u8]) -> (Vec<vk::VertexInputBindingDescription>, Vec<vk::VertexInputAttributeDescription>) {
@@ -344,63 +451,236 @@ impl VkExec {
     }
 
     pub(super) fn texture(&mut self, format: vk::Format, extent: (u32, u32)) -> Result<glow::Texture, String> {
-        let depth = matches!(format, vk::Format::D24_UNORM_S8_UINT | vk::Format::D32_SFLOAT_S8_UINT | vk::Format::D16_UNORM | vk::Format::D32_SFLOAT);
+        let id = self.reserve_texture();
+        self.make_image(id, format, extent, 1, false, vk::ComponentMapping::default(), true)?;
+        Ok(id)
+    }
+
+    pub(super) fn reserve_texture(&mut self) -> glow::Texture {
+        glow::NativeTexture(self.images.reserve())
+    }
+
+    pub(super) fn reserve_framebuffer(&mut self) -> glow::Framebuffer {
+        glow::NativeFramebuffer(self.targets.reserve())
+    }
+
+    pub(super) fn reserve_sampler(&mut self) -> glow::Sampler {
+        glow::NativeSampler(self.samplers.reserve())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn make_image(&mut self, id: glow::Texture, format: vk::Format, extent: (u32, u32), levels: u32, cube: bool, components: vk::ComponentMapping, attachment: bool) -> Result<(), String> {
+        let depth = matches!(format, vk::Format::D24_UNORM_S8_UINT | vk::Format::D32_SFLOAT_S8_UINT);
         let usage = vk::ImageUsageFlags::SAMPLED
             | vk::ImageUsageFlags::TRANSFER_SRC
             | vk::ImageUsageFlags::TRANSFER_DST
-            | if depth { vk::ImageUsageFlags::DEPTH_STENCIL_ATTACHMENT } else { vk::ImageUsageFlags::COLOR_ATTACHMENT };
-        let mut image = self.device.image(format, extent, usage)?;
+            | match (attachment, depth) {
+                (false, _) => vk::ImageUsageFlags::empty(),
+                (true, true) => vk::ImageUsageFlags::DEPTH_STENCIL_ATTACHMENT,
+                (true, false) => vk::ImageUsageFlags::COLOR_ATTACHMENT,
+            };
+        let mut image = self.device.image_with(format, extent, usage, levels, cube, components)?;
         self.recorder.end_pass(&self.device);
         self.device.transition(self.recorder.command, &mut image, vk::ImageLayout::GENERAL);
-        Ok(glow::NativeTexture(self.images.insert(image)))
-    }
-
-    pub(super) fn upload(&mut self, texture: glow::Texture, rows: &[u8]) -> Result<(), String> {
-        let image = self.images.get(texture.0).ok_or("no such texture")?;
-        let (image, (width, height)) = (image.image, image.extent);
-        let staging = self.device.buffer(rows.len() as u64, vk::BufferUsageFlags::TRANSFER_SRC)?;
-        unsafe { std::ptr::copy_nonoverlapping(rows.as_ptr(), staging.mapped, rows.len()) };
-        self.recorder.end_pass(&self.device);
-        let command = self.recorder.command;
-        self.device.barrier(command);
-        let region = vk::BufferImageCopy::default()
-            .image_subresource(vk::ImageSubresourceLayers::default().aspect_mask(vk::ImageAspectFlags::COLOR).layer_count(1))
-            .image_extent(vk::Extent3D { width, height, depth: 1 });
-        unsafe { self.device.device.cmd_copy_buffer_to_image(command, staging.buffer, image, vk::ImageLayout::GENERAL, &[region]) };
-        self.device.barrier(command);
-        self.recorder.doomed.push_back((self.recorder.serial, staging));
+        if let Some(old) = self.images.fill(id.0, image) {
+            self.recorder.doomed.push_back((self.recorder.serial, Doomed::Image(old)));
+        }
         Ok(())
     }
 
-    pub(super) fn target(&mut self, color: glow::Texture, depth: Option<glow::Texture>) -> Result<glow::Framebuffer, String> {
-        let color_image = self.images.get(color.0).ok_or("no such color texture")?;
-        let (color_format, extent, mut views) = (color_image.format, color_image.extent, vec![color_image.view]);
-        let depth_format = match depth {
-            Some(depth) => {
-                let image = self.images.get(depth.0).ok_or("no such depth texture")?;
-                views.push(image.view);
-                Some(image.format)
-            }
-            None => None,
+    /// a texture as GL's tex_storage_2d makes one: internal format, levels,
+    /// a cube's six faces, GL's swizzle.
+    pub(super) fn storage(&mut self, id: glow::Texture, internal: u32, extent: (u32, u32), levels: u32, cube: bool, swizzle: Option<[u32; 4]>) -> Result<(), String> {
+        let format = gl_format(&self.device, internal)?;
+        let attachment = matches!(internal, glow::RGBA8 | glow::DEPTH24_STENCIL8) && !cube;
+        self.make_image(id, format, extent, levels, cube, gl_swizzle(swizzle), attachment)
+    }
+
+    fn copy_in(&mut self, texture: glow::Texture, bytes: &[u8], regions: &mut [vk::BufferImageCopy]) -> Result<(), String> {
+        let image = self.images.get(texture.0).ok_or("no such texture")?.image;
+        let staging = self.device.buffer(bytes.len().next_multiple_of(4) as u64, vk::BufferUsageFlags::TRANSFER_SRC)?;
+        unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), staging.mapped, bytes.len()) };
+        self.flush_clears(|pending| pending == texture.0);
+        self.recorder.end_pass(&self.device);
+        let command = self.recorder.command;
+        self.device.barrier(command);
+        unsafe { self.device.device.cmd_copy_buffer_to_image(command, staging.buffer, image, vk::ImageLayout::GENERAL, regions) };
+        self.device.barrier(command);
+        self.recorder.doomed.push_back((self.recorder.serial, Doomed::Buffer(staging)));
+        Ok(())
+    }
+
+    /// rows into a level and face of a colour texture, as GL's tex_sub_image_2d.
+    pub(super) fn upload_to(&mut self, texture: glow::Texture, level: u32, layer: u32, (x, y, width, height): (u32, u32, u32, u32), bytes: &[u8]) -> Result<(), String> {
+        let subresource = vk::ImageSubresourceLayers::default().aspect_mask(vk::ImageAspectFlags::COLOR).mip_level(level).base_array_layer(layer).layer_count(1);
+        let region = vk::BufferImageCopy::default().image_subresource(subresource).image_offset(vk::Offset3D { x: x as i32, y: y as i32, z: 0 }).image_extent(vk::Extent3D { width, height, depth: 1 });
+        self.copy_in(texture, bytes, &mut [region])
+    }
+
+    pub(super) fn upload(&mut self, texture: glow::Texture, rows: &[u8]) -> Result<(), String> {
+        let (width, height) = self.images.get(texture.0).ok_or("no such texture")?.extent;
+        self.upload_to(texture, 0, 0, (0, 0, width, height), rows)
+    }
+
+    /// rows of a depth texture, as GL's DEPTH_STENCIL / UNSIGNED_INT_24_8
+    /// words, depth << 8 | stencil.
+    pub(super) fn upload_depth(&mut self, texture: glow::Texture, top: u32, (width, count): (u32, u32), words: &[u8]) -> Result<(), String> {
+        let float = self.images.get(texture.0).ok_or("no such texture")?.format == vk::Format::D32_SFLOAT_S8_UINT;
+        let texels = (width * count) as usize;
+        let mut bytes = vec![0u8; texels * 4 + texels.next_multiple_of(4)];
+        for (p, word) in words.chunks_exact(4).take(texels).enumerate() {
+            let word = u32::from_ne_bytes([word[0], word[1], word[2], word[3]]);
+            let depth = if float { ((word >> 8) as f32 / 16_777_215.0).to_bits() } else { word >> 8 };
+            bytes[p * 4..p * 4 + 4].copy_from_slice(&depth.to_le_bytes());
+            bytes[texels * 4 + p] = word as u8;
+        }
+        let region = |aspect, offset| {
+            let subresource = vk::ImageSubresourceLayers::default().aspect_mask(aspect).layer_count(1);
+            vk::BufferImageCopy::default().buffer_offset(offset).image_subresource(subresource).image_offset(vk::Offset3D { x: 0, y: top as i32, z: 0 }).image_extent(vk::Extent3D { width, height: count, depth: 1 })
         };
-        let pass = match self.passes.get(&(color_format, depth_format)) {
+        self.copy_in(texture, &bytes, &mut [region(vk::ImageAspectFlags::DEPTH, 0), region(vk::ImageAspectFlags::STENCIL, texels as u64 * 4)])
+    }
+
+    pub(super) fn target(&mut self, color: glow::Texture, depth: Option<glow::Texture>) -> Result<glow::Framebuffer, String> {
+        let id = self.reserve_framebuffer();
+        self.make_target(id, Some(color), depth)?;
+        Ok(id)
+    }
+
+    pub(super) fn make_target(&mut self, id: glow::Framebuffer, color: Option<glow::Texture>, depth: Option<glow::Texture>) -> Result<(), String> {
+        let mut views = Vec::new();
+        let mut formats = [None, None];
+        let mut extent = None;
+        for (n, texture) in [color, depth].into_iter().enumerate() {
+            if let Some(texture) = texture {
+                let image = self.images.get(texture.0).ok_or("no such texture to draw to")?;
+                views.push(image.view);
+                formats[n] = Some(image.format);
+                extent = Some(extent.unwrap_or(image.extent));
+            }
+        }
+        let extent = extent.ok_or("a framebuffer with nothing to draw to")?;
+        let pass = match self.passes.get(&(formats[0], formats[1])) {
             Some(&pass) => pass,
             None => {
-                let pass = self.device.pass(color_format, depth_format)?;
-                self.passes.insert((color_format, depth_format), pass);
+                let pass = self.device.pass(formats[0], formats[1])?;
+                self.passes.insert((formats[0], formats[1]), pass);
                 pass
             }
         };
         let framebuffer = self.device.framebuffer(pass, &views, extent)?;
-        Ok(glow::NativeFramebuffer(self.targets.insert(Target { color: color.0, depth: depth.map(|depth| depth.0), pass, framebuffer, extent })))
+        if let Some(old) = self.targets.fill(id.0, Target { color: color.map(|color| color.0), depth: depth.map(|depth| depth.0), pass, framebuffer, extent }) {
+            self.recorder.doomed.push_back((self.recorder.serial, Doomed::Framebuffer(old.framebuffer)));
+        }
+        Ok(())
     }
 
     pub(super) fn sampler(&mut self, linear: bool, repeat: bool) -> Result<glow::Sampler, String> {
-        let filter = if linear { vk::Filter::LINEAR } else { vk::Filter::NEAREST };
-        let mode = if repeat { vk::SamplerAddressMode::REPEAT } else { vk::SamplerAddressMode::CLAMP_TO_EDGE };
-        let info = vk::SamplerCreateInfo::default().mag_filter(filter).min_filter(filter).address_mode_u(mode).address_mode_v(mode).address_mode_w(mode);
+        let id = self.reserve_sampler();
+        let filter = if linear { glow::LINEAR } else { glow::NEAREST };
+        let wrap = if repeat { glow::REPEAT } else { glow::CLAMP_TO_EDGE };
+        self.make_sampler(id, filter, filter, (0.0, 0.0), (wrap, wrap))?;
+        Ok(id)
+    }
+
+    /// a sampler as GL's sampler parameters have it.
+    pub(super) fn make_sampler(&mut self, id: glow::Sampler, minify: u32, magnify: u32, (min_lod, max_lod): (f32, f32), (wrap_s, wrap_t): (u32, u32)) -> Result<(), String> {
+        let filter = |linear| if linear { vk::Filter::LINEAR } else { vk::Filter::NEAREST };
+        let (min, mip) = match minify {
+            glow::NEAREST => (vk::Filter::NEAREST, None),
+            glow::LINEAR => (vk::Filter::LINEAR, None),
+            glow::NEAREST_MIPMAP_NEAREST => (vk::Filter::NEAREST, Some(vk::SamplerMipmapMode::NEAREST)),
+            glow::LINEAR_MIPMAP_NEAREST => (vk::Filter::LINEAR, Some(vk::SamplerMipmapMode::NEAREST)),
+            glow::NEAREST_MIPMAP_LINEAR => (vk::Filter::NEAREST, Some(vk::SamplerMipmapMode::LINEAR)),
+            _ => (vk::Filter::LINEAR, Some(vk::SamplerMipmapMode::LINEAR)),
+        };
+        let mode = |wrap| match wrap {
+            glow::REPEAT => vk::SamplerAddressMode::REPEAT,
+            glow::MIRRORED_REPEAT => vk::SamplerAddressMode::MIRRORED_REPEAT,
+            _ => vk::SamplerAddressMode::CLAMP_TO_EDGE,
+        };
+        // GL without mipmaps reads level 0 alone, as max_lod 0.25 does
+        let (min_lod, max_lod) = if mip.is_some() { (min_lod, max_lod) } else { (0.0, 0.25) };
+        let info = vk::SamplerCreateInfo::default()
+            .mag_filter(filter(magnify == glow::LINEAR))
+            .min_filter(min)
+            .mipmap_mode(mip.unwrap_or(vk::SamplerMipmapMode::NEAREST))
+            .min_lod(min_lod)
+            .max_lod(max_lod)
+            .address_mode_u(mode(wrap_s))
+            .address_mode_v(mode(wrap_t))
+            .address_mode_w(vk::SamplerAddressMode::CLAMP_TO_EDGE);
         let sampler = unsafe { self.device.device.create_sampler(&info, None) }.map_err(vk_error("create a sampler"))?;
-        Ok(glow::NativeSampler(self.samplers.insert(sampler)))
+        if let Some(old) = self.samplers.fill(id.0, sampler) {
+            self.recorder.doomed.push_back((self.recorder.serial, Doomed::Sampler(old)));
+        }
+        Ok(())
+    }
+
+    /// pending clears applied now, outside a render pass, for those textures only.
+    fn flush_clears(&mut self, only: impl Fn(NonZeroU32) -> bool) {
+        if !self.clears.iter().any(|(texture, ..)| only(*texture)) {
+            return;
+        }
+        self.recorder.end_pass(&self.device);
+        let command = self.recorder.command;
+        self.device.barrier(command);
+        let mut i = 0;
+        while i < self.clears.len() {
+            if !only(self.clears[i].0) {
+                i += 1;
+                continue;
+            }
+            let (texture, kind, pixel) = self.clears.swap_remove(i);
+            let Some(image) = self.images.get(texture) else { continue };
+            let (aspect, value) = clear_value(kind, &pixel);
+            let range = vk::ImageSubresourceRange::default().aspect_mask(aspect).level_count(1).layer_count(1);
+            unsafe {
+                match kind {
+                    Kind::Color(_) => self.device.device.cmd_clear_color_image(command, image.image, vk::ImageLayout::GENERAL, &value.color, &[range]),
+                    Kind::Depth(_) => self.device.device.cmd_clear_depth_stencil_image(command, image.image, vk::ImageLayout::GENERAL, &value.depth_stencil, &[range]),
+                }
+            }
+        }
+        self.device.barrier(command);
+    }
+
+    /// GL's flush_clears: all pending, or those of one texture.
+    pub(super) fn apply_clears(&mut self, only: Option<glow::Texture>) {
+        self.flush_clears(|texture| only.is_none_or(|only| only.0 == texture));
+    }
+
+    pub(super) fn delete_texture(&mut self, texture: glow::Texture) {
+        self.clears.retain(|(pending, ..)| *pending != texture.0);
+        if let Some(image) = self.images.remove(texture.0) {
+            self.recorder.doomed.push_back((self.recorder.serial, Doomed::Image(image)));
+        }
+    }
+
+    pub(super) fn delete_framebuffer(&mut self, framebuffer: glow::Framebuffer) {
+        if self.recorder.pass == Some(framebuffer.0) {
+            self.recorder.end_pass(&self.device);
+        }
+        if let Some(target) = self.targets.remove(framebuffer.0) {
+            self.recorder.doomed.push_back((self.recorder.serial, Doomed::Framebuffer(target.framebuffer)));
+        }
+    }
+
+    pub(super) fn delete_program(&mut self, program: glow::Program) {
+        if let Some(program) = self.programs.remove(program.0) {
+            let serial = self.recorder.serial;
+            for (_, pipeline) in program.pipelines {
+                self.recorder.doomed.push_back((serial, Doomed::Pipeline(pipeline)));
+            }
+            self.recorder.doomed.push_back((serial, Doomed::Module(program.vertex)));
+            self.recorder.doomed.push_back((serial, Doomed::Module(program.fragment)));
+        }
+    }
+
+    pub(super) fn delete_sampler(&mut self, sampler: glow::Sampler) {
+        if let Some(sampler) = self.samplers.remove(sampler.0) {
+            self.recorder.doomed.push_back((self.recorder.serial, Doomed::Sampler(sampler)));
+        }
     }
 
     pub(super) fn program(&mut self, vertex: &str, fragment: &str) -> Result<glow::Program, String> {
@@ -429,9 +709,26 @@ impl VkExec {
     }
 
     pub(super) fn read(&mut self, texture: glow::Texture, bytes_per_pixel: u32) -> Result<Vec<u8>, String> {
+        self.flush_clears(|pending| pending == texture.0);
         self.finish()?;
         let image = self.images.get_mut(texture.0).ok_or("no such texture")?;
         self.device.read(image, bytes_per_pixel)
+    }
+
+    /// a depth texture as GL's read_depth gives it: d24 | stencil << 24, little-endian words.
+    pub(super) fn read_depth(&mut self, texture: glow::Texture) -> Result<Vec<u8>, String> {
+        self.flush_clears(|pending| pending == texture.0);
+        self.finish()?;
+        let image = self.images.get_mut(texture.0).ok_or("no such texture")?;
+        let float = image.format == vk::Format::D32_SFLOAT_S8_UINT;
+        let parts = self.device.read_aspects(image, &[(vk::ImageAspectFlags::DEPTH, 4), (vk::ImageAspectFlags::STENCIL, 1)])?;
+        let mut out = vec![0u8; parts[0].len()];
+        for (p, (word, stencil)) in parts[0].chunks_exact(4).zip(&parts[1]).enumerate() {
+            let word = u32::from_le_bytes([word[0], word[1], word[2], word[3]]);
+            let depth = if float { (f32::from_bits(word).clamp(0.0, 1.0) * 16_777_215.0).round() as u32 } else { word & 0xFF_FFFF };
+            out[p * 4..p * 4 + 4].copy_from_slice(&(depth | (*stencil as u32) << 24).to_le_bytes());
+        }
+        Ok(out)
     }
 
     fn pipeline(&mut self, program: NonZeroU32, baked: Baked, pass: vk::RenderPass, key: [u8; 16]) -> Result<vk::Pipeline, String> {
@@ -446,10 +743,20 @@ impl VkExec {
     }
 
     pub(super) fn submit(&mut self, job: DrawJob) -> Result<(), String> {
+        let viewport = match &job.geometry {
+            Submit::Triangles { viewport, .. } | Submit::Shaded { viewport, .. } => *viewport,
+        };
+        if job.shadow.is_some() || viewport[2] <= 0 || viewport[3] <= 0 {
+            return Ok(());
+        }
         let device = &self.device;
+        let serial = self.recorder.serial;
         if let Some((id, bytes)) = &job.tables {
             match self.table_sets.get(id).filter(|(laps, _)| *laps == self.tables.laps) {
-                Some(&(_, at)) => self.tables_at = at,
+                Some(&(_, at)) => {
+                    self.tables.touch(at, serial);
+                    self.tables_at = at;
+                }
                 None => {
                     let at = self.tables.push(device, &mut self.recorder, bytes, 0)?;
                     if self.table_sets.len() > 1024 {
@@ -461,7 +768,10 @@ impl VkExec {
             }
         }
         let draw_at = match self.last_uniforms.filter(|&(hash, laps, _)| hash == job.uniforms_hash && laps == self.uniforms.laps) {
-            Some((.., at)) => at,
+            Some((.., at)) => {
+                self.uniforms.touch(at, serial);
+                at
+            }
             None => {
                 let at = self.uniforms.push(device, &mut self.recorder, word_bytes(&job.uniforms), 0)?;
                 self.last_uniforms = Some((job.uniforms_hash, self.uniforms.laps, at));
@@ -469,7 +779,8 @@ impl VkExec {
             }
         };
         let inputs = self.programs.get(job.program.0).ok_or("no such program")?.inputs;
-        let mut buffers = [self.inputs.buffer.buffer; 16];
+        let inputs_buffer = self.inputs.buffer.buffer;
+        let mut buffers = [inputs_buffer; 16];
         let mut offsets = [0u64; 16];
         let mut strides = [0u64; 16];
         let mut key = [0x34u8; 16];
@@ -477,15 +788,18 @@ impl VkExec {
         let (shading_at, indexed) = match &job.geometry {
             Submit::Triangles { vertices, .. } => {
                 key = TRIANGLES;
-                buffers[0] = self.vertices.buffer.buffer;
                 let stride = vulkan::VERTEX_STRIDE as usize;
                 vertex_offset = self.vertices.push(device, &mut self.recorder, vertices, stride)? / stride;
+                buffers[0] = self.vertices.buffer.buffer;
                 strides[0] = stride as u64;
                 (None, None)
             }
             Submit::Shaded { uniforms, uniforms_hash, attributes, indices, count, resident_indices, .. } => {
                 let shading_at = match self.last_shading.filter(|&(hash, laps, _)| hash == *uniforms_hash && laps == self.shading.laps) {
-                    Some((.., at)) => at,
+                    Some((.., at)) => {
+                        self.shading.touch(at, serial);
+                        at
+                    }
                     None => {
                         let at = self.shading.push(device, &mut self.recorder, word_bytes(uniforms), 0)?;
                         self.last_shading = Some((*uniforms_hash, self.shading.laps, at));
@@ -555,7 +869,10 @@ impl VkExec {
                         Some((at, stride)) => (offsets[slot], strides[slot]) = (at as u64, stride as u64),
                         None => {
                             let at = match self.current_at[slot].filter(|&(laps, _)| laps == self.inputs.laps) {
-                                Some((_, at)) => at,
+                                Some((_, at)) => {
+                                    self.inputs.touch(at, serial);
+                                    at
+                                }
                                 None => {
                                     let mut bytes = [0u8; 16];
                                     for (word, value) in bytes.chunks_exact_mut(4).zip(self.current[slot]) {
@@ -576,18 +893,25 @@ impl VkExec {
                 (Some(shading_at), Some((index_at, wide, *count as u32)))
             }
         };
+        // a ring grown partway has this draw's arrays in two buffers: again, all in the new one
+        if self.inputs.buffer.buffer != inputs_buffer {
+            return self.submit(job);
+        }
         let target_id = job.framebuffer.0;
         let target = self.targets.get(target_id).ok_or("no such framebuffer")?;
         let (pass, framebuffer, extent, color, depth) = (target.pass, target.framebuffer, target.extent, target.color, target.depth);
-        let baked = Baked { blend: job.blend.map(|(config, _)| config), color_mask: job.color_mask };
+        let baked = Baked { blend: job.blend.map(|(config, _)| config), color_mask: job.color_mask, depth_only: color.is_none() };
         let pipeline = self.pipeline(job.program.0, baked, pass, key)?;
+        let sampled = || job.bound.iter().map(|(texture, _)| texture.0).chain(job.cube.map(|(texture, _)| texture.0));
+        if self.recorder.pass.is_some_and(|open| open != target_id) || sampled().any(|texture| Some(texture) == color || Some(texture) == depth) {
+            self.recorder.end_pass(&self.device);
+        }
+        if self.clears.iter().any(|(texture, ..)| sampled().any(|bound| bound == *texture)) {
+            self.flush_clears(|texture| sampled().any(|bound| bound == texture));
+        }
         let device = &self.device;
         let dynamic = device.dynamic.as_ref().ok_or("no extended dynamic state")?;
         let push = device.push.as_ref().ok_or("no push descriptors")?;
-        let mut sampled = job.bound.iter().map(|(texture, _)| texture.0).chain(job.cube.map(|(texture, _)| texture.0)).chain(job.shadow.map(|texture| texture.0));
-        if self.recorder.pass.is_some_and(|open| open != target_id) || sampled.any(|texture| texture == color || Some(texture) == depth) {
-            self.recorder.end_pass(device);
-        }
         let command = self.recorder.command;
         let whole = vk::Rect2D { offset: vk::Offset2D::default(), extent: vk::Extent2D { width: extent.0, height: extent.1 } };
         if self.recorder.pass.is_none() {
@@ -598,32 +922,16 @@ impl VkExec {
         let mut i = 0;
         while i < self.clears.len() {
             let (texture, kind, pixel) = &self.clears[i];
-            if *texture != color && Some(*texture) != depth {
+            if Some(*texture) != color && Some(*texture) != depth {
                 i += 1;
                 continue;
             }
-            let (attachment, value) = match *kind {
-                Kind::Color(format) => {
-                    let rgba = format.decode(pixel).map(|c| c as f32 / 255.0);
-                    (vk::ClearAttachment::default().aspect_mask(vk::ImageAspectFlags::COLOR).color_attachment(0), vk::ClearValue { color: vk::ClearColorValue { float32: rgba } })
-                }
-                Kind::Depth(sample) => {
-                    let (depth, stencil) = match sample {
-                        2 => (((u16::from_le_bytes([pixel[0], pixel[1]]) as u64 * 0xFF_FFFF + 0x7FFF) / 0xFFFF) as u32, 0),
-                        3 => (u32::from_le_bytes([pixel[0], pixel[1], pixel[2], 0]), 0),
-                        _ => (u32::from_le_bytes([pixel[0], pixel[1], pixel[2], 0]), pixel[3] as u32),
-                    };
-                    let value = vk::ClearValue { depth_stencil: vk::ClearDepthStencilValue { depth: depth as f32 / 16_777_215.0, stencil } };
-                    (vk::ClearAttachment::default().aspect_mask(vk::ImageAspectFlags::DEPTH | vk::ImageAspectFlags::STENCIL), value)
-                }
-            };
+            let (aspect, value) = clear_value(*kind, pixel);
+            let attachment = vk::ClearAttachment::default().aspect_mask(aspect).color_attachment(0).clear_value(value);
             let rect = vk::ClearRect { rect: whole, base_array_layer: 0, layer_count: 1 };
-            unsafe { device.device.cmd_clear_attachments(command, &[attachment.clear_value(value)], &[rect]) };
+            unsafe { device.device.cmd_clear_attachments(command, &[attachment], &[rect]) };
             self.clears.swap_remove(i);
         }
-        let viewport = match &job.geometry {
-            Submit::Triangles { viewport, .. } | Submit::Shaded { viewport, .. } => *viewport,
-        };
         let cull = match &job.geometry {
             Submit::Shaded { cull, .. } => *cull,
             Submit::Triangles { .. } => 0,
@@ -636,7 +944,7 @@ impl VkExec {
         let mut image_infos = [([vk::DescriptorImageInfo::default()], [vk::DescriptorImageInfo::default()]); 7];
         let mut changed = [false; 7];
         for (unit, (texture, sampler)) in job.bound.iter().map(|&(texture, sampler)| (texture, sampler)).chain(job.cube.map(|(texture, sampler)| (texture, Some(sampler)))).enumerate() {
-            let view = self.images.get(texture.0).ok_or("no such bound texture")?.view;
+            let view = self.images.get(texture.0).ok_or("no such bound texture")?.sampled;
             let sampler = sampler.and_then(|sampler| self.samplers.get(sampler.0).copied()).unwrap_or(self.nearest);
             if cache.images[unit] != Some((view, sampler)) {
                 cache.images[unit] = Some((view, sampler));

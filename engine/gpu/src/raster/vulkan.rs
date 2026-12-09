@@ -43,9 +43,12 @@ pub(crate) struct Image {
     pub(crate) image: vk::Image,
     memory: vk::DeviceMemory,
     pub(crate) view: vk::ImageView,
+    pub(crate) sampled: vk::ImageView,
     pub(crate) format: vk::Format,
     pub(crate) extent: (u32, u32),
     pub(crate) layout: vk::ImageLayout,
+    pub(crate) levels: u32,
+    pub(crate) layers: u32,
 }
 
 impl Device {
@@ -183,13 +186,19 @@ impl Device {
         }
     }
 
-    pub(crate) fn image(&self, format: vk::Format, (width, height): (u32, u32), usage: vk::ImageUsageFlags) -> Result<Image, String> {
+    pub(crate) fn image(&self, format: vk::Format, extent: (u32, u32), usage: vk::ImageUsageFlags) -> Result<Image, String> {
+        self.image_with(format, extent, usage, 1, false, vk::ComponentMapping::default())
+    }
+
+    pub(crate) fn image_with(&self, format: vk::Format, (width, height): (u32, u32), usage: vk::ImageUsageFlags, levels: u32, cube: bool, components: vk::ComponentMapping) -> Result<Image, String> {
+        let layers = if cube { 6 } else { 1 };
         let info = vk::ImageCreateInfo::default()
+            .flags(if cube { vk::ImageCreateFlags::CUBE_COMPATIBLE } else { vk::ImageCreateFlags::empty() })
             .image_type(vk::ImageType::TYPE_2D)
             .format(format)
             .extent(vk::Extent3D { width, height, depth: 1 })
-            .mip_levels(1)
-            .array_layers(1)
+            .mip_levels(levels)
+            .array_layers(layers)
             .samples(vk::SampleCountFlags::TYPE_1)
             .tiling(vk::ImageTiling::OPTIMAL)
             .usage(usage)
@@ -200,10 +209,25 @@ impl Device {
             let requirements = self.device.get_image_memory_requirements(image);
             let memory = self.allocate(requirements, vk::MemoryPropertyFlags::DEVICE_LOCAL)?;
             self.device.bind_image_memory(image, memory, 0).map_err(vk_error("bind an image's memory"))?;
-            let range = vk::ImageSubresourceRange::default().aspect_mask(aspect(format)).level_count(1).layer_count(1);
-            let view_info = vk::ImageViewCreateInfo::default().image(image).view_type(vk::ImageViewType::TYPE_2D).format(format).subresource_range(range);
-            let view = self.device.create_image_view(&view_info, None).map_err(vk_error("create an image view"))?;
-            Ok(Image { image, memory, view, format, extent: (width, height), layout: vk::ImageLayout::UNDEFINED })
+            let view_type = if cube { vk::ImageViewType::CUBE } else { vk::ImageViewType::TYPE_2D };
+            let view_of = |aspect_mask| {
+                let range = vk::ImageSubresourceRange::default().aspect_mask(aspect_mask).level_count(levels).layer_count(layers);
+                let info = vk::ImageViewCreateInfo::default().image(image).view_type(view_type).format(format).components(components).subresource_range(range);
+                self.device.create_image_view(&info, None)
+            };
+            let views = view_of(aspect(format)).and_then(|view| match aspect(format).contains(vk::ImageAspectFlags::DEPTH) {
+                true => view_of(vk::ImageAspectFlags::DEPTH).map(|sampled| (view, sampled)).inspect_err(|_| self.device.destroy_image_view(view, None)),
+                false => Ok((view, view)),
+            });
+            let (view, sampled) = match views {
+                Ok(views) => views,
+                Err(error) => {
+                    self.device.destroy_image(image, None);
+                    self.device.free_memory(memory, None);
+                    return Err(vk_error("create an image view")(error));
+                }
+            };
+            Ok(Image { image, memory, view, sampled, format, extent: (width, height), layout: vk::ImageLayout::UNDEFINED, levels, layers })
         }
     }
 
@@ -216,6 +240,9 @@ impl Device {
 
     pub(crate) fn destroy_image(&self, image: Image) {
         unsafe {
+            if image.sampled != image.view {
+                self.device.destroy_image_view(image.sampled, None);
+            }
             self.device.destroy_image_view(image.view, None);
             self.device.destroy_image(image.image, None);
             self.device.free_memory(image.memory, None);
@@ -245,7 +272,7 @@ impl Device {
         if image.layout == to {
             return;
         }
-        let range = vk::ImageSubresourceRange::default().aspect_mask(aspect(image.format)).level_count(1).layer_count(1);
+        let range = vk::ImageSubresourceRange::default().aspect_mask(aspect(image.format)).level_count(image.levels).layer_count(image.layers);
         let barrier = vk::ImageMemoryBarrier::default()
             .old_layout(image.layout)
             .new_layout(to)
@@ -267,22 +294,51 @@ impl Device {
     }
 
     pub(crate) fn read(&self, image: &mut Image, bytes_per_pixel: u32) -> Result<Vec<u8>, String> {
-        let (width, height) = image.extent;
-        let size = (width * height * bytes_per_pixel) as u64;
-        let staging = self.buffer(size, vk::BufferUsageFlags::TRANSFER_DST)?;
         let aspect = if aspect(image.format).contains(vk::ImageAspectFlags::DEPTH) { vk::ImageAspectFlags::DEPTH } else { vk::ImageAspectFlags::COLOR };
+        Ok(self.read_aspects(image, &[(aspect, bytes_per_pixel)])?.remove(0))
+    }
+
+    pub(crate) fn read_aspects(&self, image: &mut Image, aspects: &[(vk::ImageAspectFlags, u32)]) -> Result<Vec<Vec<u8>>, String> {
+        let (width, height) = image.extent;
+        let sizes: Vec<u64> = aspects.iter().map(|&(_, bytes_per_pixel)| (width * height * bytes_per_pixel).next_multiple_of(4) as u64).collect();
+        let staging = self.buffer(sizes.iter().sum(), vk::BufferUsageFlags::TRANSFER_DST)?;
         let read = self.now(|command| {
             if image.layout == vk::ImageLayout::GENERAL {
                 self.barrier(command);
             } else {
                 self.transition(command, image, vk::ImageLayout::TRANSFER_SRC_OPTIMAL);
             }
-            let region = vk::BufferImageCopy::default()
-                .image_subresource(vk::ImageSubresourceLayers::default().aspect_mask(aspect).layer_count(1))
-                .image_extent(vk::Extent3D { width, height, depth: 1 });
-            unsafe { self.device.cmd_copy_image_to_buffer(command, image.image, image.layout, staging.buffer, &[region]) };
+            let mut offset = 0;
+            let regions: Vec<vk::BufferImageCopy> = aspects
+                .iter()
+                .zip(&sizes)
+                .map(|(&(aspect, _), &size)| {
+                    let region = vk::BufferImageCopy::default()
+                        .buffer_offset(offset)
+                        .image_subresource(vk::ImageSubresourceLayers::default().aspect_mask(aspect).layer_count(1))
+                        .image_extent(vk::Extent3D { width, height, depth: 1 });
+                    offset += size;
+                    region
+                })
+                .collect();
+            unsafe {
+                self.device.cmd_copy_image_to_buffer(command, image.image, image.layout, staging.buffer, &regions);
+                let host = vk::MemoryBarrier::default().src_access_mask(vk::AccessFlags::TRANSFER_WRITE).dst_access_mask(vk::AccessFlags::HOST_READ);
+                self.device.cmd_pipeline_barrier(command, vk::PipelineStageFlags::TRANSFER, vk::PipelineStageFlags::HOST, vk::DependencyFlags::empty(), &[host], &[], &[]);
+            }
         });
-        let bytes = read.map(|_| unsafe { std::slice::from_raw_parts(staging.mapped, size as usize) }.to_vec());
+        let mut offset = 0;
+        let bytes = read.map(|_| {
+            aspects
+                .iter()
+                .zip(&sizes)
+                .map(|(&(_, bytes_per_pixel), &size)| {
+                    let at = offset as usize;
+                    offset += size;
+                    unsafe { std::slice::from_raw_parts(staging.mapped.add(at), (width * height * bytes_per_pixel) as usize) }.to_vec()
+                })
+                .collect()
+        });
         self.destroy_buffer(&staging);
         bytes
     }
@@ -297,6 +353,7 @@ pub(crate) struct Layout {
 pub(crate) struct Baked {
     pub(crate) blend: Option<u32>,
     pub(crate) color_mask: u32,
+    pub(crate) depth_only: bool,
 }
 
 pub(crate) const SAMPLERS: u32 = 16;
@@ -357,7 +414,7 @@ impl Device {
         }
     }
 
-    pub(crate) fn pass(&self, color: vk::Format, depth: Option<vk::Format>) -> Result<vk::RenderPass, String> {
+    pub(crate) fn pass(&self, color: Option<vk::Format>, depth: Option<vk::Format>) -> Result<vk::RenderPass, String> {
         let layout = vk::ImageLayout::GENERAL;
         let attachment = |format, layout| {
             vk::AttachmentDescription::default()
@@ -370,10 +427,10 @@ impl Device {
                 .initial_layout(layout)
                 .final_layout(layout)
         };
-        let mut attachments = vec![attachment(color, layout)];
+        let mut attachments: Vec<_> = color.map(|color| attachment(color, layout)).into_iter().collect();
         let colors = [vk::AttachmentReference::default().attachment(0).layout(layout)];
-        let depth_reference = vk::AttachmentReference::default().attachment(1).layout(layout);
-        let mut subpass = vk::SubpassDescription::default().pipeline_bind_point(vk::PipelineBindPoint::GRAPHICS).color_attachments(&colors);
+        let depth_reference = vk::AttachmentReference::default().attachment(attachments.len() as u32).layout(layout);
+        let mut subpass = vk::SubpassDescription::default().pipeline_bind_point(vk::PipelineBindPoint::GRAPHICS).color_attachments(&colors[..attachments.len()]);
         if let Some(depth) = depth {
             attachments.push(attachment(depth, layout));
             subpass = subpass.depth_stencil_attachment(&depth_reference);
@@ -423,7 +480,7 @@ impl Device {
                 .dst_alpha_blend_factor(factor(config >> 28));
         }
         let attachments = [attachment];
-        let blend = vk::PipelineColorBlendStateCreateInfo::default().attachments(&attachments);
+        let blend = vk::PipelineColorBlendStateCreateInfo::default().attachments(&attachments[..usize::from(!baked.depth_only)]);
         let states = [
             vk::DynamicState::VIEWPORT,
             vk::DynamicState::SCISSOR,

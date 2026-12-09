@@ -5506,11 +5506,11 @@ mod tests {
         let size = SIZE as u32;
         let mut image = device.image(vk::Format::R8G8B8A8_UNORM, (size, size), vk::ImageUsageFlags::TRANSFER_DST | vk::ImageUsageFlags::TRANSFER_SRC | vk::ImageUsageFlags::COLOR_ATTACHMENT).unwrap();
         let layout = device.raster_layout().unwrap();
-        let pass = device.pass(vk::Format::R8G8B8A8_UNORM, None).unwrap();
+        let pass = device.pass(Some(vk::Format::R8G8B8A8_UNORM), None).unwrap();
         let framebuffer = device.framebuffer(pass, &[image.view], (size, size)).unwrap();
         let (vertex_module, fragment_module) = (device.module(&vertex_spirv).unwrap(), device.module(&fragment_spirv).unwrap());
         let (bindings, attributes) = vulkan::triangles_input();
-        let pipeline = device.pipeline(&layout, pass, vertex_module, fragment_module, Baked { blend: None, color_mask: 0xF }, (&bindings, &attributes)).unwrap();
+        let pipeline = device.pipeline(&layout, pass, vertex_module, fragment_module, Baked { blend: None, color_mask: 0xF, depth_only: false }, (&bindings, &attributes)).unwrap();
         let fill = |bytes: &[u8], usage| {
             let buffer = device.buffer(bytes.len() as u64, usage).unwrap();
             unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), buffer.mapped, bytes.len()) };
