@@ -15,6 +15,8 @@ pub(crate) struct Caps {
     pub(crate) fragment_stores: bool,
     pub(crate) logic_op: bool,
     pub(crate) clip_control: bool,
+    /// images and semaphores GL can take in through file descriptors
+    pub(crate) share: bool,
 }
 
 pub(crate) struct Device {
@@ -30,6 +32,10 @@ pub(crate) struct Device {
     pub(crate) pool: vk::CommandPool,
     pub(crate) push: Option<ash::khr::push_descriptor::Device>,
     pub(crate) dynamic: Option<ash::ext::extended_dynamic_state::Device>,
+    pub(crate) memory_fd: Option<ash::khr::external_memory_fd::Device>,
+    pub(crate) semaphore_fd: Option<ash::khr::external_semaphore_fd::Device>,
+    /// the device's and the driver's, which GL's must match to share
+    pub(crate) uuids: ([u8; 16], [u8; 16]),
 }
 
 pub(crate) struct Buffer {
@@ -112,6 +118,13 @@ impl Device {
             fragment_stores: features.fragment_stores_and_atomics == vk::TRUE,
             logic_op: features.logic_op == vk::TRUE,
             clip_control: has(ash::ext::depth_clip_control::NAME) && clip_features.depth_clip_control == vk::TRUE,
+            share: has(ash::khr::external_memory_fd::NAME) && has(ash::khr::external_semaphore_fd::NAME),
+        };
+        let uuids = {
+            let mut ids = vk::PhysicalDeviceIDProperties::default();
+            let mut properties = vk::PhysicalDeviceProperties2::default().push_next(&mut ids);
+            unsafe { instance.get_physical_device_properties2(physical, &mut properties) };
+            (ids.device_uuid, ids.driver_uuid)
         };
         let priorities = [1.0];
         let queues = [vk::DeviceQueueCreateInfo::default().queue_family_index(family).queue_priorities(&priorities)];
@@ -124,6 +137,8 @@ impl Device {
             (caps.push_descriptor, ash::khr::push_descriptor::NAME),
             (caps.dynamic_state, ash::ext::extended_dynamic_state::NAME),
             (caps.clip_control, ash::ext::depth_clip_control::NAME),
+            (caps.share, ash::khr::external_memory_fd::NAME),
+            (caps.share, ash::khr::external_semaphore_fd::NAME),
         ] {
             if on {
                 extensions.push(name.as_ptr());
@@ -151,7 +166,9 @@ impl Device {
         let name = properties.device_name_as_c_str().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
         let push = caps.push_descriptor.then(|| ash::khr::push_descriptor::Device::new(&instance, &device));
         let dynamic = caps.dynamic_state.then(|| ash::ext::extended_dynamic_state::Device::new(&instance, &device));
-        Ok(Device { _entry: entry, instance, physical, family, device, queue, memory, caps, name, pool, push, dynamic })
+        let memory_fd = caps.share.then(|| ash::khr::external_memory_fd::Device::new(&instance, &device));
+        let semaphore_fd = caps.share.then(|| ash::khr::external_semaphore_fd::Device::new(&instance, &device));
+        Ok(Device { _entry: entry, instance, physical, family, device, queue, memory, caps, name, pool, push, dynamic, memory_fd, semaphore_fd, uuids })
     }
 
     // D32S8 where the device has no D24S8: reads round it to 24 bits
@@ -298,6 +315,82 @@ impl Device {
             self.device.free_command_buffers(self.pool, &commands);
             waited.map_err(vk_error("run commands"))?;
             Ok(result)
+        }
+    }
+
+    /// a colour image GL takes in through a file descriptor, with the size
+    /// of its memory and the descriptor.
+    pub(crate) fn shared_image(&self, (width, height): (u32, u32)) -> Result<(Image, u64, i32), String> {
+        let memory_fd = self.memory_fd.as_ref().ok_or("no external memory")?;
+        let (format, handle) = (vk::Format::R8G8B8A8_UNORM, vk::ExternalMemoryHandleTypeFlags::OPAQUE_FD);
+        let mut external = vk::ExternalMemoryImageCreateInfo::default().handle_types(handle);
+        let info = vk::ImageCreateInfo::default()
+            .image_type(vk::ImageType::TYPE_2D)
+            .format(format)
+            .extent(vk::Extent3D { width, height, depth: 1 })
+            .mip_levels(1)
+            .array_layers(1)
+            .samples(vk::SampleCountFlags::TYPE_1)
+            .tiling(vk::ImageTiling::OPTIMAL)
+            .usage(vk::ImageUsageFlags::SAMPLED | vk::ImageUsageFlags::TRANSFER_SRC | vk::ImageUsageFlags::TRANSFER_DST | vk::ImageUsageFlags::COLOR_ATTACHMENT)
+            .sharing_mode(vk::SharingMode::EXCLUSIVE)
+            .initial_layout(vk::ImageLayout::UNDEFINED)
+            .push_next(&mut external);
+        unsafe {
+            let image = self.device.create_image(&info, None).map_err(vk_error("create a shared image"))?;
+            let requirements = self.device.get_image_memory_requirements(image);
+            let made = self.memory_type(requirements.memory_type_bits, vk::MemoryPropertyFlags::DEVICE_LOCAL).and_then(|kind| {
+                let mut dedicated = vk::MemoryDedicatedAllocateInfo::default().image(image);
+                let mut export = vk::ExportMemoryAllocateInfo::default().handle_types(handle);
+                let info = vk::MemoryAllocateInfo::default().allocation_size(requirements.size).memory_type_index(kind).push_next(&mut dedicated).push_next(&mut export);
+                self.device.allocate_memory(&info, None).map_err(vk_error("allocate shared memory"))
+            });
+            let memory = match made {
+                Ok(memory) => memory,
+                Err(error) => {
+                    self.device.destroy_image(image, None);
+                    return Err(error);
+                }
+            };
+            let range = vk::ImageSubresourceRange::default().aspect_mask(vk::ImageAspectFlags::COLOR).level_count(1).layer_count(1);
+            let view = self.device.bind_image_memory(image, memory, 0).map_err(vk_error("bind shared memory")).and_then(|_| {
+                let info = vk::ImageViewCreateInfo::default().image(image).view_type(vk::ImageViewType::TYPE_2D).format(format).subresource_range(range);
+                self.device.create_image_view(&info, None).map_err(vk_error("create a shared image's view"))
+            });
+            let fd = view.and_then(|view| {
+                let info = vk::MemoryGetFdInfoKHR::default().memory(memory).handle_type(handle);
+                memory_fd.get_memory_fd(&info).map(|fd| (view, fd)).map_err(|error| {
+                    self.device.destroy_image_view(view, None);
+                    vk_error("export shared memory")(error)
+                })
+            });
+            let (view, fd) = match fd {
+                Ok(made) => made,
+                Err(error) => {
+                    self.device.destroy_image(image, None);
+                    self.device.free_memory(memory, None);
+                    return Err(error);
+                }
+            };
+            let image = Image { image, memory, view, sampled: view, stencil: view, format, extent: (width, height), layout: vk::ImageLayout::UNDEFINED, levels: 1, layers: 1 };
+            Ok((image, requirements.size, fd))
+        }
+    }
+
+    /// a semaphore GL takes in through a file descriptor, and the descriptor.
+    pub(crate) fn shared_semaphore(&self) -> Result<(vk::Semaphore, i32), String> {
+        let semaphore_fd = self.semaphore_fd.as_ref().ok_or("no external semaphores")?;
+        let handle = vk::ExternalSemaphoreHandleTypeFlags::OPAQUE_FD;
+        let mut export = vk::ExportSemaphoreCreateInfo::default().handle_types(handle);
+        unsafe {
+            let semaphore = self.device.create_semaphore(&vk::SemaphoreCreateInfo::default().push_next(&mut export), None).map_err(vk_error("create a shared semaphore"))?;
+            match semaphore_fd.get_semaphore_fd(&vk::SemaphoreGetFdInfoKHR::default().semaphore(semaphore).handle_type(handle)) {
+                Ok(fd) => Ok((semaphore, fd)),
+                Err(error) => {
+                    self.device.destroy_semaphore(semaphore, None);
+                    Err(vk_error("export a semaphore")(error))
+                }
+            }
         }
     }
 

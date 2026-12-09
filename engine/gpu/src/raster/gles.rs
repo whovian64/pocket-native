@@ -1261,10 +1261,201 @@ thread_local! {
     static MIRRORS: std::cell::RefCell<[Option<(glow::Texture, (u32, u32))>; 2]> = const { std::cell::RefCell::new([None, None]) };
 }
 
-/// a Vulkan screen read back into a GL texture of the top or bottom panel's.
+/// GL_EXT_memory_object_fd and GL_EXT_semaphore_fd, which glow does not wrap.
+#[cfg(feature = "vulkan")]
+struct ShareFns {
+    create_memory: unsafe extern "system" fn(i32, *mut u32),
+    delete_memory: unsafe extern "system" fn(i32, *const u32),
+    memory_parameter: unsafe extern "system" fn(u32, u32, *const i32),
+    import_memory: unsafe extern "system" fn(u32, u64, u32, i32),
+    storage: unsafe extern "system" fn(u32, i32, u32, i32, i32, u32, u64),
+    gen_semaphores: unsafe extern "system" fn(i32, *mut u32),
+    delete_semaphores: unsafe extern "system" fn(i32, *const u32),
+    import_semaphore: unsafe extern "system" fn(u32, u32, i32),
+    wait: unsafe extern "system" fn(u32, u32, *const u32, u32, *const u32, *const u32),
+    signal: unsafe extern "system" fn(u32, u32, *const u32, u32, *const u32, *const u32),
+    bytes: unsafe extern "system" fn(u32, *mut u8),
+    bytes_at: unsafe extern "system" fn(u32, u32, *mut u8),
+}
+
+#[cfg(feature = "vulkan")]
+const OPAQUE_FD: u32 = 0x9586;
+#[cfg(feature = "vulkan")]
+const LAYOUT_GENERAL: u32 = 0x958D;
+
+/// a screen's image Vulkan shares with GL: GL's texture, memory object and
+/// semaphores, its size, and whether GL has shown it yet.
+#[cfg(feature = "vulkan")]
+struct SharedScreen {
+    texture: glow::Texture,
+    memory: u32,
+    ready: u32,
+    done: u32,
+    extent: (u32, u32),
+    shown: bool,
+}
+
+#[cfg(feature = "vulkan")]
+thread_local! {
+    static SHARING: std::cell::OnceCell<Option<ShareFns>> = const { std::cell::OnceCell::new() };
+    static SCREENS: std::cell::RefCell<[Option<SharedScreen>; 2]> = const { std::cell::RefCell::new([None, None]) };
+    /// after anything went wrong sharing, read back for good
+    static SHARE_OFF: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// GL's ways into Vulkan's memory, where GL has them and runs on the same
+/// device and driver.
+/// SAFETY: on the GL thread
+#[cfg(feature = "vulkan")]
+unsafe fn share_fns(gl: &glow::Context) -> Result<ShareFns, String> {
+    let extensions = gl.supported_extensions();
+    if !["GL_EXT_memory_object_fd", "GL_EXT_semaphore_fd"].iter().all(|name| extensions.contains(*name)) {
+        return Err("GL has no external memory and semaphores".to_owned());
+    }
+    let uuids = vk(|vk| Ok::<_, String>(vk.can_share()))?.ok_or("Vulkan has no external memory and semaphores")?;
+    let egl = ["libEGL.so.1", "libEGL.so"].iter().find_map(|name| libloading::Library::new(name).ok()).ok_or("no EGL")?;
+    let get: unsafe extern "system" fn(*const std::ffi::c_char) -> *const c_void = *egl.get(b"eglGetProcAddress\0").map_err(|e| e.to_string())?;
+    // EGL stays loaded with the context
+    std::mem::forget(egl);
+    let load = |name: &std::ffi::CStr| {
+        let address = get(name.as_ptr());
+        (!address.is_null()).then_some(address).ok_or_else(|| format!("no {name:?}"))
+    };
+    let fns = ShareFns {
+        create_memory: std::mem::transmute(load(c"glCreateMemoryObjectsEXT")?),
+        delete_memory: std::mem::transmute(load(c"glDeleteMemoryObjectsEXT")?),
+        memory_parameter: std::mem::transmute(load(c"glMemoryObjectParameterivEXT")?),
+        import_memory: std::mem::transmute(load(c"glImportMemoryFdEXT")?),
+        storage: std::mem::transmute(load(c"glTexStorageMem2DEXT")?),
+        gen_semaphores: std::mem::transmute(load(c"glGenSemaphoresEXT")?),
+        delete_semaphores: std::mem::transmute(load(c"glDeleteSemaphoresEXT")?),
+        import_semaphore: std::mem::transmute(load(c"glImportSemaphoreFdEXT")?),
+        wait: std::mem::transmute(load(c"glWaitSemaphoreEXT")?),
+        signal: std::mem::transmute(load(c"glSignalSemaphoreEXT")?),
+        bytes: std::mem::transmute(load(c"glGetUnsignedBytevEXT")?),
+        bytes_at: std::mem::transmute(load(c"glGetUnsignedBytei_vEXT")?),
+    };
+    let mut driver = [0u8; 16];
+    (fns.bytes)(0x9598, driver.as_mut_ptr());
+    let same_device = (0..gl.get_parameter_i32(0x9596).max(0) as u32).any(|index| {
+        let mut device = [0u8; 16];
+        (fns.bytes_at)(0x9597, index, device.as_mut_ptr());
+        device == uuids.0
+    });
+    if driver != uuids.1 || !same_device {
+        return Err("GL and Vulkan run on different devices or drivers".to_owned());
+    }
+    Ok(fns)
+}
+
+/// the screen in the slot's image shared with GL, made again at another size:
+/// GL signals it is done with the last before Vulkan copies the new one in,
+/// and waits for the copy before showing it, on the GPU.
+/// SAFETY: on the GL thread
+#[cfg(feature = "vulkan")]
+unsafe fn shared(gl: &glow::Context, fns: &ShareFns, texture: glow::Texture, slot: usize) -> Result<glow::Texture, String> {
+    let extent = vk(|vk| vk.extent(texture))?;
+    SCREENS.with_borrow_mut(|screens| {
+        if screens[slot].as_ref().is_none_or(|screen| screen.extent != extent) {
+            if let Some(old) = screens[slot].take() {
+                gl.finish();
+                let_go(gl, fns, old);
+            }
+            // errors from before are not the import's
+            while gl.get_error() != glow::NO_ERROR {}
+            let texture = gl.create_texture()?;
+            let exported = match vk(|vk| vk.share_image(slot, extent)) {
+                Ok(exported) => exported,
+                Err(error) => {
+                    gl.delete_texture(texture);
+                    return Err(error);
+                }
+            };
+            let mut memory = 0;
+            (fns.create_memory)(1, &mut memory);
+            (fns.memory_parameter)(memory, 0x9581, &1);
+            (fns.import_memory)(memory, exported.memory.0, OPAQUE_FD, exported.memory.1);
+            gl.bind_texture(glow::TEXTURE_2D, Some(texture));
+            gl.tex_parameter_i32(glow::TEXTURE_2D, 0x9580, 0x9584);
+            (fns.storage)(glow::TEXTURE_2D, 1, glow::RGBA8, extent.0 as i32, extent.1 as i32, memory, 0);
+            let mut semaphores = [0u32; 2];
+            (fns.gen_semaphores)(2, semaphores.as_mut_ptr());
+            (fns.import_semaphore)(semaphores[0], OPAQUE_FD, exported.ready);
+            (fns.import_semaphore)(semaphores[1], OPAQUE_FD, exported.done);
+            let screen = SharedScreen { texture, memory, ready: semaphores[0], done: semaphores[1], extent, shown: false };
+            match gl.get_error() {
+                glow::NO_ERROR => screens[slot] = Some(screen),
+                error => {
+                    let_go(gl, fns, screen);
+                    return Err(format!("GL could not take in Vulkan's image, 0x{error:X}"));
+                }
+            }
+        }
+        let screen = screens[slot].as_mut().expect("made above");
+        let (textures, layouts) = ([screen.texture.0.get()], [LAYOUT_GENERAL]);
+        if screen.shown {
+            (fns.signal)(screen.done, 0, std::ptr::null(), 1, textures.as_ptr(), layouts.as_ptr());
+            gl.flush();
+        }
+        vk(|vk| vk.share(texture, slot, screen.shown))?;
+        (fns.wait)(screen.ready, 0, std::ptr::null(), 1, textures.as_ptr(), layouts.as_ptr());
+        screen.shown = true;
+        Ok(screen.texture)
+    })
+}
+
+/// GL's side of a shared screen deleted.
+/// SAFETY: on the GL thread, GL done with it
+#[cfg(feature = "vulkan")]
+unsafe fn let_go(gl: &glow::Context, fns: &ShareFns, screen: SharedScreen) {
+    gl.delete_texture(screen.texture);
+    (fns.delete_memory)(1, &screen.memory);
+    (fns.delete_semaphores)(2, [screen.ready, screen.done].as_ptr());
+}
+
+/// a Vulkan screen as a GL texture of the top or bottom panel's: shared with
+/// GL where it can be, else read back.
 /// SAFETY: on the GL thread
 #[cfg(feature = "vulkan")]
 unsafe fn mirrored(gl: &glow::Context, texture: glow::Texture, slot: usize) -> Result<glow::Texture, String> {
+    let fns = SHARING.with(|sharing| {
+        if SHARE_OFF.get() {
+            return None;
+        }
+        sharing
+            .get_or_init(|| match share_fns(gl) {
+                Ok(fns) => {
+                    log::info!("Vulkan's screens shared with GL");
+                    Some(fns)
+                }
+                Err(error) => {
+                    log::info!("Vulkan's screens read back for GL: {error}");
+                    None
+                }
+            })
+            .as_ref()
+            .map(|fns| fns as *const ShareFns)
+    });
+    if let Some(fns) = fns {
+        match shared(gl, &*fns, texture, slot) {
+            Ok(shown) => return Ok(shown),
+            Err(error) => {
+                // a semaphore may be left signalled with nothing waiting:
+                // both sides let go of everything and sharing stops
+                log::error!("Vulkan could not share a screen with GL, reading them back from now on: {error}");
+                SHARE_OFF.set(true);
+                gl.finish();
+                for (slot, screen) in SCREENS.with_borrow_mut(|screens| screens.each_mut().map(Option::take)).into_iter().enumerate() {
+                    if let Some(screen) = screen {
+                        let_go(gl, &*fns, screen);
+                    }
+                    if let Err(error) = vk(|vk| vk.unshare(slot)) {
+                        log::error!("Vulkan could not let go of a shared screen, {error}");
+                    }
+                }
+            }
+        }
+    }
     let (pixels, (width, height)) = vk(|vk| vk.picture(texture))?;
     MIRRORS.with_borrow_mut(|mirrors| {
         let mirror = match mirrors[slot] {

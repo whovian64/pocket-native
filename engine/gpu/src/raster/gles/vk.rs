@@ -192,12 +192,18 @@ impl Recorder {
     }
 
     fn submit(&mut self, device: &Device) -> Result<(), String> {
+        self.submit_with(device, None, None)
+    }
+
+    /// the commands so far, after GL signals `wait` where there is one, and
+    /// signalling `signal` for GL when done.
+    fn submit_with(&mut self, device: &Device, wait: Option<vk::Semaphore>, signal: Option<vk::Semaphore>) -> Result<(), String> {
         self.end_pass(device);
         unsafe {
             device.device.end_command_buffer(self.command).map_err(vk_error("end a command buffer"))?;
             let fence = device.device.create_fence(&vk::FenceCreateInfo::default(), None).map_err(vk_error("create a fence"))?;
-            let commands = [self.command];
-            let submit = [vk::SubmitInfo::default().command_buffers(&commands)];
+            let (commands, waits, signals, stages) = ([self.command], wait.as_slice(), signal.as_slice(), [vk::PipelineStageFlags::TRANSFER]);
+            let submit = [vk::SubmitInfo::default().command_buffers(&commands).wait_semaphores(waits).wait_dst_stage_mask(&stages[..waits.len()]).signal_semaphores(signals)];
             if let Err(error) = device.device.queue_submit(device.queue, &submit, fence) {
                 device.device.destroy_fence(fence, None);
                 return Err(vk_error("submit commands")(error));
@@ -321,6 +327,18 @@ pub(super) struct VkExec {
     compute_layout: Option<Layout>,
     /// float depth packed into bytes on the GPU, and where, by size
     depth_reader: Option<(glow::Program, HashMap<(u32, u32), glow::Texture>)>,
+    /// the top and bottom screens' images GL shows, and the semaphores
+    /// saying a copy is in and GL is done with it
+    shared: [Option<(Image, vk::Semaphore, vk::Semaphore)>; 2],
+}
+
+/// what GL needs to take in a screen's shared image: its memory's size and
+/// file descriptor, its size in pixels, the semaphores' descriptors.
+pub(super) struct Exported {
+    pub(super) memory: (u64, i32),
+    pub(super) extent: (u32, u32),
+    pub(super) ready: i32,
+    pub(super) done: i32,
 }
 
 struct Compute {
@@ -572,6 +590,7 @@ impl VkExec {
             computes: Slab::default(),
             compute_layout: None,
             depth_reader: None,
+            shared: [None, None],
         })
     }
 
@@ -958,6 +977,76 @@ impl VkExec {
     }
 
     /// a colour texture's pixels and size.
+    pub(super) fn extent(&self, texture: glow::Texture) -> Result<(u32, u32), String> {
+        Ok(self.images.get(texture.0).ok_or("no such texture")?.extent)
+    }
+
+    pub(super) fn can_share(&self) -> Option<([u8; 16], [u8; 16])> {
+        self.device.caps.share.then_some(self.device.uuids)
+    }
+
+    /// a new image for the slot's screen to share with GL, once GL let go of
+    /// the old one.
+    pub(super) fn share_image(&mut self, slot: usize, extent: (u32, u32)) -> Result<Exported, String> {
+        self.unshare(slot)?;
+        let (image, size, memory) = self.device.shared_image(extent)?;
+        let semaphores = self.device.shared_semaphore().and_then(|ready| {
+            self.device.shared_semaphore().map(|done| (ready, done)).inspect_err(|_| {
+                // SAFETY: made above, its descriptor ours and GL never saw it
+                unsafe {
+                    self.device.device.destroy_semaphore(ready.0, None);
+                    libc::close(ready.1);
+                }
+            })
+        });
+        let ((ready, ready_fd), (done, done_fd)) = match semaphores {
+            Ok(made) => made,
+            Err(error) => {
+                // SAFETY: the descriptor is ours and GL never saw it
+                unsafe { libc::close(memory) };
+                self.device.destroy_image(image);
+                return Err(error);
+            }
+        };
+        self.shared[slot] = Some((image, ready, done));
+        Ok(Exported { memory: (size, memory), extent, ready: ready_fd, done: done_fd })
+    }
+
+    /// the slot's shared image let go of, once GL has.
+    pub(super) fn unshare(&mut self, slot: usize) -> Result<(), String> {
+        if let Some((image, ready, done)) = self.shared[slot].take() {
+            self.finish()?;
+            // SAFETY: the GPU finished with them above, GL before asking
+            unsafe {
+                self.device.device.destroy_semaphore(ready, None);
+                self.device.device.destroy_semaphore(done, None);
+            }
+            self.device.destroy_image(image);
+        }
+        Ok(())
+    }
+
+    /// the screen copied into the slot's shared image and on to GL, after GL
+    /// is done with the last copy when it said so.
+    pub(super) fn share(&mut self, texture: glow::Texture, slot: usize, gl_done: bool) -> Result<(), String> {
+        self.flush_clears(|pending| pending == texture.0);
+        self.recorder.end_pass(&self.device);
+        let (Some(source), Some((target, ready, done))) = (self.images.get_mut(texture.0), self.shared[slot].as_mut()) else { return Err("no such texture".to_owned()) };
+        let command = self.recorder.command;
+        self.device.transition(command, source, vk::ImageLayout::GENERAL);
+        self.device.transition(command, target, vk::ImageLayout::GENERAL);
+        let layers = vk::ImageSubresourceLayers::default().aspect_mask(vk::ImageAspectFlags::COLOR).layer_count(1);
+        let (width, height) = (source.extent.0.min(target.extent.0), source.extent.1.min(target.extent.1));
+        let region = vk::ImageCopy::default().src_subresource(layers).dst_subresource(layers).extent(vk::Extent3D { width, height, depth: 1 });
+        unsafe {
+            self.device.barrier(command);
+            self.device.device.cmd_copy_image(command, source.image, vk::ImageLayout::GENERAL, target.image, vk::ImageLayout::GENERAL, &[region]);
+            self.device.barrier(command);
+        }
+        let (ready, done) = (*ready, *done);
+        self.recorder.submit_with(&self.device, gl_done.then_some(done), Some(ready))
+    }
+
     pub(super) fn picture(&mut self, texture: glow::Texture) -> Result<(Vec<u8>, (u32, u32)), String> {
         let extent = self.images.get(texture.0).ok_or("no such texture")?.extent;
         Ok((self.read(texture, 4)?, extent))
@@ -1410,6 +1499,14 @@ impl Drop for VkExec {
             device.device.destroy_command_pool(self.recorder.pool, None);
             device.device.destroy_pipeline_layout(self.layout.pipeline, None);
             device.device.destroy_descriptor_set_layout(self.layout.set, None);
+        }
+        for (image, ready, done) in self.shared.iter_mut().filter_map(Option::take) {
+            // SAFETY: the device is idle above
+            unsafe {
+                self.device.device.destroy_semaphore(ready, None);
+                self.device.device.destroy_semaphore(done, None);
+            }
+            self.device.destroy_image(image);
         }
         let images: Vec<Image> = self.images.drain().collect();
         for image in images {
