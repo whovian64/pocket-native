@@ -2254,6 +2254,9 @@ impl Gles {
     fn prepare_helpers(&mut self) {
         let mut build = || -> Result<(), String> {
             self.transfer = Some(self.compute(TRANSFER_SOURCE)?);
+            if vulkan() {
+                return Ok(());
+            }
             self.reinterpreter = Some(self.compute(REINTERPRET_SOURCE)?);
             self.upright = Some(self.compute(UPRIGHT_SOURCE)?);
             let depth = self.graphics(PACK_VERTEX_SOURCE, PACK_DEPTH_SOURCE)?;
