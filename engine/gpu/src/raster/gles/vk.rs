@@ -353,6 +353,31 @@ void main() {
 }
 "#;
 
+/// COPY_DEPTH_SOURCE and COPY_STENCIL_SOURCE as one compute shader.
+pub(super) const COPY_DEPTH_COMPUTE_SOURCE: &str = r#"#version 310 es
+precision highp float;
+precision highp int;
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(binding = 1, rgba8) uniform writeonly image2D target;
+layout(binding = 2) uniform highp texture2D depth;
+layout(binding = 3) uniform highp utexture2D stencil;
+layout(binding = 4) uniform sampler nearest;
+uniform ivec2 size;
+uniform int base;
+uniform int with_stencil;
+void main() {
+    ivec2 at = ivec2(gl_GlobalInvocationID.xy);
+    if (at.x >= size.x || at.y >= size.y) {
+        return;
+    }
+    ivec2 from = ivec2(at.x, base - at.y);
+    uint value = uint(round(texelFetch(sampler2D(depth, nearest), from, 0).r * 16777215.0));
+    vec3 bytes = vec3(float(value >> 16), float((value >> 8) & 255u), float(value & 255u)) / 255.0;
+    float s = float(texelFetch(usampler2D(stencil, nearest), from, 0).r) / 255.0;
+    imageStore(target, at, with_stencil != 0 ? vec4(s, bytes) : vec4(bytes, 1.0));
+}
+"#;
+
 /// a GL compute shader as Vulkan's: its loose int and ivec2 uniforms push constants.
 fn vulkan_compute(gl: &str) -> (String, Vec<(String, usize, usize)>) {
     let (mut out, mut block, mut constants, mut offset) = (String::new(), String::new(), Vec::new(), 0);
@@ -785,11 +810,14 @@ impl VkExec {
                 words[offset / 4 + 1] = y;
             }
         }
-        let views = images.map(|texture| self.images.get(texture.0).map(|image| image.view));
-        let [Some(source), Some(target)] = views else { return Err("no such image".to_owned()) };
+        let [Some(source), Some(target)] = images.map(|texture| self.images.get(texture.0)) else { return Err("no such image".to_owned()) };
         let command = self.recorder.command;
-        let infos = [source, target].map(|view| [vk::DescriptorImageInfo::default().image_view(view).image_layout(vk::ImageLayout::GENERAL)]);
-        let writes = [0, 1].map(|binding| vk::WriteDescriptorSet::default().dst_binding(binding).descriptor_type(vk::DescriptorType::STORAGE_IMAGE).image_info(&infos[binding as usize]));
+        let info = |view| [vk::DescriptorImageInfo::default().image_view(view).image_layout(vk::ImageLayout::GENERAL)];
+        let infos = [info(source.view), info(target.view), info(source.sampled), info(source.stencil), [vk::DescriptorImageInfo::default().sampler(self.nearest)]];
+        let types = [vk::DescriptorType::STORAGE_IMAGE, vk::DescriptorType::STORAGE_IMAGE, vk::DescriptorType::SAMPLED_IMAGE, vk::DescriptorType::SAMPLED_IMAGE, vk::DescriptorType::SAMPLER];
+        // a depth image is read through a sampler, depth and stencil apart
+        let used: &[usize] = if source.sampled != source.view { &[1, 2, 3, 4] } else { &[0, 1] };
+        let writes: Vec<_> = used.iter().map(|&binding| vk::WriteDescriptorSet::default().dst_binding(binding as u32).descriptor_type(types[binding]).image_info(&infos[binding])).collect();
         let bytes: Vec<u8> = words.iter().flat_map(|word| word.to_le_bytes()).collect();
         unsafe {
             self.device.barrier(command);

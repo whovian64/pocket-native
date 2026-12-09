@@ -2546,9 +2546,8 @@ impl Gles {
         if *FROM_MEMORY.get_or_init(|| crate::switch("ZAKURO_NO_GPU_TEXTURES", "drawn textures read from memory")) {
             return false;
         }
-        // copied from color drawings only, so far
         if vulkan() {
-            return self.texture_source(texture).is_some_and(|(index, _)| self.surfaces[index].dirty.is_some() && matches!(self.surfaces[index].kind, Kind::Color(_)));
+            return self.texture_source(texture).is_some_and(|(index, _)| self.surfaces[index].dirty.is_some());
         }
         self.texture_source(texture).is_some_and(|(index, _)| self.surfaces[index].dirty.is_some()) || self.texture_over_drawing(texture).is_some() || crate::fast_with(crate::speedup::TILES) && self.retiled_sources(texture).is_some()
     }
@@ -2565,7 +2564,10 @@ impl Gles {
                 disturb();
                 let programs = match () {
                     #[cfg(feature = "vulkan")]
-                    () if vulkan() => [vk(|vk| vk.compute(vk::COPY_COMPUTE_SOURCE))?; 3],
+                    () if vulkan() => {
+                        let depth = vk(|vk| vk.compute(vk::COPY_DEPTH_COMPUTE_SOURCE))?;
+                        [vk(|vk| vk.compute(vk::COPY_COMPUTE_SOURCE))?, depth, depth]
+                    }
                     () => [
                         self.graphics(PACK_VERTEX_SOURCE, COPY_COLOR_SOURCE)?,
                         self.graphics(PACK_VERTEX_SOURCE, COPY_DEPTH_SOURCE)?,
@@ -2717,10 +2719,17 @@ impl Gles {
         self.worker.post_keeping(move || {
             #[cfg(feature = "vulkan")]
             if vulkan() {
-                let _ = (depth, stencil, empty, framebuffer, kind);
+                let _ = (stencil, empty, framebuffer);
                 let l = levels.map(|level| level as i32);
-                let values = [("size", width, height), ("base", base, 0), ("opaque", opaque, 0), ("levels_rg", l[0], l[1]), ("levels_ba", l[2], l[3])];
-                if let Err(error) = vk(|vk| vk.dispatch(color, [image, copy], &values, ((width as u32).div_ceil(8), (height as u32).div_ceil(8)))) {
+                let groups = ((width as u32).div_ceil(8), (height as u32).div_ceil(8));
+                let copied = match kind {
+                    Kind::Color(_) => {
+                        let values = [("size", width, height), ("base", base, 0), ("opaque", opaque, 0), ("levels_rg", l[0], l[1]), ("levels_ba", l[2], l[3])];
+                        vk(|vk| vk.dispatch(color, [image, copy], &values, groups))
+                    }
+                    Kind::Depth(bytes) => vk(|vk| vk.dispatch(depth, [image, copy], &[("size", width, height), ("base", base, 0), ("with_stencil", (bytes == 4) as i32, 0)], groups)),
+                };
+                if let Err(error) = copied {
                     log::error!("Vulkan could not copy a drawn texture, {error}");
                 }
                 return;

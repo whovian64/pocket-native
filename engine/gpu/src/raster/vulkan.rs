@@ -44,6 +44,7 @@ pub(crate) struct Image {
     memory: vk::DeviceMemory,
     pub(crate) view: vk::ImageView,
     pub(crate) sampled: vk::ImageView,
+    pub(crate) stencil: vk::ImageView,
     pub(crate) format: vk::Format,
     pub(crate) extent: (u32, u32),
     pub(crate) layout: vk::ImageLayout,
@@ -237,11 +238,18 @@ impl Device {
                 let info = vk::ImageViewCreateInfo::default().image(image).view_type(view_type).format(format).components(components).subresource_range(range);
                 self.device.create_image_view(&info, None)
             };
-            let views = view_of(aspect(format)).and_then(|view| match aspect(format).contains(vk::ImageAspectFlags::DEPTH) {
-                true => view_of(vk::ImageAspectFlags::DEPTH).map(|sampled| (view, sampled)).inspect_err(|_| self.device.destroy_image_view(view, None)),
-                false => Ok((view, view)),
+            let views = view_of(aspect(format)).and_then(|view| {
+                let only = |mask| if aspect(format).contains(mask) { view_of(mask) } else { Ok(view) };
+                let sampled = only(vk::ImageAspectFlags::DEPTH).inspect_err(|_| self.device.destroy_image_view(view, None))?;
+                let stencil = only(vk::ImageAspectFlags::STENCIL).inspect_err(|_| {
+                    if sampled != view {
+                        self.device.destroy_image_view(sampled, None);
+                    }
+                    self.device.destroy_image_view(view, None);
+                })?;
+                Ok((view, sampled, stencil))
             });
-            let (view, sampled) = match views {
+            let (view, sampled, stencil) = match views {
                 Ok(views) => views,
                 Err(error) => {
                     self.device.destroy_image(image, None);
@@ -249,7 +257,7 @@ impl Device {
                     return Err(vk_error("create an image view")(error));
                 }
             };
-            Ok(Image { image, memory, view, sampled, format, extent: (width, height), layout: vk::ImageLayout::UNDEFINED, levels, layers })
+            Ok(Image { image, memory, view, sampled, stencil, format, extent: (width, height), layout: vk::ImageLayout::UNDEFINED, levels, layers })
         }
     }
 
@@ -262,8 +270,10 @@ impl Device {
 
     pub(crate) fn destroy_image(&self, image: Image) {
         unsafe {
-            if image.sampled != image.view {
-                self.device.destroy_image_view(image.sampled, None);
+            for extra in [image.sampled, image.stencil] {
+                if extra != image.view {
+                    self.device.destroy_image_view(extra, None);
+                }
             }
             self.device.destroy_image_view(image.view, None);
             self.device.destroy_image(image.image, None);
@@ -452,7 +462,9 @@ impl Device {
 
     /// two storage images and 128 bytes of push constants, for compute shaders.
     pub(crate) fn compute_layout(&self) -> Result<Layout, String> {
-        let bindings = [0, 1].map(|binding| vk::DescriptorSetLayoutBinding::default().binding(binding).descriptor_type(vk::DescriptorType::STORAGE_IMAGE).descriptor_count(1).stage_flags(vk::ShaderStageFlags::COMPUTE));
+        // two storage images, or a depth image's depth and stencil read through a sampler
+        let types = [vk::DescriptorType::STORAGE_IMAGE, vk::DescriptorType::STORAGE_IMAGE, vk::DescriptorType::SAMPLED_IMAGE, vk::DescriptorType::SAMPLED_IMAGE, vk::DescriptorType::SAMPLER];
+        let bindings: Vec<_> = (0..).zip(types).map(|(binding, kind)| vk::DescriptorSetLayoutBinding::default().binding(binding).descriptor_type(kind).descriptor_count(1).stage_flags(vk::ShaderStageFlags::COMPUTE)).collect();
         let flags = if self.push.is_some() { vk::DescriptorSetLayoutCreateFlags::PUSH_DESCRIPTOR_KHR } else { vk::DescriptorSetLayoutCreateFlags::empty() };
         let ranges = [vk::PushConstantRange::default().stage_flags(vk::ShaderStageFlags::COMPUTE).size(128)];
         unsafe {
