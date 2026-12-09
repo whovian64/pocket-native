@@ -701,8 +701,8 @@ impl VkExec {
             glow::MIRRORED_REPEAT => vk::SamplerAddressMode::MIRRORED_REPEAT,
             _ => vk::SamplerAddressMode::CLAMP_TO_EDGE,
         };
-        // GL without mipmaps reads level 0 alone, as max_lod 0.25 does
-        let (min_lod, max_lod) = if mip.is_some() { (min_lod, max_lod) } else { (0.0, 0.25) };
+        // GL's lod is held at 0 without mipmaps, so it always magnifies
+        let (min_lod, max_lod) = if mip.is_some() { (min_lod, max_lod) } else { (0.0, 0.0) };
         let info = vk::SamplerCreateInfo::default()
             .mag_filter(filter(magnify == glow::LINEAR))
             .min_filter(min)
