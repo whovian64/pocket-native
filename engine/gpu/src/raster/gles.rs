@@ -5414,6 +5414,166 @@ impl Gles {
 mod tests {
     use super::*;
 
+    #[cfg(feature = "vulkan")]
+    #[test]
+    fn a_raster_program_draws_the_same_through_vulkan() {
+        use super::super::vulkan::{self, Baked, Device};
+        use ash::vk;
+        const SIZE: i32 = 64;
+        let gles = Gles::new().map_err(|error| eprintln!("no OpenGL ES here, Vulkan alone: {error}")).ok();
+        let device = match Device::new() {
+            Ok(device) => device,
+            Err(error) => return eprintln!("no Vulkan here, skipped: {error}"),
+        };
+        let mut constants = [0u32; FRAGMENT_CONSTANTS];
+        constants[0] = 0x00E0_00E0;
+        constants[1..6].fill(0x000F_000F);
+        constants[12] = 0x0001_0001;
+        let mut uniforms = vec![0u32; UNIFORM_WORDS];
+        let colors = UNIFORM_WORDS - FOG_WORDS - COLOR_WORDS;
+        for (i, c) in [0.75f32, 0.5, 1.0, 0.8].into_iter().enumerate() {
+            uniforms[colors + i] = c.to_bits();
+        }
+        let vertex = |x: f32, y: f32, w: f32, color: [f32; 4]| {
+            let mut v = [0f32; 24];
+            v[..4].copy_from_slice(&[x * w, y * w, 0.0, w]);
+            v[4..8].copy_from_slice(&color);
+            v[12..16].copy_from_slice(&[0.0, 0.0, 0.5, 0.0]);
+            v
+        };
+        let vertices: Vec<f32> = [vertex(-0.8, -0.9, 1.0, [1.0, 0.0, 0.0, 1.0]), vertex(0.9, -0.6, 2.0, [0.0, 1.0, 0.0, 0.5]), vertex(-0.3, 0.95, 0.5, [0.0, 0.0, 1.0, 1.0])].concat();
+        let vertex_bytes: Vec<u8> = vertices.iter().flat_map(|v| v.to_le_bytes()).collect();
+        let fragment = sources::fragment_source(&constants, false, &[]);
+        let (gl_fragment, gl_bytes, gl_uniforms) = (fragment.clone(), vertex_bytes.clone(), uniforms.clone());
+        let drawn_gl = gles.as_ref().map(|gles| gles.worker.run(move || {
+            let gl = GL_CONTEXT.with(|gl| gl.get()).expect("the GL thread's context");
+            unsafe {
+                let program = link(gl, VERTEX_SOURCE, &gl_fragment).unwrap();
+                let texture = gl.create_texture().unwrap();
+                gl.bind_texture(glow::TEXTURE_2D, Some(texture));
+                gl.tex_storage_2d(glow::TEXTURE_2D, 1, glow::RGBA8, SIZE, SIZE);
+                let framebuffer = gl.create_framebuffer().unwrap();
+                gl.bind_framebuffer(glow::FRAMEBUFFER, Some(framebuffer));
+                gl.framebuffer_texture_2d(glow::FRAMEBUFFER, glow::COLOR_ATTACHMENT0, glow::TEXTURE_2D, Some(texture), 0);
+                disturb();
+                gl.disable(glow::SCISSOR_TEST);
+                gl.disable(glow::BLEND);
+                gl.disable(glow::DEPTH_TEST);
+                gl.disable(glow::STENCIL_TEST);
+                gl.disable(glow::CULL_FACE);
+                gl.color_mask(true, true, true, true);
+                gl.clear_color(0.0, 0.0, 0.0, 0.0);
+                gl.clear(glow::COLOR_BUFFER_BIT);
+                gl.viewport(0, 0, SIZE, SIZE);
+                bind_program(gl, program);
+                let array = gl.create_vertex_array().unwrap();
+                gl.bind_vertex_array(Some(array));
+                let buffer = gl.create_buffer().unwrap();
+                gl.bind_buffer(glow::ARRAY_BUFFER, Some(buffer));
+                gl.buffer_data_u8_slice(glow::ARRAY_BUFFER, &gl_bytes, glow::STATIC_DRAW);
+                for location in 0..6 {
+                    gl.enable_vertex_attrib_array(location);
+                    gl.vertex_attrib_pointer_f32(location, 4, glow::FLOAT, false, VERTEX_SIZE as i32, (location * 16) as i32);
+                }
+                let ubo = gl.create_buffer().unwrap();
+                gl.bind_buffer(glow::UNIFORM_BUFFER, Some(ubo));
+                gl.buffer_data_u8_slice(glow::UNIFORM_BUFFER, word_bytes(&gl_uniforms), glow::STATIC_DRAW);
+                gl.bind_buffer_base(glow::UNIFORM_BUFFER, 3, Some(ubo));
+                let ssbo = gl.create_buffer().unwrap();
+                gl.bind_buffer(glow::SHADER_STORAGE_BUFFER, Some(ssbo));
+                gl.buffer_data_u8_slice(glow::SHADER_STORAGE_BUFFER, &vec![0u8; TABLES_SIZE], glow::STATIC_DRAW);
+                gl.bind_buffer_base(glow::SHADER_STORAGE_BUFFER, 4, Some(ssbo));
+                gl.draw_arrays(glow::TRIANGLES, 0, 3);
+                let mut pixels = vec![0u8; (SIZE * SIZE * 4) as usize];
+                gl.read_pixels(0, 0, SIZE, SIZE, glow::RGBA, glow::UNSIGNED_BYTE, glow::PixelPackData::Slice(Some(&mut pixels)));
+                gl.bind_vertex_array(None);
+                for name in [buffer, ubo, ssbo] {
+                    gl.delete_buffer(name);
+                }
+                gl.delete_vertex_array(array);
+                gl.delete_framebuffer(framebuffer);
+                gl.delete_texture(texture);
+                delete_program(gl, program);
+                disturb();
+                pixels
+            }
+        }));
+        let vertex_spirv = vulkan::spirv(naga::ShaderStage::Vertex, &sources::vulkan_glsl(VERTEX_SOURCE)).unwrap();
+        let fragment_spirv = vulkan::spirv(naga::ShaderStage::Fragment, &sources::vulkan_glsl(&fragment)).unwrap();
+        let size = SIZE as u32;
+        let mut image = device.image(vk::Format::R8G8B8A8_UNORM, (size, size), vk::ImageUsageFlags::TRANSFER_DST | vk::ImageUsageFlags::TRANSFER_SRC | vk::ImageUsageFlags::COLOR_ATTACHMENT).unwrap();
+        let layout = device.raster_layout().unwrap();
+        let pass = device.pass(vk::Format::R8G8B8A8_UNORM, None).unwrap();
+        let framebuffer = device.framebuffer(pass, &[image.view], (size, size)).unwrap();
+        let (vertex_module, fragment_module) = (device.module(&vertex_spirv).unwrap(), device.module(&fragment_spirv).unwrap());
+        let pipeline = device.pipeline(&layout, pass, vertex_module, fragment_module, Baked { blend: None, color_mask: 0xF }).unwrap();
+        let fill = |bytes: &[u8], usage| {
+            let buffer = device.buffer(bytes.len() as u64, usage).unwrap();
+            unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), buffer.mapped, bytes.len()) };
+            buffer
+        };
+        let vertex_buffer = fill(&vertex_bytes, vk::BufferUsageFlags::VERTEX_BUFFER);
+        let draw_buffer = fill(word_bytes(&uniforms), vk::BufferUsageFlags::UNIFORM_BUFFER);
+        let tables_buffer = fill(&vec![0u8; TABLES_SIZE], vk::BufferUsageFlags::STORAGE_BUFFER);
+        device
+            .now(|command| unsafe {
+                device.transition(command, &mut image, vk::ImageLayout::TRANSFER_DST_OPTIMAL);
+                let range = vk::ImageSubresourceRange::default().aspect_mask(vk::ImageAspectFlags::COLOR).level_count(1).layer_count(1);
+                device.device.cmd_clear_color_image(command, image.image, vk::ImageLayout::TRANSFER_DST_OPTIMAL, &vk::ClearColorValue { float32: [0.0; 4] }, &[range]);
+                device.transition(command, &mut image, vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL);
+                let area = vk::Rect2D { offset: vk::Offset2D { x: 0, y: 0 }, extent: vk::Extent2D { width: size, height: size } };
+                device.device.cmd_begin_render_pass(command, &vk::RenderPassBeginInfo::default().render_pass(pass).framebuffer(framebuffer).render_area(area), vk::SubpassContents::INLINE);
+                device.device.cmd_bind_pipeline(command, vk::PipelineBindPoint::GRAPHICS, pipeline);
+                device.device.cmd_set_viewport(command, 0, &[vk::Viewport { x: 0.0, y: 0.0, width: SIZE as f32, height: SIZE as f32, min_depth: 0.0, max_depth: 1.0 }]);
+                device.device.cmd_set_scissor(command, 0, &[area]);
+                device.device.cmd_set_blend_constants(command, &[0.0; 4]);
+                device.device.cmd_set_stencil_compare_mask(command, vk::StencilFaceFlags::FRONT_AND_BACK, 0xFF);
+                device.device.cmd_set_stencil_write_mask(command, vk::StencilFaceFlags::FRONT_AND_BACK, 0);
+                device.device.cmd_set_stencil_reference(command, vk::StencilFaceFlags::FRONT_AND_BACK, 0);
+                let dynamic = device.dynamic.as_ref().unwrap();
+                dynamic.cmd_set_cull_mode(command, vk::CullModeFlags::NONE);
+                dynamic.cmd_set_front_face(command, vk::FrontFace::CLOCKWISE);
+                dynamic.cmd_set_depth_test_enable(command, false);
+                dynamic.cmd_set_depth_write_enable(command, false);
+                dynamic.cmd_set_depth_compare_op(command, vk::CompareOp::ALWAYS);
+                dynamic.cmd_set_stencil_test_enable(command, false);
+                dynamic.cmd_set_stencil_op(command, vk::StencilFaceFlags::FRONT_AND_BACK, vk::StencilOp::KEEP, vk::StencilOp::KEEP, vk::StencilOp::KEEP, vk::CompareOp::ALWAYS);
+                let draw_info = [vk::DescriptorBufferInfo::default().buffer(draw_buffer.buffer).range(vk::WHOLE_SIZE)];
+                let tables_info = [vk::DescriptorBufferInfo::default().buffer(tables_buffer.buffer).range(vk::WHOLE_SIZE)];
+                let writes = [
+                    vk::WriteDescriptorSet::default().dst_binding(vulkan::DRAW).descriptor_type(vk::DescriptorType::UNIFORM_BUFFER).buffer_info(&draw_info),
+                    vk::WriteDescriptorSet::default().dst_binding(vulkan::TABLES).descriptor_type(vk::DescriptorType::STORAGE_BUFFER).buffer_info(&tables_info),
+                ];
+                device.push.as_ref().unwrap().cmd_push_descriptor_set(command, vk::PipelineBindPoint::GRAPHICS, layout.pipeline, 0, &writes);
+                device.device.cmd_bind_vertex_buffers(command, 0, &[vertex_buffer.buffer], &[0]);
+                device.device.cmd_draw(command, 3, 1, 0, 0);
+                device.device.cmd_end_render_pass(command);
+            })
+            .unwrap();
+        let drawn_vk = device.read(&mut image, 4).unwrap();
+        let gl_name = gles.as_ref().map_or("nothing", |gles| gles.name.as_str());
+        let drawn_gl = drawn_gl.unwrap_or_else(|| drawn_vk.clone());
+        let differ: Vec<usize> = (0..drawn_gl.len() / 4).filter(|&p| drawn_gl[p * 4..p * 4 + 4] != drawn_vk[p * 4..p * 4 + 4]).collect();
+        let worst = (0..drawn_gl.len()).map(|i| drawn_gl[i].abs_diff(drawn_vk[i])).max().unwrap_or(0);
+        let covered = drawn_gl.chunks(4).filter(|p| p != &[0, 0, 0, 0]).count();
+        eprintln!("vulkan {} vs {}: {covered} px covered, {} differ, worst by {worst}, first {:?}", device.name, gl_name, differ.len(), differ.iter().take(4).map(|&p| (p % SIZE as usize, p / SIZE as usize, &drawn_gl[p * 4..p * 4 + 4], &drawn_vk[p * 4..p * 4 + 4])).collect::<Vec<_>>());
+        unsafe {
+            device.device.destroy_pipeline(pipeline, None);
+            device.device.destroy_shader_module(vertex_module, None);
+            device.device.destroy_shader_module(fragment_module, None);
+            device.device.destroy_framebuffer(framebuffer, None);
+            device.device.destroy_render_pass(pass, None);
+            device.device.destroy_pipeline_layout(layout.pipeline, None);
+            device.device.destroy_descriptor_set_layout(layout.set, None);
+        }
+        for buffer in [vertex_buffer, draw_buffer, tables_buffer] {
+            device.destroy_buffer(buffer);
+        }
+        device.destroy_image(image);
+        assert!(covered > 500, "the triangle covers {covered} px");
+        assert!(differ.is_empty(), "{} px differ", differ.len());
+    }
+
     #[test]
     fn resident_constants_compare_float_bits() {
         assert!(Attribute::Constant([0.0; 4]) != Attribute::Constant([-0.0, 0.0, 0.0, 0.0]));

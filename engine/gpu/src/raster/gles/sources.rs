@@ -844,3 +844,29 @@ void main() {
     color = vec4(texture(canvas, uv).rgb, 1.0);
 }
 "#;
+
+#[cfg(feature = "vulkan")]
+pub(super) fn vulkan_glsl(gl: &str) -> String {
+    let mut out = String::from("#version 450\n");
+    for line in gl.lines().skip(1) {
+        if line.starts_with("precision ") || line.starts_with("#extension") {
+            continue;
+        }
+        let mut line = line.to_owned();
+        for (n, name) in ["texture0", "texture1", "texture2", "alpha0", "alpha1", "alpha2"].iter().enumerate() {
+            if line == format!("layout(binding = {n}) uniform sampler2D {name};") {
+                line = format!("layout(set = 0, binding = {n}) uniform texture2D {name}_t;\nlayout(set = 0, binding = {}) uniform sampler {name}_s;\n#define {name} sampler2D({name}_t, {name}_s)", n + 16);
+            }
+        }
+        if line == "layout(binding = 6) uniform samplerCube cube0;" {
+            line = "layout(set = 0, binding = 6) uniform textureCube cube0_t;\nlayout(set = 0, binding = 22) uniform sampler cube0_s;\n#define cube0 samplerCube(cube0_t, cube0_s)".into();
+        }
+        line = line
+            .replace("layout(std140, binding = 3) uniform Draw", "layout(std140, set = 0, binding = 8) uniform Draw")
+            .replace("layout(std430, binding = 4) readonly buffer Tables", "layout(std430, set = 0, binding = 9) readonly buffer Tables")
+            .replace("layout(binding = 0, r32ui) uniform uimage2D shadow_map", "layout(set = 0, binding = 7, r32ui) uniform uimage2D shadow_map");
+        out += &line.replace("highp ", "").replace("mediump ", "").replace("lowp ", "");
+        out.push('\n');
+    }
+    out
+}

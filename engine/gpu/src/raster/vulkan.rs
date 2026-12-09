@@ -14,6 +14,7 @@ pub(crate) struct Caps {
     pub(crate) pipeline_library: bool,
     pub(crate) fragment_stores: bool,
     pub(crate) logic_op: bool,
+    pub(crate) clip_control: bool,
 }
 
 pub(crate) struct Device {
@@ -27,6 +28,8 @@ pub(crate) struct Device {
     pub(crate) caps: Caps,
     pub(crate) name: String,
     pool: vk::CommandPool,
+    pub(crate) push: Option<ash::khr::push_descriptor::Device>,
+    pub(crate) dynamic: Option<ash::ext::extended_dynamic_state::Device>,
 }
 
 pub(crate) struct Buffer {
@@ -91,15 +94,20 @@ impl Device {
         let d24s8 = unsafe { instance.get_physical_device_format_properties(physical, vk::Format::D24_UNORM_S8_UINT) }
             .optimal_tiling_features
             .contains(vk::FormatFeatureFlags::DEPTH_STENCIL_ATTACHMENT);
+        let mut dynamic_features = vk::PhysicalDeviceExtendedDynamicStateFeaturesEXT::default();
+        let mut clip_features = vk::PhysicalDeviceDepthClipControlFeaturesEXT::default();
+        let mut features2 = vk::PhysicalDeviceFeatures2::default().push_next(&mut dynamic_features).push_next(&mut clip_features);
+        unsafe { instance.get_physical_device_features2(physical, &mut features2) };
         let caps = Caps {
             d24s8,
             push_descriptor: has(ash::khr::push_descriptor::NAME),
-            dynamic_state: has(ash::ext::extended_dynamic_state::NAME),
+            dynamic_state: has(ash::ext::extended_dynamic_state::NAME) && dynamic_features.extended_dynamic_state == vk::TRUE,
             dynamic_state2: has(ash::ext::extended_dynamic_state2::NAME),
             dynamic_state3: has(ash::ext::extended_dynamic_state3::NAME),
             pipeline_library: has(ash::ext::graphics_pipeline_library::NAME),
             fragment_stores: features.fragment_stores_and_atomics == vk::TRUE,
             logic_op: features.logic_op == vk::TRUE,
+            clip_control: has(ash::ext::depth_clip_control::NAME) && clip_features.depth_clip_control == vk::TRUE,
         };
         let priorities = [1.0];
         let queues = [vk::DeviceQueueCreateInfo::default().queue_family_index(family).queue_priorities(&priorities)];
@@ -108,10 +116,24 @@ impl Device {
             .logic_op(caps.logic_op)
             .depth_clamp(features.depth_clamp == vk::TRUE);
         let mut extensions = Vec::new();
-        if caps.push_descriptor {
-            extensions.push(ash::khr::push_descriptor::NAME.as_ptr());
+        for (on, name) in [
+            (caps.push_descriptor, ash::khr::push_descriptor::NAME),
+            (caps.dynamic_state, ash::ext::extended_dynamic_state::NAME),
+            (caps.clip_control, ash::ext::depth_clip_control::NAME),
+        ] {
+            if on {
+                extensions.push(name.as_ptr());
+            }
         }
-        let info = vk::DeviceCreateInfo::default().queue_create_infos(&queues).enabled_extension_names(&extensions).enabled_features(&enabled);
+        let mut dynamic_on = vk::PhysicalDeviceExtendedDynamicStateFeaturesEXT::default().extended_dynamic_state(true);
+        let mut clip_on = vk::PhysicalDeviceDepthClipControlFeaturesEXT::default().depth_clip_control(true);
+        let mut info = vk::DeviceCreateInfo::default().queue_create_infos(&queues).enabled_extension_names(&extensions).enabled_features(&enabled);
+        if caps.dynamic_state {
+            info = info.push_next(&mut dynamic_on);
+        }
+        if caps.clip_control {
+            info = info.push_next(&mut clip_on);
+        }
         let device = unsafe { instance.create_device(physical, &info, None) }.map_err(vk_error("create a device"))?;
         let queue = unsafe { device.get_device_queue(family, 0) };
         let pool_info = vk::CommandPoolCreateInfo::default().queue_family_index(family).flags(vk::CommandPoolCreateFlags::RESET_COMMAND_BUFFER);
@@ -123,7 +145,9 @@ impl Device {
             }
         };
         let name = properties.device_name_as_c_str().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-        Ok(Device { _entry: entry, instance, physical, family, device, queue, memory, caps, name, pool })
+        let push = caps.push_descriptor.then(|| ash::khr::push_descriptor::Device::new(&instance, &device));
+        let dynamic = caps.dynamic_state.then(|| ash::ext::extended_dynamic_state::Device::new(&instance, &device));
+        Ok(Device { _entry: entry, instance, physical, family, device, queue, memory, caps, name, pool, push, dynamic })
     }
 
     // D32S8 where the device has no D24S8: reads round it to 24 bits
@@ -252,6 +276,185 @@ impl Device {
         self.destroy_buffer(staging);
         bytes
     }
+}
+
+pub(crate) struct Layout {
+    pub(crate) set: vk::DescriptorSetLayout,
+    pub(crate) pipeline: vk::PipelineLayout,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) struct Baked {
+    pub(crate) blend: Option<u32>,
+    pub(crate) color_mask: u32,
+}
+
+pub(crate) const SAMPLERS: u32 = 16;
+pub(crate) const SHADOW: u32 = 7;
+pub(crate) const DRAW: u32 = 8;
+pub(crate) const TABLES: u32 = 9;
+pub(crate) const SHADING: u32 = 10;
+pub(crate) const VERTEX_STRIDE: u32 = 96;
+
+const FACTORS: [vk::BlendFactor; 15] = [
+    vk::BlendFactor::ZERO,
+    vk::BlendFactor::ONE,
+    vk::BlendFactor::SRC_COLOR,
+    vk::BlendFactor::ONE_MINUS_SRC_COLOR,
+    vk::BlendFactor::DST_COLOR,
+    vk::BlendFactor::ONE_MINUS_DST_COLOR,
+    vk::BlendFactor::SRC_ALPHA,
+    vk::BlendFactor::ONE_MINUS_SRC_ALPHA,
+    vk::BlendFactor::DST_ALPHA,
+    vk::BlendFactor::ONE_MINUS_DST_ALPHA,
+    vk::BlendFactor::CONSTANT_COLOR,
+    vk::BlendFactor::ONE_MINUS_CONSTANT_COLOR,
+    vk::BlendFactor::CONSTANT_ALPHA,
+    vk::BlendFactor::ONE_MINUS_CONSTANT_ALPHA,
+    vk::BlendFactor::SRC_ALPHA_SATURATE,
+];
+
+const EQUATIONS: [vk::BlendOp; 5] = [vk::BlendOp::ADD, vk::BlendOp::SUBTRACT, vk::BlendOp::REVERSE_SUBTRACT, vk::BlendOp::MIN, vk::BlendOp::MAX];
+
+impl Device {
+    pub(crate) fn module(&self, words: &[u32]) -> Result<vk::ShaderModule, String> {
+        unsafe { self.device.create_shader_module(&vk::ShaderModuleCreateInfo::default().code(words), None) }.map_err(vk_error("create a shader module"))
+    }
+
+    pub(crate) fn raster_layout(&self) -> Result<Layout, String> {
+        let fragment = vk::ShaderStageFlags::FRAGMENT;
+        let binding = |binding: u32, kind: vk::DescriptorType, stages: vk::ShaderStageFlags| vk::DescriptorSetLayoutBinding::default().binding(binding).descriptor_type(kind).descriptor_count(1).stage_flags(stages);
+        let mut bindings = Vec::new();
+        for unit in 0..7 {
+            bindings.push(binding(unit, vk::DescriptorType::SAMPLED_IMAGE, fragment));
+            bindings.push(binding(SAMPLERS + unit, vk::DescriptorType::SAMPLER, fragment));
+        }
+        bindings.push(binding(SHADOW, vk::DescriptorType::STORAGE_IMAGE, fragment));
+        bindings.push(binding(DRAW, vk::DescriptorType::UNIFORM_BUFFER, fragment));
+        bindings.push(binding(TABLES, vk::DescriptorType::STORAGE_BUFFER, fragment));
+        bindings.push(binding(SHADING, vk::DescriptorType::UNIFORM_BUFFER, vk::ShaderStageFlags::VERTEX));
+        let flags = if self.push.is_some() { vk::DescriptorSetLayoutCreateFlags::PUSH_DESCRIPTOR_KHR } else { vk::DescriptorSetLayoutCreateFlags::empty() };
+        unsafe {
+            let set = self.device.create_descriptor_set_layout(&vk::DescriptorSetLayoutCreateInfo::default().flags(flags).bindings(&bindings), None).map_err(vk_error("create a descriptor set layout"))?;
+            let sets = [set];
+            match self.device.create_pipeline_layout(&vk::PipelineLayoutCreateInfo::default().set_layouts(&sets), None) {
+                Ok(pipeline) => Ok(Layout { set, pipeline }),
+                Err(error) => {
+                    self.device.destroy_descriptor_set_layout(set, None);
+                    Err(vk_error("create a pipeline layout")(error))
+                }
+            }
+        }
+    }
+
+    pub(crate) fn pass(&self, color: vk::Format, depth: Option<vk::Format>) -> Result<vk::RenderPass, String> {
+        let attachment = |format, layout| {
+            vk::AttachmentDescription::default()
+                .format(format)
+                .samples(vk::SampleCountFlags::TYPE_1)
+                .load_op(vk::AttachmentLoadOp::LOAD)
+                .store_op(vk::AttachmentStoreOp::STORE)
+                .stencil_load_op(vk::AttachmentLoadOp::LOAD)
+                .stencil_store_op(vk::AttachmentStoreOp::STORE)
+                .initial_layout(layout)
+                .final_layout(layout)
+        };
+        let mut attachments = vec![attachment(color, vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)];
+        let colors = [vk::AttachmentReference::default().attachment(0).layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)];
+        let depth_reference = vk::AttachmentReference::default().attachment(1).layout(vk::ImageLayout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL);
+        let mut subpass = vk::SubpassDescription::default().pipeline_bind_point(vk::PipelineBindPoint::GRAPHICS).color_attachments(&colors);
+        if let Some(depth) = depth {
+            attachments.push(attachment(depth, vk::ImageLayout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL));
+            subpass = subpass.depth_stencil_attachment(&depth_reference);
+        }
+        let subpasses = [subpass];
+        unsafe { self.device.create_render_pass(&vk::RenderPassCreateInfo::default().attachments(&attachments).subpasses(&subpasses), None) }.map_err(vk_error("create a render pass"))
+    }
+
+    pub(crate) fn framebuffer(&self, pass: vk::RenderPass, views: &[vk::ImageView], (width, height): (u32, u32)) -> Result<vk::Framebuffer, String> {
+        let info = vk::FramebufferCreateInfo::default().render_pass(pass).attachments(views).width(width).height(height).layers(1);
+        unsafe { self.device.create_framebuffer(&info, None) }.map_err(vk_error("create a framebuffer"))
+    }
+
+    pub(crate) fn pipeline(&self, layout: &Layout, pass: vk::RenderPass, vertex: vk::ShaderModule, fragment: vk::ShaderModule, baked: Baked) -> Result<vk::Pipeline, String> {
+        if self.dynamic.is_none() {
+            return Err("the driver has no extended dynamic state".into());
+        }
+        let stages = [
+            vk::PipelineShaderStageCreateInfo::default().stage(vk::ShaderStageFlags::VERTEX).module(vertex).name(c"main"),
+            vk::PipelineShaderStageCreateInfo::default().stage(vk::ShaderStageFlags::FRAGMENT).module(fragment).name(c"main"),
+        ];
+        let bindings = [vk::VertexInputBindingDescription::default().binding(0).stride(VERTEX_STRIDE).input_rate(vk::VertexInputRate::VERTEX)];
+        let attributes: Vec<_> = (0..6).map(|location| vk::VertexInputAttributeDescription::default().location(location).binding(0).format(vk::Format::R32G32B32A32_SFLOAT).offset(location * 16)).collect();
+        let input = vk::PipelineVertexInputStateCreateInfo::default().vertex_binding_descriptions(&bindings).vertex_attribute_descriptions(&attributes);
+        let assembly = vk::PipelineInputAssemblyStateCreateInfo::default().topology(vk::PrimitiveTopology::TRIANGLE_LIST);
+        let mut clip = vk::PipelineViewportDepthClipControlCreateInfoEXT::default().negative_one_to_one(true);
+        let mut viewport = vk::PipelineViewportStateCreateInfo::default().viewport_count(1).scissor_count(1);
+        if self.caps.clip_control {
+            viewport = viewport.push_next(&mut clip);
+        }
+        let raster = vk::PipelineRasterizationStateCreateInfo::default().polygon_mode(vk::PolygonMode::FILL).line_width(1.0);
+        let multisample = vk::PipelineMultisampleStateCreateInfo::default().rasterization_samples(vk::SampleCountFlags::TYPE_1);
+        let depth = vk::PipelineDepthStencilStateCreateInfo::default();
+        let factor = |raw: u32| FACTORS.get((raw & 0xF) as usize).copied().unwrap_or(vk::BlendFactor::ONE);
+        let equation = |raw: u32| EQUATIONS.get((raw & 7) as usize).copied().unwrap_or(vk::BlendOp::ADD);
+        let mut attachment = vk::PipelineColorBlendAttachmentState::default().color_write_mask(vk::ColorComponentFlags::from_raw(baked.color_mask & 0xF));
+        if let Some(config) = baked.blend {
+            attachment = attachment
+                .blend_enable(true)
+                .color_blend_op(equation(config))
+                .alpha_blend_op(equation(config >> 8))
+                .src_color_blend_factor(factor(config >> 16))
+                .dst_color_blend_factor(factor(config >> 20))
+                .src_alpha_blend_factor(factor(config >> 24))
+                .dst_alpha_blend_factor(factor(config >> 28));
+        }
+        let attachments = [attachment];
+        let blend = vk::PipelineColorBlendStateCreateInfo::default().attachments(&attachments);
+        let states = [
+            vk::DynamicState::VIEWPORT,
+            vk::DynamicState::SCISSOR,
+            vk::DynamicState::BLEND_CONSTANTS,
+            vk::DynamicState::STENCIL_COMPARE_MASK,
+            vk::DynamicState::STENCIL_WRITE_MASK,
+            vk::DynamicState::STENCIL_REFERENCE,
+            vk::DynamicState::CULL_MODE_EXT,
+            vk::DynamicState::FRONT_FACE_EXT,
+            vk::DynamicState::DEPTH_TEST_ENABLE_EXT,
+            vk::DynamicState::DEPTH_WRITE_ENABLE_EXT,
+            vk::DynamicState::DEPTH_COMPARE_OP_EXT,
+            vk::DynamicState::STENCIL_TEST_ENABLE_EXT,
+            vk::DynamicState::STENCIL_OP_EXT,
+        ];
+        let dynamic = vk::PipelineDynamicStateCreateInfo::default().dynamic_states(&states);
+        let info = vk::GraphicsPipelineCreateInfo::default()
+            .stages(&stages)
+            .vertex_input_state(&input)
+            .input_assembly_state(&assembly)
+            .viewport_state(&viewport)
+            .rasterization_state(&raster)
+            .multisample_state(&multisample)
+            .depth_stencil_state(&depth)
+            .color_blend_state(&blend)
+            .dynamic_state(&dynamic)
+            .layout(layout.pipeline)
+            .render_pass(pass);
+        unsafe { self.device.create_graphics_pipelines(vk::PipelineCache::null(), &[info], None) }.map(|pipelines| pipelines[0]).map_err(|(_, error)| vk_error("create a pipeline")(error))
+    }
+}
+
+pub(crate) fn spirv(stage: naga::ShaderStage, source: &str) -> Result<Vec<u32>, String> {
+    use naga::back::spv;
+    use naga::front::glsl;
+    use naga::valid::{Capabilities, ValidationFlags, Validator};
+    let run = || -> Result<Vec<u32>, String> {
+        let module = glsl::Frontend::default().parse(&glsl::Options::from(stage), source).map_err(|errors| errors.emit_to_string(source))?;
+        let info = Validator::new(ValidationFlags::all(), Capabilities::all()).validate(&module).map_err(|error| error.emit_to_string(source))?;
+        let options = spv::Options { lang_version: (1, 0), flags: spv::WriterFlags::empty(), force_loop_bounding: false, ..spv::Options::default() };
+        let pipeline = spv::PipelineOptions { shader_stage: stage, entry_point: "main".into() };
+        spv::write_vec(&module, &info, &options, Some(&pipeline)).map_err(|error| error.to_string())
+    };
+    std::panic::catch_unwind(run).unwrap_or_else(|_| Err("naga panicked".to_owned()))
 }
 
 impl Drop for Device {
