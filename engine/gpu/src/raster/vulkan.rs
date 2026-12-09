@@ -154,6 +154,10 @@ impl Device {
     }
 
     // D32S8 where the device has no D24S8: reads round it to 24 bits
+    pub(crate) fn supports(&self, format: vk::Format, features: vk::FormatFeatureFlags) -> bool {
+        unsafe { self.instance.get_physical_device_format_properties(self.physical, format) }.optimal_tiling_features.contains(features)
+    }
+
     pub(crate) fn depth_format(&self) -> vk::Format {
         if self.caps.d24s8 {
             vk::Format::D24_UNORM_S8_UINT
@@ -437,7 +441,8 @@ impl Device {
         }
         let subpasses = [subpass];
         let all = vk::AccessFlags::MEMORY_READ | vk::AccessFlags::MEMORY_WRITE;
-        let dependency = |src, dst| vk::SubpassDependency::default().src_subpass(src).dst_subpass(dst).src_stage_mask(vk::PipelineStageFlags::ALL_COMMANDS).dst_stage_mask(vk::PipelineStageFlags::ALL_COMMANDS).src_access_mask(all).dst_access_mask(all);
+        let stage = |subpass| if subpass == vk::SUBPASS_EXTERNAL { vk::PipelineStageFlags::ALL_COMMANDS } else { vk::PipelineStageFlags::ALL_GRAPHICS };
+        let dependency = |src, dst| vk::SubpassDependency::default().src_subpass(src).dst_subpass(dst).src_stage_mask(stage(src)).dst_stage_mask(stage(dst)).src_access_mask(all).dst_access_mask(all);
         let dependencies = [dependency(vk::SUBPASS_EXTERNAL, 0), dependency(0, vk::SUBPASS_EXTERNAL)];
         let info = vk::RenderPassCreateInfo::default().attachments(&attachments).subpasses(&subpasses).dependencies(&dependencies);
         unsafe { self.device.create_render_pass(&info, None) }.map_err(vk_error("create a render pass"))

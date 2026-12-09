@@ -359,8 +359,11 @@ fn gl_format(device: &Device, internal: u32) -> Result<vk::Format, String> {
     })
 }
 
-fn gl_swizzle(swizzle: Option<[u32; 4]>) -> vk::ComponentMapping {
+/// GL's swizzle as a view's, red and blue swapped for a format stored the other way round.
+fn gl_swizzle(swizzle: Option<[u32; 4]>, swapped: bool) -> vk::ComponentMapping {
     let one = |source| match source {
+        glow::RED if swapped => vk::ComponentSwizzle::B,
+        glow::BLUE if swapped => vk::ComponentSwizzle::R,
         glow::RED => vk::ComponentSwizzle::R,
         glow::GREEN => vk::ComponentSwizzle::G,
         glow::BLUE => vk::ComponentSwizzle::B,
@@ -368,7 +371,13 @@ fn gl_swizzle(swizzle: Option<[u32; 4]>) -> vk::ComponentMapping {
         glow::ZERO => vk::ComponentSwizzle::ZERO,
         _ => vk::ComponentSwizzle::ONE,
     };
-    swizzle.map_or_else(vk::ComponentMapping::default, |[r, g, b, a]| vk::ComponentMapping { r: one(r), g: one(g), b: one(b), a: one(a) })
+    match swizzle {
+        None if !swapped => vk::ComponentMapping::default(),
+        _ => {
+            let [r, g, b, a] = swizzle.unwrap_or([glow::RED, glow::GREEN, glow::BLUE, glow::ALPHA]);
+            vk::ComponentMapping { r: one(r), g: one(g), b: one(b), a: one(a) }
+        }
+    }
 }
 
 static VULKAN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -389,6 +398,7 @@ pub(super) fn vk<R>(f: impl FnOnce(&mut VkExec) -> R) -> R {
 
 pub(super) fn start() -> Result<(), String> {
     let exec = VkExec::new()?;
+    log::info!("drawing through Vulkan on {}, depth {}", exec.device.name, if exec.device.caps.d24s8 { "d24s8" } else { "d32s8" });
     VK.with(|vk| *vk.borrow_mut() = Some(exec));
     VULKAN.store(true, std::sync::atomic::Ordering::Relaxed);
     Ok(())
@@ -492,8 +502,16 @@ impl VkExec {
     /// a cube's six faces, GL's swizzle.
     pub(super) fn storage(&mut self, id: glow::Texture, internal: u32, extent: (u32, u32), levels: u32, cube: bool, swizzle: Option<[u32; 4]>) -> Result<(), String> {
         let format = gl_format(&self.device, internal)?;
+        let wanted = vk::FormatFeatureFlags::SAMPLED_IMAGE | vk::FormatFeatureFlags::SAMPLED_IMAGE_FILTER_LINEAR | vk::FormatFeatureFlags::TRANSFER_DST;
+        let twin = match format {
+            vk::Format::R4G4B4A4_UNORM_PACK16 => vk::Format::B4G4R4A4_UNORM_PACK16,
+            vk::Format::R5G5B5A1_UNORM_PACK16 => vk::Format::B5G5R5A1_UNORM_PACK16,
+            vk::Format::R5G6B5_UNORM_PACK16 => vk::Format::B5G6R5_UNORM_PACK16,
+            _ => format,
+        };
+        let swapped = twin != format && !self.device.supports(format, wanted) && self.device.supports(twin, wanted);
         let attachment = matches!(internal, glow::RGBA8 | glow::DEPTH24_STENCIL8) && !cube;
-        self.make_image(id, format, extent, levels, cube, gl_swizzle(swizzle), attachment)
+        self.make_image(id, if swapped { twin } else { format }, extent, levels, cube, gl_swizzle(swizzle, swapped), attachment)
     }
 
     fn copy_in(&mut self, texture: glow::Texture, bytes: &[u8], regions: &mut [vk::BufferImageCopy]) -> Result<(), String> {
