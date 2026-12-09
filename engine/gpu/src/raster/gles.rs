@@ -4535,6 +4535,13 @@ impl Gles {
         for (index, item) in shown.into_iter().enumerate() {
             let Some((image, area)) = item else { continue };
             match image {
+                // its picture read back and shown as pixels, the panel's GL
+                // having no way into Vulkan's images yet
+                crate::PanelImage::Gpu(screen) if vulkan() => match self.picture(screen) {
+                    Ok(Some((pixels, _))) => parts.push(Part::Pixels { index, pixels: Arc::unwrap_or_clone(pixels), width: screen.rows.1, height: screen.columns, area, smooth: smooth && index == 0 }),
+                    Ok(None) => {}
+                    Err(error) => log::error!("Vulkan could not show a screen, {error}"),
+                },
                 crate::PanelImage::Gpu(screen) => {
                     let (width, height) = screen.size;
                     let found = self.surfaces.iter().find(|s| {
