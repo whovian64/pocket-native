@@ -2510,8 +2510,12 @@ impl Gles {
 
     pub(crate) fn holds(&self, texture: &DrawnTexture) -> bool {
         static FROM_MEMORY: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        if vulkan() || *FROM_MEMORY.get_or_init(|| crate::switch("ZAKURO_NO_GPU_TEXTURES", "drawn textures read from memory")) {
+        if *FROM_MEMORY.get_or_init(|| crate::switch("ZAKURO_NO_GPU_TEXTURES", "drawn textures read from memory")) {
             return false;
+        }
+        // copied from color drawings only, so far
+        if vulkan() {
+            return self.texture_source(texture).is_some_and(|(index, _)| self.surfaces[index].dirty.is_some() && matches!(self.surfaces[index].kind, Kind::Color(_)));
         }
         self.texture_source(texture).is_some_and(|(index, _)| self.surfaces[index].dirty.is_some()) || self.texture_over_drawing(texture).is_some() || crate::fast_with(crate::speedup::TILES) && self.retiled_sources(texture).is_some()
     }
@@ -2526,11 +2530,15 @@ impl Gles {
             }
             None => {
                 disturb();
-                let programs = [
-                    self.graphics(PACK_VERTEX_SOURCE, COPY_COLOR_SOURCE)?,
-                    self.graphics(PACK_VERTEX_SOURCE, COPY_DEPTH_SOURCE)?,
-                    self.graphics(PACK_VERTEX_SOURCE, COPY_STENCIL_SOURCE)?,
-                ];
+                let programs = match () {
+                    #[cfg(feature = "vulkan")]
+                    () if vulkan() => [vk(|vk| vk.compute(vk::COPY_COMPUTE_SOURCE))?; 3],
+                    () => [
+                        self.graphics(PACK_VERTEX_SOURCE, COPY_COLOR_SOURCE)?,
+                        self.graphics(PACK_VERTEX_SOURCE, COPY_DEPTH_SOURCE)?,
+                        self.graphics(PACK_VERTEX_SOURCE, COPY_STENCIL_SOURCE)?,
+                    ],
+                };
                 // SAFETY: on the GL thread
                 let empty = unsafe { self.gl.create_vertex_array()? };
                 self.copiers = Some((programs, empty));
@@ -2543,6 +2551,13 @@ impl Gles {
         let (copy, framebuffer) = (self.texture_name()?, self.framebuffer_name()?);
         let (gl, width, height) = (self.gl, self.up(texture.width) as i32, self.up(texture.height) as i32);
         self.worker.post_keeping(move || {
+            #[cfg(feature = "vulkan")]
+            if vulkan() {
+                if let Err(error) = vk(|vk| vk.storage(copy, glow::RGBA8, (width as u32, height as u32), 1, false, None).and_then(|_| vk.make_target(framebuffer, Some(copy), None))) {
+                    log::error!("Vulkan could not make a texture's copy, {error}");
+                }
+                return;
+            }
             disturb();
             // SAFETY: on the GL thread, the names are new and the copy is the
             // texture's size
@@ -2667,6 +2682,16 @@ impl Gles {
         };
         let gl = self.gl;
         self.worker.post_keeping(move || {
+            #[cfg(feature = "vulkan")]
+            if vulkan() {
+                let _ = (depth, stencil, empty, framebuffer, kind);
+                let l = levels.map(|level| level as i32);
+                let values = [("size", width, height), ("base", base, 0), ("opaque", opaque, 0), ("levels_rg", l[0], l[1]), ("levels_ba", l[2], l[3])];
+                if let Err(error) = vk(|vk| vk.dispatch(color, [image, copy], &values, ((width as u32).div_ceil(8), (height as u32).div_ceil(8)))) {
+                    log::error!("Vulkan could not copy a drawn texture, {error}");
+                }
+                return;
+            }
             flush_clears(Some(image));
             disturb();
             // SAFETY: on the GL thread, the copy is the texture's size and

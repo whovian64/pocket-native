@@ -328,6 +328,31 @@ struct Compute {
     constants: Vec<(String, usize, usize)>,
 }
 
+/// COPY_COLOR_SOURCE as a compute shader, for a drawn texture's copy.
+pub(super) const COPY_COMPUTE_SOURCE: &str = r#"#version 310 es
+precision highp float;
+precision highp int;
+precision highp image2D;
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(binding = 0, rgba8) uniform readonly image2D source;
+layout(binding = 1, rgba8) uniform writeonly image2D target;
+uniform ivec2 size;
+uniform int base;
+uniform int opaque;
+uniform ivec2 levels_rg;
+uniform ivec2 levels_ba;
+void main() {
+    ivec2 at = ivec2(gl_GlobalInvocationID.xy);
+    if (at.x >= size.x || at.y >= size.y) {
+        return;
+    }
+    vec4 levels = vec4(ivec4(levels_rg, levels_ba));
+    vec4 texel = imageLoad(source, ivec2(at.x, max(base - at.y, 0)));
+    texel = floor(round(texel * 255.0) * (levels + 1.0) / 256.0) / levels;
+    imageStore(target, at, opaque != 0 ? vec4(texel.rgb, 1.0) : texel);
+}
+"#;
+
 /// a GL compute shader as Vulkan's: its loose int and ivec2 uniforms push constants.
 fn vulkan_compute(gl: &str) -> (String, Vec<(String, usize, usize)>) {
     let (mut out, mut block, mut constants, mut offset) = (String::new(), String::new(), Vec::new(), 0);
