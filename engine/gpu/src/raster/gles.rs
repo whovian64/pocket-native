@@ -31,6 +31,9 @@ mod display;
 mod prepare;
 mod programs;
 mod sources;
+#[cfg(feature = "vulkan")]
+#[cfg_attr(not(test), allow(dead_code))]
+mod vk;
 
 use display::*;
 use prepare::Precache;
@@ -5506,7 +5509,8 @@ mod tests {
         let pass = device.pass(vk::Format::R8G8B8A8_UNORM, None).unwrap();
         let framebuffer = device.framebuffer(pass, &[image.view], (size, size)).unwrap();
         let (vertex_module, fragment_module) = (device.module(&vertex_spirv).unwrap(), device.module(&fragment_spirv).unwrap());
-        let pipeline = device.pipeline(&layout, pass, vertex_module, fragment_module, Baked { blend: None, color_mask: 0xF }).unwrap();
+        let (bindings, attributes) = vulkan::triangles_input();
+        let pipeline = device.pipeline(&layout, pass, vertex_module, fragment_module, Baked { blend: None, color_mask: 0xF }, (&bindings, &attributes)).unwrap();
         let fill = |bytes: &[u8], usage| {
             let buffer = device.buffer(bytes.len() as u64, usage).unwrap();
             unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), buffer.mapped, bytes.len()) };
@@ -5520,7 +5524,7 @@ mod tests {
                 device.transition(command, &mut image, vk::ImageLayout::TRANSFER_DST_OPTIMAL);
                 let range = vk::ImageSubresourceRange::default().aspect_mask(vk::ImageAspectFlags::COLOR).level_count(1).layer_count(1);
                 device.device.cmd_clear_color_image(command, image.image, vk::ImageLayout::TRANSFER_DST_OPTIMAL, &vk::ClearColorValue { float32: [0.0; 4] }, &[range]);
-                device.transition(command, &mut image, vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL);
+                device.transition(command, &mut image, vk::ImageLayout::GENERAL);
                 let area = vk::Rect2D { offset: vk::Offset2D { x: 0, y: 0 }, extent: vk::Extent2D { width: size, height: size } };
                 device.device.cmd_begin_render_pass(command, &vk::RenderPassBeginInfo::default().render_pass(pass).framebuffer(framebuffer).render_area(area), vk::SubpassContents::INLINE);
                 device.device.cmd_bind_pipeline(command, vk::PipelineBindPoint::GRAPHICS, pipeline);
@@ -5545,7 +5549,7 @@ mod tests {
                     vk::WriteDescriptorSet::default().dst_binding(vulkan::TABLES).descriptor_type(vk::DescriptorType::STORAGE_BUFFER).buffer_info(&tables_info),
                 ];
                 device.push.as_ref().unwrap().cmd_push_descriptor_set(command, vk::PipelineBindPoint::GRAPHICS, layout.pipeline, 0, &writes);
-                device.device.cmd_bind_vertex_buffers(command, 0, &[vertex_buffer.buffer], &[0]);
+                dynamic.cmd_bind_vertex_buffers2(command, 0, &[vertex_buffer.buffer], &[0], None, Some(&[vulkan::VERTEX_STRIDE as u64]));
                 device.device.cmd_draw(command, 3, 1, 0, 0);
                 device.device.cmd_end_render_pass(command);
             })
@@ -5567,7 +5571,7 @@ mod tests {
             device.device.destroy_descriptor_set_layout(layout.set, None);
         }
         for buffer in [vertex_buffer, draw_buffer, tables_buffer] {
-            device.destroy_buffer(buffer);
+            device.destroy_buffer(&buffer);
         }
         device.destroy_image(image);
         assert!(covered > 500, "the triangle covers {covered} px");

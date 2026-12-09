@@ -27,7 +27,7 @@ pub(crate) struct Device {
     pub(crate) memory: vk::PhysicalDeviceMemoryProperties,
     pub(crate) caps: Caps,
     pub(crate) name: String,
-    pool: vk::CommandPool,
+    pub(crate) pool: vk::CommandPool,
     pub(crate) push: Option<ash::khr::push_descriptor::Device>,
     pub(crate) dynamic: Option<ash::ext::extended_dynamic_state::Device>,
 }
@@ -206,7 +206,7 @@ impl Device {
         }
     }
 
-    pub(crate) fn destroy_buffer(&self, buffer: Buffer) {
+    pub(crate) fn destroy_buffer(&self, buffer: &Buffer) {
         unsafe {
             self.device.destroy_buffer(buffer.buffer, None);
             self.device.free_memory(buffer.memory, None);
@@ -260,20 +260,29 @@ impl Device {
         image.layout = to;
     }
 
+    pub(crate) fn barrier(&self, command: vk::CommandBuffer) {
+        let barrier = vk::MemoryBarrier::default().src_access_mask(vk::AccessFlags::MEMORY_WRITE).dst_access_mask(vk::AccessFlags::MEMORY_READ | vk::AccessFlags::MEMORY_WRITE);
+        unsafe { self.device.cmd_pipeline_barrier(command, vk::PipelineStageFlags::ALL_COMMANDS, vk::PipelineStageFlags::ALL_COMMANDS, vk::DependencyFlags::empty(), &[barrier], &[], &[]) };
+    }
+
     pub(crate) fn read(&self, image: &mut Image, bytes_per_pixel: u32) -> Result<Vec<u8>, String> {
         let (width, height) = image.extent;
         let size = (width * height * bytes_per_pixel) as u64;
         let staging = self.buffer(size, vk::BufferUsageFlags::TRANSFER_DST)?;
         let aspect = if aspect(image.format).contains(vk::ImageAspectFlags::DEPTH) { vk::ImageAspectFlags::DEPTH } else { vk::ImageAspectFlags::COLOR };
         let read = self.now(|command| {
-            self.transition(command, image, vk::ImageLayout::TRANSFER_SRC_OPTIMAL);
+            if image.layout == vk::ImageLayout::GENERAL {
+                self.barrier(command);
+            } else {
+                self.transition(command, image, vk::ImageLayout::TRANSFER_SRC_OPTIMAL);
+            }
             let region = vk::BufferImageCopy::default()
                 .image_subresource(vk::ImageSubresourceLayers::default().aspect_mask(aspect).layer_count(1))
                 .image_extent(vk::Extent3D { width, height, depth: 1 });
-            unsafe { self.device.cmd_copy_image_to_buffer(command, image.image, vk::ImageLayout::TRANSFER_SRC_OPTIMAL, staging.buffer, &[region]) };
+            unsafe { self.device.cmd_copy_image_to_buffer(command, image.image, image.layout, staging.buffer, &[region]) };
         });
         let bytes = read.map(|_| unsafe { std::slice::from_raw_parts(staging.mapped, size as usize) }.to_vec());
-        self.destroy_buffer(staging);
+        self.destroy_buffer(&staging);
         bytes
     }
 }
@@ -348,6 +357,7 @@ impl Device {
     }
 
     pub(crate) fn pass(&self, color: vk::Format, depth: Option<vk::Format>) -> Result<vk::RenderPass, String> {
+        let layout = vk::ImageLayout::GENERAL;
         let attachment = |format, layout| {
             vk::AttachmentDescription::default()
                 .format(format)
@@ -359,16 +369,20 @@ impl Device {
                 .initial_layout(layout)
                 .final_layout(layout)
         };
-        let mut attachments = vec![attachment(color, vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)];
-        let colors = [vk::AttachmentReference::default().attachment(0).layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)];
-        let depth_reference = vk::AttachmentReference::default().attachment(1).layout(vk::ImageLayout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL);
+        let mut attachments = vec![attachment(color, layout)];
+        let colors = [vk::AttachmentReference::default().attachment(0).layout(layout)];
+        let depth_reference = vk::AttachmentReference::default().attachment(1).layout(layout);
         let mut subpass = vk::SubpassDescription::default().pipeline_bind_point(vk::PipelineBindPoint::GRAPHICS).color_attachments(&colors);
         if let Some(depth) = depth {
-            attachments.push(attachment(depth, vk::ImageLayout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL));
+            attachments.push(attachment(depth, layout));
             subpass = subpass.depth_stencil_attachment(&depth_reference);
         }
         let subpasses = [subpass];
-        unsafe { self.device.create_render_pass(&vk::RenderPassCreateInfo::default().attachments(&attachments).subpasses(&subpasses), None) }.map_err(vk_error("create a render pass"))
+        let all = vk::AccessFlags::MEMORY_READ | vk::AccessFlags::MEMORY_WRITE;
+        let dependency = |src, dst| vk::SubpassDependency::default().src_subpass(src).dst_subpass(dst).src_stage_mask(vk::PipelineStageFlags::ALL_COMMANDS).dst_stage_mask(vk::PipelineStageFlags::ALL_COMMANDS).src_access_mask(all).dst_access_mask(all);
+        let dependencies = [dependency(vk::SUBPASS_EXTERNAL, 0), dependency(0, vk::SUBPASS_EXTERNAL)];
+        let info = vk::RenderPassCreateInfo::default().attachments(&attachments).subpasses(&subpasses).dependencies(&dependencies);
+        unsafe { self.device.create_render_pass(&info, None) }.map_err(vk_error("create a render pass"))
     }
 
     pub(crate) fn framebuffer(&self, pass: vk::RenderPass, views: &[vk::ImageView], (width, height): (u32, u32)) -> Result<vk::Framebuffer, String> {
@@ -376,7 +390,7 @@ impl Device {
         unsafe { self.device.create_framebuffer(&info, None) }.map_err(vk_error("create a framebuffer"))
     }
 
-    pub(crate) fn pipeline(&self, layout: &Layout, pass: vk::RenderPass, vertex: vk::ShaderModule, fragment: vk::ShaderModule, baked: Baked) -> Result<vk::Pipeline, String> {
+    pub(crate) fn pipeline(&self, layout: &Layout, pass: vk::RenderPass, vertex: vk::ShaderModule, fragment: vk::ShaderModule, baked: Baked, inputs: (&[vk::VertexInputBindingDescription], &[vk::VertexInputAttributeDescription])) -> Result<vk::Pipeline, String> {
         if self.dynamic.is_none() {
             return Err("the driver has no extended dynamic state".into());
         }
@@ -384,9 +398,7 @@ impl Device {
             vk::PipelineShaderStageCreateInfo::default().stage(vk::ShaderStageFlags::VERTEX).module(vertex).name(c"main"),
             vk::PipelineShaderStageCreateInfo::default().stage(vk::ShaderStageFlags::FRAGMENT).module(fragment).name(c"main"),
         ];
-        let bindings = [vk::VertexInputBindingDescription::default().binding(0).stride(VERTEX_STRIDE).input_rate(vk::VertexInputRate::VERTEX)];
-        let attributes: Vec<_> = (0..6).map(|location| vk::VertexInputAttributeDescription::default().location(location).binding(0).format(vk::Format::R32G32B32A32_SFLOAT).offset(location * 16)).collect();
-        let input = vk::PipelineVertexInputStateCreateInfo::default().vertex_binding_descriptions(&bindings).vertex_attribute_descriptions(&attributes);
+        let input = vk::PipelineVertexInputStateCreateInfo::default().vertex_binding_descriptions(inputs.0).vertex_attribute_descriptions(inputs.1);
         let assembly = vk::PipelineInputAssemblyStateCreateInfo::default().topology(vk::PrimitiveTopology::TRIANGLE_LIST);
         let mut clip = vk::PipelineViewportDepthClipControlCreateInfoEXT::default().negative_one_to_one(true);
         let mut viewport = vk::PipelineViewportStateCreateInfo::default().viewport_count(1).scissor_count(1);
@@ -425,6 +437,7 @@ impl Device {
             vk::DynamicState::DEPTH_COMPARE_OP_EXT,
             vk::DynamicState::STENCIL_TEST_ENABLE_EXT,
             vk::DynamicState::STENCIL_OP_EXT,
+            vk::DynamicState::VERTEX_INPUT_BINDING_STRIDE_EXT,
         ];
         let dynamic = vk::PipelineDynamicStateCreateInfo::default().dynamic_states(&states);
         let info = vk::GraphicsPipelineCreateInfo::default()
@@ -441,6 +454,12 @@ impl Device {
             .render_pass(pass);
         unsafe { self.device.create_graphics_pipelines(vk::PipelineCache::null(), &[info], None) }.map(|pipelines| pipelines[0]).map_err(|(_, error)| vk_error("create a pipeline")(error))
     }
+}
+
+pub(crate) fn triangles_input() -> (Vec<vk::VertexInputBindingDescription>, Vec<vk::VertexInputAttributeDescription>) {
+    let bindings = vec![vk::VertexInputBindingDescription::default().binding(0).stride(VERTEX_STRIDE).input_rate(vk::VertexInputRate::VERTEX)];
+    let attributes = (0..6).map(|location| vk::VertexInputAttributeDescription::default().location(location).binding(0).format(vk::Format::R32G32B32A32_SFLOAT).offset(location * 16)).collect();
+    (bindings, attributes)
 }
 
 pub(crate) fn spirv(stage: naga::ShaderStage, source: &str) -> Result<Vec<u32>, String> {
