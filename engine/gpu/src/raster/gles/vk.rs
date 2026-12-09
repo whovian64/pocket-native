@@ -319,6 +319,8 @@ pub(super) struct VkExec {
     staging: VkRing,
     computes: Slab<Compute>,
     compute_layout: Option<Layout>,
+    /// float depth packed into bytes on the GPU, and where, by size
+    depth_reader: Option<(glow::Program, HashMap<(u32, u32), glow::Texture>)>,
 }
 
 struct Compute {
@@ -375,6 +377,28 @@ void main() {
     vec3 bytes = vec3(float(value >> 16), float((value >> 8) & 255u), float(value & 255u)) / 255.0;
     float s = float(texelFetch(usampler2D(stencil, nearest), from, 0).r) / 255.0;
     imageStore(target, at, with_stencil != 0 ? vec4(s, bytes) : vec4(bytes, 1.0));
+}
+"#;
+
+pub(super) const READ_DEPTH_COMPUTE_SOURCE: &str = r#"#version 310 es
+precision highp float;
+precision highp int;
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(binding = 1, rgba8) uniform writeonly image2D target;
+layout(binding = 2) uniform highp texture2D depth;
+layout(binding = 3) uniform highp utexture2D stencil;
+layout(binding = 4) uniform sampler nearest;
+uniform ivec2 size;
+void main() {
+    ivec2 at = ivec2(gl_GlobalInvocationID.xy);
+    if (at.x >= size.x || at.y >= size.y) {
+        return;
+    }
+    float x = clamp(texelFetch(sampler2D(depth, nearest), at, 0).r, 0.0, 1.0) * 16777215.0;
+    uint value = uint(x);
+    value += x - float(value) >= 0.5 ? 1u : 0u;
+    float s = float(texelFetch(usampler2D(stencil, nearest), at, 0).r);
+    imageStore(target, at, vec4(float(value & 255u), float((value >> 8) & 255u), float(value >> 16), s) / 255.0);
 }
 "#;
 
@@ -547,6 +571,7 @@ impl VkExec {
             staging,
             computes: Slab::default(),
             compute_layout: None,
+            depth_reader: None,
         })
     }
 
@@ -940,7 +965,29 @@ impl VkExec {
 
     /// a depth texture as GL's read_depth gives it: d24 | stencil << 24, little-endian words.
     pub(super) fn read_depth(&mut self, texture: glow::Texture) -> Result<Vec<u8>, String> {
-        let float = self.images.get(texture.0).ok_or("no such texture")?.format == vk::Format::D32_SFLOAT_S8_UINT;
+        let image = self.images.get(texture.0).ok_or("no such texture")?;
+        let (float, extent) = (image.format == vk::Format::D32_SFLOAT_S8_UINT, image.extent);
+        // floats rounded to 24 bits a pixel at a time are slow on the CPU
+        if float {
+            let (program, packed) = match &mut self.depth_reader {
+                Some((program, packed)) => (*program, packed.get(&extent).copied()),
+                None => {
+                    let program = self.compute(READ_DEPTH_COMPUTE_SOURCE)?;
+                    self.depth_reader = Some((program, HashMap::new()));
+                    (program, None)
+                }
+            };
+            let packed = match packed {
+                Some(packed) => packed,
+                None => {
+                    let packed = self.texture(vk::Format::R8G8B8A8_UNORM, extent)?;
+                    self.depth_reader.as_mut().map(|(_, all)| all.insert(extent, packed));
+                    packed
+                }
+            };
+            self.dispatch(program, [texture, packed], &[("size", &[extent.0 as i32, extent.1 as i32])], (extent.0.div_ceil(8), extent.1.div_ceil(8)))?;
+            return self.read(packed, 4);
+        }
         let parts = self.read_aspects(texture, &[(vk::ImageAspectFlags::DEPTH, 4), (vk::ImageAspectFlags::STENCIL, 1)])?;
         let mut out = vec![0u8; parts[0].len()];
         for (p, (word, stencil)) in parts[0].chunks_exact(4).zip(&parts[1]).enumerate() {
