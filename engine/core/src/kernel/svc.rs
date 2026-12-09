@@ -106,6 +106,8 @@ fn run(system: &mut System, number: u32) {
         0x38 => get_resource_limit(system),
         0x39 => get_resource_limit_limit_values(system),
         0x3A => get_resource_limit_current_values(system),
+        // GetThreadContext, a stub on the console too
+        0x3B => system.cpu.regs[0] = 0xF8C0_07F4,
         0x3C => svc_break(system),
         0x3D => output_debug_string(system),
         // cache maintenance, InvalidateProcessDataCache, Store and Flush.
