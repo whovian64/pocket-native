@@ -564,10 +564,22 @@ fn saved_spirv(path: &std::path::Path) -> Option<Vec<u32>> {
     (fnv_bytes(words) == u64::from_le_bytes(hash.try_into().ok()?)).then(|| words.chunks_exact(4).map(|word| u32::from_le_bytes([word[0], word[1], word[2], word[3]])).collect())
 }
 
+/// on a translator thread: a program's stages saved, for `module` to read
+pub(super) fn translate(vertex: &str, fragment: &str) -> Result<(), String> {
+    let Some(dir) = spirv_dir() else { return Ok(()) };
+    for (name, stage, source) in [("vertex", naga::ShaderStage::Vertex, vertex), ("fragment", naga::ShaderStage::Fragment, fragment)] {
+        let path = dir.join(format!("{:016x}.spv", fnv(&[name, source])));
+        if !path.exists() {
+            save_spirv(&path, &vulkan::spirv(stage, &vulkan_glsl(source))?);
+        }
+    }
+    Ok(())
+}
+
 fn save_spirv(path: &std::path::Path, words: &[u32]) {
     let mut bytes: Vec<u8> = words.iter().flat_map(|word| word.to_le_bytes()).collect();
     bytes.extend(fnv_bytes(&bytes).to_le_bytes());
-    let part = path.with_extension("part");
+    let part = path.with_extension(format!("{:?}.part", std::thread::current().id()).replace(['(', ')'], ""));
     if std::fs::write(&part, &bytes).and_then(|()| std::fs::rename(&part, path)).is_err() {
         let _ = std::fs::remove_file(&part);
     }

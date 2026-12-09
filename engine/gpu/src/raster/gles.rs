@@ -2196,6 +2196,8 @@ pub struct Gles {
     compiler: Option<Compiler>,
     shades: bool,
     translated: rustc_hash::FxHashMap<(u64, u32, [u32; SEMANTICS]), Option<u64>>,
+    /// programs whose SPIR-V a translator saved, made at the next draw
+    spirv_ready: rustc_hash::FxHashSet<ProgramKey>,
     vertex_sources: HashMap<u64, String>,
     /// what each translation came from, for the manifest.
     vertex_inputs: HashMap<u64, (u64, u32, [u32; SEMANTICS])>,
@@ -2372,7 +2374,12 @@ impl Gles {
                 presenting: Arc::default(),
                 name,
                 programs: Default::default(),
-                compiler: compiler.filter(|_| !vulkan()),
+                compiler: match vulkan() {
+                    #[cfg(feature = "vulkan")]
+                    true => Compiler::translator(),
+                    _ => compiler,
+                },
+                spirv_ready: Default::default(),
                 shades,
                 translated: Default::default(),
                 vertex_sources: HashMap::new(),
@@ -3716,7 +3723,7 @@ impl Gles {
         if let Some(inputs) = inputs {
             self.inputs.insert(key.clone(), inputs());
         }
-        if !wait {
+        if !wait && !self.spirv_ready.contains(&key) {
             if let Some(compiler) = self.compiler.as_mut() {
                 compiler.pending.insert(key.clone());
                 let load = !separable() && cached.as_deref().and_then(|path| std::fs::metadata(path).ok()).is_some_and(|meta| meta.len() > 4);
@@ -3747,6 +3754,7 @@ impl Gles {
             }
             Err(error) => return Err(error),
         };
+        self.spirv_ready.remove(&key);
         self.programs.insert(key.clone(), program);
         self.fingerprints.1.insert(program, fingerprint);
         self.note_program(&key);
@@ -3817,6 +3825,9 @@ impl Gles {
                     self.cap_programs(&key);
                 }
                 Err(error) if error == SAVED => {}
+                Err(error) if error == TRANSLATED => {
+                    self.spirv_ready.insert(key);
+                }
                 Err(error) if error == SKIPPED => {
                     self.inputs.remove(&key);
                     self.precached.remove(&key);

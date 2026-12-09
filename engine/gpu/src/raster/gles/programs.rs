@@ -72,6 +72,8 @@ pub fn preparing() -> (usize, usize) {
 pub(super) const SKIPPED: &str = "skipped at the start";
 /// what they give back for a precache list's program, let go once saved.
 pub(super) const SAVED: &str = "saved for later";
+/// under Vulkan, its stages saved as SPIR-V for the GL thread to take up
+pub(super) const TRANSLATED: &str = "translated";
 /// one the driver turned down in an earlier start, which said why then.
 pub(super) const REFUSED: &str = "the driver turned this program down before";
 pub(super) static SKIP: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -1009,5 +1011,42 @@ impl Compiler {
         }
         let thread = (!threads.is_empty()).then(|| threads.remove(0))?;
         any.then(|| Compiler { jobs, thread, done, pending: Default::default(), bumped: Default::default(), failed: Default::default() })
+    }
+
+    /// under Vulkan: threads that translate programs to SPIR-V, which the GL
+    /// thread then only makes modules of
+    #[cfg(feature = "vulkan")]
+    pub(super) fn translator() -> Option<Compiler> {
+        if crate::switch("ZAKURO_SYNC_SHADERS", "shaders compiled when a draw needs them") {
+            return None;
+        }
+        let received = std::sync::Arc::new(Queue::new());
+        let jobs = Jobs(received.clone());
+        let (finished, done) = std::sync::mpsc::channel();
+        let mut threads = Vec::new();
+        for index in 0..compilers() {
+            let (received, finished) = (received.clone(), finished.clone());
+            let spawned = thread::Builder::new().name(format!("vk-compiler{index}")).spawn(move || {
+                // SAFETY: lowers the priority of this thread alone
+                unsafe { libc::setpriority(libc::PRIO_PROCESS, 0, 10) };
+                while let Some(job) = received.take() {
+                    let result = if job.preload && SKIP.load(std::sync::atomic::Ordering::Relaxed) {
+                        Err(SKIPPED.to_owned())
+                    } else {
+                        super::vk::translate(&job.vertex, &job.fragment).and_then(|()| Err(TRANSLATED.to_owned()))
+                    };
+                    BUILDING.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+                    if job.key.0[29] != 0 {
+                        BUILDING_STAND_INS.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+                    }
+                    if finished.send((job.key, result)).is_err() {
+                        break;
+                    }
+                }
+            });
+            threads.extend(spawned.ok());
+        }
+        let thread = (!threads.is_empty()).then(|| threads.remove(0))?;
+        Some(Compiler { jobs, thread, done, pending: Default::default(), bumped: Default::default(), failed: Default::default() })
     }
 }
