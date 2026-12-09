@@ -3007,7 +3007,7 @@ impl Gles {
         // flipped, an input shorter than the output fills the output's last
         // rows, which the CPU puts where they go
         let short = t.flip && t.copy.1 < t.output_height;
-        if t.copy.0 == 0 || t.copy.1 == 0 || short || vulkan() || *CPU.get_or_init(|| crate::switch("ZAKURO_CPU_TRANSFERS", "display transfers on the CPU")) {
+        if t.copy.0 == 0 || t.copy.1 == 0 || short || *CPU.get_or_init(|| crate::switch("ZAKURO_CPU_TRANSFERS", "display transfers on the CPU")) {
             return Ok(false);
         }
         // the input rows read, from the first
@@ -3075,6 +3075,26 @@ impl Gles {
         let quarters = self.quarters;
         let up = move |length: u32| length * quarters / 4;
         self.worker.post_keeping(move || unsafe {
+            #[cfg(feature = "vulkan")]
+            if vulkan() {
+                let values = [
+                    ("size", up(t.copy.0) as i32, up(t.copy.1) as i32),
+                    ("scale", t.scale.0 as i32, t.scale.1 as i32),
+                    ("input_height", up(rows) as i32, 0),
+                    ("output_height", up(t.output_height) as i32, 0),
+                    ("flip", t.flip as i32, 0),
+                    ("input_format", format_index(t.input_format), 0),
+                    ("output_format", format_index(t.output_format), 0),
+                    ("source_row", up(row) as i32, 0),
+                    ("source_column", up(t.column) as i32, 0),
+                    ("target_row", 0, 0),
+                    ("source_height", up(input_size.1) as i32, 0),
+                ];
+                if let Err(error) = vk(|vk| vk.dispatch(program, [source_texture, target_texture], &values, (up(t.copy.0).div_ceil(8), up(t.copy.1).div_ceil(8)))) {
+                    log::error!("Vulkan could not run a display transfer, {error}");
+                }
+                return;
+            }
             flush_clears(Some(source_texture));
             flush_clears(Some(target_texture));
             disturb();
@@ -3216,6 +3236,10 @@ impl Gles {
     }
 
     fn compute(&self, source: &str) -> Result<glow::Program, String> {
+        #[cfg(feature = "vulkan")]
+        if vulkan() {
+            return vk(|vk| vk.compute(source));
+        }
         let gl = &self.gl;
         let _compiling = compiler_lock();
         let _watched = Watched;

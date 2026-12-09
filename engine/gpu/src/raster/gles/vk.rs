@@ -317,6 +317,35 @@ pub(super) struct VkExec {
     nearest: vk::Sampler,
     readback: Option<Buffer>,
     staging: VkRing,
+    computes: Slab<Compute>,
+    compute_layout: Option<Layout>,
+}
+
+struct Compute {
+    module: vk::ShaderModule,
+    pipeline: vk::Pipeline,
+    /// each push constant's name, offset and ints
+    constants: Vec<(String, usize, usize)>,
+}
+
+/// a GL compute shader as Vulkan's: its loose int and ivec2 uniforms push constants.
+fn vulkan_compute(gl: &str) -> (String, Vec<(String, usize, usize)>) {
+    let (mut out, mut block, mut constants, mut offset) = (String::new(), String::new(), Vec::new(), 0);
+    for line in vulkan_glsl(gl).lines() {
+        if let Some((ty, name)) = line.strip_prefix("uniform ").and_then(|rest| rest.strip_suffix(';')?.split_once(' ')).filter(|(ty, _)| matches!(*ty, "int" | "ivec2")) {
+            let ints = if ty == "int" { 1 } else { 2 };
+            offset = (offset as usize).next_multiple_of(ints * 4);
+            constants.push((name.to_owned(), offset, ints));
+            offset += ints * 4;
+            block += &format!("    {ty} {name};\n");
+            continue;
+        }
+        out += &line.replace("layout(binding = ", "layout(set = 0, binding = ");
+        out.push('\n');
+    }
+    let at = out.find("layout(local_size").and_then(|at| Some(at + out[at..].find('\n')? + 1)).unwrap_or(0);
+    out.insert_str(at, &format!("layout(push_constant) uniform Push {{\n{block}}};\n"));
+    (out, constants)
 }
 
 fn attribute_format(key: u8) -> vk::Format {
@@ -462,6 +491,8 @@ impl VkExec {
             nearest,
             readback: None,
             staging,
+            computes: Slab::default(),
+            compute_layout: None,
         })
     }
 
@@ -492,6 +523,7 @@ impl VkExec {
             | match (attachment, depth) {
                 (false, _) => vk::ImageUsageFlags::empty(),
                 (true, true) => vk::ImageUsageFlags::DEPTH_STENCIL_ATTACHMENT,
+                (true, false) if format == vk::Format::R8G8B8A8_UNORM => vk::ImageUsageFlags::COLOR_ATTACHMENT | vk::ImageUsageFlags::STORAGE,
                 (true, false) => vk::ImageUsageFlags::COLOR_ATTACHMENT,
             };
         let mut image = self.device.image_with(format, extent, usage, levels, cube, components)?;
@@ -693,6 +725,56 @@ impl VkExec {
     /// GL's flush_clears: all pending, or those of one texture.
     pub(super) fn apply_clears(&mut self, only: Option<glow::Texture>) {
         self.flush_clears(|texture| only.is_none_or(|only| only.0 == texture));
+    }
+
+    pub(super) fn compute(&mut self, source: &str) -> Result<glow::Program, String> {
+        if self.compute_layout.is_none() {
+            self.compute_layout = Some(self.device.compute_layout()?);
+        }
+        let (glsl, constants) = vulkan_compute(source);
+        let module = self.device.module(&vulkan::spirv(naga::ShaderStage::Compute, &glsl)?)?;
+        let pipeline = match self.device.compute_pipeline(self.compute_layout.as_ref().expect("made above"), module) {
+            Ok(pipeline) => pipeline,
+            Err(error) => {
+                unsafe { self.device.device.destroy_shader_module(module, None) };
+                return Err(error);
+            }
+        };
+        Ok(glow::NativeProgram(self.computes.insert(Compute { module, pipeline, constants })))
+    }
+
+    /// a compute shader run over groups, reading images[0] and writing images[1].
+    pub(super) fn dispatch(&mut self, program: glow::Program, images: [glow::Texture; 2], values: &[(&str, i32, i32)], groups: (u32, u32)) -> Result<(), String> {
+        for texture in images {
+            self.flush_clears(|pending| pending == texture.0);
+        }
+        self.recorder.end_pass(&self.device);
+        let compute = self.computes.get(program.0).ok_or("no such compute shader")?;
+        let layout = self.compute_layout.as_ref().ok_or("no compute layout")?;
+        let push = self.device.push.as_ref().ok_or("no push descriptors")?;
+        let mut words = [0i32; 32];
+        for &(name, x, y) in values {
+            let (_, offset, ints) = compute.constants.iter().find(|(known, ..)| known == name).ok_or_else(|| format!("no constant {name}"))?;
+            words[offset / 4] = x;
+            if *ints == 2 {
+                words[offset / 4 + 1] = y;
+            }
+        }
+        let views = images.map(|texture| self.images.get(texture.0).map(|image| image.view));
+        let [Some(source), Some(target)] = views else { return Err("no such image".to_owned()) };
+        let command = self.recorder.command;
+        let infos = [source, target].map(|view| [vk::DescriptorImageInfo::default().image_view(view).image_layout(vk::ImageLayout::GENERAL)]);
+        let writes = [0, 1].map(|binding| vk::WriteDescriptorSet::default().dst_binding(binding).descriptor_type(vk::DescriptorType::STORAGE_IMAGE).image_info(&infos[binding as usize]));
+        let bytes: Vec<u8> = words.iter().flat_map(|word| word.to_le_bytes()).collect();
+        unsafe {
+            self.device.barrier(command);
+            self.device.device.cmd_bind_pipeline(command, vk::PipelineBindPoint::COMPUTE, compute.pipeline);
+            push.cmd_push_descriptor_set(command, vk::PipelineBindPoint::COMPUTE, layout.pipeline, 0, &writes);
+            self.device.device.cmd_push_constants(command, layout.pipeline, vk::ShaderStageFlags::COMPUTE, 0, &bytes);
+            self.device.device.cmd_dispatch(command, groups.0, groups.1, 1);
+            self.device.barrier(command);
+        }
+        Ok(())
     }
 
     pub(super) fn delete_texture(&mut self, texture: glow::Texture) {
@@ -1182,6 +1264,14 @@ impl Drop for VkExec {
             }
             for sampler in self.samplers.drain().chain([self.nearest]) {
                 device.device.destroy_sampler(sampler, None);
+            }
+            for compute in self.computes.drain() {
+                device.device.destroy_pipeline(compute.pipeline, None);
+                device.device.destroy_shader_module(compute.module, None);
+            }
+            if let Some(layout) = self.compute_layout.take() {
+                device.device.destroy_pipeline_layout(layout.pipeline, None);
+                device.device.destroy_descriptor_set_layout(layout.set, None);
             }
             device.device.destroy_command_pool(self.recorder.pool, None);
             device.device.destroy_pipeline_layout(self.layout.pipeline, None);

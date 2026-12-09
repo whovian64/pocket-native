@@ -450,6 +450,30 @@ impl Device {
         }
     }
 
+    /// two storage images and 128 bytes of push constants, for compute shaders.
+    pub(crate) fn compute_layout(&self) -> Result<Layout, String> {
+        let bindings = [0, 1].map(|binding| vk::DescriptorSetLayoutBinding::default().binding(binding).descriptor_type(vk::DescriptorType::STORAGE_IMAGE).descriptor_count(1).stage_flags(vk::ShaderStageFlags::COMPUTE));
+        let flags = if self.push.is_some() { vk::DescriptorSetLayoutCreateFlags::PUSH_DESCRIPTOR_KHR } else { vk::DescriptorSetLayoutCreateFlags::empty() };
+        let ranges = [vk::PushConstantRange::default().stage_flags(vk::ShaderStageFlags::COMPUTE).size(128)];
+        unsafe {
+            let set = self.device.create_descriptor_set_layout(&vk::DescriptorSetLayoutCreateInfo::default().flags(flags).bindings(&bindings), None).map_err(vk_error("create a descriptor set layout"))?;
+            let sets = [set];
+            match self.device.create_pipeline_layout(&vk::PipelineLayoutCreateInfo::default().set_layouts(&sets).push_constant_ranges(&ranges), None) {
+                Ok(pipeline) => Ok(Layout { set, pipeline }),
+                Err(error) => {
+                    self.device.destroy_descriptor_set_layout(set, None);
+                    Err(vk_error("create a pipeline layout")(error))
+                }
+            }
+        }
+    }
+
+    pub(crate) fn compute_pipeline(&self, layout: &Layout, module: vk::ShaderModule) -> Result<vk::Pipeline, String> {
+        let stage = vk::PipelineShaderStageCreateInfo::default().stage(vk::ShaderStageFlags::COMPUTE).module(module).name(c"main");
+        let info = vk::ComputePipelineCreateInfo::default().stage(stage).layout(layout.pipeline);
+        unsafe { self.device.create_compute_pipelines(vk::PipelineCache::null(), &[info], None) }.map(|pipelines| pipelines[0]).map_err(|(_, error)| vk_error("create a compute pipeline")(error))
+    }
+
     pub(crate) fn pass(&self, color: Option<vk::Format>, depth: Option<vk::Format>) -> Result<vk::RenderPass, String> {
         let layout = vk::ImageLayout::GENERAL;
         let attachment = |format, layout| {
