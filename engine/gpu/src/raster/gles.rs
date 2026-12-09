@@ -605,13 +605,13 @@ impl Ring {
         let mut at = self.offset.div_ceil(align) * align;
         if let Some((base, fences)) = &mut self.mapped {
             let quarter = self.size / 4;
-            if bytes.is_empty() || bytes.len() > quarter {
+            if bytes.is_empty() || bytes.len() + align > quarter {
                 return Err(format!("{} bytes for a ring of {}", bytes.len(), self.size));
             }
             // each push inside one quarter, the next one over when it would
             // run across, so that a quarter's fence follows every draw of it
             if at / quarter != (at + bytes.len() - 1) / quarter {
-                at = (at / quarter + 1) * quarter;
+                at = ((at / quarter + 1) * quarter).div_ceil(align) * align;
             }
             if at + bytes.len() > self.size {
                 at = 0;
