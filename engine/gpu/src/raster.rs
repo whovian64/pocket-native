@@ -12,6 +12,8 @@ use crate::lighting::{Lighting, Tables};
 pub(crate) mod host;
 #[cfg(feature = "gles")]
 pub(crate) mod gles;
+#[cfg(feature = "vulkan")]
+pub(crate) mod vulkan;
 #[cfg(feature = "gles")]
 pub(crate) type HostRenderer = gles::Gles;
 use crate::texture::TextureFormat;

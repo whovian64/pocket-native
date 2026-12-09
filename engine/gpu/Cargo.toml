@@ -7,6 +7,7 @@ license.workspace = true
 [features]
 default = []
 gles = ["dep:glow", "dep:glutin_egl_sys", "dep:libloading"]
+vulkan = ["dep:ash"]
 
 [dependencies]
 zakuro-common.workspace = true
@@ -26,6 +27,7 @@ cityhasher = "0.1"
 glow = { version = "0.16", optional = true }
 glutin_egl_sys = { version = "0.7", optional = true }
 libloading = { version = "0.8", optional = true }
+ash = { version = "0.38", optional = true, default-features = false, features = ["loaded", "std"] }
 
 
 [dev-dependencies]
