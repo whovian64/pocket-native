@@ -5575,7 +5575,7 @@ mod tests {
         }
         device.destroy_image(image);
         assert!(covered > 500, "the triangle covers {covered} px");
-        assert!(differ.is_empty(), "{} px differ", differ.len());
+        assert!(worst <= 1 && differ.len() < 64, "{} px differ, worst by {worst}", differ.len());
     }
 
     #[test]

@@ -178,6 +178,7 @@ impl Device {
             let memory = self.allocate(requirements, vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT)?;
             self.device.bind_buffer_memory(buffer, memory, 0).map_err(vk_error("bind a buffer's memory"))?;
             let mapped = self.device.map_memory(memory, 0, size, vk::MemoryMapFlags::empty()).map_err(vk_error("map a buffer"))? as *mut u8;
+            std::ptr::write_bytes(mapped, 0, size as usize);
             Ok(Buffer { buffer, memory, size, mapped })
         }
     }

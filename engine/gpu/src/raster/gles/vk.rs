@@ -91,6 +91,7 @@ struct Target {
 struct Program {
     vertex: vk::ShaderModule,
     fragment: vk::ShaderModule,
+    inputs: usize,
     pipelines: HashMap<(Baked, vk::RenderPass, [u8; 16]), vk::Pipeline>,
 }
 
@@ -104,13 +105,30 @@ struct Recorder {
     doomed: VecDeque<(u64, Buffer)>,
     pass: Option<NonZeroU32>,
     pipeline: vk::Pipeline,
+    cache: Cache,
+}
+
+#[derive(Default)]
+struct Cache {
+    viewport: Option<[u32; 6]>,
+    scissor: Option<[i32; 4]>,
+    constant: Option<[u32; 4]>,
+    depth: Option<(bool, i32, bool)>,
+    stencil: Option<(u32, u32, bool)>,
+    stencil_off: bool,
+    cull: Option<u32>,
+    images: [Option<(vk::ImageView, vk::Sampler)>; 7],
+    shadow: Option<vk::ImageView>,
+    buffers: [Option<(vk::Buffer, u64, u64)>; 3],
+    vertices: [Option<(vk::Buffer, u64, u64)>; 16],
+    index: Option<(vk::Buffer, bool)>,
 }
 
 impl Recorder {
     fn new(device: &Device) -> Result<Recorder, String> {
         let info = vk::CommandPoolCreateInfo::default().queue_family_index(device.family).flags(vk::CommandPoolCreateFlags::RESET_COMMAND_BUFFER);
         let pool = unsafe { device.device.create_command_pool(&info, None) }.map_err(vk_error("create a command pool"))?;
-        let mut recorder = Recorder { pool, command: vk::CommandBuffer::null(), serial: 1, done: 0, flying: VecDeque::new(), spare: Vec::new(), doomed: VecDeque::new(), pass: None, pipeline: vk::Pipeline::null() };
+        let mut recorder = Recorder { pool, command: vk::CommandBuffer::null(), serial: 1, done: 0, flying: VecDeque::new(), spare: Vec::new(), doomed: VecDeque::new(), pass: None, pipeline: vk::Pipeline::null(), cache: Cache::default() };
         recorder.begin(device)?;
         Ok(recorder)
     }
@@ -127,6 +145,7 @@ impl Recorder {
         unsafe { device.device.begin_command_buffer(command, &info) }.map_err(vk_error("begin a command buffer"))?;
         self.command = command;
         self.pipeline = vk::Pipeline::null();
+        self.cache = Cache::default();
         Ok(())
     }
 
@@ -188,6 +207,7 @@ impl Recorder {
 
 struct VkRing {
     buffer: Buffer,
+    usage: vk::BufferUsageFlags,
     offset: usize,
     align: usize,
     laps: u64,
@@ -196,7 +216,7 @@ struct VkRing {
 
 impl VkRing {
     fn new(device: &Device, size: usize, usage: vk::BufferUsageFlags, align: usize) -> Result<VkRing, String> {
-        Ok(VkRing { buffer: device.buffer(size as u64, usage)?, offset: 0, align, laps: 0, serials: [0; 4] })
+        Ok(VkRing { buffer: device.buffer(size as u64, usage)?, usage, offset: 0, align, laps: 0, serials: [0; 4] })
     }
 
     fn push(&mut self, device: &Device, recorder: &mut Recorder, bytes: &[u8], align: usize) -> Result<usize, String> {
@@ -217,6 +237,12 @@ impl VkRing {
         let (open, next) = (self.offset.saturating_sub(1) / quarter, at / quarter);
         if next != open {
             self.serials[open] = recorder.serial;
+            if self.serials[next] >= recorder.serial {
+                let bigger = device.buffer(size as u64 * 2, self.usage)?;
+                recorder.doomed.push_back((recorder.serial, std::mem::replace(&mut self.buffer, bigger)));
+                (self.offset, self.laps, self.serials) = (0, self.laps + 1, [0; 4]);
+                return self.push(device, recorder, bytes, align);
+            }
             recorder.wait(device, self.serials[next])?;
         }
         unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), self.buffer.mapped.add(at), bytes.len()) };
@@ -241,9 +267,12 @@ pub(super) struct VkExec {
     indices: VkRing,
     tables: VkRing,
     tables_at: usize,
+    last_uniforms: Option<(u64, u64, usize)>,
+    last_shading: Option<(u64, u64, usize)>,
     table_sets: HashMap<u64, (u64, usize)>,
     clears: Vec<(NonZeroU32, Kind, Vec<u8>)>,
     current: [[f32; 4]; 16],
+    current_at: [Option<(u64, usize)>; 16],
     nearest: vk::Sampler,
 }
 
@@ -258,8 +287,8 @@ fn attribute_format(key: u8) -> vk::Format {
     }
 }
 
-fn shaded_input(key: &[u8; 16]) -> (Vec<vk::VertexInputBindingDescription>, Vec<vk::VertexInputAttributeDescription>) {
-    let bindings = (0..16).map(|slot| vk::VertexInputBindingDescription::default().binding(slot).stride(0).input_rate(vk::VertexInputRate::VERTEX)).collect();
+fn shaded_input(key: &[u8]) -> (Vec<vk::VertexInputBindingDescription>, Vec<vk::VertexInputAttributeDescription>) {
+    let bindings = (0..key.len() as u32).map(|slot| vk::VertexInputBindingDescription::default().binding(slot).stride(0).input_rate(vk::VertexInputRate::VERTEX)).collect();
     let attributes = key.iter().enumerate().map(|(slot, &format)| vk::VertexInputAttributeDescription::default().location(slot as u32).binding(slot as u32).format(attribute_format(format)).offset(0)).collect();
     (bindings, attributes)
 }
@@ -304,9 +333,12 @@ impl VkExec {
             indices,
             tables,
             tables_at,
+            last_uniforms: None,
+            last_shading: None,
             table_sets: HashMap::new(),
             clears: Vec::new(),
             current: [[0.0, 0.0, 0.0, 1.0]; 16],
+            current_at: [None; 16],
             nearest,
         })
     }
@@ -372,6 +404,7 @@ impl VkExec {
     }
 
     pub(super) fn program(&mut self, vertex: &str, fragment: &str) -> Result<glow::Program, String> {
+        let inputs = vertex.lines().filter_map(|line| line.strip_prefix("layout(location = ")?.split_once(") in ")).filter_map(|(location, _)| location.parse::<usize>().ok()).max().map_or(0, |last| last + 1).min(16);
         let vertex = vulkan::spirv(naga::ShaderStage::Vertex, &vulkan_glsl(vertex))?;
         let fragment = vulkan::spirv(naga::ShaderStage::Fragment, &vulkan_glsl(fragment))?;
         let vertex = self.device.module(&vertex)?;
@@ -382,7 +415,7 @@ impl VkExec {
                 return Err(error);
             }
         };
-        Ok(glow::NativeProgram(self.programs.insert(Program { vertex, fragment, pipelines: HashMap::new() })))
+        Ok(glow::NativeProgram(self.programs.insert(Program { vertex, fragment, inputs, pipelines: HashMap::new() })))
     }
 
     pub(super) fn clear(&mut self, texture: glow::Texture, kind: Kind, pixel: &[u8]) {
@@ -406,7 +439,7 @@ impl VkExec {
         if let Some(&pipeline) = program.pipelines.get(&(baked, pass, key)) {
             return Ok(pipeline);
         }
-        let (bindings, attributes) = if key == TRIANGLES { vulkan::triangles_input() } else { shaded_input(&key) };
+        let (bindings, attributes) = if key == TRIANGLES { vulkan::triangles_input() } else { shaded_input(&key[..program.inputs]) };
         let pipeline = self.device.pipeline(&self.layout, pass, program.vertex, program.fragment, baked, (&bindings, &attributes))?;
         program.pipelines.insert((baked, pass, key), pipeline);
         Ok(pipeline)
@@ -427,21 +460,38 @@ impl VkExec {
                 }
             }
         }
-        let draw_at = self.uniforms.push(device, &mut self.recorder, word_bytes(&job.uniforms), 0)?;
+        let draw_at = match self.last_uniforms.filter(|&(hash, laps, _)| hash == job.uniforms_hash && laps == self.uniforms.laps) {
+            Some((.., at)) => at,
+            None => {
+                let at = self.uniforms.push(device, &mut self.recorder, word_bytes(&job.uniforms), 0)?;
+                self.last_uniforms = Some((job.uniforms_hash, self.uniforms.laps, at));
+                at
+            }
+        };
+        let inputs = self.programs.get(job.program.0).ok_or("no such program")?.inputs;
         let mut buffers = [self.inputs.buffer.buffer; 16];
         let mut offsets = [0u64; 16];
         let mut strides = [0u64; 16];
         let mut key = [0x34u8; 16];
+        let mut vertex_offset = 0usize;
         let (shading_at, indexed) = match &job.geometry {
             Submit::Triangles { vertices, .. } => {
                 key = TRIANGLES;
                 buffers[0] = self.vertices.buffer.buffer;
-                offsets[0] = self.vertices.push(device, &mut self.recorder, vertices, 0)? as u64;
-                strides[0] = vulkan::VERTEX_STRIDE as u64;
+                let stride = vulkan::VERTEX_STRIDE as usize;
+                vertex_offset = self.vertices.push(device, &mut self.recorder, vertices, stride)? / stride;
+                strides[0] = stride as u64;
                 (None, None)
             }
-            Submit::Shaded { uniforms, attributes, indices, count, resident_indices, .. } => {
-                let shading_at = self.shading.push(device, &mut self.recorder, word_bytes(uniforms), 0)?;
+            Submit::Shaded { uniforms, uniforms_hash, attributes, indices, count, resident_indices, .. } => {
+                let shading_at = match self.last_shading.filter(|&(hash, laps, _)| hash == *uniforms_hash && laps == self.shading.laps) {
+                    Some((.., at)) => at,
+                    None => {
+                        let at = self.shading.push(device, &mut self.recorder, word_bytes(uniforms), 0)?;
+                        self.last_shading = Some((*uniforms_hash, self.shading.laps, at));
+                        at
+                    }
+                };
                 let mut constants: [Option<[f32; 4]>; 16] = [None; 16];
                 let mut arrays: [Option<(usize, u32)>; 16] = [None; 16];
                 let mut array = |slot: usize, at: usize, attribute: &Attribute, constants: &mut [Option<[f32; 4]>; 16]| match *attribute {
@@ -454,8 +504,26 @@ impl VkExec {
                 };
                 match attributes {
                     Attributes::Fetched { bytes, slots } => {
-                        let at = self.inputs.push(device, &mut self.recorder, bytes, 16)?;
-                        slots.iter().enumerate().for_each(|(slot, attribute)| array(slot, at, attribute, &mut constants));
+                        let common = slots
+                            .iter()
+                            .try_fold(None, |common: Option<u32>, attribute| match *attribute {
+                                Attribute::Array { stride, .. } if stride == 0 || common.is_some_and(|common| common != stride) => Err(()),
+                                Attribute::Array { stride, .. } => Ok(Some(stride)),
+                                Attribute::Constant(_) => Ok(common),
+                            })
+                            .ok()
+                            .flatten()
+                            .map(|stride| stride as usize);
+                        let align = common.map_or(16, |stride| (1..=16).map(|k| stride * k).find(|align| align % 16 == 0).unwrap_or(stride * 16));
+                        let at = self.inputs.push(device, &mut self.recorder, bytes, align)?;
+                        let base = match common {
+                            Some(stride) => {
+                                vertex_offset = at / stride;
+                                0
+                            }
+                            None => at,
+                        };
+                        slots.iter().enumerate().for_each(|(slot, attribute)| array(slot, base, attribute, &mut constants));
                     }
                     Attributes::Resident { arrays: resident, slots, .. } => {
                         let mut ats = Vec::with_capacity(resident.len());
@@ -465,21 +533,40 @@ impl VkExec {
                         slots.iter().enumerate().for_each(|(slot, (index, attribute))| array(slot, ats[*index], attribute, &mut constants));
                     }
                     Attributes::Packed { bytes, stride } => {
-                        let at = self.inputs.push(device, &mut self.recorder, bytes, (*stride).max(1) * 16)?;
+                        let vertex_bytes = (*stride).max(1) * 16;
+                        vertex_offset = self.inputs.push(device, &mut self.recorder, bytes, vertex_bytes)? / vertex_bytes;
                         for slot in 0..(*stride).min(16) {
-                            array(slot, at, &Attribute::Array { offset: slot * 16, ty: 3, count: 4, stride: (*stride * 16) as u32 }, &mut constants);
+                            array(slot, 0, &Attribute::Array { offset: slot * 16, ty: 3, count: 4, stride: vertex_bytes as u32 }, &mut constants);
                         }
                     }
                 }
                 for slot in 0..16 {
                     if let Some(value) = constants[slot] {
-                        self.current[slot] = value;
+                        if value.map(f32::to_bits) != self.current[slot].map(f32::to_bits) {
+                            self.current[slot] = value;
+                            self.current_at[slot] = None;
+                        }
+                    }
+                    if slot >= inputs {
+                        key[slot] = 0;
+                        continue;
                     }
                     match arrays[slot] {
                         Some((at, stride)) => (offsets[slot], strides[slot]) = (at as u64, stride as u64),
                         None => {
-                            let bytes: Vec<u8> = self.current[slot].iter().flat_map(|c| c.to_le_bytes()).collect();
-                            offsets[slot] = self.inputs.push(device, &mut self.recorder, &bytes, 16)? as u64;
+                            let at = match self.current_at[slot].filter(|&(laps, _)| laps == self.inputs.laps) {
+                                Some((_, at)) => at,
+                                None => {
+                                    let mut bytes = [0u8; 16];
+                                    for (word, value) in bytes.chunks_exact_mut(4).zip(self.current[slot]) {
+                                        word.copy_from_slice(&value.to_le_bytes());
+                                    }
+                                    let at = self.inputs.push(device, &mut self.recorder, &bytes, 16)?;
+                                    self.current_at[slot] = Some((self.inputs.laps, at));
+                                    at
+                                }
+                            };
+                            offsets[slot] = at as u64;
                         }
                     }
                 }
@@ -497,8 +584,8 @@ impl VkExec {
         let device = &self.device;
         let dynamic = device.dynamic.as_ref().ok_or("no extended dynamic state")?;
         let push = device.push.as_ref().ok_or("no push descriptors")?;
-        let sampled: Vec<NonZeroU32> = job.bound.iter().map(|(texture, _)| texture.0).chain(job.cube.map(|(texture, _)| texture.0)).chain(job.shadow.map(|texture| texture.0)).collect();
-        if self.recorder.pass.is_some_and(|open| open != target_id) || sampled.iter().any(|&texture| texture == color || Some(texture) == depth) {
+        let mut sampled = job.bound.iter().map(|(texture, _)| texture.0).chain(job.cube.map(|(texture, _)| texture.0)).chain(job.shadow.map(|texture| texture.0));
+        if self.recorder.pass.is_some_and(|open| open != target_id) || sampled.any(|texture| texture == color || Some(texture) == depth) {
             self.recorder.end_pass(device);
         }
         let command = self.recorder.command;
@@ -545,37 +632,62 @@ impl VkExec {
         let (x0, y0) = (x.max(0), y.max(0));
         let scissor = vk::Rect2D { offset: vk::Offset2D { x: x0, y: y0 }, extent: vk::Extent2D { width: (width - (x0 - x)).max(0) as u32, height: (height - (y0 - y)).max(0) as u32 } };
         let constant = job.blend.map_or([0.0; 4], |(_, color)| color.to_le_bytes().map(|c| c as f32 / 255.0));
-        let mut image_infos = Vec::with_capacity(7);
-        for (texture, sampler) in job.bound.iter().map(|&(texture, sampler)| (texture, sampler)).chain(job.cube.map(|(texture, sampler)| (texture, Some(sampler)))) {
+        let cache = &mut self.recorder.cache;
+        let mut image_infos = [([vk::DescriptorImageInfo::default()], [vk::DescriptorImageInfo::default()]); 7];
+        let mut changed = [false; 7];
+        for (unit, (texture, sampler)) in job.bound.iter().map(|&(texture, sampler)| (texture, sampler)).chain(job.cube.map(|(texture, sampler)| (texture, Some(sampler)))).enumerate() {
             let view = self.images.get(texture.0).ok_or("no such bound texture")?.view;
             let sampler = sampler.and_then(|sampler| self.samplers.get(sampler.0).copied()).unwrap_or(self.nearest);
-            image_infos.push(([vk::DescriptorImageInfo::default().image_view(view).image_layout(vk::ImageLayout::GENERAL)], [vk::DescriptorImageInfo::default().sampler(sampler)]));
+            if cache.images[unit] != Some((view, sampler)) {
+                cache.images[unit] = Some((view, sampler));
+                changed[unit] = true;
+                image_infos[unit] = ([vk::DescriptorImageInfo::default().image_view(view).image_layout(vk::ImageLayout::GENERAL)], [vk::DescriptorImageInfo::default().sampler(sampler)]);
+            }
         }
         let shadow_info = match job.shadow {
-            Some(texture) => Some([vk::DescriptorImageInfo::default().image_view(self.images.get(texture.0).ok_or("no such shadow texture")?.view).image_layout(vk::ImageLayout::GENERAL)]),
+            Some(texture) => {
+                let view = self.images.get(texture.0).ok_or("no such shadow texture")?.view;
+                (cache.shadow != Some(view)).then(|| {
+                    cache.shadow = Some(view);
+                    [vk::DescriptorImageInfo::default().image_view(view).image_layout(vk::ImageLayout::GENERAL)]
+                })
+            }
             None => None,
         };
-        let draw_info = [vk::DescriptorBufferInfo::default().buffer(self.uniforms.buffer.buffer).offset(draw_at as u64).range(job.uniforms.len() as u64 * 4)];
-        let tables_info = [vk::DescriptorBufferInfo::default().buffer(self.tables.buffer.buffer).offset(self.tables_at as u64).range(TABLES_SIZE as u64)];
-        let shading_info = shading_at.map(|at| {
-            let words = match &job.geometry {
-                Submit::Shaded { uniforms, .. } => uniforms.len(),
-                Submit::Triangles { .. } => 0,
-            };
-            [vk::DescriptorBufferInfo::default().buffer(self.shading.buffer.buffer).offset(at as u64).range(words as u64 * 4)]
-        });
-        let mut writes = Vec::with_capacity(20);
-        for (unit, (image, sampler)) in image_infos.iter().enumerate() {
-            writes.push(vk::WriteDescriptorSet::default().dst_binding(unit as u32).descriptor_type(vk::DescriptorType::SAMPLED_IMAGE).image_info(image));
-            writes.push(vk::WriteDescriptorSet::default().dst_binding(vulkan::SAMPLERS + unit as u32).descriptor_type(vk::DescriptorType::SAMPLER).image_info(sampler));
+        let shading_words = match &job.geometry {
+            Submit::Shaded { uniforms, .. } => uniforms.len() as u64 * 4,
+            Submit::Triangles { .. } => 0,
+        };
+        let buffer_infos = [
+            (vulkan::DRAW, vk::DescriptorType::UNIFORM_BUFFER, self.uniforms.buffer.buffer, Some((draw_at as u64, job.uniforms.len() as u64 * 4))),
+            (vulkan::TABLES, vk::DescriptorType::STORAGE_BUFFER, self.tables.buffer.buffer, Some((self.tables_at as u64, TABLES_SIZE as u64))),
+            (vulkan::SHADING, vk::DescriptorType::UNIFORM_BUFFER, self.shading.buffer.buffer, shading_at.map(|at| (at as u64, shading_words))),
+        ];
+        let mut buffer_info = [[vk::DescriptorBufferInfo::default()]; 3];
+        let mut buffer_changed = [false; 3];
+        for (i, &(_, _, buffer, range)) in buffer_infos.iter().enumerate() {
+            if let Some((offset, size)) = range.filter(|&(offset, size)| cache.buffers[i] != Some((buffer, offset, size))) {
+                cache.buffers[i] = Some((buffer, offset, size));
+                buffer_changed[i] = true;
+                buffer_info[i] = [vk::DescriptorBufferInfo::default().buffer(buffer).offset(offset).range(size)];
+            }
+        }
+        let mut writes: [vk::WriteDescriptorSet; 18] = Default::default();
+        let mut count = 0;
+        for unit in (0..7).filter(|&unit| changed[unit]) {
+            writes[count] = vk::WriteDescriptorSet::default().dst_binding(unit as u32).descriptor_type(vk::DescriptorType::SAMPLED_IMAGE).image_info(&image_infos[unit].0);
+            writes[count + 1] = vk::WriteDescriptorSet::default().dst_binding(vulkan::SAMPLERS + unit as u32).descriptor_type(vk::DescriptorType::SAMPLER).image_info(&image_infos[unit].1);
+            count += 2;
         }
         if let Some(info) = &shadow_info {
-            writes.push(vk::WriteDescriptorSet::default().dst_binding(vulkan::SHADOW).descriptor_type(vk::DescriptorType::STORAGE_IMAGE).image_info(info));
+            writes[count] = vk::WriteDescriptorSet::default().dst_binding(vulkan::SHADOW).descriptor_type(vk::DescriptorType::STORAGE_IMAGE).image_info(info);
+            count += 1;
         }
-        writes.push(vk::WriteDescriptorSet::default().dst_binding(vulkan::DRAW).descriptor_type(vk::DescriptorType::UNIFORM_BUFFER).buffer_info(&draw_info));
-        writes.push(vk::WriteDescriptorSet::default().dst_binding(vulkan::TABLES).descriptor_type(vk::DescriptorType::STORAGE_BUFFER).buffer_info(&tables_info));
-        if let Some(info) = &shading_info {
-            writes.push(vk::WriteDescriptorSet::default().dst_binding(vulkan::SHADING).descriptor_type(vk::DescriptorType::UNIFORM_BUFFER).buffer_info(info));
+        for (i, &(binding, kind, ..)) in buffer_infos.iter().enumerate() {
+            if buffer_changed[i] {
+                writes[count] = vk::WriteDescriptorSet::default().dst_binding(binding).descriptor_type(kind).buffer_info(&buffer_info[i]);
+                count += 1;
+            }
         }
         let all = vk::StencilFaceFlags::FRONT_AND_BACK;
         unsafe {
@@ -583,53 +695,108 @@ impl VkExec {
                 device.device.cmd_bind_pipeline(command, vk::PipelineBindPoint::GRAPHICS, pipeline);
                 self.recorder.pipeline = pipeline;
             }
-            device.device.cmd_set_viewport(command, 0, &[vk::Viewport { x: viewport[0] as f32, y: viewport[1] as f32, width: viewport[2] as f32, height: viewport[3] as f32, min_depth: job.depth_range.0, max_depth: job.depth_range.1 }]);
-            device.device.cmd_set_scissor(command, 0, &[scissor]);
-            device.device.cmd_set_blend_constants(command, &constant);
-            dynamic.cmd_set_depth_test_enable(command, job.depth.is_some());
-            dynamic.cmd_set_depth_compare_op(command, job.depth.and_then(|func| COMPARES.iter().position(|&f| f == func)).map_or(vk::CompareOp::ALWAYS, |i| COMPARE_OPS[i]));
-            dynamic.cmd_set_depth_write_enable(command, job.depth_mask);
+            let viewport_key = [viewport[0] as u32, viewport[1] as u32, viewport[2] as u32, viewport[3] as u32, job.depth_range.0.to_bits(), job.depth_range.1.to_bits()];
+            if cache.viewport != Some(viewport_key) {
+                device.device.cmd_set_viewport(command, 0, &[vk::Viewport { x: viewport[0] as f32, y: viewport[1] as f32, width: viewport[2] as f32, height: viewport[3] as f32, min_depth: job.depth_range.0, max_depth: job.depth_range.1 }]);
+                cache.viewport = Some(viewport_key);
+            }
+            if cache.scissor != Some(job.scissor) {
+                device.device.cmd_set_scissor(command, 0, &[scissor]);
+                cache.scissor = Some(job.scissor);
+            }
+            let constant_key = constant.map(f32::to_bits);
+            if cache.constant != Some(constant_key) {
+                device.device.cmd_set_blend_constants(command, &constant);
+                cache.constant = Some(constant_key);
+            }
+            let depth_op = job.depth.and_then(|func| COMPARES.iter().position(|&f| f == func)).map_or(vk::CompareOp::ALWAYS, |i| COMPARE_OPS[i]);
+            let depth_key = (job.depth.is_some(), depth_op.as_raw(), job.depth_mask);
+            if cache.depth != Some(depth_key) {
+                dynamic.cmd_set_depth_test_enable(command, depth_key.0);
+                dynamic.cmd_set_depth_compare_op(command, depth_op);
+                dynamic.cmd_set_depth_write_enable(command, depth_key.2);
+                cache.depth = Some(depth_key);
+            }
             match job.stencil {
-                Some((test, op, writable)) => {
+                Some(stencil @ (test, op, writable)) if cache.stencil != Some(stencil) => {
                     dynamic.cmd_set_stencil_test_enable(command, true);
                     dynamic.cmd_set_stencil_op(command, all, VK_STENCIL_OPS[(op & 7) as usize], VK_STENCIL_OPS[((op >> 8) & 7) as usize], VK_STENCIL_OPS[((op >> 4) & 7) as usize], COMPARE_OPS[((test >> 4) & 7) as usize]);
                     device.device.cmd_set_stencil_reference(command, all, (test >> 16) & 0xFF);
                     device.device.cmd_set_stencil_compare_mask(command, all, (test >> 24) & 0xFF);
                     device.device.cmd_set_stencil_write_mask(command, all, if writable { (test >> 8) & 0xFF } else { 0 });
+                    (cache.stencil, cache.stencil_off) = (Some(stencil), false);
                 }
-                None => {
+                None if !cache.stencil_off => {
                     dynamic.cmd_set_stencil_test_enable(command, false);
                     dynamic.cmd_set_stencil_op(command, all, vk::StencilOp::KEEP, vk::StencilOp::KEEP, vk::StencilOp::KEEP, vk::CompareOp::ALWAYS);
                     device.device.cmd_set_stencil_reference(command, all, 0);
                     device.device.cmd_set_stencil_compare_mask(command, all, 0);
                     device.device.cmd_set_stencil_write_mask(command, all, 0);
+                    (cache.stencil, cache.stencil_off) = (None, true);
+                }
+                _ => {}
+            }
+            if cache.cull != Some(cull) {
+                dynamic.cmd_set_cull_mode(command, match cull & 3 {
+                    0 => vk::CullModeFlags::NONE,
+                    1 => vk::CullModeFlags::FRONT,
+                    _ => vk::CullModeFlags::BACK,
+                });
+                dynamic.cmd_set_front_face(command, if cull & 4 != 0 { vk::FrontFace::COUNTER_CLOCKWISE } else { vk::FrontFace::CLOCKWISE });
+                cache.cull = Some(cull);
+            }
+            if count > 0 {
+                push.cmd_push_descriptor_set(command, vk::PipelineBindPoint::GRAPHICS, self.layout.pipeline, 0, &writes[..count]);
+            }
+            let slots = match indexed {
+                None => 1,
+                Some(_) => inputs,
+            };
+            let mut first = slots;
+            for slot in 0..slots {
+                let binding = Some((buffers[slot], offsets[slot], strides[slot]));
+                if cache.vertices[slot] != binding {
+                    cache.vertices[slot] = binding;
+                    first = first.min(slot);
                 }
             }
-            dynamic.cmd_set_cull_mode(command, match cull & 3 {
-                0 => vk::CullModeFlags::NONE,
-                1 => vk::CullModeFlags::FRONT,
-                _ => vk::CullModeFlags::BACK,
-            });
-            dynamic.cmd_set_front_face(command, if cull & 4 != 0 { vk::FrontFace::COUNTER_CLOCKWISE } else { vk::FrontFace::CLOCKWISE });
-            push.cmd_push_descriptor_set(command, vk::PipelineBindPoint::GRAPHICS, self.layout.pipeline, 0, &writes);
+            if first < slots {
+                dynamic.cmd_bind_vertex_buffers2(command, first as u32, &buffers[first..slots], &offsets[first..slots], None, Some(&strides[first..slots]));
+            }
             match indexed {
                 None => {
-                    dynamic.cmd_bind_vertex_buffers2(command, 0, &buffers[..1], &offsets[..1], None, Some(&strides[..1]));
                     let count = match &job.geometry {
                         Submit::Triangles { count, .. } => *count as u32,
                         Submit::Shaded { .. } => 0,
                     };
-                    device.device.cmd_draw(command, count, 1, 0, 0);
+                    device.device.cmd_draw(command, count, 1, vertex_offset as u32, 0);
                 }
                 Some((index_at, wide, count)) => {
-                    dynamic.cmd_bind_vertex_buffers2(command, 0, &buffers, &offsets, None, Some(&strides));
-                    device.device.cmd_bind_index_buffer(command, self.indices.buffer.buffer, index_at as u64, if wide { vk::IndexType::UINT32 } else { vk::IndexType::UINT16 });
-                    device.device.cmd_draw_indexed(command, count, 1, 0, 0, 0);
+                    if cache.index != Some((self.indices.buffer.buffer, wide)) {
+                        device.device.cmd_bind_index_buffer(command, self.indices.buffer.buffer, 0, if wide { vk::IndexType::UINT32 } else { vk::IndexType::UINT16 });
+                        cache.index = Some((self.indices.buffer.buffer, wide));
+                    }
+                    device.device.cmd_draw_indexed(command, count, 1, (index_at / if wide { 4 } else { 2 }) as u32, vertex_offset as i32, 0);
                 }
             }
         }
         if job.shadow.is_some() {
             self.recorder.end_pass(&self.device);
+        }
+        SHARED.give(job.uniforms);
+        match job.geometry {
+            Submit::Triangles { vertices, .. } => BYTES.give(vertices),
+            Submit::Shaded { uniforms, attributes, indices, .. } => {
+                SHARED.give(uniforms);
+                match attributes {
+                    Attributes::Fetched { bytes, .. } | Attributes::Packed { bytes, .. } => BYTES.give(bytes),
+                    Attributes::Resident { arrays, slots, .. } => {
+                        ARRAYS.give(arrays);
+                        SLOTS.give(slots);
+                    }
+                }
+                BYTES.give(indices);
+            }
         }
         Ok(())
     }
@@ -673,6 +840,7 @@ impl Drop for VkExec {
 
 #[cfg(test)]
 mod tests {
+    use super::tests_support::fragments;
     use super::*;
 
     const SIZE: i32 = 64;
@@ -711,17 +879,6 @@ mod tests {
             words[colors + i] = c.to_bits();
         }
         words.into()
-    }
-
-    fn fragments() -> (String, String) {
-        let mut modulate = [0u32; FRAGMENT_CONSTANTS];
-        modulate[0] = 0x00E0_00E0;
-        modulate[1..6].fill(0x000F_000F);
-        modulate[12] = 0x0001_0001;
-        let mut textured = modulate;
-        textured[0] = 0x0003_0003;
-        textured[25] = 1;
-        (sources::fragment_source(&modulate, false, &[]), sources::fragment_source(&textured, false, &[]))
     }
 
     fn slots() -> Vec<Attribute> {
@@ -896,11 +1053,154 @@ mod tests {
             differ.len(),
             differ.iter().take(6).map(|&p| (p % SIZE as usize, p / SIZE as usize, &drawn_gl[p * 4..p * 4 + 4], &drawn_vk[p * 4..p * 4 + 4])).collect::<Vec<_>>()
         );
-        if std::env::var_os("ZAKURO_VK_DUMP").is_some() {
-            std::fs::write("/work/vk-gl.rgba", &drawn_gl).unwrap();
-            std::fs::write("/work/vk-vk.rgba", &drawn_vk).unwrap();
-        }
         assert!(distinct.len() > 50, "{} colours drawn", distinct.len());
         assert!(worst <= 1 && differ.len() < 64, "{} px differ, worst by {worst}", differ.len());
+    }
+}
+
+#[cfg(test)]
+mod bench {
+    use super::tests_support::*;
+    use super::*;
+
+    #[test]
+    #[ignore]
+    fn per_draw_cost_against_gles() {
+        let draws = 3000;
+        let mut exec = match VkExec::new() {
+            Ok(exec) => exec,
+            Err(error) => return eprintln!("no Vulkan here, skipped: {error}"),
+        };
+        let (modulate, textured) = fragments();
+        let size = 256u32;
+        let color = exec.texture(vk::Format::R8G8B8A8_UNORM, (size, size)).unwrap();
+        let depth = exec.texture(exec.device.depth_format(), (size, size)).unwrap();
+        let blank = exec.texture(vk::Format::R8G8B8A8_UNORM, (1, 1)).unwrap();
+        let framebuffer = exec.target(color, Some(depth)).unwrap();
+        let programs = [exec.program(VERTEX_SOURCE, &modulate).unwrap(), exec.program(VERTEX_SOURCE, &textured).unwrap()];
+        let make = |framebuffer, programs: [glow::Program; 2], blank, arrays: (glow::VertexArray, glow::VertexArray), i: usize| small_draw(framebuffer, programs[i / 4 % 2], blank, arrays, i);
+        let unused = glow::NativeVertexArray(NonZeroU32::new(1).unwrap());
+        for i in 0..draws * 3 {
+            exec.submit(make(framebuffer, programs, blank, (unused, unused), i % draws)).unwrap();
+        }
+        exec.finish().unwrap();
+        let jobs: Vec<DrawJob> = (0..draws).map(|i| make(framebuffer, programs, blank, (unused, unused), i)).collect();
+        let start = std::time::Instant::now();
+        for job in jobs {
+            exec.submit(job).unwrap();
+        }
+        let recorded = start.elapsed();
+        exec.finish().unwrap();
+        let vk_total = start.elapsed();
+        let gles = match Gles::new() {
+            Ok(gles) => gles,
+            Err(error) => return eprintln!("vulkan {}: {:.2} us a draw recording, {:.2} with the GPU; no OpenGL ES: {error}", exec.device.name, recorded.as_secs_f64() * 1e6 / draws as f64, vk_total.as_secs_f64() * 1e6 / draws as f64),
+        };
+        let (vertex_array, shaded_array, gl_blank) = (gles.vertex_array, gles.shaded_array, gles.blank);
+        let (gl_recorded, gl_total) = gles.worker.run(move || {
+            let gl = GL_CONTEXT.with(|gl| gl.get()).expect("the GL thread's context");
+            unsafe {
+                let color = gl.create_texture().unwrap();
+                gl.bind_texture(glow::TEXTURE_2D, Some(color));
+                gl.tex_storage_2d(glow::TEXTURE_2D, 1, glow::RGBA8, size as i32, size as i32);
+                let depth = gl.create_texture().unwrap();
+                gl.bind_texture(glow::TEXTURE_2D, Some(depth));
+                gl.tex_storage_2d(glow::TEXTURE_2D, 1, glow::DEPTH24_STENCIL8, size as i32, size as i32);
+                let framebuffer = gl.create_framebuffer().unwrap();
+                gl.bind_framebuffer(glow::FRAMEBUFFER, Some(framebuffer));
+                gl.framebuffer_texture_2d(glow::FRAMEBUFFER, glow::COLOR_ATTACHMENT0, glow::TEXTURE_2D, Some(color), 0);
+                gl.framebuffer_texture_2d(glow::FRAMEBUFFER, glow::DEPTH_STENCIL_ATTACHMENT, glow::TEXTURE_2D, Some(depth), 0);
+                disturb();
+                let programs = [link(gl, VERTEX_SOURCE, &modulate).unwrap(), link(gl, VERTEX_SOURCE, &textured).unwrap()];
+                for i in 0..draws {
+                    make(framebuffer, programs, gl_blank, (vertex_array, shaded_array), i).submit(GlRef(gl)).unwrap();
+                }
+                gl.finish();
+                let jobs: Vec<DrawJob> = (0..draws).map(|i| make(framebuffer, programs, gl_blank, (vertex_array, shaded_array), i)).collect();
+                let start = std::time::Instant::now();
+                for job in jobs {
+                    job.submit(GlRef(gl)).unwrap();
+                }
+                let recorded = start.elapsed();
+                gl.finish();
+                (recorded, start.elapsed())
+            }
+        });
+        let us = |d: std::time::Duration| d.as_secs_f64() * 1e6 / draws as f64;
+        eprintln!("per draw, {draws} shaded draws: vulkan {} {:.2} us recording ({:.2} with the GPU), gles {} {:.2} us ({:.2} with the GPU)", exec.device.name, us(recorded), us(vk_total), gles.name, us(gl_recorded), us(gl_total));
+    }
+}
+
+#[cfg(test)]
+mod tests_support {
+    use super::*;
+
+    pub(super) fn fragments() -> (String, String) {
+        let mut modulate = [0u32; FRAGMENT_CONSTANTS];
+        modulate[0] = 0x00E0_00E0;
+        modulate[1..6].fill(0x000F_000F);
+        modulate[12] = 0x0001_0001;
+        let mut textured = modulate;
+        textured[0] = 0x0003_0003;
+        textured[25] = 1;
+        (sources::fragment_source(&modulate, false, &[]), sources::fragment_source(&textured, false, &[]))
+    }
+
+    pub(super) fn small_draw(framebuffer: glow::Framebuffer, program: glow::Program, blank: glow::Texture, (vertex_array, shaded_array): (glow::VertexArray, glow::VertexArray), i: usize) -> DrawJob {
+        let mut words = vec![0u32; UNIFORM_WORDS];
+        words[UNIFORM_WORDS - FOG_WORDS - COLOR_WORDS] = (i as f32 / 3000.0).to_bits();
+        let uniforms: Arc<[u32]> = words.into();
+        let shading: Arc<[u32]> = Arc::from([i as u32; 4]);
+        let x = (i % 16) as f32 / 8.0 - 1.0;
+        let y = (i / 16 % 16) as f32 / 8.0 - 1.0;
+        let vertex = |dx: f32, dy: f32| {
+            let mut v = [0f32; 24];
+            v[..4].copy_from_slice(&[x + dx, y + dy, 0.0, 1.0]);
+            v[4..8].copy_from_slice(&[1.0, 0.5, 0.25, 1.0]);
+            v[14] = 0.5;
+            v
+        };
+        let mut vertices = Vec::with_capacity(96 * 32);
+        for t in 0..32 {
+            let o = t as f32 / 256.0;
+            for (dx, dy) in [(o, 0.0), (0.1 + o, 0.0), (o, 0.1)] {
+                vertices.extend(vertex(dx, dy).iter().flat_map(|v| v.to_le_bytes()));
+            }
+        }
+        let indices: Vec<u8> = (0..96u16).flat_map(|i| i.to_le_bytes()).collect();
+        DrawJob {
+            occlusion: None,
+            framebuffer,
+            program,
+            fingerprint: 0,
+            depth_range: (0.0, 1.0),
+            scissor: [0, 0, 256, 256],
+            color_mask: 0xF,
+            blend: (i % 3 == 0).then_some((0x7676_0000, 0)),
+            depth: Some(glow::LEQUAL),
+            depth_mask: true,
+            stencil: None,
+            bound: [(blank, None); 6],
+            cube: None,
+            uniforms_hash: words_hash(&uniforms),
+            uniforms,
+            vertex_array,
+            shaded_array,
+            geometry: Submit::Shaded {
+                viewport: [0, 0, 256, 256],
+                cull: 0,
+                uniforms_hash: words_hash(&shading),
+                uniforms: shading,
+                attributes: Attributes::Fetched { bytes: vertices, slots: (0..6).map(|slot| Attribute::Array { offset: slot * 16, ty: 3, count: 4, stride: VERTEX_SIZE as u32 }).collect() },
+                indices,
+                count: 96,
+                range: (0, 95),
+                resident_indices: None,
+            },
+            targets: [None, None],
+            sources: [None; 3],
+            tables: None,
+            shadow: None,
+        }
     }
 }
