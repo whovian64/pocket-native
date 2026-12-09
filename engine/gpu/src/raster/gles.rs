@@ -34,6 +34,13 @@ mod sources;
 #[cfg(feature = "vulkan")]
 #[cfg_attr(not(test), allow(dead_code))]
 mod vk;
+#[cfg(feature = "vulkan")]
+use vk::{vk, vulkan};
+
+#[cfg(not(feature = "vulkan"))]
+fn vulkan() -> bool {
+    false
+}
 
 use display::*;
 use prepare::Precache;
@@ -884,6 +891,15 @@ struct DrawJob {
 
 impl DrawJob {
     fn submit_logged(self, gl: GlRef) {
+        #[cfg(feature = "vulkan")]
+        if vulkan() {
+            if let Err(error) = vk(|vk| vk.submit(self)) {
+                if super::first_time(&error) {
+                    log::error!("Vulkan could not draw, {error}");
+                }
+            }
+            return;
+        }
         if let Err(error) = self.submit(gl) {
             if super::first_time(&error) {
                 log::error!("the GPU could not draw, {error}");
@@ -1494,7 +1510,38 @@ fn sim_wait(gl: &glow::Context) {
 
 /// does the clears left for a draw into their surfaces, all of them or the
 /// one surface's.
+fn make_program(gl: &glow::Context, vertex: &str, fragment: &str, cached: Option<&std::path::Path>) -> Result<glow::Program, String> {
+    #[cfg(feature = "vulkan")]
+    if vulkan() {
+        return vk(|vk| vk.program(vertex, fragment));
+    }
+    build_program(gl, vertex, fragment, cached)
+}
+
+/// SAFETY: on the GL thread, after every draw that used it
+unsafe fn delete_texture(gl: &glow::Context, texture: glow::Texture) {
+    #[cfg(feature = "vulkan")]
+    if vulkan() {
+        return vk(|vk| vk.delete_texture(texture));
+    }
+    unsafe { gl.delete_texture(texture) }
+}
+
+/// SAFETY: on the GL thread, after every draw that used it
+unsafe fn delete_framebuffer(gl: &glow::Context, framebuffer: glow::Framebuffer) {
+    #[cfg(feature = "vulkan")]
+    if vulkan() {
+        return vk(|vk| vk.delete_framebuffer(framebuffer));
+    }
+    unsafe { gl.delete_framebuffer(framebuffer) }
+}
+
 fn flush_clears(only: Option<glow::Texture>) {
+    #[cfg(feature = "vulkan")]
+    if vulkan() {
+        vk(|vk| vk.apply_clears(only));
+        return;
+    }
     let Some(gl) = GL_CONTEXT.get() else { return };
     LOCAL.with(|local| {
         let Ok(mut local) = local.try_borrow_mut() else { return };
@@ -2056,10 +2103,23 @@ impl Gles {
             // tables whatever the draw, which Panfrost faults on with nothing
             // bound there: the ring's start stands in until a draw's go up
             gl.bind_buffer_range(glow::SHADER_STORAGE_BUFFER, 4, Some(tables.buffer), 0, TABLES_SIZE as i32);
+            #[cfg(feature = "vulkan")]
+            if std::env::var_os("ZAKURO_VULKAN").is_some() {
+                vk::start()?;
+            }
             let blank = gl.create_texture()?;
             gl.bind_texture(glow::TEXTURE_2D, Some(blank));
             gl.tex_storage_2d(glow::TEXTURE_2D, 1, glow::RGBA8, 1, 1);
             gl.tex_sub_image_2d(glow::TEXTURE_2D, 0, 0, 0, 1, 1, glow::RGBA, glow::UNSIGNED_BYTE, glow::PixelUnpackData::Slice(Some(&[0, 0, 0, 255])));
+            #[cfg(feature = "vulkan")]
+            let blank = match vulkan() {
+                true => vk(|vk| {
+                    let blank = vk.reserve_texture();
+                    vk.storage(blank, glow::RGBA8, (1, 1), 1, false, None)?;
+                    vk.upload_to(blank, 0, 0, (0, 0, 1, 1), &[0, 0, 0, 255]).map(|_| blank)
+                })?,
+                false => blank,
+            };
             gl.pixel_store_i32(glow::UNPACK_ALIGNMENT, 1);
             gl.pixel_store_i32(glow::PACK_ALIGNMENT, 1);
             gl.disable(glow::CULL_FACE);
@@ -2073,7 +2133,7 @@ impl Gles {
             );
             ADRENO.store(name.contains("Adreno"), std::sync::atomic::Ordering::Relaxed);
             SHADOW_WRITES.store(extensions.contains("GL_OES_shader_image_atomic"), std::sync::atomic::Ordering::Relaxed);
-            if gl.supported_extensions().contains("GL_OES_compressed_ETC1_RGB8_texture") && !crate::switch("ZAKURO_NO_ETC1", "ETC1 textures decoded") {
+            if !vulkan() && gl.supported_extensions().contains("GL_OES_compressed_ETC1_RGB8_texture") && !crate::switch("ZAKURO_NO_ETC1", "ETC1 textures decoded") {
                 crate::raster::SAMPLES_ETC1.store(true, std::sync::atomic::Ordering::Relaxed);
                 let split = !crate::switch("ZAKURO_NO_ETC1A4", "ETC1A4 textures decoded");
                 crate::raster::SAMPLES_ETC1A4.store(split, std::sync::atomic::Ordering::Relaxed);
@@ -2089,7 +2149,7 @@ impl Gles {
                 presenting: Arc::default(),
                 name,
                 programs: Default::default(),
-                compiler,
+                compiler: compiler.filter(|_| !vulkan()),
                 shades,
                 translated: Default::default(),
                 vertex_sources: HashMap::new(),
@@ -2236,7 +2296,7 @@ impl Gles {
     /// draws at scale times the console's resolution from now on, in
     /// quarters from 1 to 4, and says what it draws at.
     pub fn set_scale(&mut self, scale: f32) -> f32 {
-        self.quarters = (scale * 4.0).round().clamp(4.0, 16.0) as u32;
+        self.quarters = if vulkan() { 4 } else { (scale * 4.0).round().clamp(4.0, 16.0) as u32 };
         self.quarters as f32 / 4.0
     }
 
@@ -2315,7 +2375,7 @@ impl Gles {
         let tile_rows = 8 * texture.width * Kind::Color(texture.format).bytes();
         let end = texture.addr as u64 + (texture.height / 8 * tile_rows) as u64;
         static FROM_MEMORY: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        let past = !*FROM_MEMORY.get_or_init(|| crate::switch("ZAKURO_NO_PAST_DRAWING", "textures past a drawing read from memory"));
+        let past = !vulkan() && !*FROM_MEMORY.get_or_init(|| crate::switch("ZAKURO_NO_PAST_DRAWING", "textures past a drawing read from memory"));
         (0..self.surfaces.len())
             .filter(|&i| {
                 let s = &self.surfaces[i];
@@ -2348,7 +2408,7 @@ impl Gles {
             return None;
         }
         static FROM_MEMORY: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        if *FROM_MEMORY.get_or_init(|| std::env::var_os("ZAKURO_NO_PAST_DRAWING").is_some()) {
+        if vulkan() || *FROM_MEMORY.get_or_init(|| std::env::var_os("ZAKURO_NO_PAST_DRAWING").is_some()) {
             return None;
         }
         let kind = Kind::Color(texture.format);
@@ -2450,7 +2510,7 @@ impl Gles {
 
     pub(crate) fn holds(&self, texture: &DrawnTexture) -> bool {
         static FROM_MEMORY: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        if *FROM_MEMORY.get_or_init(|| crate::switch("ZAKURO_NO_GPU_TEXTURES", "drawn textures read from memory")) {
+        if vulkan() || *FROM_MEMORY.get_or_init(|| crate::switch("ZAKURO_NO_GPU_TEXTURES", "drawn textures read from memory")) {
             return false;
         }
         self.texture_source(texture).is_some_and(|(index, _)| self.surfaces[index].dirty.is_some()) || self.texture_over_drawing(texture).is_some() || crate::fast_with(crate::speedup::TILES) && self.retiled_sources(texture).is_some()
@@ -2565,10 +2625,10 @@ impl Gles {
             // SAFETY: on the GL thread, after every draw that used them
             unsafe {
                 for framebuffer in framebuffers {
-                    gl.delete_framebuffer(framebuffer);
+                    delete_framebuffer(&gl, framebuffer);
                 }
                 for texture in textures {
-                    gl.delete_texture(texture);
+                    delete_texture(&gl, texture);
                 }
             }
         });
@@ -2846,7 +2906,7 @@ impl Gles {
         // Drawn texture copies set to Memory in the menu leaves these to the
         // CPU too, the way out if one goes wrong
         let cpu = || std::env::var_os("ZAKURO_NO_GPU_TEXTURES").is_some() || crate::switch("ZAKURO_CPU_TEXTURE_COPIES", "texture copies on the CPU");
-        if *CPU.get_or_init(cpu) {
+        if vulkan() || *CPU.get_or_init(cpu) {
             return Ok(false);
         }
         // above the console's resolution these stay with the CPU for now
@@ -2947,7 +3007,7 @@ impl Gles {
         // flipped, an input shorter than the output fills the output's last
         // rows, which the CPU puts where they go
         let short = t.flip && t.copy.1 < t.output_height;
-        if t.copy.0 == 0 || t.copy.1 == 0 || short || *CPU.get_or_init(|| crate::switch("ZAKURO_CPU_TRANSFERS", "display transfers on the CPU")) {
+        if t.copy.0 == 0 || t.copy.1 == 0 || short || vulkan() || *CPU.get_or_init(|| crate::switch("ZAKURO_CPU_TRANSFERS", "display transfers on the CPU")) {
             return Ok(false);
         }
         // the input rows read, from the first
@@ -3207,6 +3267,9 @@ impl Gles {
     }
 
     pub(crate) fn picture(&mut self, screen: ScreenRef) -> Result<Option<Picture>, String> {
+        if vulkan() {
+            return Ok(None);
+        }
         if !self.worker.here() {
             let worker = self.worker.clone();
             wait_from("picture");
@@ -3379,12 +3442,12 @@ impl Gles {
             return worker.run(|| self.program(constants, writes_depth, lighting, vertex, wait, None));
         }
         disturb();
-        let program = match build_program(&self.gl, &compiled, &fragment, cached.as_deref()) {
+        let program = match make_program(&self.gl, &compiled, &fragment, cached.as_deref()) {
             Ok(program) => program,
             Err(error) if error != REFUSED && self.retried.insert(key.clone()) => {
                 log::warn!("{error}");
                 self.make_room("the driver could not build a program");
-                build_program(&self.gl, &compiled, &fragment, cached.as_deref())?
+                make_program(&self.gl, &compiled, &fragment, cached.as_deref())?
             }
             Err(error) => return Err(error),
         };
@@ -3533,6 +3596,13 @@ impl Gles {
         let framebuffer = self.framebuffer_name()?;
         let (gl, color_texture, depth_texture) = (self.gl, color.map(|color| self.surfaces[color].texture), depth.map(|depth| self.surfaces[depth].texture));
         self.worker.post_keeping(move || {
+            #[cfg(feature = "vulkan")]
+            if vulkan() {
+                if let Err(error) = vk(|vk| vk.make_target(framebuffer, color_texture, depth_texture)) {
+                    log::error!("Vulkan could not make a framebuffer, {error}");
+                }
+                return;
+            }
             disturb();
             // SAFETY: on the GL thread, the textures are the surfaces'
             unsafe {
@@ -3562,7 +3632,7 @@ impl Gles {
             return Ok(framebuffer);
         }
         let parameter = FRAMEBUFFER_PARAMETER.load(std::sync::atomic::Ordering::Relaxed);
-        if parameter == 0 {
+        if parameter == 0 || vulkan() {
             return Err("the driver has no glFramebufferParameteri".to_owned());
         }
         let framebuffer = self.framebuffer_name()?;
@@ -3588,12 +3658,20 @@ impl Gles {
 
     fn texture_name(&mut self) -> Result<glow::Texture, String> {
         // SAFETY: on the GL thread, which makes the names
-        pooled(&self.worker, self.gl, (&mut self.texture_names, &mut self.names_coming), |gl| unsafe { gl.create_texture() }.ok(), "texture")
+        pooled(&self.worker, self.gl, (&mut self.texture_names, &mut self.names_coming), |gl| match vulkan() {
+            #[cfg(feature = "vulkan")]
+            true => Some(vk(|vk| vk.reserve_texture())),
+            _ => unsafe { gl.create_texture() }.ok(),
+        }, "texture")
     }
 
     fn framebuffer_name(&mut self) -> Result<glow::Framebuffer, String> {
         // SAFETY: on the GL thread, which makes the names
-        pooled(&self.worker, self.gl, (&mut self.framebuffer_names, &mut self.framebuffers_coming), |gl| unsafe { gl.create_framebuffer() }.ok(), "framebuffer")
+        pooled(&self.worker, self.gl, (&mut self.framebuffer_names, &mut self.framebuffers_coming), |gl| match vulkan() {
+            #[cfg(feature = "vulkan")]
+            true => Some(vk(|vk| vk.reserve_framebuffer())),
+            _ => unsafe { gl.create_framebuffer() }.ok(),
+        }, "framebuffer")
     }
 
     fn taller(&self, addr: u32, kind: Kind, width: u32, height: u32) -> u32 {
@@ -3675,7 +3753,14 @@ impl Gles {
                 let (drawn_width, drawn_height) = (self.up(width) as i32, self.up(height) as i32);
                 let gl = &self.gl;
                 // SAFETY: the context is current
-                let texture = unsafe {
+                let texture = match () {
+                    #[cfg(feature = "vulkan")]
+                    () if vulkan() => vk(|vk| {
+                        let texture = vk.reserve_texture();
+                        let format = if matches!(kind, Kind::Depth(_)) { glow::DEPTH24_STENCIL8 } else { glow::RGBA8 };
+                        vk.storage(texture, format, (drawn_width as u32, drawn_height as u32), 1, false, None).map(|_| texture)
+                    })?,
+                    () => unsafe {
                     let texture = gl.create_texture()?;
                     gl.bind_texture(glow::TEXTURE_2D, Some(texture));
                     let format = match kind {
@@ -3686,6 +3771,7 @@ impl Gles {
                     gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_MIN_FILTER, glow::NEAREST as i32);
                     gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_MAG_FILTER, glow::NEAREST as i32);
                     texture
+                    },
                 };
                 self.surfaces.push(Surface {
                     texture,
@@ -3785,6 +3871,9 @@ impl Gles {
     /// GPU, with the drawing, rather than through memory, when whole rows of
     /// tiles of both line up.
     fn adopt(&mut self, index: usize, other: usize) -> Result<bool, String> {
+        if vulkan() {
+            return Ok(false);
+        }
         let (s, o) = (&self.surfaces[index], &self.surfaces[other]);
         if matches!((s.kind, o.kind), (Kind::Color(_), Kind::Color(_))) && (s.kind != o.kind || s.tiled != o.tiled) && crate::fast_with(crate::speedup::TILES) {
             return self.reinterpret(index, other);
@@ -4001,6 +4090,16 @@ impl Gles {
                         staging[out..out + 4].copy_from_slice(&format.decode(&bytes[at..at + bpp]));
                     }
                 }
+                #[cfg(feature = "vulkan")]
+                if vulkan() {
+                    for &range in &ranges {
+                        let (top, count, rows) = part(&staging, range);
+                        if let Err(error) = vk(|vk| vk.upload_to(texture, 0, 0, (0, top as u32, width, count as u32), &rows)) {
+                            log::error!("Vulkan could not upload a surface, {error}");
+                        }
+                    }
+                    return;
+                }
                 // SAFETY: the context is current and the staging covers the texture
                 unsafe {
                     gl.bind_texture(glow::TEXTURE_2D, Some(texture));
@@ -4029,6 +4128,16 @@ impl Gles {
                         let out = (((height - 1 - y) * width + x) * 4) as usize;
                         staging[out..out + 4].copy_from_slice(&(depth << 8 | stencil).to_ne_bytes());
                     }
+                }
+                #[cfg(feature = "vulkan")]
+                if vulkan() {
+                    for &range in &ranges {
+                        let (top, count, rows) = part(&staging, range);
+                        if let Err(error) = vk(|vk| vk.upload_depth(texture, top as u32, (width, count as u32), &rows)) {
+                            log::error!("Vulkan could not upload a depth surface, {error}");
+                        }
+                    }
+                    return;
                 }
                 // SAFETY: as above
                 unsafe {
@@ -4071,6 +4180,12 @@ impl Gles {
         let gl = self.gl;
         let deferred = !self.worker.here();
         self.worker.post_keeping(move || {
+            #[cfg(feature = "vulkan")]
+            if vulkan() {
+                let _ = (deferred, framebuffer);
+                vk(|vk| vk.clear(texture, kind, &pixel));
+                return;
+            }
             local(|local| {
                 local.clears.retain(|clear| clear.texture != texture);
                 if deferred {
@@ -4289,7 +4404,7 @@ impl Gles {
                 disturb();
                 for texture in gone {
                     // SAFETY: on the GL thread, after every draw that used it
-                    unsafe { gl.delete_texture(texture) };
+                    unsafe { delete_texture(&gl, texture) };
                 }
             });
         }
@@ -4346,7 +4461,7 @@ impl Gles {
             // SAFETY: on the GL thread, after every draw that used them, the
             // finish letting the driver take their memory back
             unsafe {
-                textures.into_iter().for_each(|texture| gl.delete_texture(texture));
+                textures.into_iter().for_each(|texture| delete_texture(&gl, texture));
                 programs.into_iter().for_each(|program| delete_program(&gl, program));
                 gl.finish();
             }
@@ -4539,7 +4654,7 @@ impl Gles {
         self.current()?;
         for index in dirty {
             let s = &self.surfaces[index];
-            let (width, height, tiled, kind) = (s.width, s.height, s.tiled, s.kind);
+            let (width, height, tiled, kind, texture) = (s.width, s.height, s.tiled, s.kind, s.texture);
             let (first, last) = s.dirty.unwrap_or((0, height));
             // memory the CPU wrote since the GPU last looked is newer than the
             // drawing, as when a draw finds it changed, a title that freed the
@@ -4566,7 +4681,12 @@ impl Gles {
             // drawn bigger, it comes down to the console's size first
             // SAFETY: on the GL thread, as write backs are
             let native = if self.scaled() { Some(unsafe { self.through_native(index, false, &[(0, height)])? }) } else { None };
+            let _ = texture;
             match kind {
+                #[cfg(feature = "vulkan")]
+                Kind::Color(_) if vulkan() => data = vk(|vk| vk.read(texture, 4))?,
+                #[cfg(feature = "vulkan")]
+                Kind::Depth(_) if vulkan() => data = vk(|vk| vk.read_depth(texture))?,
                 Kind::Color(_) => {
                     let framebuffer = match native {
                         Some((_, framebuffer)) => framebuffer,
@@ -4649,6 +4769,38 @@ impl Gles {
         };
         let (gl, texels, packed, width, height, levels, cube) = (self.gl, bound.texels.clone(), bound.packed.clone(), bound.width as i32, bound.height as i32, bound.levels as i32, bound.cube);
         self.worker.post_keeping(move || {
+            #[cfg(feature = "vulkan")]
+            if vulkan() {
+                use glow::{GREEN, ONE, RED, ZERO};
+                let (internal, swizzle, bytes_each, bytes) = match &packed {
+                    Some((Packing::Rgb565, bytes)) => (glow::RGB565, None, 2, &bytes[..]),
+                    Some((Packing::Rgba5551, bytes)) => (glow::RGB5_A1, None, 2, &bytes[..]),
+                    Some((Packing::Rgba4, bytes)) => (glow::RGBA4, None, 2, &bytes[..]),
+                    Some((Packing::Luminance, bytes)) => (glow::R8, Some([RED, RED, RED, ONE]), 1, &bytes[..]),
+                    Some((Packing::Alpha, bytes)) => (glow::R8, Some([ZERO, ZERO, ZERO, RED]), 1, &bytes[..]),
+                    Some((Packing::LuminanceAlpha, bytes)) => (glow::RG8, Some([RED, RED, RED, GREEN]), 2, &bytes[..]),
+                    Some((Packing::Hilo, bytes)) => (glow::RG8, Some([ZERO, RED, GREEN, ONE]), 2, &bytes[..]),
+                    Some((Packing::Etc1 | Packing::Etc1A4, _)) => {
+                        log::error!("Vulkan has no ETC1 textures yet");
+                        return;
+                    }
+                    None => (glow::RGBA8, None, 4, texels.as_flattened()),
+                };
+                let (width, height, levels) = (width as u32, height as u32, levels as u32);
+                let mut parts = Vec::new();
+                let mut at = 0;
+                for layer in 0..if cube { 6 } else { 1 } {
+                    for level in 0..levels {
+                        let (width, height) = (width >> level, height >> level);
+                        parts.push((level, layer, width, height, at));
+                        at += (width * height) as usize * bytes_each;
+                    }
+                }
+                if let Err(error) = vk(|vk| vk.storage(texture, internal, (width, height), levels, cube, swizzle).and_then(|_| vk.upload_levels(texture, &bytes[..at], &parts))) {
+                    log::error!("Vulkan could not make a texture, {error}");
+                }
+                return;
+            }
             disturb();
             // SAFETY: on the GL thread, the name is new and the texels cover
             // the texture
@@ -4740,6 +4892,9 @@ impl Gles {
             return Ok(Some(texture));
         }
         // read in the background, asked for again by each draw until it is
+        if vulkan() {
+            return Ok(None);
+        }
         let Some(picture) = material.picture(4096) else { return Ok(None) };
         let texture = self.texture_name()?;
         let gl = self.gl;
@@ -4785,9 +4940,20 @@ impl Gles {
             (true, true, true) => glow::LINEAR_MIPMAP_LINEAR,
         } as i32;
         // SAFETY: on the GL thread, which makes the names
-        let sampler = pooled(&self.worker, self.gl, (&mut self.sampler_names, &mut self.samplers_coming), |gl| unsafe { gl.create_sampler() }.ok(), "sampler")?;
+        let sampler = pooled(&self.worker, self.gl, (&mut self.sampler_names, &mut self.samplers_coming), |gl| match vulkan() {
+            #[cfg(feature = "vulkan")]
+            true => Some(vk(|vk| vk.reserve_sampler())),
+            _ => unsafe { gl.create_sampler() }.ok(),
+        }, "sampler")?;
         let (gl, wrap_s, wrap_t) = (self.gl, mode(s), mode(t));
         self.worker.post_keeping(move || {
+            #[cfg(feature = "vulkan")]
+            if vulkan() {
+                if let Err(error) = vk(|vk| vk.make_sampler(sampler, minify as u32, filter as u32, (lod.min as f32, lod.max as f32), (wrap_s as u32, wrap_t as u32))) {
+                    log::error!("Vulkan could not make a sampler, {error}");
+                }
+                return;
+            }
             // SAFETY: on the GL thread, the name is new
             unsafe {
                 gl.sampler_parameter_i32(sampler, glow::TEXTURE_MIN_FILTER, minify);

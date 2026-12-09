@@ -516,6 +516,10 @@ pub(super) fn bind_program(gl: &glow::Context, program: glow::Program) {
 /// and its stages once no other program has them: kept, they held the
 /// driver's memory for good, as the linked programs let go of do not.
 pub(super) fn delete_program(gl: &glow::Context, program: glow::Program) {
+    #[cfg(feature = "vulkan")]
+    if super::vulkan() {
+        return super::vk(|vk| vk.delete_program(program));
+    }
     let group = SHARE_GROUP.get();
     let mut gone = Vec::new();
     let separate = {

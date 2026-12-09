@@ -517,6 +517,18 @@ impl VkExec {
         self.copy_in(texture, bytes, &mut [region])
     }
 
+    /// each (level, layer, width, height, offset) of bytes into the texture.
+    pub(super) fn upload_levels(&mut self, texture: glow::Texture, bytes: &[u8], parts: &[(u32, u32, u32, u32, usize)]) -> Result<(), String> {
+        let mut regions: Vec<_> = parts
+            .iter()
+            .map(|&(level, layer, width, height, offset)| {
+                let subresource = vk::ImageSubresourceLayers::default().aspect_mask(vk::ImageAspectFlags::COLOR).mip_level(level).base_array_layer(layer).layer_count(1);
+                vk::BufferImageCopy::default().buffer_offset(offset as u64).image_subresource(subresource).image_extent(vk::Extent3D { width, height, depth: 1 })
+            })
+            .collect();
+        self.copy_in(texture, bytes, &mut regions)
+    }
+
     pub(super) fn upload(&mut self, texture: glow::Texture, rows: &[u8]) -> Result<(), String> {
         let (width, height) = self.images.get(texture.0).ok_or("no such texture")?.extent;
         self.upload_to(texture, 0, 0, (0, 0, width, height), rows)
@@ -674,12 +686,6 @@ impl VkExec {
             }
             self.recorder.doomed.push_back((serial, Doomed::Module(program.vertex)));
             self.recorder.doomed.push_back((serial, Doomed::Module(program.fragment)));
-        }
-    }
-
-    pub(super) fn delete_sampler(&mut self, sampler: glow::Sampler) {
-        if let Some(sampler) = self.samplers.remove(sampler.0) {
-            self.recorder.doomed.push_back((self.recorder.serial, Doomed::Sampler(sampler)));
         }
     }
 
