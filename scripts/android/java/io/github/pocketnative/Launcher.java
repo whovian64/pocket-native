@@ -306,7 +306,15 @@ public final class Launcher extends Activity {
     }
 
     /** what a game's build puts in its folder, replaced when it is added again: the rest, its saves and settings, stay. */
-    private static final List<String> GAME_FILES = java.util.Arrays.asList("game.3ds", "sysdata", "name.txt", "icon.png", "built.txt");
+    private static final String[] REGIONS = {"eur-english", "eur-french", "eur-german", "eur-italian", "eur-spanish", "eur-dutch", "eur-portuguese",
+        "eur-russian", "jpn-japanese", "usa-english", "usa-french", "usa-spanish", "usa-portuguese"};
+    private static final List<String> GAME_FILES = new ArrayList<>(java.util.Arrays.asList("game.3ds", "sysdata", "name.txt", "icon.png", "built.txt",
+        "banner.bin", "banner.cgfx", "banner.bcwav", "banner.wav"));
+    static {
+        for (String region : REGIONS) {
+            GAME_FILES.add("banner." + region + ".cgfx");
+        }
+    }
 
     /** set while games move, so none starts from a folder half moved. */
     private static volatile boolean moving;
@@ -1546,7 +1554,7 @@ public final class Launcher extends Activity {
         }
     }
 
-    /** name.txt and icon.png from the game's banner, its SMDH, when it has one. */
+    /** name.txt and icon.png from the game's SMDH, and its 3D banner and jingle, when it has them. */
     private static void banner(File rom, File folder) {
         try (RandomAccessFile in = new RandomAccessFile(rom, "r")) {
             long first = u32(in, 0x120) * 0x200;
@@ -1561,15 +1569,22 @@ public final class Launcher extends Activity {
                 byte[] name = new byte[8];
                 in.seek(exefs + entry * 16);
                 in.readFully(name);
+                long offset = u32(in, exefs + entry * 16 + 8);
+                if (new String(name, StandardCharsets.US_ASCII).startsWith("banner")) {
+                    byte[] cbmd = new byte[(int) u32(in, exefs + entry * 16 + 12)];
+                    in.seek(exefs + 0x200 + offset);
+                    in.readFully(cbmd);
+                    banner3d(cbmd, folder);
+                    continue;
+                }
                 if (!new String(name, StandardCharsets.US_ASCII).startsWith("icon")) {
                     continue;
                 }
-                long offset = u32(in, exefs + entry * 16 + 8);
                 byte[] smdh = new byte[0x36C0];
                 in.seek(exefs + 0x200 + offset);
                 in.readFully(smdh);
                 if (smdh[0] != 'S' || smdh[1] != 'M' || smdh[2] != 'D' || smdh[3] != 'H') {
-                    return;
+                    continue;
                 }
                 for (int language : new int[] {1, 0}) {
                     int at = 0x8 + language * 0x200;
@@ -1602,9 +1617,151 @@ public final class Launcher extends Activity {
                 try (OutputStream out = new FileOutputStream(new File(folder, "icon.png"))) {
                     icon.compress(Bitmap.CompressFormat.PNG, 100, out);
                 }
-                return;
             }
         } catch (IOException ignored) {
+        }
+    }
+
+    /** banner.bin as it is, its models as .cgfx and its jingle as .bcwav and .wav. */
+    private static void banner3d(byte[] cbmd, File folder) throws IOException {
+        save(new File(folder, "banner.bin"), cbmd);
+        if (cbmd.length < 0x88 || !"CBMD".equals(new String(cbmd, 0, 4, StandardCharsets.US_ASCII))) {
+            return;
+        }
+        for (int index = -1; index < REGIONS.length; index++) {
+            int offset = le32(cbmd, index < 0 ? 0x8 : 0xC + index * 4);
+            byte[] model = offset > 0 && offset < cbmd.length ? lz11(cbmd, offset) : null;
+            if (model != null) {
+                save(new File(folder, index < 0 ? "banner.cgfx" : "banner." + REGIONS[index] + ".cgfx"), model);
+            }
+        }
+        int at = le32(cbmd, 0x84);
+        if (at > 0 && at + 0x40 <= cbmd.length && "CWAV".equals(new String(cbmd, at, 4, StandardCharsets.US_ASCII))) {
+            byte[] cwav = java.util.Arrays.copyOfRange(cbmd, at, at + Math.min(le32(cbmd, at + 0xC), cbmd.length - at));
+            save(new File(folder, "banner.bcwav"), cwav);
+            try {
+                wav(cwav, new File(folder, "banner.wav"));
+            } catch (ArrayIndexOutOfBoundsException broken) {
+                new File(folder, "banner.wav").delete();
+            }
+        }
+    }
+
+    private static byte[] lz11(byte[] in, int at) {
+        if ((in[at] & 0xFF) != 0x11) {
+            return null;
+        }
+        int size = le32(in, at) >>> 8;
+        at += 4;
+        if (size == 0) {
+            size = le32(in, at);
+            at += 4;
+        }
+        byte[] out = new byte[size];
+        int done = 0;
+        try {
+            while (done < size) {
+                int flags = in[at++] & 0xFF;
+                for (int bit = 0x80; bit != 0 && done < size; bit >>= 1) {
+                    if ((flags & bit) == 0) {
+                        out[done++] = in[at++];
+                        continue;
+                    }
+                    int first = in[at] & 0xFF, second = in[at + 1] & 0xFF, length, distance;
+                    if (first >> 4 == 0) {
+                        length = ((first & 0xF) << 4 | second >> 4) + 0x11;
+                        distance = ((second & 0xF) << 8 | (in[at + 2] & 0xFF)) + 1;
+                        at += 3;
+                    } else if (first >> 4 == 1) {
+                        int third = in[at + 2] & 0xFF;
+                        length = ((first & 0xF) << 12 | second << 4 | third >> 4) + 0x111;
+                        distance = ((third & 0xF) << 8 | (in[at + 3] & 0xFF)) + 1;
+                        at += 4;
+                    } else {
+                        length = (first >> 4) + 1;
+                        distance = ((first & 0xF) << 8 | second) + 1;
+                        at += 2;
+                    }
+                    for (int i = 0; i < length && done < size; i++, done++) {
+                        out[done] = out[done - distance];
+                    }
+                }
+            }
+        } catch (ArrayIndexOutOfBoundsException broken) {
+            return null;
+        }
+        return out;
+    }
+
+    /** the jingle as 16-bit PCM: DSP-ADPCM, PCM16 or PCM8. */
+    private static void wav(byte[] cwav, File path) throws IOException {
+        int info = -1, data = -1, end = -1;
+        for (int entry = 0; entry < Math.min(le16(cwav, 0x10), 4); entry++) {
+            int kind = le16(cwav, 0x14 + entry * 12), offset = le32(cwav, 0x18 + entry * 12);
+            if (kind == 0x7000) {
+                info = offset + 8;
+            } else if (kind == 0x7001) {
+                data = offset + 8;
+                end = Math.min(offset + le32(cwav, 0x1C + entry * 12), cwav.length);
+            }
+        }
+        if (info < 0 || data < 0) {
+            return;
+        }
+        int encoding = cwav[info] & 0xFF, rate = le32(cwav, info + 4), count = le32(cwav, info + 12), table = info + 0x14, channels = le32(cwav, table);
+        if (encoding > 2 || channels < 1 || channels > 2 || rate <= 0 || count <= 0) {
+            return;
+        }
+        short[][] decoded = new short[channels][count];
+        int frames = count;
+        for (int channel = 0; channel < channels; channel++) {
+            int about = table + le32(cwav, table + 8 + channel * 8), start = data + le32(cwav, about + 4), made = 0;
+            if (encoding == 2) {
+                int coefficients = about + le32(cwav, about + 0xC);
+                long old = 0, older = 0;
+                for (int frame = start; frame < end && made < count; frame += 8) {
+                    int scale = 1 << (cwav[frame] & 0xF), index = cwav[frame] >> 4 & 7;
+                    long first = (short) le16(cwav, coefficients + index * 4), second = (short) le16(cwav, coefficients + index * 4 + 2);
+                    for (int at = frame + 1; at < frame + 8 && at < end; at++) {
+                        for (int shift = 4; shift >= 0 && made < count; shift -= 4) {
+                            int nibble = cwav[at] >> shift & 0xF;
+                            long sample = Math.max(-32768, Math.min(32767, ((nibble >= 8 ? nibble - 16 : nibble) * (long) scale * 2048 + first * old + second * older) >> 11));
+                            older = old;
+                            old = sample;
+                            decoded[channel][made++] = (short) sample;
+                        }
+                    }
+                }
+            } else {
+                for (int at = start; made < count && at + encoding < end; at += encoding + 1) {
+                    decoded[channel][made++] = encoding == 1 ? (short) le16(cwav, at) : (short) (cwav[at] * 256);
+                }
+            }
+            frames = Math.min(frames, made);
+        }
+        java.nio.ByteBuffer out = java.nio.ByteBuffer.allocate(44 + frames * channels * 2).order(java.nio.ByteOrder.LITTLE_ENDIAN);
+        out.put("RIFF".getBytes(StandardCharsets.US_ASCII)).putInt(36 + frames * channels * 2).put("WAVEfmt ".getBytes(StandardCharsets.US_ASCII));
+        out.putInt(16).putShort((short) 1).putShort((short) channels).putInt(rate).putInt(rate * channels * 2).putShort((short) (channels * 2)).putShort((short) 16);
+        out.put("data".getBytes(StandardCharsets.US_ASCII)).putInt(frames * channels * 2);
+        for (int i = 0; i < frames; i++) {
+            for (short[] samples : decoded) {
+                out.putShort(samples[i]);
+            }
+        }
+        save(path, out.array());
+    }
+
+    private static int le16(byte[] bytes, int at) {
+        return (bytes[at] & 0xFF) | (bytes[at + 1] & 0xFF) << 8;
+    }
+
+    private static int le32(byte[] bytes, int at) {
+        return le16(bytes, at) | le16(bytes, at + 2) << 16;
+    }
+
+    private static void save(File file, byte[] bytes) throws IOException {
+        try (OutputStream out = new FileOutputStream(file)) {
+            out.write(bytes);
         }
     }
 
