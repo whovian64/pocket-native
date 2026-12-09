@@ -51,6 +51,8 @@ pub(crate) struct Image {
     pub(crate) view: vk::ImageView,
     pub(crate) sampled: vk::ImageView,
     pub(crate) stencil: vk::ImageView,
+    /// level 0 as r32ui, for a shadow map's atomics
+    pub(crate) atomic: vk::ImageView,
     pub(crate) format: vk::Format,
     pub(crate) extent: (u32, u32),
     pub(crate) layout: vk::ImageLayout,
@@ -227,13 +229,13 @@ impl Device {
 
     #[cfg(test)]
     pub(crate) fn image(&self, format: vk::Format, extent: (u32, u32), usage: vk::ImageUsageFlags) -> Result<Image, String> {
-        self.image_with(format, extent, usage, 1, false, vk::ComponentMapping::default())
+        self.image_with(format, extent, usage, 1, false, vk::ComponentMapping::default(), false)
     }
 
-    pub(crate) fn image_with(&self, format: vk::Format, (width, height): (u32, u32), usage: vk::ImageUsageFlags, levels: u32, cube: bool, components: vk::ComponentMapping) -> Result<Image, String> {
+    pub(crate) fn image_with(&self, format: vk::Format, (width, height): (u32, u32), usage: vk::ImageUsageFlags, levels: u32, cube: bool, components: vk::ComponentMapping, atomic: bool) -> Result<Image, String> {
         let layers = if cube { 6 } else { 1 };
         let info = vk::ImageCreateInfo::default()
-            .flags(if cube { vk::ImageCreateFlags::CUBE_COMPATIBLE } else { vk::ImageCreateFlags::empty() })
+            .flags(if cube { vk::ImageCreateFlags::CUBE_COMPATIBLE } else if atomic { vk::ImageCreateFlags::MUTABLE_FORMAT } else { vk::ImageCreateFlags::empty() })
             .image_type(vk::ImageType::TYPE_2D)
             .format(format)
             .extent(vk::Extent3D { width, height, depth: 1 })
@@ -264,9 +266,12 @@ impl Device {
                     }
                     self.device.destroy_image_view(view, None);
                 })?;
-                Ok((view, sampled, stencil))
+                let range = vk::ImageSubresourceRange::default().aspect_mask(vk::ImageAspectFlags::COLOR).level_count(1).layer_count(1);
+                let info = vk::ImageViewCreateInfo::default().image(image).view_type(vk::ImageViewType::TYPE_2D).format(vk::Format::R32_UINT).subresource_range(range);
+                let atomic = if atomic { self.device.create_image_view(&info, None).inspect_err(|_| self.device.destroy_image_view(view, None))? } else { vk::ImageView::null() };
+                Ok((view, sampled, stencil, atomic))
             });
-            let (view, sampled, stencil) = match views {
+            let (view, sampled, stencil, atomic) = match views {
                 Ok(views) => views,
                 Err(error) => {
                     self.device.destroy_image(image, None);
@@ -274,7 +279,7 @@ impl Device {
                     return Err(vk_error("create an image view")(error));
                 }
             };
-            Ok(Image { image, memory, view, sampled, stencil, format, extent: (width, height), layout: vk::ImageLayout::UNDEFINED, levels, layers })
+            Ok(Image { image, memory, view, sampled, stencil, atomic, format, extent: (width, height), layout: vk::ImageLayout::UNDEFINED, levels, layers })
         }
     }
 
@@ -287,8 +292,8 @@ impl Device {
 
     pub(crate) fn destroy_image(&self, image: Image) {
         unsafe {
-            for extra in [image.sampled, image.stencil] {
-                if extra != image.view {
+            for extra in [image.sampled, image.stencil, image.atomic] {
+                if extra != image.view && extra != vk::ImageView::null() {
                     self.device.destroy_image_view(extra, None);
                 }
             }
@@ -372,7 +377,7 @@ impl Device {
                     return Err(error);
                 }
             };
-            let image = Image { image, memory, view, sampled: view, stencil: view, format, extent: (width, height), layout: vk::ImageLayout::UNDEFINED, levels: 1, layers: 1 };
+            let image = Image { image, memory, view, sampled: view, stencil: view, atomic: vk::ImageView::null(), format, extent: (width, height), layout: vk::ImageLayout::UNDEFINED, levels: 1, layers: 1 };
             Ok((image, requirements.size, fd))
         }
     }
@@ -686,18 +691,102 @@ pub(crate) fn triangles_input() -> (Vec<vk::VertexInputBindingDescription>, Vec<
     (bindings, attributes)
 }
 
+/// the shadow map as Vulkan's GLSL has it, with a stand-in for
+/// imageAtomicCompSwap, which naga cannot read: `swapped` puts the atomic in.
+pub(crate) const SHADOW_MAP: &str = "layout(set = 0, binding = 7, r32ui) uniform uimage2D shadow_map;
+uint shadow_swap(ivec2 at, uint old, uint next) {
+    imageStore(shadow_map, at, uvec4(next));
+    return old;
+}";
+
 pub(crate) fn spirv(stage: naga::ShaderStage, source: &str) -> Result<Vec<u32>, String> {
     use naga::back::spv;
     use naga::front::glsl;
     use naga::valid::{Capabilities, ValidationFlags, Validator};
+    let swaps = source.contains("shadow_swap(");
     let run = || -> Result<Vec<u32>, String> {
         let module = glsl::Frontend::default().parse(&glsl::Options::from(stage), source).map_err(|errors| errors.emit_to_string(source))?;
         let info = Validator::new(ValidationFlags::all(), Capabilities::all()).validate(&module).map_err(|error| error.emit_to_string(source))?;
-        let options = spv::Options { lang_version: (1, 0), flags: spv::WriterFlags::empty(), force_loop_bounding: false, ..spv::Options::default() };
+        // names find the stand-in, then go
+        let flags = if swaps { spv::WriterFlags::DEBUG } else { spv::WriterFlags::empty() };
+        let options = spv::Options { lang_version: (1, 0), flags, force_loop_bounding: false, ..spv::Options::default() };
         let pipeline = spv::PipelineOptions { shader_stage: stage, entry_point: "main".into() };
         spv::write_vec(&module, &info, &options, Some(&pipeline)).map_err(|error| error.to_string())
     };
-    std::panic::catch_unwind(run).unwrap_or_else(|_| Err("naga panicked".to_owned()))
+    let words = std::panic::catch_unwind(run).unwrap_or_else(|_| Err("naga panicked".to_owned()))?;
+    if swaps { swapped(words) } else { Ok(words) }
+}
+
+/// SPIR-V's instructions: where each starts, its opcode and its words.
+fn instructions(words: &[u32]) -> Vec<(usize, u32, &[u32])> {
+    let mut out = Vec::new();
+    let mut at = 5;
+    while at < words.len() {
+        let count = (words[at] >> 16).max(1) as usize;
+        out.push((at, words[at] & 0xFFFF, &words[at..(at + count).min(words.len())]));
+        at += count;
+    }
+    out
+}
+
+/// the id an OpName gives a name to.
+fn named(words: &[u32], name: &str) -> Option<u32> {
+    instructions(words).into_iter().find_map(|(_, op, w)| {
+        let bytes: Vec<u8> = w.get(2..)?.iter().flat_map(|word| word.to_le_bytes()).collect();
+        (op == 5 && bytes.split(|&b| b == 0).next() == Some(name.as_bytes())).then_some(w[1])
+    })
+}
+
+/// shadow_swap's stand-in body swapped for an atomic compare and exchange on
+/// the shadow map, and the debug names dropped.
+fn swapped(words: Vec<u32>) -> Result<Vec<u32>, String> {
+    let list = instructions(&words);
+    // a program that writes no shadows only loses its names
+    let Some((function, image)) = named(&words, "shadow_swap").zip(named(&words, "shadow_map")) else {
+        let mut out = words[..5].to_vec();
+        for &(_, op, w) in &list {
+            if !matches!(op, 2..=8 | 317 | 330) {
+                out.extend_from_slice(w);
+            }
+        }
+        return Ok(out);
+    };
+    let start = list.iter().position(|&(_, op, w)| op == 54 && w.get(2) == Some(&function)).ok_or("no shadow_swap function")?;
+    let uint = list[start].2[1];
+    let params: Vec<u32> = list[start + 1..].iter().take_while(|&&(_, op, _)| op == 55).map(|&(_, _, w)| w[2]).collect();
+    let [at, old, next] = params[..] else { return Err("shadow_swap's parameters".to_owned()) };
+    let label = list.get(start + 1 + 3).filter(|&&(_, op, _)| op == 248).ok_or("shadow_swap's label")?.2[1];
+    let end = start + list[start..].iter().position(|&(_, op, _)| op == 56).ok_or("shadow_swap's end")?;
+    let first_function = list.iter().position(|&(_, op, _)| op == 54).ok_or("no functions")?;
+    let mut bound = words[3];
+    let mut fresh = || {
+        bound += 1;
+        bound - 1
+    };
+    let (pointer, zero, device, texel, seen) = (fresh(), fresh(), fresh(), fresh(), fresh());
+    let mut out = words[..5].to_vec();
+    for (index, &(_, op, w)) in list.iter().enumerate() {
+        if index == first_function {
+            out.extend([4 << 16 | 32, pointer, 11, uint]);
+            out.extend([4 << 16 | 43, uint, zero, 0]);
+            out.extend([4 << 16 | 43, uint, device, 1]);
+        }
+        if index > start + 4 && index < end {
+            continue;
+        }
+        if matches!(op, 2..=8 | 317 | 330) {
+            continue;
+        }
+        out.extend_from_slice(w);
+        if index == start + 4 {
+            debug_assert_eq!(w[1], label);
+            out.extend([6 << 16 | 60, pointer, texel, image, at, zero]);
+            out.extend([9 << 16 | 230, uint, seen, texel, device, zero, zero, next, old]);
+            out.extend([2 << 16 | 254, seen]);
+        }
+    }
+    out[3] = bound;
+    Ok(out)
 }
 
 impl Drop for Device {

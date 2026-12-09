@@ -846,10 +846,26 @@ void main() {
 "#;
 
 #[cfg(feature = "vulkan")]
+use super::super::vulkan;
+
+#[cfg(feature = "vulkan")]
 pub(super) fn vulkan_glsl(gl: &str) -> String {
-    let mut out = String::from("#version 450\n");
+    let mut out = String::with_capacity(gl.len() + 1024);
+    out += "#version 450\n";
+    // naga drops calls after a return in the same block and then fails them
+    let gl = gl.replace("shadow_write(uint(color.g));\n    return;", "shadow_write(uint(color.g));\n    if (gl_FragCoord.x >= 0.0) {\n        return;\n    }");
     for line in gl.lines().skip(1) {
         if line.starts_with("precision ") || line.starts_with("#extension") {
+            continue;
+        }
+        if !line.contains("layout(") {
+            // most lines: only the precisions and the shadow swap to change
+            if line.contains("p ") || line.contains("imageAtomicCompSwap(") {
+                out += &line.replace("imageAtomicCompSwap(shadow_map, ", "shadow_swap(").replace("highp ", "").replace("mediump ", "").replace("lowp ", "");
+            } else {
+                out += line;
+            }
+            out.push('\n');
             continue;
         }
         let mut line = line.to_owned();
@@ -865,7 +881,8 @@ pub(super) fn vulkan_glsl(gl: &str) -> String {
             .replace("layout(std140, binding = 3) uniform Draw", "layout(std140, set = 0, binding = 8) uniform Draw")
             .replace("layout(std430, binding = 4) readonly buffer Tables", "layout(std430, set = 0, binding = 9) readonly buffer Tables")
             .replace("layout(std140, binding = 6) uniform Shading", "layout(std140, set = 0, binding = 10) uniform Shading")
-            .replace("layout(binding = 0, r32ui) uniform uimage2D shadow_map", "layout(set = 0, binding = 7, r32ui) uniform uimage2D shadow_map");
+            .replace("layout(binding = 0, r32ui) uniform uimage2D shadow_map;", vulkan::SHADOW_MAP)
+            .replace("imageAtomicCompSwap(shadow_map, ", "shadow_swap(");
         out += &line.replace("highp ", "").replace("mediump ", "").replace("lowp ", "");
         out.push('\n');
     }

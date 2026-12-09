@@ -2353,7 +2353,9 @@ impl Gles {
                 if extensions.contains("GL_ARB_parallel_shader_compile") { "yes" } else { "no" }
             );
             ADRENO.store(name.contains("Adreno"), std::sync::atomic::Ordering::Relaxed);
-            SHADOW_WRITES.store(extensions.contains("GL_OES_shader_image_atomic"), std::sync::atomic::Ordering::Relaxed);
+            if !vulkan() {
+                SHADOW_WRITES.store(extensions.contains("GL_OES_shader_image_atomic"), std::sync::atomic::Ordering::Relaxed);
+            }
             if !vulkan() && gl.supported_extensions().contains("GL_OES_compressed_ETC1_RGB8_texture") && !crate::switch("ZAKURO_NO_ETC1", "ETC1 textures decoded") {
                 crate::raster::SAMPLES_ETC1.store(true, std::sync::atomic::Ordering::Relaxed);
                 let split = !crate::switch("ZAKURO_NO_ETC1A4", "ETC1A4 textures decoded");
@@ -2779,7 +2781,7 @@ impl Gles {
         self.worker.post_keeping(move || {
             #[cfg(feature = "vulkan")]
             if vulkan() {
-                if let Err(error) = vk(|vk| vk.storage(copy, glow::RGBA8, (width as u32, height as u32), 1, false, None).and_then(|_| vk.make_target(framebuffer, Some(copy), None))) {
+                if let Err(error) = vk(|vk| vk.storage(copy, glow::RGBA8, (width as u32, height as u32), 1, false, None).and_then(|_| vk.make_target(framebuffer, Some(copy), None, None))) {
                     log::error!("Vulkan could not make a texture's copy, {error}");
                 }
                 return;
@@ -3710,7 +3712,7 @@ impl Gles {
             }
             return Err("the driver crashed on its program before".to_owned());
         }
-        let cached = program_cache_path(&self.name, &compiled, &fragment);
+        let cached = if vulkan() { None } else { program_cache_path(&self.name, &compiled, &fragment) };
         if let Some(inputs) = inputs {
             self.inputs.insert(key.clone(), inputs());
         }
@@ -3892,7 +3894,7 @@ impl Gles {
         self.worker.post_keeping(move || {
             #[cfg(feature = "vulkan")]
             if vulkan() {
-                if let Err(error) = vk(|vk| vk.make_target(framebuffer, color_texture, depth_texture)) {
+                if let Err(error) = vk(|vk| vk.make_target(framebuffer, color_texture, depth_texture, None)) {
                     log::error!("Vulkan could not make a framebuffer, {error}");
                 }
                 return;
@@ -3925,8 +3927,20 @@ impl Gles {
         if let Some(&framebuffer) = self.framebuffers.get(&(None, Some(color))) {
             return Ok(framebuffer);
         }
+        #[cfg(feature = "vulkan")]
+        if vulkan() {
+            let framebuffer = self.framebuffer_name()?;
+            let size = (self.up(self.surfaces[color].width) as u32, self.up(self.surfaces[color].height) as u32);
+            self.worker.post_keeping(move || {
+                if let Err(error) = vk(|vk| vk.make_target(framebuffer, None, None, Some(size))) {
+                    log::error!("Vulkan could not make a framebuffer for a shadow map, {error}");
+                }
+            });
+            self.framebuffers.insert((None, Some(color)), framebuffer);
+            return Ok(framebuffer);
+        }
         let parameter = FRAMEBUFFER_PARAMETER.load(std::sync::atomic::Ordering::Relaxed);
-        if parameter == 0 || vulkan() {
+        if parameter == 0 {
             return Err("the driver has no glFramebufferParameteri".to_owned());
         }
         let framebuffer = self.framebuffer_name()?;
@@ -5416,7 +5430,7 @@ impl Gles {
         // a shadow map is drawn into the color buffer as depths, with no
         // depth buffer. one the driver can't draw stays as it was, lit
         let shadow_write = r[REG_COLOR_OPERATION] & 3 == 3;
-        if shadow_write && (draw.format != ColorFormat::Rgba8 || !SHADOW_WRITES.load(std::sync::atomic::Ordering::Relaxed) || display::FRAMEBUFFER_PARAMETER.load(std::sync::atomic::Ordering::Relaxed) == 0) {
+        if shadow_write && (draw.format != ColorFormat::Rgba8 || !SHADOW_WRITES.load(std::sync::atomic::Ordering::Relaxed) || !vulkan() && display::FRAMEBUFFER_PARAMETER.load(std::sync::atomic::Ordering::Relaxed) == 0) {
             return Ok(());
         }
         let draw_depth = draw.depth.filter(|_| !shadow_write);

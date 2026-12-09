@@ -103,6 +103,7 @@ struct Target {
 struct Program {
     vertex: vk::ShaderModule,
     fragment: vk::ShaderModule,
+    stages: [u64; 2],
     inputs: usize,
     pipelines: HashMap<(Baked, vk::RenderPass, [u8; 16]), vk::Pipeline>,
 }
@@ -306,6 +307,8 @@ pub(super) struct VkExec {
     targets: Slab<Target>,
     samplers: Slab<vk::Sampler>,
     programs: Slab<Program>,
+    /// a stage's module and the programs using it, by its source
+    modules: HashMap<u64, (vk::ShaderModule, u32)>,
     passes: HashMap<(Option<vk::Format>, Option<vk::Format>), vk::RenderPass>,
     vertices: VkRing,
     uniforms: VkRing,
@@ -519,6 +522,61 @@ pub(super) fn vulkan() -> bool {
 }
 
 /// the executor, on the GL thread, which runs every GPU op.
+/// what the translation to SPIR-V is made of: saved modules from another go
+const TRANSLATOR: u64 = {
+    const fn mix(mut hash: u64, bytes: &[u8]) -> u64 {
+        let mut at = 0;
+        while at < bytes.len() {
+            hash = (hash ^ bytes[at] as u64).wrapping_mul(0x0100_0000_01b3);
+            at += 1;
+        }
+        hash
+    }
+    mix(mix(mix(0xcbf2_9ce4_8422_2325, env!("CARGO_PKG_VERSION").as_bytes()), include_bytes!("sources.rs")), include_bytes!("../vulkan.rs"))
+};
+
+/// the saved modules' folder, those of other translations let go of once
+fn spirv_dir() -> Option<&'static std::path::Path> {
+    static DIR: std::sync::OnceLock<Option<std::path::PathBuf>> = std::sync::OnceLock::new();
+    DIR.get_or_init(|| {
+        let parent = programs::cache_dir()?.join("spirv");
+        let name = format!("{TRANSLATOR:016x}");
+        for entry in std::fs::read_dir(&parent).into_iter().flatten().flatten() {
+            let old = entry.file_name();
+            if old.len() == 16 && old != name.as_str() && old.to_str().is_some_and(|old| old.bytes().all(|b| b.is_ascii_hexdigit())) {
+                let _ = std::fs::remove_dir_all(entry.path());
+            }
+        }
+        let dir = parent.join(name);
+        std::fs::create_dir_all(&dir).ok()?;
+        Some(dir)
+    })
+    .as_deref()
+}
+
+/// a module saved whole, its words then their hash
+fn saved_spirv(path: &std::path::Path) -> Option<Vec<u32>> {
+    let bytes = std::fs::read(path).ok()?;
+    if bytes.len() < 28 || bytes.len() % 4 != 0 {
+        return None;
+    }
+    let (words, hash) = bytes.split_at(bytes.len() - 8);
+    (fnv_bytes(words) == u64::from_le_bytes(hash.try_into().ok()?)).then(|| words.chunks_exact(4).map(|word| u32::from_le_bytes([word[0], word[1], word[2], word[3]])).collect())
+}
+
+fn save_spirv(path: &std::path::Path, words: &[u32]) {
+    let mut bytes: Vec<u8> = words.iter().flat_map(|word| word.to_le_bytes()).collect();
+    bytes.extend(fnv_bytes(&bytes).to_le_bytes());
+    let part = path.with_extension("part");
+    if std::fs::write(&part, &bytes).and_then(|()| std::fs::rename(&part, path)).is_err() {
+        let _ = std::fs::remove_file(&part);
+    }
+}
+
+fn fnv_bytes(bytes: &[u8]) -> u64 {
+    bytes.iter().fold(0xcbf2_9ce4_8422_2325, |hash, &byte| (hash ^ byte as u64).wrapping_mul(0x0100_0000_01b3))
+}
+
 pub(super) fn vk<R>(f: impl FnOnce(&mut VkExec) -> R) -> R {
     VK.with(|vk| f(vk.borrow_mut().as_mut().expect("the Vulkan executor, on the GL thread")))
 }
@@ -526,6 +584,7 @@ pub(super) fn vk<R>(f: impl FnOnce(&mut VkExec) -> R) -> R {
 pub(super) fn start() -> Result<(), String> {
     let exec = VkExec::new()?;
     log::info!("drawing through Vulkan on {}, depth {}", exec.device.name, if exec.device.caps.d24s8 { "d24s8" } else { "d32s8" });
+    super::SHADOW_WRITES.store(exec.device.caps.fragment_stores, std::sync::atomic::Ordering::Relaxed);
     VK.with(|vk| *vk.borrow_mut() = Some(exec));
     VULKAN.store(true, std::sync::atomic::Ordering::Relaxed);
     Ok(())
@@ -570,6 +629,7 @@ impl VkExec {
             targets: Slab::default(),
             samplers: Slab::default(),
             programs: Slab::default(),
+            modules: HashMap::new(),
             passes: HashMap::new(),
             vertices,
             uniforms,
@@ -624,10 +684,60 @@ impl VkExec {
                 (true, false) if format == vk::Format::R8G8B8A8_UNORM => vk::ImageUsageFlags::COLOR_ATTACHMENT | vk::ImageUsageFlags::STORAGE,
                 (true, false) => vk::ImageUsageFlags::COLOR_ATTACHMENT,
             };
-        let mut image = self.device.image_with(format, extent, usage, levels, cube, components)?;
+        let mut image = self.device.image_with(format, extent, usage, levels, cube, components, false)?;
         self.recorder.end_pass(&self.device);
         self.device.transition(self.recorder.command, &mut image, vk::ImageLayout::GENERAL);
         if let Some(old) = self.images.fill(id.0, image) {
+            self.recorder.doomed.push_back((self.recorder.serial, Doomed::Image(old)));
+        }
+        Ok(())
+    }
+
+    /// a colour texture drawn as a shadow map is remade mutable the first
+    /// time, for its r32ui view, and its framebuffers with it
+    fn atomic(&mut self, texture: NonZeroU32) -> Result<(), String> {
+        self.flush_clears(|pending| pending == texture);
+        let old = self.images.get(texture).ok_or("no such shadow texture")?;
+        if old.atomic != vk::ImageView::null() {
+            return Ok(());
+        }
+        let usage = vk::ImageUsageFlags::SAMPLED | vk::ImageUsageFlags::TRANSFER_SRC | vk::ImageUsageFlags::TRANSFER_DST | vk::ImageUsageFlags::COLOR_ATTACHMENT | vk::ImageUsageFlags::STORAGE;
+        let mut image = self.device.image_with(old.format, old.extent, usage, old.levels, false, vk::ComponentMapping::default(), true)?;
+        self.recorder.end_pass(&self.device);
+        let command = self.recorder.command;
+        self.device.transition(command, &mut image, vk::ImageLayout::GENERAL);
+        let regions: Vec<_> = (0..old.levels)
+            .map(|level| {
+                let layers = vk::ImageSubresourceLayers::default().aspect_mask(vk::ImageAspectFlags::COLOR).mip_level(level).layer_count(1);
+                let extent = vk::Extent3D { width: (old.extent.0 >> level).max(1), height: (old.extent.1 >> level).max(1), depth: 1 };
+                vk::ImageCopy::default().src_subresource(layers).dst_subresource(layers).extent(extent)
+            })
+            .collect();
+        self.device.barrier(command);
+        unsafe { self.device.device.cmd_copy_image(command, old.image, vk::ImageLayout::GENERAL, image.image, vk::ImageLayout::GENERAL, &regions) };
+        self.device.barrier(command);
+        // its framebuffers made before the swap, so a failure leaves none on the old image
+        let mut framebuffers = Vec::new();
+        for (at, target) in self.targets.items.iter().enumerate().filter_map(|(at, target)| Some((at, target.as_ref()?))).filter(|(_, target)| target.color == Some(texture)) {
+            let mut views = vec![image.view];
+            views.extend(target.depth.and_then(|depth| self.images.get(depth)).map(|depth| depth.view));
+            match self.device.framebuffer(target.pass, &views, target.extent) {
+                Ok(framebuffer) => framebuffers.push((at, framebuffer)),
+                Err(error) => {
+                    let serial = self.recorder.serial;
+                    self.recorder.doomed.extend(framebuffers.into_iter().map(|(_, framebuffer)| (serial, Doomed::Framebuffer(framebuffer))));
+                    self.recorder.doomed.push_back((serial, Doomed::Image(image)));
+                    return Err(error);
+                }
+            }
+        }
+        for (at, framebuffer) in framebuffers {
+            if let Some(target) = self.targets.items[at].as_mut() {
+                let old = std::mem::replace(&mut target.framebuffer, framebuffer);
+                self.recorder.doomed.push_back((self.recorder.serial, Doomed::Framebuffer(old)));
+            }
+        }
+        if let Some(old) = self.images.fill(texture, image) {
             self.recorder.doomed.push_back((self.recorder.serial, Doomed::Image(old)));
         }
         Ok(())
@@ -718,11 +828,13 @@ impl VkExec {
 
     pub(super) fn target(&mut self, color: glow::Texture, depth: Option<glow::Texture>) -> Result<glow::Framebuffer, String> {
         let id = self.reserve_framebuffer();
-        self.make_target(id, Some(color), depth)?;
+        self.make_target(id, Some(color), depth, None)?;
         Ok(id)
     }
 
-    pub(super) fn make_target(&mut self, id: glow::Framebuffer, color: Option<glow::Texture>, depth: Option<glow::Texture>) -> Result<(), String> {
+    /// a target with nothing attached takes its size from `bare`, for a
+    /// shadow map drawn as an image
+    pub(super) fn make_target(&mut self, id: glow::Framebuffer, color: Option<glow::Texture>, depth: Option<glow::Texture>, bare: Option<(u32, u32)>) -> Result<(), String> {
         let mut views = Vec::new();
         let mut formats = [None, None];
         let mut extent = None;
@@ -734,7 +846,7 @@ impl VkExec {
                 extent = Some(extent.unwrap_or(image.extent));
             }
         }
-        let extent = extent.ok_or("a framebuffer with nothing to draw to")?;
+        let extent = extent.or(bare).ok_or("a framebuffer with nothing to draw to")?;
         let pass = match self.passes.get(&(formats[0], formats[1])) {
             Some(&pass) => pass,
             None => {
@@ -924,24 +1036,50 @@ impl VkExec {
             for (_, pipeline) in program.pipelines {
                 self.recorder.doomed.push_back((serial, Doomed::Pipeline(pipeline)));
             }
-            self.recorder.doomed.push_back((serial, Doomed::Module(program.vertex)));
-            self.recorder.doomed.push_back((serial, Doomed::Module(program.fragment)));
+            for stage in program.stages {
+                self.let_go(stage);
+            }
         }
     }
 
     pub(super) fn program(&mut self, vertex: &str, fragment: &str) -> Result<glow::Program, String> {
         let inputs = vertex.lines().filter_map(|line| line.strip_prefix("layout(location = ")?.split_once(") in ")).filter_map(|(location, _)| location.parse::<usize>().ok()).max().map_or(0, |last| last + 1).min(16);
-        let vertex = vulkan::spirv(naga::ShaderStage::Vertex, &vulkan_glsl(vertex))?;
-        let fragment = vulkan::spirv(naga::ShaderStage::Fragment, &vulkan_glsl(fragment))?;
-        let vertex = self.device.module(&vertex)?;
-        let fragment = match self.device.module(&fragment) {
-            Ok(fragment) => fragment,
-            Err(error) => {
-                unsafe { self.device.device.destroy_shader_module(vertex, None) };
-                return Err(error);
+        let stages = [fnv(&["vertex", vertex]), fnv(&["fragment", fragment])];
+        let vertex = self.module(stages[0], naga::ShaderStage::Vertex, vertex)?;
+        let fragment = self.module(stages[1], naga::ShaderStage::Fragment, fragment).inspect_err(|_| self.let_go(stages[0]))?;
+        Ok(glow::NativeProgram(self.programs.insert(Program { vertex, fragment, stages, inputs, pipelines: HashMap::new() })))
+    }
+
+    /// a stage's module, shared by the programs with its source
+    fn module(&mut self, key: u64, stage: naga::ShaderStage, source: &str) -> Result<vk::ShaderModule, String> {
+        if let Some((module, users)) = self.modules.get_mut(&key) {
+            *users += 1;
+            return Ok(*module);
+        }
+        let path = spirv_dir().map(|dir| dir.join(format!("{key:016x}.spv")));
+        let words = match path.as_deref().and_then(saved_spirv) {
+            Some(words) => words,
+            None => {
+                let words = vulkan::spirv(stage, &vulkan_glsl(source))?;
+                if let Some(path) = &path {
+                    save_spirv(path, &words);
+                }
+                words
             }
         };
-        Ok(glow::NativeProgram(self.programs.insert(Program { vertex, fragment, inputs, pipelines: HashMap::new() })))
+        let module = self.device.module(&words)?;
+        self.modules.insert(key, (module, 1));
+        Ok(module)
+    }
+
+    fn let_go(&mut self, key: u64) {
+        let Some((module, users)) = self.modules.get_mut(&key) else { return };
+        *users -= 1;
+        if *users == 0 {
+            let module = *module;
+            self.modules.remove(&key);
+            self.recorder.doomed.push_back((self.recorder.serial, Doomed::Module(module)));
+        }
     }
 
     pub(super) fn clear(&mut self, texture: glow::Texture, kind: Kind, pixel: &[u8]) {
@@ -1102,8 +1240,11 @@ impl VkExec {
         let viewport = match &job.geometry {
             Submit::Triangles { viewport, .. } | Submit::Shaded { viewport, .. } => *viewport,
         };
-        if job.shadow.is_some() || viewport[2] <= 0 || viewport[3] <= 0 {
+        if viewport[2] <= 0 || viewport[3] <= 0 {
             return Ok(());
+        }
+        if let Some(texture) = job.shadow {
+            self.atomic(texture.0)?;
         }
         let device = &self.device;
         let serial = self.recorder.serial;
@@ -1310,7 +1451,7 @@ impl VkExec {
         }
         let shadow_info = match job.shadow {
             Some(texture) => {
-                let view = self.images.get(texture.0).ok_or("no such shadow texture")?.view;
+                let view = self.images.get(texture.0).ok_or("no such shadow texture")?.atomic;
                 (cache.shadow != Some(view)).then(|| {
                     cache.shadow = Some(view);
                     [vk::DescriptorImageInfo::default().image_view(view).image_layout(vk::ImageLayout::GENERAL)]
@@ -1476,8 +1617,9 @@ impl Drop for VkExec {
                 for (_, pipeline) in program.pipelines {
                     device.device.destroy_pipeline(pipeline, None);
                 }
-                device.device.destroy_shader_module(program.vertex, None);
-                device.device.destroy_shader_module(program.fragment, None);
+            }
+            for (_, (module, _)) in self.modules.drain() {
+                device.device.destroy_shader_module(module, None);
             }
             for target in self.targets.drain() {
                 device.device.destroy_framebuffer(target.framebuffer, None);
