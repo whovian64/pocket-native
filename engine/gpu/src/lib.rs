@@ -1667,7 +1667,7 @@ impl Gpu {
     pub fn shown_address(&self, screen: usize) -> u32 {
         let config = &self.framebuffers[screen];
         let shown = match self.bottom_shown {
-            Some(shown) if screen == 1 && [config.address_a_left, config.address_b_left].contains(&shown) => shown,
+            Some(shown) if screen == 1 && self.skip_bottom && !self.both_screens && [config.address_a_left, config.address_b_left].contains(&shown) => shown,
             _ => config.address_left(),
         };
         match self.fresh[screen] {
