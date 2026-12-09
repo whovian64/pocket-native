@@ -315,6 +315,8 @@ pub(super) struct VkExec {
     current: [[f32; 4]; 16],
     current_at: [Option<(u64, usize)>; 16],
     nearest: vk::Sampler,
+    readback: Option<Buffer>,
+    staging: VkRing,
 }
 
 fn attribute_format(key: u8) -> vk::Format {
@@ -425,6 +427,7 @@ impl VkExec {
         let inputs = VkRing::new(&device, 8 << 20, vertex_usage, 16)?;
         let indices = VkRing::new(&device, 2 << 20, vk::BufferUsageFlags::INDEX_BUFFER, 4)?;
         let mut tables = VkRing::new(&device, 8 << 20, vk::BufferUsageFlags::STORAGE_BUFFER, storage_align)?;
+        let staging = VkRing::new(&device, 8 << 20, vk::BufferUsageFlags::TRANSFER_SRC, 4)?;
         let tables_at = tables.push(&device, &mut recorder, &vec![0; TABLES_SIZE], storage_align)?;
         let info = vk::SamplerCreateInfo::default()
             .mag_filter(vk::Filter::NEAREST)
@@ -457,6 +460,8 @@ impl VkExec {
             current: [[0.0, 0.0, 0.0, 1.0]; 16],
             current_at: [None; 16],
             nearest,
+            readback: None,
+            staging,
         })
     }
 
@@ -516,15 +521,25 @@ impl VkExec {
 
     fn copy_in(&mut self, texture: glow::Texture, bytes: &[u8], regions: &mut [vk::BufferImageCopy]) -> Result<(), String> {
         let image = self.images.get(texture.0).ok_or("no such texture")?.image;
-        let staging = self.device.buffer(bytes.len().next_multiple_of(4) as u64, vk::BufferUsageFlags::TRANSFER_SRC)?;
-        unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), staging.mapped, bytes.len()) };
         self.flush_clears(|pending| pending == texture.0);
         self.recorder.end_pass(&self.device);
+        let (buffer, at) = match self.staging.push(&self.device, &mut self.recorder, bytes, 4) {
+            Ok(at) => (self.staging.buffer.buffer, at as u64),
+            Err(_) => {
+                let staging = self.device.buffer(bytes.len().next_multiple_of(4) as u64, vk::BufferUsageFlags::TRANSFER_SRC)?;
+                unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), staging.mapped, bytes.len()) };
+                let buffer = staging.buffer;
+                self.recorder.doomed.push_back((self.recorder.serial, Doomed::Buffer(staging)));
+                (buffer, 0)
+            }
+        };
+        for region in regions.iter_mut() {
+            region.buffer_offset += at;
+        }
         let command = self.recorder.command;
         self.device.barrier(command);
-        unsafe { self.device.device.cmd_copy_buffer_to_image(command, staging.buffer, image, vk::ImageLayout::GENERAL, regions) };
+        unsafe { self.device.device.cmd_copy_buffer_to_image(command, buffer, image, vk::ImageLayout::GENERAL, regions) };
         self.device.barrier(command);
-        self.recorder.doomed.push_back((self.recorder.serial, Doomed::Buffer(staging)));
         Ok(())
     }
 
@@ -732,20 +747,32 @@ impl VkExec {
         self.recorder.wait(&self.device, serial)
     }
 
-    pub(super) fn read(&mut self, texture: glow::Texture, bytes_per_pixel: u32) -> Result<Vec<u8>, String> {
+    fn read_aspects(&mut self, texture: glow::Texture, aspects: &[(vk::ImageAspectFlags, u32)]) -> Result<Vec<Vec<u8>>, String> {
         self.flush_clears(|pending| pending == texture.0);
-        self.finish()?;
+        self.recorder.end_pass(&self.device);
         let image = self.images.get_mut(texture.0).ok_or("no such texture")?;
-        self.device.read(image, bytes_per_pixel)
+        let extent = image.extent;
+        let total: u64 = aspects.iter().map(|&(_, bytes_per_pixel)| (extent.0 * extent.1 * bytes_per_pixel).next_multiple_of(4) as u64).sum();
+        if self.readback.as_ref().is_none_or(|staging| staging.size < total) {
+            let staging = self.device.readback(total.next_power_of_two())?;
+            if let Some(old) = self.readback.replace(staging) {
+                self.recorder.doomed.push_back((self.recorder.serial, Doomed::Buffer(old)));
+            }
+        }
+        let staging = self.readback.as_ref().expect("made above");
+        let sizes = self.device.record_read(self.recorder.command, image, aspects, staging);
+        self.finish()?;
+        Ok(self.device.unpack(self.readback.as_ref().expect("made above"), extent, aspects, &sizes))
+    }
+
+    pub(super) fn read(&mut self, texture: glow::Texture, bytes_per_pixel: u32) -> Result<Vec<u8>, String> {
+        Ok(self.read_aspects(texture, &[(vk::ImageAspectFlags::COLOR, bytes_per_pixel)])?.remove(0))
     }
 
     /// a depth texture as GL's read_depth gives it: d24 | stencil << 24, little-endian words.
     pub(super) fn read_depth(&mut self, texture: glow::Texture) -> Result<Vec<u8>, String> {
-        self.flush_clears(|pending| pending == texture.0);
-        self.finish()?;
-        let image = self.images.get_mut(texture.0).ok_or("no such texture")?;
-        let float = image.format == vk::Format::D32_SFLOAT_S8_UINT;
-        let parts = self.device.read_aspects(image, &[(vk::ImageAspectFlags::DEPTH, 4), (vk::ImageAspectFlags::STENCIL, 1)])?;
+        let float = self.images.get(texture.0).ok_or("no such texture")?.format == vk::Format::D32_SFLOAT_S8_UINT;
+        let parts = self.read_aspects(texture, &[(vk::ImageAspectFlags::DEPTH, 4), (vk::ImageAspectFlags::STENCIL, 1)])?;
         let mut out = vec![0u8; parts[0].len()];
         for (p, (word, stencil)) in parts[0].chunks_exact(4).zip(&parts[1]).enumerate() {
             let word = u32::from_le_bytes([word[0], word[1], word[2], word[3]]);
@@ -1164,8 +1191,8 @@ impl Drop for VkExec {
         for image in images {
             self.device.destroy_image(image);
         }
-        for ring in [&self.vertices, &self.uniforms, &self.shading, &self.inputs, &self.indices, &self.tables] {
-            self.device.destroy_buffer(&ring.buffer);
+        for buffer in [&self.vertices, &self.uniforms, &self.shading, &self.inputs, &self.indices, &self.tables, &self.staging].map(|ring| &ring.buffer).into_iter().chain(&self.readback) {
+            self.device.destroy_buffer(buffer);
         }
     }
 }

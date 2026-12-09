@@ -166,6 +166,13 @@ impl Device {
         }
     }
 
+    /// a buffer the CPU reads what the GPU wrote from, in cached memory where
+    /// there is some: write-combined or the card's own, reads crawl.
+    pub(crate) fn readback(&self, size: u64) -> Result<Buffer, String> {
+        let cached = vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT | vk::MemoryPropertyFlags::HOST_CACHED;
+        self.buffer_in(size, vk::BufferUsageFlags::TRANSFER_DST, cached).or_else(|_| self.buffer(size, vk::BufferUsageFlags::TRANSFER_DST))
+    }
+
     fn memory_type(&self, bits: u32, wanted: vk::MemoryPropertyFlags) -> Result<u32, String> {
         (0..self.memory.memory_type_count)
             .find(|&i| bits & (1 << i) != 0 && self.memory.memory_types[i as usize].property_flags.contains(wanted))
@@ -178,11 +185,21 @@ impl Device {
     }
 
     pub(crate) fn buffer(&self, size: u64, usage: vk::BufferUsageFlags) -> Result<Buffer, String> {
+        self.buffer_in(size, usage, vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT)
+    }
+
+    fn buffer_in(&self, size: u64, usage: vk::BufferUsageFlags, wanted: vk::MemoryPropertyFlags) -> Result<Buffer, String> {
         let info = vk::BufferCreateInfo::default().size(size).usage(usage).sharing_mode(vk::SharingMode::EXCLUSIVE);
         unsafe {
             let buffer = self.device.create_buffer(&info, None).map_err(vk_error("create a buffer"))?;
             let requirements = self.device.get_buffer_memory_requirements(buffer);
-            let memory = self.allocate(requirements, vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT)?;
+            let memory = match self.allocate(requirements, wanted) {
+                Ok(memory) => memory,
+                Err(error) => {
+                    self.device.destroy_buffer(buffer, None);
+                    return Err(error);
+                }
+            };
             self.device.bind_buffer_memory(buffer, memory, 0).map_err(vk_error("bind a buffer's memory"))?;
             let mapped = self.device.map_memory(memory, 0, size, vk::MemoryMapFlags::empty()).map_err(vk_error("map a buffer"))? as *mut u8;
             std::ptr::write_bytes(mapped, 0, size as usize);
@@ -190,6 +207,7 @@ impl Device {
         }
     }
 
+    #[cfg(test)]
     pub(crate) fn image(&self, format: vk::Format, extent: (u32, u32), usage: vk::ImageUsageFlags) -> Result<Image, String> {
         self.image_with(format, extent, usage, 1, false, vk::ComponentMapping::default())
     }
@@ -253,6 +271,7 @@ impl Device {
         }
     }
 
+    #[cfg(test)]
     pub(crate) fn now<R>(&self, record: impl FnOnce(vk::CommandBuffer) -> R) -> Result<R, String> {
         let info = vk::CommandBufferAllocateInfo::default().command_pool(self.pool).level(vk::CommandBufferLevel::PRIMARY).command_buffer_count(1);
         unsafe {
@@ -297,52 +316,65 @@ impl Device {
         unsafe { self.device.cmd_pipeline_barrier(command, vk::PipelineStageFlags::ALL_COMMANDS, vk::PipelineStageFlags::ALL_COMMANDS, vk::DependencyFlags::empty(), &[barrier], &[], &[]) };
     }
 
+    #[cfg(test)]
     pub(crate) fn read(&self, image: &mut Image, bytes_per_pixel: u32) -> Result<Vec<u8>, String> {
         let aspect = if aspect(image.format).contains(vk::ImageAspectFlags::DEPTH) { vk::ImageAspectFlags::DEPTH } else { vk::ImageAspectFlags::COLOR };
         Ok(self.read_aspects(image, &[(aspect, bytes_per_pixel)])?.remove(0))
     }
 
-    pub(crate) fn read_aspects(&self, image: &mut Image, aspects: &[(vk::ImageAspectFlags, u32)]) -> Result<Vec<Vec<u8>>, String> {
+    /// the copies of each aspect, one after another, recorded into command;
+    /// the bytes each takes back.
+    pub(crate) fn record_read(&self, command: vk::CommandBuffer, image: &mut Image, aspects: &[(vk::ImageAspectFlags, u32)], staging: &Buffer) -> Vec<u64> {
         let (width, height) = image.extent;
         let sizes: Vec<u64> = aspects.iter().map(|&(_, bytes_per_pixel)| (width * height * bytes_per_pixel).next_multiple_of(4) as u64).collect();
-        let staging = self.buffer(sizes.iter().sum(), vk::BufferUsageFlags::TRANSFER_DST)?;
-        let read = self.now(|command| {
-            if image.layout == vk::ImageLayout::GENERAL {
-                self.barrier(command);
-            } else {
-                self.transition(command, image, vk::ImageLayout::TRANSFER_SRC_OPTIMAL);
-            }
-            let mut offset = 0;
-            let regions: Vec<vk::BufferImageCopy> = aspects
-                .iter()
-                .zip(&sizes)
-                .map(|(&(aspect, _), &size)| {
-                    let region = vk::BufferImageCopy::default()
-                        .buffer_offset(offset)
-                        .image_subresource(vk::ImageSubresourceLayers::default().aspect_mask(aspect).layer_count(1))
-                        .image_extent(vk::Extent3D { width, height, depth: 1 });
-                    offset += size;
-                    region
-                })
-                .collect();
-            unsafe {
-                self.device.cmd_copy_image_to_buffer(command, image.image, image.layout, staging.buffer, &regions);
-                let host = vk::MemoryBarrier::default().src_access_mask(vk::AccessFlags::TRANSFER_WRITE).dst_access_mask(vk::AccessFlags::HOST_READ);
-                self.device.cmd_pipeline_barrier(command, vk::PipelineStageFlags::TRANSFER, vk::PipelineStageFlags::HOST, vk::DependencyFlags::empty(), &[host], &[], &[]);
-            }
-        });
+        if image.layout == vk::ImageLayout::GENERAL {
+            self.barrier(command);
+        } else {
+            self.transition(command, image, vk::ImageLayout::TRANSFER_SRC_OPTIMAL);
+        }
         let mut offset = 0;
-        let bytes = read.map(|_| {
-            aspects
-                .iter()
-                .zip(&sizes)
-                .map(|(&(_, bytes_per_pixel), &size)| {
-                    let at = offset as usize;
-                    offset += size;
-                    unsafe { std::slice::from_raw_parts(staging.mapped.add(at), (width * height * bytes_per_pixel) as usize) }.to_vec()
-                })
-                .collect()
-        });
+        let regions: Vec<vk::BufferImageCopy> = aspects
+            .iter()
+            .zip(&sizes)
+            .map(|(&(aspect, _), &size)| {
+                let region = vk::BufferImageCopy::default()
+                    .buffer_offset(offset)
+                    .image_subresource(vk::ImageSubresourceLayers::default().aspect_mask(aspect).layer_count(1))
+                    .image_extent(vk::Extent3D { width, height, depth: 1 });
+                offset += size;
+                region
+            })
+            .collect();
+        unsafe {
+            self.device.cmd_copy_image_to_buffer(command, image.image, image.layout, staging.buffer, &regions);
+            let host = vk::MemoryBarrier::default().src_access_mask(vk::AccessFlags::TRANSFER_WRITE).dst_access_mask(vk::AccessFlags::HOST_READ);
+            self.device.cmd_pipeline_barrier(command, vk::PipelineStageFlags::TRANSFER, vk::PipelineStageFlags::HOST, vk::DependencyFlags::empty(), &[host], &[], &[]);
+        }
+        sizes
+    }
+
+    /// what record_read left in staging, once the GPU is past it.
+    pub(crate) fn unpack(&self, staging: &Buffer, extent: (u32, u32), aspects: &[(vk::ImageAspectFlags, u32)], sizes: &[u64]) -> Vec<Vec<u8>> {
+        let mut offset = 0;
+        aspects
+            .iter()
+            .zip(sizes)
+            .map(|(&(_, bytes_per_pixel), &size)| {
+                let at = offset as usize;
+                offset += size;
+                unsafe { std::slice::from_raw_parts(staging.mapped.add(at), (extent.0 * extent.1 * bytes_per_pixel) as usize) }.to_vec()
+            })
+            .collect()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn read_aspects(&self, image: &mut Image, aspects: &[(vk::ImageAspectFlags, u32)]) -> Result<Vec<Vec<u8>>, String> {
+        let (width, height) = image.extent;
+        let total: u64 = aspects.iter().map(|&(_, bytes_per_pixel)| (width * height * bytes_per_pixel).next_multiple_of(4) as u64).sum();
+        let staging = self.readback(total)?;
+        let mut sizes = Vec::new();
+        let read = self.now(|command| sizes = self.record_read(command, image, aspects, &staging));
+        let bytes = read.map(|_| self.unpack(&staging, (width, height), aspects, &sizes));
         self.destroy_buffer(&staging);
         bytes
     }
