@@ -141,7 +141,7 @@ fn android_main(app: AndroidApp) {
             if wanted.0 > 0.0 || asked.0 > 0.0 {
                 // SAFETY: the activity's window, which it keeps while it is
                 // ours; 0 is the default compatibility
-                let result = unsafe { android_activity::ndk_sys::ANativeWindow_setFrameRate(wanted.1, wanted.0 as f32, 0) };
+                let result = unsafe { ANativeWindow_setFrameRate(wanted.1, wanted.0 as f32, 0) };
                 log::info!("asked the display for {} fps, {result}", wanted.0);
             }
             asked = wanted;
@@ -728,4 +728,11 @@ fn read_motion(pad: &std::sync::Mutex<Pad>) {
             }
         }
     }
+}
+
+// in libnativewindow, which an app has to name: libandroid doesn't carry it
+// in the app's namespace, and nothing loaded without it
+#[link(name = "nativewindow")]
+unsafe extern "C" {
+    fn ANativeWindow_setFrameRate(window: *mut android_activity::ndk_sys::ANativeWindow, frame_rate: f32, compatibility: i8) -> i32;
 }
