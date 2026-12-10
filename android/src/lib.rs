@@ -26,7 +26,7 @@ use std::time::Duration;
 
 use android_activity::input::{Axis, InputEvent, KeyAction, Keycode, MotionAction};
 use android_activity::{AndroidApp, InputStatus, MainEvent, PollEvent};
-use jni::objects::{JClass, JObject, JString, JValue};
+use jni::objects::{JClass, JObject, JObjectArray, JString, JValue};
 use jni::sys::{jboolean, jfloat, jint, JNI_TRUE};
 use jni::{JNIEnv, JavaVM, NativeMethod};
 
@@ -73,6 +73,11 @@ fn android_main(app: AndroidApp) {
     let stacked = window_height * 2 == window_width * 3;
     zakuro_gpu::set_stacked(stacked);
     zakuro_gpu::set_window(window.ptr().as_ptr().cast());
+    let refresh = display_refresh(&app);
+    if refresh > 0.0 {
+        log::info!("the display refreshes up to {refresh:.0} Hz");
+        zakuro_gpu::set_refresh_rate(refresh as f64);
+    }
     for axis in [Axis::Z, Axis::Rz, Axis::Rx, Axis::Ry, Axis::HatX, Axis::HatY, Axis::Ltrigger, Axis::Rtrigger, Axis::Gas, Axis::Brake] {
         app.enable_motion_axis(axis);
     }
@@ -106,6 +111,8 @@ fn android_main(app: AndroidApp) {
 
     let mut window = Some(window);
     let mut last_size = None;
+    // the frame rate the window was asked for, the game's wish
+    let mut asked = (0.0, std::ptr::null_mut());
     loop {
         app.poll_events(Some(Duration::from_millis(8)), |event| match event {
             // the app away holds the game still, back it goes on
@@ -127,6 +134,18 @@ fn android_main(app: AndroidApp) {
             PollEvent::Main(MainEvent::Destroy) => input::QUIT.store(true, Ordering::Relaxed),
             _ => {}
         });
+        // the refresh rate the game wants, interpolating above 60, asked
+        // of the window, again of a new one
+        let wanted = (zakuro_gpu::asked_frame_rate(), window.as_ref().map_or(std::ptr::null_mut(), |window| window.ptr().as_ptr()));
+        if wanted != asked && !wanted.1.is_null() {
+            if wanted.0 > 0.0 || asked.0 > 0.0 {
+                // SAFETY: the activity's window, which it keeps while it is
+                // ours; 0 is the default compatibility
+                let result = unsafe { android_activity::ndk_sys::ANativeWindow_setFrameRate(wanted.1, wanted.0 as f32, 0) };
+                log::info!("asked the display for {} fps, {result}", wanted.0);
+            }
+            asked = wanted;
+        }
         // the window's size now, which turns with the phone
         let size = window.as_ref().map(|window| (window.width(), window.height()));
         // which way the device is turned, for the motion sensors' axes
@@ -623,6 +642,37 @@ fn display_rotation(app: &AndroidApp) -> u8 {
         let _ = env.exception_clear();
     }
     rotation.unwrap_or(0) as u8
+}
+
+/// the highest refresh rate the display has at its resolution, 0 when not
+/// known: a 120 Hz phone's, which goes there when asked.
+fn display_refresh(app: &AndroidApp) -> f32 {
+    // SAFETY: the activity's VM and activity, which live as long as the app
+    let Ok(vm) = (unsafe { JavaVM::from_raw(app.vm_as_ptr().cast()) }) else { return 0.0 };
+    let activity = unsafe { JObject::from_raw(app.activity_as_ptr().cast()) };
+    let Ok(mut env) = vm.attach_current_thread_permanently() else { return 0.0 };
+    let rate = (|| -> jni::errors::Result<f32> {
+        let manager = env.call_method(&activity, "getWindowManager", "()Landroid/view/WindowManager;", &[])?.l()?;
+        let display = env.call_method(&manager, "getDefaultDisplay", "()Landroid/view/Display;", &[])?.l()?;
+        let mode = env.call_method(&display, "getMode", "()Landroid/view/Display$Mode;", &[])?.l()?;
+        let size = |env: &mut JNIEnv, mode: &JObject| -> jni::errors::Result<(i32, i32)> {
+            Ok((env.call_method(mode, "getPhysicalWidth", "()I", &[])?.i()?, env.call_method(mode, "getPhysicalHeight", "()I", &[])?.i()?))
+        };
+        let current = size(&mut env, &mode)?;
+        let mut most = env.call_method(&mode, "getRefreshRate", "()F", &[])?.f()?;
+        let modes = JObjectArray::from(env.call_method(&display, "getSupportedModes", "()[Landroid/view/Display$Mode;", &[])?.l()?);
+        for index in 0..env.get_array_length(&modes)? {
+            let other = env.get_object_array_element(&modes, index)?;
+            if size(&mut env, &other)? == current {
+                most = most.max(env.call_method(&other, "getRefreshRate", "()F", &[])?.f()?);
+            }
+        }
+        Ok(most)
+    })();
+    if env.exception_check().unwrap_or(false) {
+        let _ = env.exception_clear();
+    }
+    rate.unwrap_or(0.0)
 }
 
 /// the device's accelerometer and gyroscope into the pad, on the 3DS's axes,
