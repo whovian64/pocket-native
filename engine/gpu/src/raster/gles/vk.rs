@@ -340,6 +340,12 @@ pub(super) struct VkExec {
     /// on Android, the hardware buffers the shared images are in
     #[cfg(target_os = "android")]
     buffers: [Option<vulkan::HardwareBuffer>; 2],
+    /// formats and whether the device blits them
+    blits: Vec<(vk::Format, bool)>,
+    /// SCALE_COLOR_COMPUTE_SOURCE and SCALE_DEPTH_COMPUTE_SOURCE, and the
+    /// buffer they write for a copy into an image that can't be blitted into
+    scalers: Option<[glow::Program; 2]>,
+    scratch: Option<Buffer>,
 }
 
 /// what GL needs to take in a screen's shared image: its memory's size and
@@ -408,6 +414,68 @@ void main() {
 }
 "#;
 
+/// a rectangle of a colour image scaled, the nearest texel, into words as a
+/// copy into an image takes them.
+pub(super) const SCALE_COLOR_COMPUTE_SOURCE: &str = r#"#version 310 es
+precision highp float;
+precision highp int;
+layout(local_size_x = 64) in;
+layout(binding = 2) uniform highp texture2D color;
+layout(binding = 4) uniform sampler nearest;
+layout(std430, set = 0, binding = 5) buffer Scaled {
+    uint words[];
+};
+uniform ivec4 source;
+uniform ivec2 size;
+uniform int across;
+void main() {
+    int i = int(gl_GlobalInvocationID.y) * across + int(gl_GlobalInvocationID.x);
+    if (i >= size.x * size.y) {
+        return;
+    }
+    ivec2 at = ivec2(i % size.x, i / size.x);
+    words[i] = packUnorm4x8(texelFetch(sampler2D(color, nearest), source.xy + (at * 2 + 1) * source.zw / (size * 2), 0));
+}
+"#;
+
+/// SCALE_COLOR_COMPUTE_SOURCE for depth: the depths, then the stencil a
+/// byte a texel, four texels a go.
+pub(super) const SCALE_DEPTH_COMPUTE_SOURCE: &str = r#"#version 310 es
+precision highp float;
+precision highp int;
+layout(local_size_x = 64) in;
+layout(binding = 2) uniform highp texture2D depth;
+layout(binding = 3) uniform highp utexture2D stencil;
+layout(binding = 4) uniform sampler nearest;
+layout(std430, set = 0, binding = 5) buffer Scaled {
+    uint words[];
+};
+uniform ivec4 source;
+uniform ivec2 size;
+uniform int across;
+uniform int float_depth;
+void main() {
+    int first = (int(gl_GlobalInvocationID.y) * across + int(gl_GlobalInvocationID.x)) * 4;
+    int count = size.x * size.y;
+    if (first >= count) {
+        return;
+    }
+    uint stencils = 0u;
+    for (int k = 0; k < 4; k++) {
+        int i = first + k;
+        if (i >= count) {
+            break;
+        }
+        ivec2 at = ivec2(i % size.x, i / size.x);
+        ivec2 from = source.xy + (at * 2 + 1) * source.zw / (size * 2);
+        float d = texelFetch(sampler2D(depth, nearest), from, 0).r;
+        words[i] = float_depth != 0 ? floatBitsToUint(d) : uint(round(clamp(d, 0.0, 1.0) * 16777215.0));
+        stencils |= (texelFetch(usampler2D(stencil, nearest), from, 0).r & 255u) << uint(8 * k);
+    }
+    words[count + first / 4] = stencils;
+}
+"#;
+
 pub(super) const READ_DEPTH_COMPUTE_SOURCE: &str = r#"#version 310 es
 precision highp float;
 precision highp int;
@@ -452,6 +520,17 @@ fn vulkan_compute(gl: &str) -> (String, Vec<(String, usize, usize)>) {
     let at = out.find("layout(local_size").and_then(|at| Some(at + out[at..].find('\n')? + 1)).unwrap_or(0);
     out.insert_str(at, &format!("layout(push_constant) uniform Push {{\n{block}}};\n"));
     (out, constants)
+}
+
+/// a compute shader's push constants, its ints by name.
+fn push_constants(compute: &Compute, values: &[(&str, &[i32])]) -> Result<Vec<u8>, String> {
+    let mut words = [0i32; 32];
+    for &(name, value) in values {
+        let (_, offset, ints) = compute.constants.iter().find(|(known, ..)| known == name).ok_or_else(|| format!("no constant {name}"))?;
+        let ints = value.len().min(*ints);
+        words[offset / 4..offset / 4 + ints].copy_from_slice(&value[..ints]);
+    }
+    Ok(words.iter().flat_map(|word| word.to_le_bytes()).collect())
 }
 
 fn attribute_format(key: u8) -> vk::Format {
@@ -672,7 +751,20 @@ impl VkExec {
             shared: [None, None],
             #[cfg(target_os = "android")]
             buffers: [None, None],
+            blits: Vec::new(),
+            scalers: None,
+            scratch: None,
         })
+    }
+
+    /// the longest side the device takes for an image, a framebuffer and
+    /// the viewport.
+    pub(super) fn largest(&self) -> u32 {
+        self.device.largest
+    }
+
+    pub(super) fn budget_mib(&self) -> Option<u64> {
+        self.device.budget_mib()
     }
 
     pub(super) fn texture(&mut self, format: vk::Format, extent: (u32, u32)) -> Result<glow::Texture, String> {
@@ -705,7 +797,16 @@ impl VkExec {
                 (true, false) if format == vk::Format::R8G8B8A8_UNORM => vk::ImageUsageFlags::COLOR_ATTACHMENT | vk::ImageUsageFlags::STORAGE,
                 (true, false) => vk::ImageUsageFlags::COLOR_ATTACHMENT,
             };
-        let mut image = self.device.image_with(format, extent, usage, levels, cube, components, false)?;
+        let mut image = match self.device.image_with(format, extent, usage, levels, cube, components, false) {
+            // short of memory: again once the GPU let go of what it finished with
+            Err(_) if vulkan::SHORT.load(std::sync::atomic::Ordering::Relaxed) => {
+                self.finish()?;
+                let image = self.device.image_with(format, extent, usage, levels, cube, components, false)?;
+                vulkan::SHORT.store(false, std::sync::atomic::Ordering::Relaxed);
+                image
+            }
+            made => made?,
+        };
         self.recorder.end_pass(&self.device);
         self.device.transition(self.recorder.command, &mut image, vk::ImageLayout::GENERAL);
         if let Some(old) = self.images.fill(id.0, image) {
@@ -983,12 +1084,7 @@ impl VkExec {
         let compute = self.computes.get(program.0).ok_or("no such compute shader")?;
         let layout = self.compute_layout.as_ref().ok_or("no compute layout")?;
         let push = self.device.push.as_ref().ok_or("no push descriptors")?;
-        let mut words = [0i32; 32];
-        for &(name, value) in values {
-            let (_, offset, ints) = compute.constants.iter().find(|(known, ..)| known == name).ok_or_else(|| format!("no constant {name}"))?;
-            let ints = value.len().min(*ints);
-            words[offset / 4..offset / 4 + ints].copy_from_slice(&value[..ints]);
-        }
+        let bytes = push_constants(compute, values)?;
         let [Some(source), Some(target)] = images.map(|texture| self.images.get(texture.0)) else { return Err("no such image".to_owned()) };
         let command = self.recorder.command;
         let info = |view| [vk::DescriptorImageInfo::default().image_view(view).image_layout(vk::ImageLayout::GENERAL)];
@@ -997,13 +1093,128 @@ impl VkExec {
         // a depth image is read through a sampler, depth and stencil apart
         let used: &[usize] = if source.sampled != source.view { &[1, 2, 3, 4] } else { &[0, 1] };
         let writes: Vec<_> = used.iter().map(|&binding| vk::WriteDescriptorSet::default().dst_binding(binding as u32).descriptor_type(types[binding]).image_info(&infos[binding])).collect();
-        let bytes: Vec<u8> = words.iter().flat_map(|word| word.to_le_bytes()).collect();
         unsafe {
             self.device.barrier(command);
             self.device.device.cmd_bind_pipeline(command, vk::PipelineBindPoint::COMPUTE, compute.pipeline);
             push.cmd_push_descriptor_set(command, vk::PipelineBindPoint::COMPUTE, layout.pipeline, 0, &writes);
             self.device.device.cmd_push_constants(command, layout.pipeline, vk::ShaderStageFlags::COMPUTE, 0, &bytes);
             self.device.device.cmd_dispatch(command, groups.0, groups.1, 1);
+            self.device.barrier(command);
+        }
+        Ok(())
+    }
+
+    /// rectangles of an image scaled into another of its format, the nearest
+    /// texel, each from x0, y0, x1, y1 into x0, y0, x1, y1 as GL's blits:
+    /// blitted when scaled up a whole number of times, or through a compute
+    /// shader and a copy, as when down a blit's texel centres land on texel
+    /// edges and drivers round them either way, or the format can't be
+    /// blitted, as depth can't on RADV.
+    pub(super) fn blit(&mut self, source: glow::Texture, target: glow::Texture, rects: &[[i32; 8]]) -> Result<(), String> {
+        self.flush_clears(|pending| pending == source.0 || pending == target.0);
+        self.recorder.end_pass(&self.device);
+        let format = self.images.get(source.0).ok_or("no such texture")?.format;
+        let blits = match self.blits.iter().find(|(known, _)| *known == format) {
+            Some(&(_, blits)) => blits,
+            None => {
+                let blits = self.device.supports(format, vk::FormatFeatureFlags::BLIT_SRC | vk::FormatFeatureFlags::BLIT_DST);
+                self.blits.push((format, blits));
+                blits
+            }
+        };
+        let whole = |[x0, y0, x1, y1, to_x0, to_y0, to_x1, to_y1]: [i32; 8]| {
+            let whole = |from: i32, to: i32| from > 0 && to >= from && to % from == 0;
+            blits && whole(x1 - x0, to_x1 - to_x0) && whole(y1 - y0, to_y1 - to_y0)
+        };
+        let (rects, others): (Vec<[i32; 8]>, Vec<[i32; 8]>) = rects.iter().partition(|&&rect| whole(rect));
+        others.iter().try_for_each(|&rect| self.scale_through_buffer(source, target, rect))?;
+        if rects.is_empty() {
+            return Ok(());
+        }
+        let [Some(from), Some(to)] = [source, target].map(|texture| self.images.get(texture.0)) else { return Err("no such texture".to_owned()) };
+        let layers = vk::ImageSubresourceLayers::default().aspect_mask(vulkan::aspect(format)).layer_count(1);
+        let regions: Vec<_> = rects
+            .iter()
+            .map(|&[x0, y0, x1, y1, to_x0, to_y0, to_x1, to_y1]| {
+                let corners = |x0, y0, x1, y1| [vk::Offset3D { x: x0, y: y0, z: 0 }, vk::Offset3D { x: x1, y: y1, z: 1 }];
+                vk::ImageBlit::default().src_subresource(layers).src_offsets(corners(x0, y0, x1, y1)).dst_subresource(layers).dst_offsets(corners(to_x0, to_y0, to_x1, to_y1))
+            })
+            .collect();
+        let command = self.recorder.command;
+        unsafe {
+            self.device.barrier(command);
+            self.device.device.cmd_blit_image(command, from.image, vk::ImageLayout::GENERAL, to.image, vk::ImageLayout::GENERAL, &regions, vk::Filter::NEAREST);
+            self.device.barrier(command);
+        }
+        Ok(())
+    }
+
+    /// a rectangle the right way round scaled into the scratch buffer as
+    /// the target's copy takes it, and copied in.
+    fn scale_through_buffer(&mut self, source: glow::Texture, target: glow::Texture, [x0, y0, x1, y1, to_x0, to_y0, to_x1, to_y1]: [i32; 8]) -> Result<(), String> {
+        let format = self.images.get(source.0).ok_or("no such texture")?.format;
+        let depth = vulkan::aspect(format).contains(vk::ImageAspectFlags::DEPTH);
+        let scalers = match self.scalers {
+            Some(scalers) => scalers,
+            None => {
+                let scalers = [self.compute(SCALE_COLOR_COMPUTE_SOURCE)?, self.compute(SCALE_DEPTH_COMPUTE_SOURCE)?];
+                self.scalers = Some(scalers);
+                scalers
+            }
+        };
+        let (width, height) = ((to_x1 - to_x0).max(0) as u32, (to_y1 - to_y0).max(0) as u32);
+        let texels = width as u64 * height as u64;
+        if texels == 0 {
+            return Ok(());
+        }
+        let size = texels * 4 + if depth { texels.div_ceil(4) * 4 } else { 0 };
+        if self.scratch.as_ref().is_none_or(|scratch| scratch.size < size) {
+            let bigger = self.device.buffer(size.next_power_of_two(), vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::TRANSFER_SRC)?;
+            if let Some(old) = self.scratch.replace(bigger) {
+                self.recorder.doomed.push_back((self.recorder.serial, Doomed::Buffer(old)));
+            }
+        }
+        let groups = texels.div_ceil(if depth { 4 } else { 1 }).div_ceil(64) as u32;
+        let (across, down) = (groups.min(1024), groups.div_ceil(1024));
+        let compute = self.computes.get(scalers[depth as usize].0).ok_or("no such compute shader")?;
+        let layout = self.compute_layout.as_ref().ok_or("no compute layout")?;
+        let push = self.device.push.as_ref().ok_or("no push descriptors")?;
+        let floats = (format == vk::Format::D32_SFLOAT_S8_UINT) as i32;
+        let values: [(&str, &[i32]); 4] = [("source", &[x0, y0, x1 - x0, y1 - y0]), ("size", &[width as i32, height as i32]), ("across", &[across as i32 * 64]), ("float_depth", &[floats])];
+        let bytes = push_constants(compute, &values[..3 + depth as usize])?;
+        let [Some(from), Some(to)] = [source, target].map(|texture| self.images.get(texture.0)) else { return Err("no such texture".to_owned()) };
+        let scratch = self.scratch.as_ref().expect("made above").buffer;
+        let image = |view| [vk::DescriptorImageInfo::default().image_view(view).image_layout(vk::ImageLayout::GENERAL)];
+        let (sampled, stencil, nearest) = (image(from.sampled), image(from.stencil), [vk::DescriptorImageInfo::default().sampler(self.nearest)]);
+        let buffer = [vk::DescriptorBufferInfo::default().buffer(scratch).range(size)];
+        let mut writes = vec![
+            vk::WriteDescriptorSet::default().dst_binding(2).descriptor_type(vk::DescriptorType::SAMPLED_IMAGE).image_info(&sampled),
+            vk::WriteDescriptorSet::default().dst_binding(4).descriptor_type(vk::DescriptorType::SAMPLER).image_info(&nearest),
+            vk::WriteDescriptorSet::default().dst_binding(5).descriptor_type(vk::DescriptorType::STORAGE_BUFFER).buffer_info(&buffer),
+        ];
+        if depth {
+            writes.push(vk::WriteDescriptorSet::default().dst_binding(3).descriptor_type(vk::DescriptorType::SAMPLED_IMAGE).image_info(&stencil));
+        }
+        let region = |aspect, offset| {
+            vk::BufferImageCopy::default()
+                .buffer_offset(offset)
+                .image_subresource(vk::ImageSubresourceLayers::default().aspect_mask(aspect).layer_count(1))
+                .image_offset(vk::Offset3D { x: to_x0, y: to_y0, z: 0 })
+                .image_extent(vk::Extent3D { width, height, depth: 1 })
+        };
+        let regions = match depth {
+            true => vec![region(vk::ImageAspectFlags::DEPTH, 0), region(vk::ImageAspectFlags::STENCIL, texels * 4)],
+            false => vec![region(vk::ImageAspectFlags::COLOR, 0)],
+        };
+        let command = self.recorder.command;
+        unsafe {
+            self.device.barrier(command);
+            self.device.device.cmd_bind_pipeline(command, vk::PipelineBindPoint::COMPUTE, compute.pipeline);
+            push.cmd_push_descriptor_set(command, vk::PipelineBindPoint::COMPUTE, layout.pipeline, 0, &writes);
+            self.device.device.cmd_push_constants(command, layout.pipeline, vk::ShaderStageFlags::COMPUTE, 0, &bytes);
+            self.device.device.cmd_dispatch(command, across, down, 1);
+            self.device.barrier(command);
+            self.device.device.cmd_copy_buffer_to_image(command, scratch, to.image, vk::ImageLayout::GENERAL, &regions);
             self.device.barrier(command);
         }
         Ok(())
@@ -1746,7 +1957,7 @@ impl Drop for VkExec {
         for image in images {
             self.device.destroy_image(image);
         }
-        for buffer in [&self.vertices, &self.uniforms, &self.shading, &self.inputs, &self.indices, &self.tables, &self.staging].map(|ring| &ring.buffer).into_iter().chain(&self.readback) {
+        for buffer in [&self.vertices, &self.uniforms, &self.shading, &self.inputs, &self.indices, &self.tables, &self.staging].map(|ring| &ring.buffer).into_iter().chain(&self.readback).chain(&self.scratch) {
             self.device.destroy_buffer(buffer);
         }
     }
@@ -1860,6 +2071,35 @@ mod tests {
 
     fn checker() -> Vec<u8> {
         (0..64).flat_map(|i| if (i % 8 + i / 8) % 2 == 0 { [250, 40, 30, 255] } else { [20, 60, 240, 128] }).collect()
+    }
+
+    #[test]
+    fn scaled_blits_take_the_nearest_texel() {
+        let mut exec = match VkExec::new() {
+            Ok(exec) => exec,
+            Err(error) => return eprintln!("no Vulkan here, skipped: {error}"),
+        };
+        let colors: Vec<[u8; 4]> = (0..48u8).map(|i| [i, i.wrapping_mul(5), 255 - i, 255]).collect();
+        let (depths, stencils): (Vec<u32>, Vec<u32>) = (0..48u32).map(|i| (i * 0x2_0401, i * 3 + 1)).unzip();
+        let words: Vec<u8> = depths.iter().zip(&stencils).flat_map(|(depth, stencil)| (depth << 8 | stencil).to_ne_bytes()).collect();
+        let read = |exec: &mut VkExec, texture, depth| if depth { exec.read_depth(texture).unwrap() } else { exec.read(texture, 4).unwrap() };
+        let texel = |i: usize, depth| if depth { (depths[i] | stencils[i] << 24).to_le_bytes() } else { colors[i] };
+        for (format, depth) in [(vk::Format::R8G8B8A8_UNORM, false), (exec.device.depth_format(), true)] {
+            let [small, big, back, odd] = [(8, 6), (24, 18), (8, 6), (3, 2)].map(|extent| exec.texture(format, extent).unwrap());
+            match depth {
+                true => exec.upload_depth(small, 0, (8, 6), &words).unwrap(),
+                false => exec.upload(small, colors.as_flattened()).unwrap(),
+            }
+            exec.blit(small, big, &[[0, 0, 8, 6, 0, 0, 24, 18]]).unwrap();
+            exec.blit(big, back, &[[0, 0, 24, 18, 0, 0, 8, 6]]).unwrap();
+            exec.blit(small, odd, &[[0, 0, 8, 6, 0, 0, 3, 2]]).unwrap();
+            let up: Vec<u8> = (0..18 * 24).flat_map(|i| texel(i / 24 / 3 * 8 + i % 24 / 3, depth)).collect();
+            assert_eq!(read(&mut exec, big, depth), up, "{depth}");
+            let same: Vec<u8> = (0..48).flat_map(|i| texel(i, depth)).collect();
+            assert_eq!(read(&mut exec, back, depth), same, "{depth}");
+            let nearest: Vec<u8> = [9, 12, 14, 33, 36, 38].into_iter().flat_map(|i| texel(i, depth)).collect();
+            assert_eq!(read(&mut exec, odd, depth), nearest, "{depth}");
+        }
     }
 
     #[test]

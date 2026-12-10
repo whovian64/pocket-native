@@ -20,6 +20,8 @@ pub(crate) struct Caps {
     /// images in Android's hardware buffers, and semaphores whose signals
     /// go out and come in as sync files, which GL takes and gives through EGL
     pub(crate) buffers: bool,
+    /// how much memory the driver would give this process
+    pub(crate) budget: bool,
 }
 
 pub(crate) struct Device {
@@ -34,6 +36,9 @@ pub(crate) struct Device {
     pub(crate) name: String,
     /// the driver's name and version, as it gives them
     pub(crate) driver: String,
+    /// the longest side the driver takes for an image, a framebuffer and
+    /// the viewport
+    pub(crate) largest: u32,
     pub(crate) pool: vk::CommandPool,
     pub(crate) push: Option<ash::khr::push_descriptor::Device>,
     pub(crate) dynamic: Option<ash::ext::extended_dynamic_state::Device>,
@@ -145,7 +150,10 @@ impl Device {
                 unsafe { instance.get_physical_device_external_semaphore_properties(physical, &info, &mut sync) };
                 sync.external_semaphore_features.contains(vk::ExternalSemaphoreFeatureFlags::EXPORTABLE | vk::ExternalSemaphoreFeatureFlags::IMPORTABLE)
             },
+            budget: has(ash::ext::memory_budget::NAME),
         };
+        let limits = properties.limits;
+        let largest = [limits.max_image_dimension2_d, limits.max_framebuffer_width, limits.max_framebuffer_height, limits.max_viewport_dimensions[0], limits.max_viewport_dimensions[1]].into_iter().min().unwrap_or(0);
         let (uuids, driver) = {
             let named = properties.api_version >= vk::API_VERSION_1_2 || has(ash::khr::driver_properties::NAME);
             let mut ids = vk::PhysicalDeviceIDProperties::default();
@@ -173,6 +181,7 @@ impl Device {
             (caps.share || caps.buffers, ash::khr::external_semaphore_fd::NAME),
             (caps.buffers, ash::android::external_memory_android_hardware_buffer::NAME),
             (caps.buffers && has(ash::ext::queue_family_foreign::NAME), ash::ext::queue_family_foreign::NAME),
+            (caps.budget, ash::ext::memory_budget::NAME),
         ] {
             if on {
                 extensions.push(name.as_ptr());
@@ -217,6 +226,7 @@ impl Device {
             caps,
             name,
             driver,
+            largest,
             pool,
             push,
             dynamic,
@@ -258,7 +268,25 @@ impl Device {
 
     fn allocate(&self, requirements: vk::MemoryRequirements, wanted: vk::MemoryPropertyFlags) -> Result<vk::DeviceMemory, String> {
         let info = vk::MemoryAllocateInfo::default().allocation_size(requirements.size).memory_type_index(self.memory_type(requirements.memory_type_bits, wanted)?);
-        unsafe { self.device.allocate_memory(&info, None) }.map_err(vk_error("allocate memory"))
+        unsafe { self.device.allocate_memory(&info, None) }.map_err(|error| {
+            if matches!(error, vk::Result::ERROR_OUT_OF_DEVICE_MEMORY | vk::Result::ERROR_OUT_OF_HOST_MEMORY) {
+                SHORT.store(true, std::sync::atomic::Ordering::Relaxed);
+            }
+            vk_error("allocate memory")(error)
+        })
+    }
+
+    /// what the driver would give this process of the memory images go in,
+    /// in MiB, where it says.
+    pub(crate) fn budget_mib(&self) -> Option<u64> {
+        if !self.caps.budget {
+            return None;
+        }
+        let heap = self.memory.memory_types[self.memory_type(!0, vk::MemoryPropertyFlags::DEVICE_LOCAL).ok()? as usize].heap_index as usize;
+        let mut budget = vk::PhysicalDeviceMemoryBudgetPropertiesEXT::default();
+        let mut properties = vk::PhysicalDeviceMemoryProperties2::default().push_next(&mut budget);
+        unsafe { self.instance.get_physical_device_memory_properties2(self.physical, &mut properties) };
+        Some(budget.heap_budget[heap] >> 20).filter(|&mib| mib > 0)
     }
 
     pub(crate) fn buffer(&self, size: u64, usage: vk::BufferUsageFlags) -> Result<Buffer, String> {
@@ -677,8 +705,9 @@ impl Device {
 
     /// two storage images and 128 bytes of push constants, for compute shaders.
     pub(crate) fn compute_layout(&self) -> Result<Layout, String> {
-        // two storage images, or a depth image's depth and stencil read through a sampler
-        let types = [vk::DescriptorType::STORAGE_IMAGE, vk::DescriptorType::STORAGE_IMAGE, vk::DescriptorType::SAMPLED_IMAGE, vk::DescriptorType::SAMPLED_IMAGE, vk::DescriptorType::SAMPLER];
+        // two storage images, or a depth image's depth and stencil read
+        // through a sampler, and a buffer written for an image to copy in
+        let types = [vk::DescriptorType::STORAGE_IMAGE, vk::DescriptorType::STORAGE_IMAGE, vk::DescriptorType::SAMPLED_IMAGE, vk::DescriptorType::SAMPLED_IMAGE, vk::DescriptorType::SAMPLER, vk::DescriptorType::STORAGE_BUFFER];
         let bindings: Vec<_> = (0..).zip(types).map(|(binding, kind)| vk::DescriptorSetLayoutBinding::default().binding(binding).descriptor_type(kind).descriptor_count(1).stage_flags(vk::ShaderStageFlags::COMPUTE)).collect();
         let flags = if self.push.is_some() { vk::DescriptorSetLayoutCreateFlags::PUSH_DESCRIPTOR_KHR } else { vk::DescriptorSetLayoutCreateFlags::empty() };
         let ranges = [vk::PushConstantRange::default().stage_flags(vk::ShaderStageFlags::COMPUTE).size(128)];
@@ -905,6 +934,9 @@ fn swapped(words: Vec<u32>) -> Result<Vec<u32>, String> {
     out[3] = bound;
     Ok(out)
 }
+
+/// whether memory ran out for an allocation since the last look.
+pub(crate) static SHORT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// whether a driver chosen did not load or another drew in its place.
 pub(crate) static FELL_BACK: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);

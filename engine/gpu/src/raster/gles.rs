@@ -2609,6 +2609,8 @@ impl Gles {
                     VULKAN_NOTE.set(Some("Vulkan failed to start, using OpenGL ES")).ok();
                 }
             }
+            #[cfg(feature = "vulkan")]
+            let largest = if vulkan() { vk(|vk| vk.largest()) } else { largest };
             let blank = gl.create_texture()?;
             gl.bind_texture(glow::TEXTURE_2D, Some(blank));
             gl.tex_storage_2d(glow::TEXTURE_2D, 1, glow::RGBA8, 1, 1);
@@ -2810,8 +2812,13 @@ impl Gles {
     /// quarters from 1 to 10, and says what it draws at: whole times less
     /// where the GPU or the memory would not take it.
     pub fn set_scale(&mut self, scale: f32) -> f32 {
-        let asked = if vulkan() { 4 } else { (scale * 4.0).round().max(4.0).min(40.0) as u32 };
-        let memory = memory_total_mib();
+        let asked = (scale * 4.0).round().max(4.0).min(40.0) as u32;
+        // Vulkan's budget for the memory images go in where the driver gives one
+        #[cfg(feature = "vulkan")]
+        let budget = if vulkan() { self.worker.run(|| vk(|vk| vk.budget_mib())) } else { None };
+        #[cfg(not(feature = "vulkan"))]
+        let budget = None;
+        let memory = budget.or_else(memory_total_mib);
         self.quarters = asked.min(most_quarters(self.largest, memory));
         if self.quarters < asked {
             let memory = memory.map_or(String::new(), |mib| format!(" and {mib} MiB of memory"));
@@ -2835,6 +2842,16 @@ impl Gles {
     /// SAFETY: on the GL thread
     unsafe fn native(&mut self, depth: bool, width: u32, height: u32) -> Result<(glow::Texture, glow::Framebuffer), String> {
         if let Some(&made) = self.natives.get(&(depth, width, height)) {
+            return Ok(made);
+        }
+        // blitted, so with no framebuffer of its own
+        #[cfg(feature = "vulkan")]
+        if vulkan() {
+            let made = vk(|vk| {
+                let texture = vk.reserve_texture();
+                vk.storage(texture, if depth { glow::DEPTH24_STENCIL8 } else { glow::RGBA8 }, (width, height), 1, false, None).map(|_| (texture, vk.reserve_framebuffer()))
+            })?;
+            self.natives.insert((depth, width, height), made);
             return Ok(made);
         }
         let gl = &self.gl;
@@ -2864,11 +2881,24 @@ impl Gles {
         let (width, height, kind) = (self.surfaces[index].width, self.surfaces[index].height, self.surfaces[index].kind);
         let depth = matches!(kind, Kind::Depth(_));
         let native = self.native(depth, width, height)?;
+        let quarters = self.quarters;
+        let rect = move |(bottom, count): (u32, u32)| {
+            let big = |length: u32| (length * quarters / 4) as i32;
+            let (small, big) = ([0, bottom as i32, width as i32, (bottom + count) as i32], [0, big(bottom), big(width), big(bottom + count)]);
+            if up { (small, big) } else { (big, small) }
+        };
+        #[cfg(feature = "vulkan")]
+        if vulkan() {
+            let texture = self.surfaces[index].texture;
+            let (from, to) = if up { (native.0, texture) } else { (texture, native.0) };
+            let rects: Vec<[i32; 8]> = rows.iter().map(|&rows| rect(rows)).map(|(a, b)| [a[0], a[1], a[2], a[3], b[0], b[1], b[2], b[3]]).collect();
+            vk(|vk| vk.blit(from, to, &rects))?;
+            return Ok(native);
+        }
         let surface = if depth { self.framebuffer(None, Some(index))? } else { self.framebuffer(Some(index), None)? };
         let (from, to) = if up { (native.1, surface) } else { (surface, native.1) };
         let mask = if depth { glow::DEPTH_BUFFER_BIT | glow::STENCIL_BUFFER_BIT } else { glow::COLOR_BUFFER_BIT };
         disturb();
-        let (big_width, small_width) = (self.up(width) as i32, width as i32);
         let gl = &self.gl;
         gl.bind_framebuffer(glow::READ_FRAMEBUFFER, Some(from));
         gl.bind_framebuffer(glow::DRAW_FRAMEBUFFER, Some(to));
@@ -2876,9 +2906,8 @@ impl Gles {
         gl.color_mask(true, true, true, true);
         gl.depth_mask(true);
         gl.stencil_mask(0xFF);
-        for &(bottom, count) in rows {
-            let (small, big) = ([0, bottom as i32, small_width, (bottom + count) as i32], [0, self.up(bottom) as i32, big_width, self.up(bottom + count) as i32]);
-            let (a, b) = if up { (small, big) } else { (big, small) };
+        for &rows in rows {
+            let (a, b) = rect(rows);
             gl.blit_framebuffer(a[0], a[1], a[2], a[3], b[0], b[1], b[2], b[3], mask, glow::NEAREST);
         }
         gl.bind_framebuffer(glow::FRAMEBUFFER, None);
@@ -3109,6 +3138,37 @@ impl Gles {
         if old.is_empty() {
             return Ok(());
         }
+        self.let_go_of(memory, &old)?;
+        log::debug!("let go of {} surfaces nothing used for {keep} batches, {} left", old.len(), self.surfaces.len());
+        Ok(())
+    }
+
+    /// every surface written back and let go of, and from the next draw on
+    /// drawn at quarters.
+    #[cfg(feature = "vulkan")]
+    fn rescale<M: GpuMemory>(&mut self, memory: &mut M, quarters: u32) -> Result<(), String> {
+        let all: Vec<usize> = (0..self.surfaces.len()).collect();
+        self.let_go_of(memory, &all)?;
+        self.quarters = quarters;
+        Ok(())
+    }
+
+    /// Vulkan out of memory: room made, and when it runs out again soon
+    /// after, the surfaces drawn a whole step smaller.
+    #[cfg(feature = "vulkan")]
+    fn out_of_memory<M: GpuMemory>(&mut self, memory: &mut M) -> Result<(), String> {
+        if self.scaled() && self.room_made.is_some_and(|at| self.flushes - at < RETIRE_EVERY) {
+            let quarters = ((self.quarters - 1) / 4 * 4).max(4);
+            log::warn!("Vulkan ran out of memory drawing at {}x, drawing at {}x from now on", self.quarters as f32 / 4.0, quarters / 4);
+            return self.rescale(memory, quarters);
+        }
+        self.make_room("Vulkan ran out of memory");
+        Ok(())
+    }
+
+    /// the surfaces written back and let go of, with their framebuffers and
+    /// the copies made from them.
+    fn let_go_of<M: GpuMemory>(&mut self, memory: &mut M, old: &[usize]) -> Result<(), String> {
         let dirty = old.iter().copied().filter(|&i| self.surfaces[i].dirty.is_some()).collect();
         self.write_back(memory, dirty)?;
         let mut remap = vec![None; self.surfaces.len()];
@@ -3121,7 +3181,7 @@ impl Gles {
         }
         let (mut textures, mut framebuffers) = (Vec::new(), Vec::new());
         let mut ranges = Vec::new();
-        for &i in &old {
+        for &i in old {
             let s = &self.surfaces[i];
             textures.push(s.texture);
             for (texture, framebuffer) in [s.upright, s.packed].into_iter().flatten() {
@@ -3158,7 +3218,6 @@ impl Gles {
             i += 1;
             remap[i - 1].is_some()
         });
-        log::debug!("let go of {} surfaces nothing used for {keep} batches, {} left", old.len(), self.surfaces.len());
         let gl = self.gl;
         self.worker.post_keeping(move || {
             disturb();
@@ -3872,8 +3931,14 @@ impl Gles {
         flush_clears(Some(self.surfaces[index].texture));
         #[cfg(feature = "vulkan")]
         if vulkan() {
+            // drawn bigger, it comes down to the console's size first
+            let texture = match self.scaled() {
+                // SAFETY: on the GL thread
+                true => unsafe { self.through_native(index, false, &[(0, height)])? }.0,
+                false => self.surfaces[index].texture,
+            };
             let surface = &mut self.surfaces[index];
-            let data = vk(|vk| vk.read(surface.texture, 4))?;
+            let data = vk(|vk| vk.read(texture, 4))?;
             let mut pixels = vec![0u8; (width * height * 4) as usize];
             for (r, row) in pixels.chunks_exact_mut(height as usize * 4).enumerate() {
                 for (c, pixel) in row.chunks_exact_mut(4).enumerate() {
@@ -4723,7 +4788,7 @@ impl Gles {
                             log::error!("Vulkan could not upload a surface, {error}");
                         }
                     }
-                    return;
+                    return self.up_from_native(index, &ranges);
                 }
                 // SAFETY: the context is current and the staging covers the texture
                 unsafe {
@@ -4762,7 +4827,7 @@ impl Gles {
                             log::error!("Vulkan could not upload a depth surface, {error}");
                         }
                     }
-                    return;
+                    return self.up_from_native(index, &ranges);
                 }
                 // SAFETY: as above
                 unsafe {
@@ -4784,7 +4849,14 @@ impl Gles {
                 }
             }
         }
+        self.up_from_native(index, &ranges);
+    }
+
+    /// rows just uploaded into a surface drawn bigger's console-size twin,
+    /// drawn up into it.
+    fn up_from_native(&mut self, index: usize, ranges: &[(u32, u32)]) {
         if self.scaled() {
+            let height = self.surfaces[index].height;
             let rows: Vec<(u32, u32)> = ranges.iter().map(|&(from, to)| (height - to, to - from)).collect();
             // SAFETY: on the GL thread, as uploads are
             if let Err(error) = unsafe { self.through_native(index, true, &rows) } {
@@ -5323,9 +5395,9 @@ impl Gles {
             let _ = texture;
             match kind {
                 #[cfg(feature = "vulkan")]
-                Kind::Color(_) if vulkan() => data = vk(|vk| vk.read(texture, 4))?,
+                Kind::Color(_) if vulkan() => data = vk(|vk| vk.read(native.map_or(texture, |(native, _)| native), 4))?,
                 #[cfg(feature = "vulkan")]
-                Kind::Depth(_) if vulkan() => data = vk(|vk| vk.read_depth(texture))?,
+                Kind::Depth(_) if vulkan() => data = vk(|vk| vk.read_depth(native.map_or(texture, |(native, _)| native)))?,
                 Kind::Color(_) => {
                     let framebuffer = match native {
                         Some((_, framebuffer)) => framebuffer,
@@ -5711,6 +5783,10 @@ impl Gles {
         let (right, top) = (right.min(draw.width as i32), top.min(draw.height as i32));
         if empty || right <= left || top <= bottom {
             return Ok(());
+        }
+        #[cfg(feature = "vulkan")]
+        if vulkan() && crate::raster::vulkan::SHORT.swap(false, std::sync::atomic::Ordering::Relaxed) {
+            self.out_of_memory(memory)?;
         }
         if self.flushes >= self.retire_at {
             self.retire(memory)?;
@@ -6105,6 +6181,15 @@ impl Gles {
         }
         let gl = self.gl;
         self.worker.post_keeping(move || {
+            #[cfg(feature = "vulkan")]
+            if vulkan() {
+                for &(.., (width, height), from, to) in &copies {
+                    if let Err(error) = vk(|vk| vk.copy_rects(from, to, &[[0, 0, 0, 0, width, height]])) {
+                        log::error!("Vulkan could not copy an eye over the other, {error}");
+                    }
+                }
+                return;
+            }
             for &(.., from, to) in &copies {
                 flush_clears(Some(from));
                 flush_clears(Some(to));
