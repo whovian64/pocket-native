@@ -67,11 +67,18 @@ pack() {
         cp "$out/build-host/lib/clang/18/include/"$header "$dir/include/"
     done
     for part in llvm clang lld; do cp "$src/$part/LICENSE.TXT" "$dir/LICENSE-$part.txt"; done
-    # a zip for the app, which unzips it as Java can
-    rm -f "$out/llvm-$version-$1.zip"
-    (cd "$dir" && zip -qr -9 "$out/llvm-$version-$1.zip" .)
-    ls -l "$dir/bin/$3" "$out/llvm-$version-$1.zip"
-    sha256sum "$out/llvm-$version-$1.zip"
+    # the app's in zstd, a third smaller than a zip, the page's a zip
+    local packed="$out/llvm-$version-$1.zip"
+    rm -f "$packed"
+    if [ "$1" = android ]; then
+        packed="$out/llvm-$version-$1.tar.zst"
+        rm -f "$packed"
+        tar -C "$dir" --sort=name --owner=0 --group=0 --numeric-owner --mode=a+rX,u+w,go-w --mtime=@0 --format=ustar -cf - . | zstd -q --ultra -22 --long=27 -o "$packed"
+    else
+        (cd "$dir" && zip -qr -9 "$packed" .)
+    fi
+    ls -l "$dir/bin/$3" "$packed"
+    sha256sum "$packed"
 }
 
 for target in "$@"; do

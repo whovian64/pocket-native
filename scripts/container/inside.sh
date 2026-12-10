@@ -164,7 +164,7 @@ python3 tools/banner.py "$game" "$pn/games/$id" || echo "== no icon or banner ta
 rm -rf "${pn:?}/games/${id:?}/vertex"
 [ -f /work/vertex/vertex.txt ] && mkdir -p "$pn/games/$id/vertex" && cp /work/vertex/vertex.txt /work/vertex/*.pica "$pn/games/$id/vertex/"
 [ -f /work/vertex/precache.txt ] && [ -d "$pn/games/$id/vertex" ] && cp /work/vertex/precache.txt "$pn/games/$id/vertex/"
-rm -f /work/game.*
+rm -rf /work/game.* "/work/recomp/${id:?}"
 # FAT cards and Windows take no colons and a few other characters in a name
 launcher="$top/$(printf %s "${name:-$id}" | sed 's/: / - /g; s/[\\/:*?"<>|]//g').sh"
 printf '#!/bin/bash\nexec "$(dirname "$0")/pocket-native/run.sh" %s\n' "$id" > "$launcher"
