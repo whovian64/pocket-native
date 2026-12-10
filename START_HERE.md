@@ -237,7 +237,7 @@ The buttons you need right away:
   **L3 and R2** together.
 - **FN + Start** quits (**L3 + Start** without FN).
 - The **right stick** moves a cursor over the bottom screen, **R2**
-  touches it. Only one stick? **Controls > Left stick > Touch cursor**.
+  touches it. Only one stick? **Controls > Sticks > Left stick > Touch cursor**.
 
 The full list of controls is in the [README](README.md#controls).
 

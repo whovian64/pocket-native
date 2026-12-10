@@ -91,7 +91,7 @@ working or not, with the game's `log.txt`.
 | Anbernic RG DS and RG DS Plus | RK3568, Mali-G52, two screens | ROCKNIX, BananaOS, Android | Both screens and both touch screens. Played under ROCKNIX: Pokémon Alpha Sapphire at full speed. Anbernic's own Linux not yet: one screen only, buttons not found |
 | TrimUI handhelds | PowerVR | TrimUI's own firmware | Draws on the PowerVR GPU since 0.6.0 ([#70](https://github.com/whovian64/pocket-native/pull/70), AleWiccan) |
 | MagicX Zero 40 | | | Its portrait panel is handled, both screens using the whole of it ([#88](https://github.com/whovian64/pocket-native/issues/88)) |
-| One-stick handhelds (Dgame, Miniloong Pocket 1 ...) | | | **Controls > Left stick > Touch cursor** puts the touch cursor on the only stick |
+| One-stick handhelds (Dgame, Miniloong Pocket 1 ...) | | | **Controls > Sticks > Left stick > Touch cursor** puts the touch cursor on the only stick |
 | AYN Thor | Snapdragon 8 Gen 2, two screens | Android | Works, both screens |
 | Android phones | | Android | Works, with touch controls or a gamepad |
 
@@ -147,15 +147,15 @@ report.
 | A / B / X / Y | A / B / X / Y |
 | L1 / R1 | L / R |
 | D-pad | D-pad |
-| Left stick | Circle pad, or the D-pad or the touch cursor (**Controls > Left stick**) |
-| Right stick | Moves the touch cursor |
+| Left stick | Circle pad, or the D-pad, the touch cursor or the C-stick (**Controls > Sticks**) |
+| Right stick | Moves the touch cursor, or is the C-stick, circle pad or D-pad (**Controls > Sticks**) |
 | R2 | Touches the bottom screen under the cursor |
 | R3 | Switches the right stick to the C-stick, with L2 and R2 as ZL and ZR, and back |
 | Touch screen | Touches the bottom screen where it is shown (RG DS under ROCKNIX, Android) |
 | L2 held + right stick | Tilts the console, for games that use motion. On Android, tilting the device does too |
 | Start / Select | Start / Select |
 
-| Hotkey | Does |
+| Shortcut | Does |
 |---|---|
 | Tap FN, or L3 + R2 | Opens the menu and pauses |
 | FN + Start | Quits |
@@ -163,10 +163,24 @@ report.
 | FN + R1 | Switches between both screens and one big screen |
 | FN + Select | Switches the D-pad between D-pad, circle pad and touch cursor |
 
-On a handheld with no FN button, L3 does what FN does.
+On a handheld with no FN button, L3 does what FN does. These are the
+defaults, and the menu can change all of them:
 
-**Controls > Button mapping** puts any of your handheld's buttons on each
-3DS button, for each game.
+- **Controls > Buttons** puts any of your handheld's buttons, or a stick
+  pushed one way, on each 3DS button, the D-pad, the circle pad, the New
+  3DS's ZL, ZR and C-stick, and touching. Pick a row, press A, then press
+  the button; B cancels and X clears it. **Editing** at the top switches
+  between this game's buttons and those of every game: a game takes its
+  own where it has them and every game's for the rest. Mappings from
+  earlier versions should keep working as they were.
+- **Controls > Sticks** sets what each stick moves, turns it the other way
+  and sets how far it goes before it counts (its dead zone).
+- **Controls > Shortcuts** changes the combos above, or turns them off:
+  pick one, press A, hold the new buttons and let go. A button alone works
+  on a quick tap. There are a few new ones too, with nothing on them yet:
+  the next layout and showing the fps. A tap of FN always opens the menu
+  whatever you set, and its own shortcut can't be turned off, for
+  handhelds with no FN.
 
 On Android, the touch controls cover all of this, with a Menu button in
 place of FN, and a C-stick with ZL and ZR for New 3DS games. They hide
@@ -188,9 +202,9 @@ Every setting has a line of help at the bottom of the menu.
 - **Device:** the touch controls on Android and **Edit touch controls**,
   touch cursor speed, the touch cursor shown or hidden (on two screens
   Auto shows it only while the stick moves it), and Play Coins
-- **Controls:** Nintendo or Xbox A/B, the left stick as circle pad, D-pad
-  or touch cursor, the D-pad's job, the right stick as touch cursor or
-  C-stick, tilt directions, and **Button mapping**
+- **Controls:** **Buttons** (this game's or every game's), **Sticks** (what
+  each one moves, turned the other way, dead zone, and the D-pad's job),
+  **Shortcuts**, Nintendo or Xbox A/B, and tilt directions
 - **This game:** options from the game's profile, where it has some, and
   **Cheats**, each on or off, with **Import cheats**
 - **Advanced settings**, **Reset** and **Quit**
