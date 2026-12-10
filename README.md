@@ -178,9 +178,9 @@ defaults, and the menu can change all of them:
 - **Controls > Shortcuts** changes the combos above, or turns them off:
   pick one, press A, hold the new buttons and let go. A button alone works
   on a quick tap. There are a few new ones too, with nothing on them yet:
-  the next layout and showing the fps. A tap of FN always opens the menu
-  whatever you set, and its own shortcut can't be turned off, for
-  handhelds with no FN.
+  the next layout, showing the fps and fast forward. A tap of FN always
+  opens the menu whatever you set, and its own shortcut can't be turned
+  off, for handhelds with no FN.
 
 On Android, the touch controls cover all of this, with a Menu button in
 place of FN, and a C-stick with ZL and ZR for New 3DS games. They hide
@@ -196,8 +196,10 @@ Every setting has a line of help at the bottom of the menu.
   and more), aspect ratio, render resolution (Native up to 10x), smooth
   scaling, frame interpolation, rotation, the fps counter, clock and
   battery, shader and saving popups, and **Speed**, kept per game: frame
-  cap (20, 30 or 60), power (saver, balanced, performance), skip bottom
-  screen, skip right eye, skip hidden frames and frame skip
+  cap (20, 30 or 60, and 90, 120 or Unlimited on a faster display),
+  power (saver, balanced, performance), skip bottom screen, skip right
+  eye, skip hidden frames and frame skip, and fast forward's speed, the
+  same for every game
 - **Device:** the touch controls on Android and **Edit touch controls**,
   touch cursor speed, the touch cursor shown or hidden (on two screens
   Auto shows it only while the stick moves it), Play Coins, and on
@@ -234,10 +236,15 @@ and the third core is a bit slower.
 off, a little bigger than the whole of it would be: on a 4:3 panel the
 top screen fills it.
 
-**Frame interpolation** draws an in-between picture for a game running
-below the target, up to 30 or 60 fps. It follows motion in 16 pixel
-blocks, so slow scenes come out smooth and fast ones can smear thin
-details. It's off by default.
+**Frame interpolation** draws in-between pictures for a game running
+below the frame cap: a 30 fps game at 60, or a 60 fps game at 90 or 120
+on a display that fast. It follows motion in 16 pixel blocks, so slow
+scenes come out smooth and fast ones can smear thin details. It's off by
+default.
+
+**Fast forward** has no buttons until you set some under **Controls >
+Shortcuts**. It runs the game at 2x, 3x, 4x or as fast as it goes, set
+under **Settings > Speed**, and the sound skips along with it.
 
 **Typing.** A game that asks for a name or other text opens a keyboard
 over the bottom screen, the game waiting under it: the d-pad and A type,
