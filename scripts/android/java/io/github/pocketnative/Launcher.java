@@ -22,6 +22,12 @@ import android.graphics.drawable.Icon;
 import android.graphics.drawable.StateListDrawable;
 import android.hardware.display.DisplayManager;
 import android.net.Uri;
+import android.opengl.EGL14;
+import android.opengl.EGLConfig;
+import android.opengl.EGLContext;
+import android.opengl.EGLDisplay;
+import android.opengl.EGLSurface;
+import android.opengl.GLES20;
 import android.os.Build;
 import android.os.Bundle;
 import android.os.Handler;
@@ -87,6 +93,7 @@ public final class Launcher extends Activity {
     private static final int PICK_KEYS = 4;
     private static final int EXPORT_FOLDER = 5;
     private static final int IMPORT_CHEATS = 6;
+    private static final int IMPORT_DRIVER = 7;
     /** a shortcut's intent: the game in the "game" extra, played at once. */
     private static final String PLAY_GAME = "io.github.pocketnative.PLAY";
     private static final String RELEASES = "https://api.github.com/repos/whovian64/pocket-native/releases/latest";
@@ -1853,6 +1860,22 @@ public final class Launcher extends Activity {
                 });
                 return said;
             });
+        } else if (request == IMPORT_DRIVER) {
+            inBackground("Adding", progress -> {
+                String said;
+                try {
+                    Drivers.choose(this, Drivers.install(this, uri));
+                    said = "Driver installed";
+                } catch (Drivers.NotDriver error) {
+                    said = "Not a driver";
+                }
+                runOnUiThread(() -> {
+                    if (tab == SETTINGS && "Device".equals(category)) {
+                        showSettings("Device");
+                    }
+                });
+                return said;
+            });
         } else if (request == PICK_KEYS) {
             inBackground("Adding", progress -> {
                 InputStream in = getContentResolver().openInputStream(uri);
@@ -2594,7 +2617,7 @@ public final class Launcher extends Activity {
     private List<Category> categories() {
         return java.util.Arrays.asList(
                 new Category("Display", "Orientation, aspect ratio, resolution, smooth scaling, screens", this::display),
-                new Category("Device", "Touch controls", this::device),
+                new Category("Device", "Touch controls and graphics", this::device),
                 new Category("Games and storage", "Where games are kept, the games' logs", this::storage),
                 new Category("About", "Pocket Native " + version() + (updateOut == null ? ", updates" : ", " + updateOut + " is out"), this::about));
     }
@@ -2671,7 +2694,105 @@ public final class Launcher extends Activity {
                 new String[] {"On", "Off"}, "false".equals(setting("touch_controls", "true")) ? 1 : 0, true,
                 which -> putSetting("touch_controls", which == 0 ? "true" : "false")));
         page.addView(help("To move and size them, Edit touch controls is in the menu in game, the Menu button or Back, for the way the phone is held then."));
+        page.addView(heading("Graphics"));
+        boolean vulkan = "vulkan".equals(setting("renderer", "\"gles\"").replace("\"", ""));
+        page.addView(choice("Graphics API", "Vulkan may be faster on some devices.", new String[] {"OpenGL ES", "Vulkan"}, vulkan ? 1 : 0, true,
+                which -> {
+                    try {
+                        Drivers.useRenderer(this, which == 1 ? "vulkan" : "gles");
+                    } catch (IOException error) {
+                        Toast.makeText(this, "That did not work: " + error.getMessage(), Toast.LENGTH_LONG).show();
+                    }
+                    showSettings("Device");
+                }));
+        if (adreno()) {
+            List<String> drivers = Drivers.list(this);
+            if (vulkan) {
+                String[] labels = new String[drivers.size()];
+                for (int i = 0; i < labels.length; i++) {
+                    labels[i] = Drivers.label(this, drivers.get(i));
+                }
+                page.addView(pick("GPU driver", "Vulkan driver to use.", labels, drivers.indexOf(Drivers.chosen(this)), which -> {
+                    try {
+                        Drivers.choose(this, drivers.get(which));
+                    } catch (IOException error) {
+                        Toast.makeText(this, "That did not work: " + error.getMessage(), Toast.LENGTH_LONG).show();
+                    }
+                }));
+            }
+            page.addView(button("Import driver", v -> startActivityForResult(openable(), IMPORT_DRIVER)), across());
+            page.addView(help("Pick a driver .zip or .so file."));
+            boolean added = drivers.size() > 2;
+            Button delete = button("Delete driver", v -> deleteDriver());
+            delete.setEnabled(added);
+            delete.setAlpha(added ? 1f : 0.4f);
+            page.addView(delete, across());
+            page.addView(help(added ? "Remove a driver you added." : "No drivers added yet."));
+        }
         page.addView(note("Changes take effect the next time a game starts. More settings are in the menu in game."));
+    }
+
+    /** an added driver gone, picked from a list and asked about first; the built-in one stays. */
+    private void deleteDriver() {
+        List<String> added = new ArrayList<>(Drivers.list(this));
+        added.remove("system");
+        added.remove(Drivers.BUILT_IN);
+        String[] labels = new String[added.size()];
+        for (int i = 0; i < labels.length; i++) {
+            labels[i] = Drivers.label(this, added.get(i));
+        }
+        new AlertDialog.Builder(this).setTitle("Delete driver")
+                .setItems(labels, (list, which) -> new AlertDialog.Builder(this).setTitle("Delete " + labels[which] + "?")
+                        .setMessage("Games using it switch to the system driver.")
+                        .setPositiveButton("Delete", (dialog, button) -> {
+                            try {
+                                Drivers.delete(this, added.get(which));
+                            } catch (IOException error) {
+                                Toast.makeText(this, "That did not work: " + error.getMessage(), Toast.LENGTH_LONG).show();
+                            }
+                            showSettings("Device");
+                        })
+                        .setNegativeButton("Cancel", null).show())
+                .setNegativeButton("Cancel", null).show();
+    }
+
+    /** whether the GPU is an Adreno, as GL names it to the game, asked once. */
+    private static Boolean adreno;
+
+    private static boolean adreno() {
+        if (adreno == null) {
+            adreno = glRenderer().contains("Adreno");
+        }
+        return adreno;
+    }
+
+    /** GL_RENDERER, from a context made for it and let go. */
+    private static String glRenderer() {
+        EGLDisplay display = EGL14.eglGetDisplay(EGL14.EGL_DEFAULT_DISPLAY);
+        int[] version = new int[2];
+        if (display == EGL14.EGL_NO_DISPLAY || !EGL14.eglInitialize(display, version, 0, version, 1)) {
+            return "";
+        }
+        int[] wanted = {EGL14.EGL_RENDERABLE_TYPE, EGL14.EGL_OPENGL_ES2_BIT, EGL14.EGL_SURFACE_TYPE, EGL14.EGL_PBUFFER_BIT, EGL14.EGL_NONE};
+        EGLConfig[] configs = new EGLConfig[1];
+        int[] found = new int[1];
+        if (!EGL14.eglChooseConfig(display, wanted, 0, configs, 0, 1, found, 0) || found[0] < 1) {
+            return "";
+        }
+        EGLContext context = EGL14.eglCreateContext(display, configs[0], EGL14.EGL_NO_CONTEXT, new int[] {EGL14.EGL_CONTEXT_CLIENT_VERSION, 2, EGL14.EGL_NONE}, 0);
+        EGLSurface surface = EGL14.eglCreatePbufferSurface(display, configs[0], new int[] {EGL14.EGL_WIDTH, 1, EGL14.EGL_HEIGHT, 1, EGL14.EGL_NONE}, 0);
+        String renderer = null;
+        if (context != EGL14.EGL_NO_CONTEXT && surface != EGL14.EGL_NO_SURFACE && EGL14.eglMakeCurrent(display, surface, surface, context)) {
+            renderer = GLES20.glGetString(GLES20.GL_RENDERER);
+            EGL14.eglMakeCurrent(display, EGL14.EGL_NO_SURFACE, EGL14.EGL_NO_SURFACE, EGL14.EGL_NO_CONTEXT);
+        }
+        if (surface != EGL14.EGL_NO_SURFACE) {
+            EGL14.eglDestroySurface(display, surface);
+        }
+        if (context != EGL14.EGL_NO_CONTEXT) {
+            EGL14.eglDestroyContext(display, context);
+        }
+        return renderer == null ? "" : renderer;
     }
 
     private void storage(LinearLayout page) {
