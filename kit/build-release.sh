@@ -47,18 +47,20 @@ rm -f "$out/pocket-native-handheld-$version-aarch64.zip" && (cd "$work/handheld"
 # window for when there's no kit around
 pack() {
     git -C "$repo" archive --format=tar HEAD | python3 -c '
-import os, struct, sys, tarfile
-def add(pack, name, mode, data):
+import os, struct, sys, tarfile, zlib
+pack = bytearray()
+def add(name, mode, data):
     name = name.encode()
-    pack.write(struct.pack("<I", len(name)) + name + struct.pack("<IQ", mode, len(data)) + data)
-with tarfile.open(fileobj=sys.stdin.buffer, mode="r|") as kit, open(sys.argv[1], "wb") as pack:
+    pack.extend(struct.pack("<I", len(name)) + name + struct.pack("<IQ", mode, len(data)) + data)
+with tarfile.open(fileobj=sys.stdin.buffer, mode="r|") as kit:
     for item in kit:
         if item.isfile():
-            add(pack, item.name, item.mode, kit.extractfile(item).read())
-    for root, _, files in os.walk(sys.argv[2]):
-        for name in sorted(files):
-            path = os.path.join(root, name)
-            add(pack, "bin/" + os.path.relpath(path, sys.argv[2]).replace(os.sep, "/"), 0o755, open(path, "rb").read())
+            add(item.name, item.mode, kit.extractfile(item).read())
+for root, _, files in os.walk(sys.argv[2]):
+    for name in sorted(files):
+        path = os.path.join(root, name)
+        add("bin/" + os.path.relpath(path, sys.argv[2]).replace(os.sep, "/"), 0o755, open(path, "rb").read())
+open(sys.argv[1], "wb").write(zlib.compress(pack, 9))
 ' "$work/kit-$1.pack" "$work/bin/$1"
 }
 pack linux
@@ -66,4 +68,8 @@ pack windows
 POCKET_NATIVE_KIT_PACK=/work/kit-linux.pack run "$linux" sh -c 'cd /src && cargo build -q --release --locked -p pocket-native-kit && strip -o /work/pocket-native-kit $CARGO_TARGET_DIR/release/pocket-native-kit'
 POCKET_NATIVE_KIT_PACK=/work/kit-windows.pack run localhost/pocket-native-kit-windows sh -c 'cd /src && cargo build -q --release --locked --target x86_64-pc-windows-gnu -p pocket-native-kit && x86_64-w64-mingw32-strip -o /work/pocket-native-kit.exe $CARGO_TARGET_DIR/x86_64-pc-windows-gnu/release/pocket-native-kit.exe'
 mv "$work/pocket-native-kit" "$work/pocket-native-kit.exe" "$out/"
+# again without the kit, for the kit zip, which has it beside them
+mkdir -p "$work/bare"
+run "$linux" sh -c 'cd /src && cargo build -q --release --locked -p pocket-native-kit && strip -o /work/bare/pocket-native-kit $CARGO_TARGET_DIR/release/pocket-native-kit'
+run localhost/pocket-native-kit-windows sh -c 'cd /src && cargo build -q --release --locked --target x86_64-pc-windows-gnu -p pocket-native-kit && x86_64-w64-mingw32-strip -o /work/bare/pocket-native-kit.exe $CARGO_TARGET_DIR/x86_64-pc-windows-gnu/release/pocket-native-kit.exe'
 ls -l "$out/pocket-native-kit" "$out/pocket-native-kit.exe" "$out/pocket-native-bin-$version-linux.tar.gz" "$out/pocket-native-bin-$version-windows.zip" "$out/pocket-native-handheld-$version-aarch64.zip"

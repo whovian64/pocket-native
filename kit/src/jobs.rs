@@ -65,7 +65,7 @@ pub fn kit_root() -> Result<PathBuf, String> {
     }
 }
 
-/// the kit packed into the program by kit/build-release.sh: each file's
+/// the kit packed into the program by kit/build-release.sh, deflated: each file's
 /// path length, path, mode and size, then its bytes.
 static PACK: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/kit.pack"));
 
@@ -85,7 +85,8 @@ fn unpack() -> std::io::Result<PathBuf> {
     if std::fs::read_to_string(kit.join(".pack")).is_ok_and(|had| had == stamp) {
         return Ok(kit);
     }
-    unpack_into(PACK, &kit)?;
+    let pack = miniz_oxide::inflate::decompress_to_vec_zlib(PACK).map_err(|_| std::io::Error::other("the pack doesn't inflate"))?;
+    unpack_into(&pack, &kit)?;
     if !kit.join("kit.txt").exists() {
         std::fs::write(kit.join("kit.txt"), format!("out={}\n", home.join("Pocket Native").display()))?;
     }

@@ -2526,6 +2526,7 @@ name = "pocket-native-kit"
 version = "0.6.6"
 dependencies = [
  "eframe",
+ "miniz_oxide 0.8.9",
  "rfd",
  "winit",
  "zakuro-fs",
