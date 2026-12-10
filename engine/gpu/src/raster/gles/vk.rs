@@ -105,7 +105,7 @@ struct Program {
     fragment: vk::ShaderModule,
     stages: [u64; 2],
     inputs: usize,
-    pipelines: HashMap<(Baked, vk::RenderPass, [u8; 16]), vk::Pipeline>,
+    pipelines: rustc_hash::FxHashMap<(Baked, vk::RenderPass, [u8; 16]), vk::Pipeline>,
 }
 
 enum Doomed {
@@ -323,7 +323,7 @@ pub(super) struct VkExec {
     tables_at: usize,
     last_uniforms: Option<(u64, u64, usize)>,
     last_shading: Option<(u64, u64, usize)>,
-    table_sets: HashMap<u64, (u64, usize)>,
+    table_sets: rustc_hash::FxHashMap<u64, (u64, usize)>,
     clears: Vec<(NonZeroU32, Kind, Vec<u8>)>,
     current: [[f32; 4]; 16],
     current_at: [Option<(u64, usize)>; 16],
@@ -656,7 +656,7 @@ impl VkExec {
             tables_at,
             last_uniforms: None,
             last_shading: None,
-            table_sets: HashMap::new(),
+            table_sets: Default::default(),
             clears: Vec::new(),
             current: [[0.0, 0.0, 0.0, 1.0]; 16],
             current_at: [None; 16],
@@ -1063,7 +1063,7 @@ impl VkExec {
         let stages = [fnv(&["vertex", vertex]), fnv(&["fragment", fragment])];
         let vertex = self.module(stages[0], naga::ShaderStage::Vertex, vertex)?;
         let fragment = self.module(stages[1], naga::ShaderStage::Fragment, fragment).inspect_err(|_| self.let_go(stages[0]))?;
-        Ok(glow::NativeProgram(self.programs.insert(Program { vertex, fragment, stages, inputs, pipelines: HashMap::new() })))
+        Ok(glow::NativeProgram(self.programs.insert(Program { vertex, fragment, stages, inputs, pipelines: Default::default() })))
     }
 
     /// a stage's module, shared by the programs with its source
