@@ -171,7 +171,7 @@ const LAYOUTS: [(Layout, bool, &str); 7] = [
     (Layout::Original, false, "Original size"),
 ];
 const CAPS: [u32; 3] = [20, 30, 60];
-const RESOLUTIONS: [f32; 11] = [1.0, 1.25, 1.5, 1.75, 2.0, 2.25, 2.5, 2.75, 3.0, 3.25, 3.5];
+const RESOLUTIONS: [f32; 10] = [1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0, 10.0];
 /// the languages and regions in cfg's order.
 const LANGUAGES: [&str; 12] = ["Japanese", "English", "French", "German", "Italian", "Spanish", "Chinese (simplified)", "Korean", "Dutch", "Portuguese", "Russian", "Chinese (traditional)"];
 const REGIONS: [&str; 7] = ["Japan", "USA", "Europe", "Australia", "China", "Korea", "Taiwan"];
@@ -256,7 +256,7 @@ fn label(field: Field, settings: &Settings, game: &GameSettings, profile: &Profi
             }
             .into(),
         ),
-        Field::Resolution => ("Resolution", if settings.resolution == 1.0 { "Native".into() } else { format!("{}x", settings.resolution) }),
+        Field::Resolution => ("Resolution", format!("{}x", settings.resolution)),
         Field::Smooth => ("Smooth scaling", if settings.smooth { "On" } else { "Off" }.into()),
         Field::Stretch => (
             "Fill the display",
@@ -359,6 +359,8 @@ fn change(field: Field, by: isize, settings: &mut Settings, game: &mut GameSetti
             (settings.layout, settings.swapped) = (layout, swapped);
         }
         Field::Aspect => settings.aspect = step(&Aspect::ALL, settings.aspect, by),
+        // one saved between them, as 1.5, steps to the whole one that way
+        Field::Resolution if settings.resolution.fract() != 0.0 => settings.resolution = if by > 0 { settings.resolution.ceil() } else { settings.resolution.floor() },
         Field::Resolution => settings.resolution = step(&RESOLUTIONS, settings.resolution, by),
         Field::Smooth => settings.smooth = !settings.smooth,
         Field::Stretch => {

@@ -168,8 +168,9 @@ pub struct Settings {
     /// rather than keep their shape with bars.
     pub stretched: Stretch,
     pub aspect: Aspect,
-    /// how many times the console's resolution the GPU draws at, in
-    /// quarters from 1 to 3.5, from the next start.
+    /// how many times the console's resolution the GPU draws at, 1 to 10,
+    /// from the next start.
+    #[serde(deserialize_with = "resolution")]
     pub resolution: f32,
     /// pictures a second the panel is filled up to with ones halfway
     /// between each two of the top screen's, 30 or 60, 0 for none.
@@ -498,6 +499,11 @@ pub fn config_dir() -> PathBuf {
     }
     let base = std::env::var_os("XDG_CONFIG_HOME").map(PathBuf::from).or_else(|| std::env::var_os("HOME").map(|home| Path::new(&home).join(".config")));
     base.unwrap_or_else(|| ".".into()).join("pocket-native")
+}
+
+/// a resolution from the file, kept to the menu's 1 to 10 times.
+fn resolution<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<f32, D::Error> {
+    Ok(f32::deserialize(deserializer)?.max(1.0).min(10.0))
 }
 
 pub fn load<T: for<'de> Deserialize<'de> + Default>(path: &Path) -> T {
