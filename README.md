@@ -192,7 +192,7 @@ Every setting has a line of help at the bottom of the menu.
   or touch cursor, the D-pad's job, the right stick as touch cursor or
   C-stick, tilt directions, and **Button mapping**
 - **This game:** options from the game's profile, where it has some, and
-  its cheats
+  **Cheats**, each on or off, with **Import cheats**
 - **Advanced settings**, **Reset** and **Quit**
 
 The layout and which screen is on top are kept per game, a game played
@@ -233,6 +233,18 @@ folder in the game's `data` folder, next to its `log.txt`: what the pack
 puts in `load/textures/<title id>/`, its PNGs and `pack.json`. It needs
 the GPU drawing, and its pictures take memory, so a big pack may be too
 much for a handheld with 1 GB.
+
+**Cheats.** Cheats are kept the way Citra and Azahar keep them: one file
+per game named after its title id, `cheats/<title id>.txt` in the game's
+folder, with Gateway (Action Replay) codes and a `*citra_enabled` line on
+the ones that are on, so the same file should work in either. To add
+some, put Citra's or Azahar's file for the game, or their whole `cheats`
+folder, in a `cheats` folder beside `games` (`pocket-native/cheats/` on a
+Linux handheld), then pick **This game > Cheats > Import cheats**. It
+adds the ones the game doesn't have yet and leaves the rest, on or off,
+as they are. A `cheats.txt` put in the game's folder is taken in when
+the game starts. Codes that change the game's own code don't do anything
+here, since that code runs recompiled; the menu marks them.
 
 ## For developers
 

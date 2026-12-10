@@ -1,34 +1,139 @@
 //! Gateway (Action Replay) codes, as Citra's and Azahar's cheat files hold
 //! them, run against the game's memory once a frame.
 
-/// a cheat from the file: its name, whether the file has it on, and its
-/// codes, two words each.
-#[derive(Debug, Clone, PartialEq)]
+/// what marks a cheat that is on in its file.
+const ENABLED: &str = "*citra_enabled";
+
+/// a cheat from the file: its name, whether the file has it on, its notes,
+/// its lines as the file has them, and the two words of each that reads as
+/// a code.
+#[derive(Debug, Clone, PartialEq, Default)]
 pub struct Cheat {
     pub name: String,
     pub enabled: bool,
+    pub notes: Vec<String>,
+    pub codes: Vec<String>,
     pub lines: Vec<(u32, u32)>,
 }
 
-/// the cheats in a file: "[name]", "*citra_enabled" for one that is on,
-/// then a code a line, two words in hex. anything else is left out.
+impl Cheat {
+    /// the same cheat but for being on or off.
+    pub fn same(&self, other: &Cheat) -> bool {
+        (&self.name, &self.notes, &self.codes) == (&other.name, &other.notes, &other.codes)
+    }
+}
+
+fn words(line: &str) -> Option<(u32, u32)> {
+    let (first, second) = line.split_once(char::is_whitespace)?;
+    Some((u32::from_str_radix(first, 16).ok()?, u32::from_str_radix(second.trim(), 16).ok()?))
+}
+
+/// the cheats in a file, read as Azahar reads them: "[name]", then
+/// "*citra_enabled" for one that is on, "*" and a note, and a code a line,
+/// two words in hex. a line that isn't one is kept, and skipped when it
+/// runs, and a cheat with no lines is left out.
 pub fn parse(text: &str) -> Vec<Cheat> {
-    let mut cheats: Vec<Cheat> = Vec::new();
-    for line in text.lines().map(str::trim) {
-        if let Some(name) = line.strip_prefix('[').and_then(|rest| rest.strip_suffix(']')) {
-            cheats.push(Cheat { name: name.trim().to_owned(), enabled: false, lines: Vec::new() });
-            continue;
-        }
-        let Some(cheat) = cheats.last_mut() else { continue };
-        if line == "*citra_enabled" {
-            cheat.enabled = true;
-        } else if let Some((first, second)) = line.split_once(char::is_whitespace) {
-            if let (Ok(first), Ok(second)) = (u32::from_str_radix(first, 16), u32::from_str_radix(second.trim(), 16)) {
-                cheat.lines.push((first, second));
+    let mut cheats = Vec::new();
+    let mut cheat = Cheat::default();
+    for line in text.trim_start_matches('\u{feff}').lines() {
+        let line = line.replace('\0', "");
+        let line = line.trim();
+        if line.len() >= 2 && line.starts_with('[') {
+            let name = line[1..].strip_suffix(']').unwrap_or(&line[1..]).trim().to_owned();
+            let done = std::mem::replace(&mut cheat, Cheat { name, ..Cheat::default() });
+            if !done.codes.is_empty() {
+                cheats.push(done);
             }
+        } else if line == ENABLED {
+            cheat.enabled = true;
+        } else if let Some(note) = line.strip_prefix('*') {
+            cheat.notes.push(note.to_owned());
+        } else if !line.is_empty() {
+            cheat.lines.extend(words(line));
+            cheat.codes.push(line.to_owned());
         }
     }
+    if !cheat.codes.is_empty() {
+        cheats.push(cheat);
+    }
     cheats
+}
+
+/// the file of the cheats, as Azahar writes one.
+pub fn file(cheats: &[Cheat]) -> String {
+    let mut text = String::new();
+    for cheat in cheats {
+        text.push_str(&format!("[{}]\n", cheat.name));
+        if cheat.enabled {
+            text.push_str(ENABLED);
+            text.push('\n');
+        }
+        for note in &cheat.notes {
+            text.push_str(&format!("*{note}\n"));
+        }
+        for code in &cheat.codes {
+            text.push_str(code);
+            text.push('\n');
+        }
+        text.push('\n');
+    }
+    text
+}
+
+/// adds the cheats whose names the list doesn't have, on or off as they
+/// come, and gives how many.
+pub fn merge(into: &mut Vec<Cheat>, from: Vec<Cheat>) -> usize {
+    let before = into.len();
+    for cheat in from {
+        if !into.iter().any(|have| have.name == cheat.name) {
+            into.push(cheat);
+        }
+    }
+    into.len() - before
+}
+
+/// whether a cheat writes into code, the game's own: what a recompiled game
+/// never reads again. an offset from a pointer can't be known before it
+/// runs, writes after one are left out.
+pub fn writes_into(lines: &[(u32, u32)], code: &std::ops::Range<u32>) -> bool {
+    let (mut offset, mut at) = (Some(0u32), 0);
+    while at < lines.len() {
+        let (first, value) = lines[at];
+        at += 1;
+        let addr = offset.map(|offset| (first & 0x0FFF_FFFF).wrapping_add(offset));
+        let to = match first >> 28 {
+            0x0..=0x2 => addr,
+            0xE => {
+                at += (value as usize).div_ceil(8);
+                addr
+            }
+            0xB => {
+                offset = None;
+                None
+            }
+            0xD => match first >> 24 {
+                0xD2 => {
+                    offset = Some(0);
+                    None
+                }
+                0xD3 => {
+                    offset = Some(value);
+                    None
+                }
+                0xDC => {
+                    offset = offset.map(|offset| offset.wrapping_add(value));
+                    None
+                }
+                0xD6..=0xD8 => offset.map(|offset| value.wrapping_add(offset)),
+                _ => None,
+            },
+            _ => None,
+        };
+        if to.is_some_and(|to| code.contains(&to)) {
+            return true;
+        }
+    }
+    false
 }
 
 /// the game's memory as cheats see it: unmapped reads as zero, writes there
@@ -192,12 +297,50 @@ mod tests {
     }
 
     #[test]
-    fn a_file_gives_its_cheats_names_states_and_codes() {
-        let text = "[Max money]\n*citra_enabled\n*citra_notes a note\n00123456 0098967F\n\n[ Moon jump ]\nDD000000 00000002\n# not a code\n10001000 0000FFFF\nD0000000 00000000\n";
+    fn a_file_gives_its_cheats_names_states_notes_and_codes() {
+        let text = "[Max money]\n*citra_enabled\n*a note\n00123456 0098967F\n\n[ Moon jump ]\nDD000000 00000002\n# not a code\n10001000 0000FFFF\nD0000000 00000000\n[No codes]\n*nothing\n";
         let cheats = parse(text);
         assert_eq!(cheats.len(), 2);
-        assert_eq!((cheats[0].name.as_str(), cheats[0].enabled, cheats[0].lines.as_slice()), ("Max money", true, &[(0x0012_3456, 0x0098_967F)][..]));
-        assert_eq!((cheats[1].name.as_str(), cheats[1].enabled, cheats[1].lines.len()), ("Moon jump", false, 3));
+        assert_eq!((cheats[0].name.as_str(), cheats[0].enabled, cheats[0].notes.as_slice(), cheats[0].lines.as_slice()), ("Max money", true, &["a note".to_owned()][..], &[(0x0012_3456, 0x0098_967F)][..]));
+        assert_eq!((cheats[1].name.as_str(), cheats[1].enabled, cheats[1].codes.len(), cheats[1].lines.len()), ("Moon jump", false, 4, 3));
+    }
+
+    /// what Azahar writes reads back the same, CRLF, blank lines, a byte
+    /// order mark and stray spaces read as it does, and written again as it
+    /// writes them.
+    #[test]
+    fn a_file_reads_and_writes_back_as_azahar_does() {
+        let azahar = "[Max money]\n*citra_enabled\n*first note\n*second note\n00123456 0098967F\n\n[Moon jump (hold L)]\nDD000000 00000200\n10001000 0000FFFF\nnot a code\nD0000000 00000000\n\n";
+        assert_eq!(file(&parse(azahar)), azahar);
+        let messy = "\u{feff}[Max money]\r\n*citra_enabled\r\n*first note\r\n\r\n*second note\r\n  00123456 0098967F  \r\n\r\n\r\n[Moon jump (hold L)]\r\nDD000000 00000200\r\n10001000 0000FFFF\r\nnot a code\r\nD0000000 00000000";
+        assert_eq!(parse(messy), parse(azahar));
+        assert_eq!(file(&parse(messy)), azahar);
+        let cheats = parse(azahar);
+        assert_eq!(parse(&file(&cheats)), cheats);
+    }
+
+    /// new names come in as their file has them, ones the list has stay.
+    #[test]
+    fn a_merge_adds_only_new_names() {
+        let mut have = parse("[Max money]\n*citra_enabled\n00123456 0098967F\n[Moon jump]\nDD000000 00000002\n");
+        let added = merge(&mut have, parse("[Moon jump]\n*citra_enabled\n20001000 00000001\n[All items]\n*citra_enabled\n00200000 00000063\n[Max money]\n00123456 00000000\n"));
+        assert_eq!(added, 1);
+        assert_eq!(have.iter().map(|cheat| (cheat.name.as_str(), cheat.enabled)).collect::<Vec<_>>(), [("Max money", true), ("Moon jump", false), ("All items", true)]);
+        assert_eq!(have[1].lines, [(0xDD00_0000, 2)]);
+        assert_eq!(merge(&mut have, parse("[All items]\n00200000 00000063\n")), 0);
+    }
+
+    #[test]
+    fn writes_into_code_are_told_apart() {
+        let code = 0x0010_0000..0x0030_0000;
+        let says = |text: &str| writes_into(&parse(text)[0].lines, &code);
+        assert!(says("[a]\n0012A3C4 E3A00001\n"));
+        assert!(says("[a]\nDD000000 00000FFF\nE0101000 00000008\nE3A00001 E12FFF1E\nD2000000 00000000\n"));
+        assert!(says("[a]\nD3000000 00100000\nD5000000 00000001\nD6000000 00000010\n"));
+        assert!(!says("[a]\n08123456 0098967F\n"));
+        assert!(!says("[a]\nD3000000 08000000\n20200000 00000001\n"));
+        assert!(!says("[a]\nB8123456 00000000\n00000010 00000001\n"));
+        assert!(!says("[a]\nE8000000 00000008\n00100000 00100000\n"));
     }
 
     #[test]

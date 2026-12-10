@@ -16,6 +16,7 @@
 //! writes a report of how it went, see probe.rs.
 
 mod busy;
+mod cheats;
 mod crash;
 mod font;
 mod hint;
@@ -242,12 +243,18 @@ pub fn run(mut args: Vec<String>) {
     };
     let (sound, samples) = mpsc::channel();
     sound::play(samples);
-    // cheats.txt beside the game, as Citra and Azahar write them
-    let cheats = std::fs::read_to_string(data.parent().unwrap_or(&data).join("cheats.txt")).map(|text| zakuro_core::cheats::parse(&text)).unwrap_or_default();
-    if !cheats.is_empty() {
-        log::info!("{} cheats in cheats.txt", cheats.len());
+    // cheats/<title id>.txt in the game's folder, as Citra and Azahar keep them
+    let code = system.title.as_ref().map_or(0..0, |title| title.exheader.text.address..title.exheader.text.address + title.exheader.text.num_pages * 0x1000);
+    let (cheats, switched) = cheats::Cheats::load(&data, title_id, code, &mut game.cheats);
+    if switched {
+        settings::save(&game_path, &game);
     }
-    menu::set_cheats(cheats.iter().map(|cheat| (cheat.name.clone(), cheat.enabled)).collect());
+    if !cheats.list.is_empty() {
+        let on = cheats.list.iter().filter(|cheat| cheat.enabled).count();
+        let code = (0..cheats.list.len()).filter(|&index| cheats.writes_code(index)).count();
+        log::info!("{} cheats in {}, {on} on, {code} writing into the game's code", cheats.list.len(), cheats.file_name());
+    }
+    cheats::set(cheats);
 
     let font = Font::load();
     let mut menu = Menu::default();
@@ -649,9 +656,7 @@ pub fn run(mut args: Vec<String>) {
         } else {
             system.set_input(scripted_input(&script, frame_number));
         }
-        for cheat in cheats.iter().filter(|cheat| menu::cheat_on(&game, &cheat.name, cheat.enabled)) {
-            zakuro_core::cheats::run(&cheat.lines, &mut system.memory, buttons.bits());
-        }
+        cheats::run(&mut system.memory, buttons.bits());
         if let Some((from, frames)) = host_profile {
             if frame_number == from {
                 profiler::start();

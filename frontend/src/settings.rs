@@ -263,7 +263,8 @@ pub struct GameSettings {
     /// the game's own buttons: a 3DS button, by name, to the handheld's that
     /// presses it, the others as the controls set them.
     pub buttons: BTreeMap<String, Key>,
-    /// the cheats the player switched, by name, over what the file says.
+    /// the cheats the menu switched, by name, before their file kept it,
+    /// which goes there when the game starts.
     pub cheats: BTreeMap<String, bool>,
 }
 
