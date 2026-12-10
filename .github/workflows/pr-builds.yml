@@ -1,0 +1,102 @@
+name: PR test builds
+
+on:
+  pull_request:
+  workflow_dispatch:
+    inputs:
+      platform:
+        description: Platform to package
+        type: choice
+        default: all
+        options: [all, windows, linux, android]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: pr-builds-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  changes:
+    name: Select affected platforms
+    runs-on: ubuntu-latest
+    outputs:
+      desktop: ${{ steps.paths.outputs.desktop }}
+      android: ${{ steps.paths.outputs.android }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - run: python3 -m unittest discover -s .github/scripts -p 'test_*.py'
+      - id: paths
+        run: python3 .github/scripts/pr-builds.py
+
+  desktop:
+    name: Test build (${{ matrix.platform }})
+    needs: changes
+    if: needs.changes.outputs.desktop != '[]'
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        platform: ${{ fromJSON(needs.changes.outputs.desktop) }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Build the self-contained kit
+        env:
+          PLATFORM: ${{ matrix.platform }}
+        run: bash kit/build-release.sh build "$PLATFORM"
+      - name: Package AppImage
+        if: matrix.platform == 'linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends python3-pil desktop-file-utils file
+          bash .github/scripts/package-appimage.sh build/pocket-native-kit build/Pocket_Native_Kit-test-x86_64.AppImage
+      - uses: actions/upload-artifact@v7
+        if: matrix.platform == 'windows'
+        with:
+          name: pocket-native-windows-test
+          path: build/pocket-native-kit.exe
+          if-no-files-found: error
+          retention-days: 1
+          compression-level: 0
+      - uses: actions/upload-artifact@v7
+        if: matrix.platform == 'linux'
+        with:
+          name: pocket-native-linux-test
+          path: build/Pocket_Native_Kit-test-x86_64.AppImage
+          if-no-files-found: error
+          retention-days: 1
+          compression-level: 0
+
+  android:
+    name: Test build (Android APK)
+    needs: changes
+    if: needs.changes.outputs.android == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: pr-apk
+      - run: rustup target add aarch64-linux-android
+      - name: Prepare Android packaging tools
+        run: |
+          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" 'build-tools;34.0.0' 'platforms;android-34' >/dev/null
+      - name: Build a separately installable test APK
+        run: bash .github/scripts/build-test-apk.sh build
+      - uses: actions/upload-artifact@v7
+        with:
+          name: pocket-native-android-test
+          path: build/pocket-native-test.apk
+          if-no-files-found: error
+          retention-days: 1
+          compression-level: 0
