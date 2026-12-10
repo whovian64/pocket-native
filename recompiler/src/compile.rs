@@ -216,7 +216,7 @@ pub fn plan(dir: &Path, sources: &[String], library: &Path) -> (Vec<Vec<Command>
 /// stopping when progress says so. another file starts only while memory
 /// has room for it, and one that fails beside others, gcc killed for
 /// memory, or the newest when memory runs short, goes again with fewer at
-/// once from then on.
+/// once until a file done leaves room for two more.
 pub fn objects(dir: &Path, sources: &[String], progress: Progress, say: Say) -> Result<Vec<PathBuf>, String> {
     let compiler = compiler();
     let jobs = jobs();
@@ -331,6 +331,9 @@ pub fn objects(dir: &Path, sources: &[String], progress: Progress, say: Say) -> 
                     let compiled = compiled == Some(true);
                     if !compiled {
                         failures.lock().unwrap().push(source.clone());
+                    } else if *limit < jobs && available_kib().is_some_and(|kib| kib >= 2 * per_file) {
+                        *limit += 1;
+                        say(format!("memory has room again: {limit} at a time from here"));
                     }
                     if !progress(done.fetch_add(1, Ordering::Relaxed) + 1, sources.len()) {
                         stopped.store(true, Ordering::Relaxed);
