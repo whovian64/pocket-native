@@ -15,7 +15,7 @@ use std::fmt::Write;
 use std::sync::Arc;
 
 use super::isa::OpCode;
-use super::{Op, Operand, Program, ShaderUnit, PROGRAM_SIZE};
+use super::{Op, Operand, Ops, Program, ShaderUnit, PROGRAM_SIZE};
 
 /// the semantics shade.vert's main reads, one per output component.
 pub(crate) const SEMANTICS: usize = 24;
@@ -132,7 +132,7 @@ impl Run {
 }
 
 struct Translator<'a> {
-    ops: &'a [Op],
+    ops: &'a Ops,
     /// the input registers stage_shading packs, those any word reads.
     packed: u16,
     entry: u32,
@@ -144,7 +144,7 @@ struct Translator<'a> {
 
 impl<'a> Translator<'a> {
     fn new(program: &'a Program, entry: u32) -> Result<Translator<'a>, String> {
-        let ops = &program.ops[..];
+        let ops = &program.ops;
         // split where any word could send execution, find what is reachable,
         // then split again only where the reachable flow sends it, which
         // words of earlier programs left in memory no longer cut up
@@ -646,7 +646,7 @@ impl<'a> Translator<'a> {
 /// every address execution can come in at, the entry and whatever the flow
 /// instructions at some addresses can send it to, a block's end included,
 /// so that runs split there.
-fn starts(ops: &[Op], entry: u32, flows: impl IntoIterator<Item = u32>) -> BTreeSet<u32> {
+fn starts(ops: &Ops, entry: u32, flows: impl IntoIterator<Item = u32>) -> BTreeSet<u32> {
     let mut starts = BTreeSet::from([entry]);
     for at in flows {
         let op = &ops[at as usize];
@@ -669,7 +669,7 @@ fn starts(ops: &[Op], entry: u32, flows: impl IntoIterator<Item = u32>) -> BTree
 }
 
 /// the run from start, up to the next start, an end or a flow instruction.
-fn scan(ops: &[Op], starts: &BTreeSet<u32>, start: u32) -> Run {
+fn scan(ops: &Ops, starts: &BTreeSet<u32>, start: u32) -> Run {
     let mut body = Vec::new();
     let mut at = start;
     let exit = loop {
@@ -711,7 +711,7 @@ struct Open {
 /// blocks it has open, the way shade.vert does, every way a condition or
 /// a loop's count could send it. a block's end is only an end with the
 /// block open, so the code a subroutine runs into at its end is not run.
-fn reachable(ops: &[Op], starts: &BTreeSet<u32>, entry: u32) -> Result<BTreeMap<u32, Run>, String> {
+fn reachable(ops: &Ops, starts: &BTreeSet<u32>, entry: u32) -> Result<BTreeMap<u32, Run>, String> {
     let mut runs = BTreeMap::new();
     let mut seen = HashSet::new();
     let mut pending = vec![(entry, Vec::new())];

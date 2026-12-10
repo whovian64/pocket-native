@@ -396,7 +396,7 @@ impl Op {
 
 /// a shader unit's program, decoded once to be run on every vertex.
 pub struct Program {
-    ops: Box<[Op]>,
+    ops: Ops,
     /// the input registers anything reads and the output registers
     /// anything writes, one bit each.
     inputs: u16,
@@ -407,9 +407,11 @@ pub struct Program {
 
 impl Program {
     fn decode(unit: &ShaderUnit) -> Program {
-        let ops: Box<[Op]> = unit.program.iter().map(|&word| Op::decode(Instruction(word), &unit.descriptors)).collect();
+        let used = unit.program.iter().rposition(|&word| word != 0).map_or(0, |last| last + 1);
+        let decode = |&word: &u32| Op::decode(Instruction(word), &unit.descriptors);
+        let ops = Ops { ops: unit.program[..used].iter().map(decode).collect(), zero: decode(&0) };
         let (mut inputs, mut outputs) = (0u16, 0u16);
-        for op in ops.iter() {
+        for op in ops.ops.iter().chain((used < PROGRAM_SIZE).then_some(&ops.zero)) {
             let sources = match op.opcode {
                 OpCode::Mad | OpCode::MadI => 3,
                 OpCode::Mova | OpCode::Cmp => 2,
@@ -426,6 +428,31 @@ impl Program {
             }
         }
         Program { ops, inputs, outputs, fingerprint: unit.fingerprint() }
+    }
+}
+
+/// a program's ops up to its last word that isn't zero, every word after
+/// it the one zero op. titles fill a few hundred of the 4096.
+struct Ops {
+    ops: Box<[Op]>,
+    zero: Op,
+}
+
+impl Ops {
+    fn len(&self) -> usize {
+        PROGRAM_SIZE
+    }
+}
+
+impl std::ops::Index<usize> for Ops {
+    type Output = Op;
+
+    fn index(&self, at: usize) -> &Op {
+        match self.ops.get(at) {
+            Some(op) => op,
+            None if at < PROGRAM_SIZE => &self.zero,
+            None => panic!("op {at} past the program"),
+        }
     }
 }
 
