@@ -86,6 +86,7 @@ public final class Launcher extends Activity {
     private static final int BUILD_FOLDER = 3;
     private static final int PICK_KEYS = 4;
     private static final int EXPORT_FOLDER = 5;
+    private static final int IMPORT_CHEATS = 6;
     /** a shortcut's intent: the game in the "game" extra, played at once. */
     private static final String PLAY_GAME = "io.github.pocketnative.PLAY";
     private static final String RELEASES = "https://api.github.com/repos/whovian64/pocket-native/releases/latest";
@@ -754,6 +755,11 @@ public final class Launcher extends Activity {
                 page.addView(row("Cheats", on + " of " + cheats.size() + " on", v -> showGame(game, "cheats")));
             }
         }
+        page.addView(button("Import cheats", v -> {
+            prefs().edit().putString("cheats_for", game.getPath()).apply();
+            startActivityForResult(openable(), IMPORT_CHEATS);
+        }), across());
+        page.addView(help("A .txt of cheats as Citra and Azahar keep them, put in the game's folder as cheats/" + game.getName() + ".txt, after any there already. Cheats turns them on."));
         page.addView(button("Add to the home screen", v -> pin(game)), across());
         page.addView(button("Copy to a handheld or another phone", v -> copyGame(game)), across());
         page.addView(button("Delete", v -> deleteGame(game)), across());
@@ -976,7 +982,7 @@ public final class Launcher extends Activity {
 
     private void cheatsPage(LinearLayout page, File game) {
         page.addView(title("Cheats", v -> showGame(game, null)));
-        page.addView(help(name(game) + ": the codes in cheats.txt in its folder, as Citra and Azahar write them. On writes a cheat into the game's memory every frame, some only while a button is held. Ones that change the game's own code do nothing."));
+        page.addView(help(name(game) + ": the codes in its folder's cheats.txt and cheats/" + game.getName() + ".txt, as Citra and Azahar write them. On writes a cheat into the game's memory every frame, some only while a button is held. Ones that change the game's own code do nothing."));
         String locked = locked(game);
         Toml file = locked == null ? readGame(game) : null;
         if (file == null) {
@@ -1106,17 +1112,35 @@ public final class Launcher extends Activity {
         showGame(game, gamePart);
     }
 
-    /** the cheats in a game's cheats.txt as the engine reads them: each one's name, and whether the file has it on. */
+    /** a game's cheats, its cheats.txt's and its cheats/<title id>.txt's, each once: its name, and whether its file has it on. */
     private static List<String[]> cheats(File game) {
         List<String[]> found = new ArrayList<>();
-        String text;
-        try {
-            byte[] bytes = readAll(new File(game, "cheats.txt"));
-            text = StandardCharsets.UTF_8.newDecoder().onMalformedInput(java.nio.charset.CodingErrorAction.REPORT)
-                    .decode(java.nio.ByteBuffer.wrap(bytes)).toString();
-        } catch (IOException error) {
-            return found;
+        for (File file : new File[] {new File(game, "cheats.txt"), cheatsFile(game)}) {
+            try {
+                for (String[] cheat : cheats(utf8(readAll(file)))) {
+                    boolean seen = false;
+                    for (String[] other : found) {
+                        seen |= other[0].equals(cheat[0]);
+                    }
+                    if (!seen) {
+                        found.add(cheat);
+                    }
+                }
+            } catch (IOException error) {
+                // none, or not text, which the engine leaves out too
+            }
         }
+        return found;
+    }
+
+    /** where imported cheats go, as Citra and Azahar keep them for a title. */
+    private static File cheatsFile(File game) {
+        return new File(new File(game, "cheats"), game.getName() + ".txt");
+    }
+
+    /** cheats as the engine reads them: a line's [name] starts one, *citra_enabled turns it on. */
+    private static List<String[]> cheats(String text) {
+        List<String[]> found = new ArrayList<>();
         for (String line : text.split("\n")) {
             line = trim(line);
             if (line.length() >= 2 && line.startsWith("[") && line.endsWith("]")) {
@@ -1126,6 +1150,65 @@ public final class Launcher extends Activity {
             }
         }
         return found;
+    }
+
+    /** bytes as UTF-8, an IOException where they aren't, as the engine refuses such a file. */
+    private static String utf8(byte[] bytes) throws IOException {
+        return StandardCharsets.UTF_8.newDecoder().onMalformedInput(java.nio.charset.CodingErrorAction.REPORT)
+                .decode(java.nio.ByteBuffer.wrap(bytes)).toString();
+    }
+
+    /**
+     * a picked file of cheats into the game's folder, after a blank line when
+     * there are some already. what comes before its first cheat, which alone
+     * it had no use for, is left out, as after another's it would join that.
+     */
+    private String importCheats(Uri uri, File game) throws IOException {
+        if (!new File(game, "game.3ds").isFile()) {
+            throw new IOException("that game is not here any more");
+        }
+        java.io.ByteArrayOutputStream bytes = new java.io.ByteArrayOutputStream();
+        try (InputStream in = getContentResolver().openInputStream(uri)) {
+            if (in == null) {
+                throw new IOException("could not open it");
+            }
+            byte[] buffer = new byte[1 << 16];
+            int read;
+            while ((read = in.read(buffer)) > 0 && bytes.size() <= (4 << 20)) {
+                bytes.write(buffer, 0, read);
+            }
+        }
+        if (bytes.size() > (4 << 20)) {
+            throw new IOException("that file is too big for cheats");
+        }
+        String text = utf8(bytes.toByteArray());
+        if (text.startsWith("\uFEFF")) {
+            text = text.substring(1);
+        }
+        int count = cheats(text).size();
+        if (count == 0) {
+            return "No cheats in that file: each starts with its name in [brackets]";
+        }
+        int at = 0;
+        while (cheats(text.substring(at, text.indexOf('\n', at) < 0 ? text.length() : text.indexOf('\n', at) + 1)).isEmpty()) {
+            at = text.indexOf('\n', at) + 1;
+        }
+        text = text.substring(at);
+        File file = cheatsFile(game);
+        byte[] before = file.isFile() ? readAll(file) : new byte[0];
+        String gap = before.length == 0 ? "" : before[before.length - 1] == '\n' ? "\n" : "\n\n";
+        File part = new File(file.getPath() + ".part");
+        file.getParentFile().mkdirs();
+        try (FileOutputStream out = new FileOutputStream(part)) {
+            out.write(before);
+            out.write((gap + text).getBytes(StandardCharsets.UTF_8));
+            out.getFD().sync();
+        }
+        if (!part.renameTo(file)) {
+            part.delete();
+            throw new IOException("could not put them in place");
+        }
+        return count == 1 ? "Added a cheat" : "Added " + count + " cheats";
     }
 
     /** text with what Rust takes for whitespace gone from its ends, as the engine trims a line of cheats.txt. */
@@ -1707,6 +1790,17 @@ public final class Launcher extends Activity {
             }
             prefs().edit().putString("build_folder", uri.toString()).apply();
             scanFolder(uri);
+        } else if (request == IMPORT_CHEATS) {
+            File game = new File(prefs().getString("cheats_for", ""));
+            inBackground("Adding", progress -> {
+                String said = importCheats(uri, game);
+                runOnUiThread(() -> {
+                    if (game.equals(shownGame)) {
+                        showGame(shownGame, gamePart);
+                    }
+                });
+                return said;
+            });
         } else if (request == PICK_KEYS) {
             inBackground("Adding", progress -> {
                 InputStream in = getContentResolver().openInputStream(uri);
@@ -2444,11 +2538,11 @@ public final class Launcher extends Activity {
         }
     }
 
-    /** Settings' pages, as listed. */
+    /** Settings' pages, as listed. Device holds what goes for every game on this device. */
     private List<Category> categories() {
         return java.util.Arrays.asList(
                 new Category("Display", "Orientation, aspect ratio, resolution, smooth scaling, screens", this::display),
-                new Category("Controls", "Touch controls", this::controls),
+                new Category("Device", "Touch controls", this::device),
                 new Category("Games and storage", "Where games are kept, the games' logs", this::storage),
                 new Category("About", "Pocket Native " + version() + (updateOut == null ? ", updates" : ", " + updateOut + " is out"), this::about));
     }
@@ -2520,11 +2614,12 @@ public final class Launcher extends Activity {
         page.addView(note("Changes take effect the next time a game starts. More settings are in the menu in game, the Menu button or Back."));
     }
 
-    private void controls(LinearLayout page) {
+    private void device(LinearLayout page) {
         page.addView(choice("Touch controls", "Buttons and a circle pad on the screen. They hide while a gamepad is used.",
                 new String[] {"On", "Off"}, "false".equals(setting("touch_controls", "true")) ? 1 : 0, true,
                 which -> putSetting("touch_controls", which == 0 ? "true" : "false")));
-        page.addView(note("Changes take effect the next time a game starts. More settings are in the menu in game, the Menu button or Back, where Edit touch controls moves and sizes them."));
+        page.addView(help("To move and size them, Edit touch controls is in the menu in game, the Menu button or Back, for the way the phone is held then."));
+        page.addView(note("Changes take effect the next time a game starts. More settings are in the menu in game."));
     }
 
     private void storage(LinearLayout page) {
