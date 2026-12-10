@@ -196,9 +196,8 @@ Every setting has a line of help at the bottom of the menu.
   and more), aspect ratio, render resolution (Native up to 10x), smooth
   scaling, frame interpolation, rotation, the fps counter, clock and
   battery, shader and saving popups, and **Speed**, kept per game: frame
-  cap (20, 30 or 60), power (saver, balanced, performance), bottom screen
-  skipping, skipping the right eye, drawing only shown frames and frame
-  skip
+  cap (20, 30 or 60), power (saver, balanced, performance), skip bottom
+  screen, skip right eye, skip hidden frames and frame skip
 - **Device:** the touch controls on Android and **Edit touch controls**,
   touch cursor speed, the touch cursor shown or hidden (on two screens
   Auto shows it only while the stick moves it), and Play Coins

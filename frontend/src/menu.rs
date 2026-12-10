@@ -87,7 +87,7 @@ const ON_OFF: [&str; 2] = ["Off", "On"];
 /// name, the setting, what off and on show as, and the help under the list.
 #[allow(clippy::type_complexity)]
 const TOGGLES: [(&str, fn(&mut Advanced) -> &mut bool, [&str; 2], &str); 36] = [
-    ("Bottom screen skipping", |a| &mut a.skip_bottom, ON_OFF, "Redraws the bottom screen less often when it's still. Turn off if it flickers or goes black."),
+    ("Skip bottom screen", |a| &mut a.skip_bottom, ON_OFF, "Redraws the bottom screen less often when it's still. Turn off if it flickers or goes black."),
     ("Speed hacks", |a| &mut a.fast, ON_OFF, "Turns all speed hacks below on or off. Turn off first if a game looks wrong."),
     ("Quick surface checks", |a| &mut a.quick_checks, ON_OFF, "Checks fewer spots for changed images. Turn off if old images or garbage linger."),
     ("Half-precision color", |a| &mut a.half_precision, ON_OFF, "Faster GPU color math. Turn off for banding or wrong colors."),
@@ -104,7 +104,7 @@ const TOGGLES: [(&str, fn(&mut Advanced) -> &mut bool, [&str; 2], &str); 36] = [
     ("Display transfers", |a| &mut a.gpu_transfers, ["CPU", "GPU"], "Where display copies run. Try CPU for garbage or wrong colors."),
     ("Drawn texture copies", |a| &mut a.gpu_texture_copies, ["Memory", "GPU"], "Where render-to-texture copies go. Try Memory for crashes or wrong reflections."),
     ("Drawn textures in place", |a| &mut a.in_place, ON_OFF, "Reads render targets without copying. Turn off for flipped or shifted effects."),
-    ("Textures past a drawing", |a| &mut a.past_drawing, ON_OFF, "Pads oversized textures with edge pixels. Turn off for streaks or missing glow."),
+    ("Texture edge fill", |a| &mut a.past_drawing, ON_OFF, "Pads oversized textures with edge pixels. Turn off for streaks or missing glow."),
     ("Compressed textures", |a| &mut a.etc1, ON_OFF, "Decodes compressed textures on the GPU. Turn off for blocky or miscolored textures."),
     ("Generic shaders", |a| &mut a.generic_shaders, ON_OFF, "One shader for every draw. No shader stutter, but slower."),
     ("Generic lighting", |a| &mut a.generic_lighting, ON_OFF, "The same for lit draws only. Very slow on the R36S."),
@@ -116,8 +116,8 @@ const TOGGLES: [(&str, fn(&mut Advanced) -> &mut bool, [&str; 2], &str); 36] = [
     ("Shader prewarm", |a| &mut a.prewarm, ON_OFF, "Builds known shaders at startup. Turn off if the game won't start."),
     ("ROM read-ahead", |a| &mut a.read_ahead, ON_OFF, "Preloads data the game used last time. Turn off if loading stalls."),
     ("Shader compiling", |a| &mut a.background_shaders, ["When needed", "Background"], "Background builds shaders without pausing. When needed avoids brief glitches."),
-    ("Skip the right eye", |a| &mut a.skip_right_eye, ON_OFF, "Skips the unused 3D right-eye image. Turn off if the top screen flickers."),
-    ("Draw only shown frames", |a| &mut a.shown_only, ON_OFF, "Skips frames the frame cap hides. Turn off if it stutters."),
+    ("Skip right eye", |a| &mut a.skip_right_eye, ON_OFF, "Skips the unused 3D right-eye image. Turn off if the top screen flickers."),
+    ("Skip hidden frames", |a| &mut a.shown_only, ON_OFF, "Skips frames the frame cap hides. Turn off if it stutters."),
     ("Compressed alpha textures", |a| &mut a.etc1a4, ON_OFF, "Keeps transparent compressed textures compressed. Turn off if a game got slower."),
     ("New 3DS mode", |a| &mut a.new3ds, ON_OFF, "Runs New 3DS enhanced games in New 3DS mode. Slower on most handhelds."),
     ("While shaders build", |a| &mut a.stand_ins, ["Leave out", "Stand-in"], "Stand-in draws a plain version until the shader is ready. Leave out is faster."),
