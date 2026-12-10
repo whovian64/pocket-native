@@ -49,7 +49,7 @@ static VULKAN_NOTE: std::sync::OnceLock<Option<&'static str>> = std::sync::OnceL
 pub fn vulkan_note() -> Option<&'static str> {
     #[cfg(feature = "vulkan")]
     if crate::raster::vulkan::FELL_BACK.load(std::sync::atomic::Ordering::Relaxed) && vulkan() {
-        return Some("The GPU driver did not load, the system's draws");
+        return Some("GPU driver failed to load, using the system driver");
     }
     VULKAN_NOTE.get().copied().flatten()
 }
@@ -2592,7 +2592,7 @@ impl Gles {
             if std::env::var_os("ZAKURO_VULKAN").is_some() {
                 if let Err(error) = vk::start() {
                     log::error!("Vulkan did not start, drawing through OpenGL ES: {error}");
-                    VULKAN_NOTE.set(Some("Vulkan did not start, OpenGL ES draws")).ok();
+                    VULKAN_NOTE.set(Some("Vulkan failed to start, using OpenGL ES")).ok();
                 }
             }
             let blank = gl.create_texture()?;

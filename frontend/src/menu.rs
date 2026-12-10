@@ -87,42 +87,42 @@ const ON_OFF: [&str; 2] = ["Off", "On"];
 /// name, the setting, what off and on show as, and the help under the list.
 #[allow(clippy::type_complexity)]
 const TOGGLES: [(&str, fn(&mut Advanced) -> &mut bool, [&str; 2], &str); 36] = [
-    ("Bottom screen skipping", |a| &mut a.skip_bottom, ON_OFF, "Draws this game's bottom screen less often while it stands still. Try Off if it flickers, lags or goes black."),
-    ("Speed hacks", |a| &mut a.fast, ON_OFF, "Turns the ten speed hacks below on or off together. Off is the first thing to try when a game looks wrong."),
-    ("Quick surface checks", |a| &mut a.quick_checks, ON_OFF, "Checks pictures against memory at a few spots only. Try Off if old pictures or garbage stay after a scene change."),
-    ("Half-precision color", |a| &mut a.half_precision, ON_OFF, "Faster color math on the GPU. Try Off for banding, wrong colors or speckles."),
-    ("Fast vertex math", |a| &mut a.plain_math, ON_OFF, "Faster shape math. Try Off if shapes are missing, stretch into spikes or turn black."),
-    ("Depth tiles on the GPU", |a| &mut a.tile_copies, ON_OFF, "Moves depth between buffers on the GPU. Try Off if shadows, fog or outlines go wrong."),
-    ("Clears on the GPU", |a| &mut a.gpu_clears, ON_OFF, "Clears whole buffers on the GPU alone. Try Off for leftover pictures or black screens."),
-    ("Vertex arrays on the GPU", |a| &mut a.gpu_arrays, ON_OFF, "Keeps shapes in GPU memory. Try Off if shapes flicker or break apart."),
-    ("Trust cached meshes", |a| &mut a.trust_meshes, ON_OFF, "Reuses shapes for a few pictures without reading them again. Try Off if things flicker, lag or menus glitch."),
-    ("Trust cached textures", |a| &mut a.trust_textures, ON_OFF, "Reuses textures for a few pictures without reading them again. Try Off if a texture is late to change."),
-    ("Small texture cache", |a| &mut a.small_cache, ON_OFF, "Keeps a quarter of the textures, to save memory. Try Off if busy scenes stutter."),
-    ("Hide scenery out of view", |a| &mut a.cull, ON_OFF, "Skips big shapes that were not on screen a moment ago. Try Off if things pop in or flicker at the edges."),
-    ("Renderer", |a| &mut a.gpu_drawing, ["Software", "GPU"], "Software is far too slow to play, for telling apart whether a glitch is the GPU's."),
-    ("Vertex shading", |a| &mut a.gpu_vertices, ["CPU", "GPU"], "Where shapes are shaded. Try CPU if shapes are wrong, it is slower."),
-    ("Display transfers", |a| &mut a.gpu_transfers, ["CPU", "GPU"], "How pictures reach the screens. Try CPU for garbage, wrong colors or the wrong picture on a screen."),
-    ("Drawn texture copies", |a| &mut a.gpu_texture_copies, ["Memory", "GPU"], "Pictures a game draws and reuses as textures. Try Memory if it crashes or freezes, or for wrong reflections."),
-    ("Drawn textures in place", |a| &mut a.in_place, ON_OFF, "Reads those pictures without copying them. Try Off for upside-down or shifted effects."),
-    ("Textures past a drawing", |a| &mut a.past_drawing, ON_OFF, "Fills a texture bigger than its picture with the picture's edge. Try Off for streaks or missing glow."),
-    ("Compressed textures", |a| &mut a.etc1, ON_OFF, "Leaves compressed textures to the GPU. Try Off for blocky or wrongly colored textures."),
-    ("Generic shaders", |a| &mut a.generic_shaders, ON_OFF, "One program for every draw rather than one each. Slower to draw, but nothing new to build. Try On for hitches."),
-    ("Generic lighting", |a| &mut a.generic_lighting, ON_OFF, "The same for lit draws only, very slow on the R36S. Try On only for hitches when lights change."),
-    ("Vertex ranges", |a| &mut a.draw_ranges, ON_OFF, "Reads only the vertices a draw uses. Try Off if shapes are missing or broken."),
-    ("GPU thread", |a| &mut a.gpu_thread, ON_OFF, "Draws on a core of its own. Try Off for crashes or glitches that come and go, it is slower."),
-    ("Real-time GPU", |a| &mut a.realtime_gpu, ON_OFF, "Time goes on while the GPU draws, as on the console. Try On if the game runs too fast or its timing is off."),
-    ("CPU", |a| &mut a.recompiled, ["Interpreter", "Recompiled"], "The interpreter is far too slow to play, for telling apart a crash of the recompiled code."),
-    ("Exact event timing", |a| &mut a.exact_events, ON_OFF, "Runs the game's code up to each event's exact time. Try On for freezes or sound that stutters, it is a little slower."),
-    ("Shader prewarm", |a| &mut a.prewarm, ON_OFF, "Builds the shaders this game used before while it starts. Try Off if it will not start."),
-    ("ROM read-ahead", |a| &mut a.read_ahead, ON_OFF, "Reads the parts of the game it loaded last time ahead. Try Off if loading stalls."),
-    ("Shader compiling", |a| &mut a.background_shaders, ["When needed", "Background"], "Background builds new shaders with no pause, a stand-in drawn meanwhile. Try When needed for brief glitches."),
-    ("Skip the right eye", |a| &mut a.skip_right_eye, ON_OFF, "Leaves out this game's right eye picture, which 2D never shows. Try Off if the top screen flickers or is wrong."),
-    ("Draw only shown frames", |a| &mut a.shown_only, ON_OFF, "Leaves out the frames this game's frame cap never shows, easing the GPU. Try Off if it stutters."),
-    ("Compressed alpha textures", |a| &mut a.etc1a4, ON_OFF, "Keeps see-through compressed textures compressed too. Try Off if a game runs slower than on 0.4.0."),
-    ("New 3DS mode", |a| &mut a.new3ds, ON_OFF, "Runs a game that has a New 3DS mode in it, with its extra memory and effects. Slower on most handhelds."),
-    ("While shaders build", |a| &mut a.stand_ins, ["Leave out", "Stand-in"], "Stand-in draws new things plainly at once while their shaders build, no pop-in. Leave out keeps frames faster."),
-    ("New 3DS third core", |a| &mut a.third_core, ON_OFF, "A New 3DS game's third core on a core of its own. Helps with 6 or more cores, a bit slower on 4: try both."),
-    ("3DS second core", |a| &mut a.second_core, ON_OFF, "A game's second core on a core of its own. About even for most games in tests, a few may gain: try it on a slow one."),
+    ("Bottom screen skipping", |a| &mut a.skip_bottom, ON_OFF, "Redraws the bottom screen less often when it's still. Turn off if it flickers or goes black."),
+    ("Speed hacks", |a| &mut a.fast, ON_OFF, "Turns all speed hacks below on or off. Turn off first if a game looks wrong."),
+    ("Quick surface checks", |a| &mut a.quick_checks, ON_OFF, "Checks fewer spots for changed images. Turn off if old images or garbage linger."),
+    ("Half-precision color", |a| &mut a.half_precision, ON_OFF, "Faster GPU color math. Turn off for banding or wrong colors."),
+    ("Fast vertex math", |a| &mut a.plain_math, ON_OFF, "Faster vertex math. Turn off for missing or spiky models."),
+    ("Depth tiles on the GPU", |a| &mut a.tile_copies, ON_OFF, "Copies depth on the GPU. Turn off if shadows, fog or outlines break."),
+    ("Clears on the GPU", |a| &mut a.gpu_clears, ON_OFF, "Clears buffers on the GPU. Turn off for leftover images or black screens."),
+    ("Vertex arrays on the GPU", |a| &mut a.gpu_arrays, ON_OFF, "Keeps vertices in GPU memory. Turn off if models flicker or break."),
+    ("Trust cached meshes", |a| &mut a.trust_meshes, ON_OFF, "Reuses meshes for a few frames. Turn off if things flicker or menus glitch."),
+    ("Trust cached textures", |a| &mut a.trust_textures, ON_OFF, "Reuses textures for a few frames. Turn off if textures update late."),
+    ("Small texture cache", |a| &mut a.small_cache, ON_OFF, "Smaller texture cache, saves memory. Turn off if busy scenes stutter."),
+    ("Hide scenery out of view", |a| &mut a.cull, ON_OFF, "Skips objects that were off screen. Turn off for pop-in at the edges."),
+    ("Renderer", |a| &mut a.gpu_drawing, ["Software", "GPU"], "Software is for debugging only, far too slow to play."),
+    ("Vertex shading", |a| &mut a.gpu_vertices, ["CPU", "GPU"], "Where vertices are processed. CPU is slower but can fix broken models."),
+    ("Display transfers", |a| &mut a.gpu_transfers, ["CPU", "GPU"], "Where display copies run. Try CPU for garbage or wrong colors."),
+    ("Drawn texture copies", |a| &mut a.gpu_texture_copies, ["Memory", "GPU"], "Where render-to-texture copies go. Try Memory for crashes or wrong reflections."),
+    ("Drawn textures in place", |a| &mut a.in_place, ON_OFF, "Reads render targets without copying. Turn off for flipped or shifted effects."),
+    ("Textures past a drawing", |a| &mut a.past_drawing, ON_OFF, "Pads oversized textures with edge pixels. Turn off for streaks or missing glow."),
+    ("Compressed textures", |a| &mut a.etc1, ON_OFF, "Decodes compressed textures on the GPU. Turn off for blocky or miscolored textures."),
+    ("Generic shaders", |a| &mut a.generic_shaders, ON_OFF, "One shader for every draw. No shader stutter, but slower."),
+    ("Generic lighting", |a| &mut a.generic_lighting, ON_OFF, "The same for lit draws only. Very slow on the R36S."),
+    ("Vertex ranges", |a| &mut a.draw_ranges, ON_OFF, "Reads only the vertices each draw uses. Turn off for missing models."),
+    ("GPU thread", |a| &mut a.gpu_thread, ON_OFF, "Renders on its own core. Turn off for random crashes or glitches."),
+    ("Real-time GPU", |a| &mut a.realtime_gpu, ON_OFF, "Game time passes while the GPU draws, like real hardware. Turn on if timing is off."),
+    ("CPU", |a| &mut a.recompiled, ["Interpreter", "Recompiled"], "The interpreter is for debugging only, far too slow to play."),
+    ("Exact event timing", |a| &mut a.exact_events, ON_OFF, "Exact timing for game events. Turn on for freezes or crackling sound."),
+    ("Shader prewarm", |a| &mut a.prewarm, ON_OFF, "Builds known shaders at startup. Turn off if the game won't start."),
+    ("ROM read-ahead", |a| &mut a.read_ahead, ON_OFF, "Preloads data the game used last time. Turn off if loading stalls."),
+    ("Shader compiling", |a| &mut a.background_shaders, ["When needed", "Background"], "Background builds shaders without pausing. When needed avoids brief glitches."),
+    ("Skip the right eye", |a| &mut a.skip_right_eye, ON_OFF, "Skips the unused 3D right-eye image. Turn off if the top screen flickers."),
+    ("Draw only shown frames", |a| &mut a.shown_only, ON_OFF, "Skips frames the frame cap hides. Turn off if it stutters."),
+    ("Compressed alpha textures", |a| &mut a.etc1a4, ON_OFF, "Keeps transparent compressed textures compressed. Turn off if a game got slower."),
+    ("New 3DS mode", |a| &mut a.new3ds, ON_OFF, "Runs New 3DS enhanced games in New 3DS mode. Slower on most handhelds."),
+    ("While shaders build", |a| &mut a.stand_ins, ["Leave out", "Stand-in"], "Stand-in draws a plain version until the shader is ready. Leave out is faster."),
+    ("New 3DS third core", |a| &mut a.third_core, ON_OFF, "Runs the New 3DS third core on its own thread. Helps on 6+ cores."),
+    ("3DS second core", |a| &mut a.second_core, ON_OFF, "Runs the 3DS second core on its own thread. Worth trying on slow games."),
 ];
 
 /// the paused page, the pages it opens and the pages those open.
@@ -248,8 +248,8 @@ struct Binding {
 /// how long a row waits for a key to bind with nothing held.
 const WAIT: Duration = Duration::from_secs(5);
 /// what the help line says while it waits.
-const BIND_KEY: &str = "Press the handheld's button for it, or push a stick. B cancels, or wait 5 s.";
-const BIND_COMBO: &str = "Hold the buttons together, the last one pressed last, then let go. B alone cancels, or wait.";
+const BIND_KEY: &str = "Press a button or move a stick. B to cancel.";
+const BIND_COMBO: &str = "Hold the combo, then release. B to cancel.";
 
 /// whether a field does anything on this handheld: touch controls where a
 /// program around the frontend gives touches, an Android app's; filling the
@@ -278,7 +278,7 @@ fn every(page: Page, profile: &Profile) -> Vec<(&'static str, Vec<Field>)> {
         ],
         Page::Settings => vec![
             ("Screens", vec![Field::Layout, Field::Aspect, Field::Resolution, Field::Smooth, Field::Stretch, Field::Interpolate, Field::Rotation]),
-            ("Show", vec![Field::ShowFps, Field::ShowClock, Field::ShowBuilding, Field::ShowSaving]),
+            ("Overlay", vec![Field::ShowFps, Field::ShowClock, Field::ShowBuilding, Field::ShowSaving]),
             ("Speed", vec![Field::FrameCap, Field::Power, Field::Toggle(0), Field::Toggle(29), Field::Toggle(30), Field::FrameSkip]),
             back,
         ],
@@ -300,23 +300,23 @@ fn every(page: Page, profile: &Profile) -> Vec<(&'static str, Vec<Field>)> {
         Page::System => vec![(restart, vec![Field::Language, Field::Region, Field::Name, Field::Toggle(32)]), back],
         Page::Buttons => vec![
             ("", vec![Field::Layer]),
-            ("The handheld's button for each 3DS one", [0, 1, 2, 3, 4, 5, 8, 9, 6, 7].map(Field::Map).to_vec()),
+            ("Buttons", [0, 1, 2, 3, 4, 5, 8, 9, 6, 7].map(Field::Map).to_vec()),
             ("D-pad", (10..14).map(Field::Map).collect()),
             ("Circle pad", (14..18).map(Field::Map).collect()),
-            ("C-stick, New 3DS", (18..22).map(Field::Map).collect()),
+            ("C-stick (New 3DS)", (18..22).map(Field::Map).collect()),
             ("Touch screen", vec![Field::Map(22)]),
             ("", vec![Field::Unmap, Field::Back]),
         ],
         Page::Sticks => vec![
-            ("What each one moves", vec![Field::LeftStick, Field::RightStick, Field::Dpad]),
+            ("Assignment", vec![Field::LeftStick, Field::RightStick, Field::Dpad]),
             ("Left stick", vec![Field::Invert(0), Field::DeadZone(0)]),
             ("Right stick", vec![Field::Invert(1), Field::DeadZone(1)]),
             back,
         ],
-        Page::Shortcuts => vec![("Hold the first buttons, then press the last", (0..Shortcut::ALL.len()).map(Field::Shortcut).collect()), ("", vec![Field::Unbind, Field::Back])],
+        Page::Shortcuts => vec![("", (0..Shortcut::ALL.len()).map(Field::Shortcut).collect()), ("", vec![Field::Unbind, Field::Back])],
         Page::Cheats => match crate::cheats::lock().list.len() {
             0 => vec![("No cheats yet", vec![Field::NoCheats]), ("", vec![Field::Import, Field::Back])],
-            count => vec![("From the game's cheat file", (0..count).map(Field::Cheat).collect()), ("", vec![Field::Import, Field::Back])],
+            count => vec![("Cheats", (0..count).map(Field::Cheat).collect()), ("", vec![Field::Import, Field::Back])],
         },
     }
 }
@@ -429,9 +429,9 @@ fn label(field: Field, settings: &Settings, game: &GameSettings, profile: &Profi
             "Invert",
             match if which == 0 { settings.left_invert } else { settings.right_invert } {
                 Invert::Off => "Off",
-                Invert::X => "Left-right",
-                Invert::Y => "Up-down",
-                Invert::Both => "Both ways",
+                Invert::X => "X axis",
+                Invert::Y => "Y axis",
+                Invert::Both => "Both",
             }
             .into(),
         ),
@@ -477,10 +477,10 @@ fn label(field: Field, settings: &Settings, game: &GameSettings, profile: &Profi
             (name, value)
         }
         Field::Map(index) => return (MAPPED[index].1.to_owned(), mapped(index, settings, game, false).0),
-        Field::Unmap => ("Every button as for all games", String::new()),
-        Field::Layer => ("Editing", "This game".into()),
+        Field::Unmap => ("Reset to defaults", String::new()),
+        Field::Layer => ("Apply to", "This game".into()),
         Field::Shortcut(index) => return (SHORTCUTS[index].0.to_owned(), shortcut(index, settings).0),
-        Field::Unbind => ("Every shortcut as it was", String::new()),
+        Field::Unbind => ("Reset to defaults", String::new()),
         Field::Cheat(index) => {
             let cheats = crate::cheats::lock();
             let Some(cheat) = cheats.list.get(index) else { return Default::default() };
@@ -494,14 +494,14 @@ fn label(field: Field, settings: &Settings, game: &GameSettings, profile: &Profi
             let cheats = crate::cheats::lock();
             let value = match cheats.imported {
                 None => cheats.file_name(),
-                Some(crate::cheats::Imported::Nothing) => format!("No {}", cheats.file_name()),
-                Some(crate::cheats::Imported::Added(0)) => "Nothing new".into(),
+                Some(crate::cheats::Imported::Nothing) => "Not found".into(),
+                Some(crate::cheats::Imported::Added(0)) => "No new cheats".into(),
                 Some(crate::cheats::Imported::Added(added)) => format!("{added} added"),
-                Some(crate::cheats::Imported::Unsaved(_)) => "Could not save".into(),
+                Some(crate::cheats::Imported::Unsaved(_)) => "Save failed".into(),
             };
             ("Import cheats", value)
         }
-        Field::NoCheats => ("Cheat files go in", crate::cheats::lock().folder()),
+        Field::NoCheats => ("Cheat folder", crate::cheats::lock().folder()),
     };
     (name.to_owned(), value)
 }
@@ -589,71 +589,71 @@ fn change(field: Field, by: isize, settings: &mut Settings, game: &mut GameSetti
 /// what the help under the list says about a field.
 fn help(field: Field, profile: &Profile) -> &str {
     match field {
-        Field::Layout => "Where the screens go. A tap of L2 swaps them, FN or L3 with R1 switch to one big screen.",
-        Field::Aspect => "The screens' shape: as on the 3DS, by whole pixels, 4:3, 16:10, 16:9, stretched, or the top one's sides cropped.",
-        Field::Resolution => "How sharp the 3D is drawn, times the 3DS's own. Higher takes more GPU. Restart the game for it.",
-        Field::Smooth => "Smooths the picture as it is scaled up. Off is sharper, with uneven pixels.",
-        Field::Stretch => "With a screen on each display, the screens stretched over theirs: no bars, but out of shape.",
-        Field::Interpolate => "Fills in pictures halfway between a game's, up to 30 or 60 a second.",
-        Field::ShowFps => "Displays fps and temps.",
-        Field::ShowClock => "The battery and a 12-hour clock, in the bottom left corner.",
-        Field::ShowBuilding => "The box in the top left corner while new shaders build. Off hides it, they still build.",
-        Field::ShowSaving => "The word in the top right corner while the game saves, to leave the power on. Off hides it.",
-        Field::Rotation => "Turns the picture for a screen that shows it the wrong way round. Takes effect when the game starts again.",
-        Field::FrameCap => "The most pictures shown a second in this game. Lower lasts longer and runs cooler.",
-        Field::Power => "How fast the CPU and GPU run in this game. Performance is fastest and warmest, Saver lasts longest.",
+        Field::Layout => "How the screens are arranged.",
+        Field::Aspect => "Screen shape: original, integer scale, 4:3, 16:10, 16:9, stretch or crop.",
+        Field::Resolution => "Internal resolution. Higher is sharper but heavier. Needs a restart.",
+        Field::Smooth => "Smooths the image when scaling. Off is sharper, pixels may be uneven.",
+        Field::Stretch => "On two displays, stretches each screen to fill its display.",
+        Field::Interpolate => "Adds in-between frames, up to 30 or 60 fps.",
+        Field::ShowFps => "Shows fps and temperatures.",
+        Field::ShowClock => "Shows battery and time in the bottom left.",
+        Field::ShowBuilding => "Shows a notice while shaders build.",
+        Field::ShowSaving => "Shows a notice while the game saves, so you don't power off.",
+        Field::Rotation => "Rotates the picture for sideways screens. Needs a restart.",
+        Field::FrameCap => "Max fps for this game. Lower saves battery and runs cooler.",
+        Field::Power => "CPU and GPU speed for this game. Saver lasts longest, Performance is fastest.",
         Field::Option(index) => &profile.options[index].help,
-        Field::TouchSpeed => "How fast the right stick moves the touch cursor. R2 or R3 touches.",
-        Field::Cursor => "The cursor over the bottom screen. Auto hides it on two screens but while the stick moves it.",
-        Field::Buttons => "Which face buttons are A and B: where Nintendo puts them, or where Xbox does.",
-        Field::LeftStick => "The left stick as the circle pad, d-pad, touch cursor or C-stick, or Off, for only its pushes bound on Buttons.",
-        Field::Dpad => "The d-pad as itself, the circle pad or the touch cursor. FN or L3 with Select switches it in game.",
-        Field::RightStick => "The touch cursor, L2 tilting and R2 touching, or the C-stick, L2 and R2 as ZL and ZR, or more. R3 switches.",
-        Field::Invert(_) => "Turns this stick the other way: left and right, up and down, or both.",
-        Field::DeadZone(_) => "How far this stick goes before it counts. Higher for a stick that drifts, lower for small moves.",
-        Field::ReverseTiltX => "Holding L2, the right stick tilts the console. On tilts it the other way left and right.",
-        Field::ReverseTiltY => "Holding L2, the right stick tilts the console. On tilts it the other way up and down.",
-        Field::TouchControls => "Buttons and a circle pad on the touch screen. They hide while a gamepad is used.",
-        Field::EditControls => "Move and size the touch controls, for the way the screen is held now. Done or FN to finish.",
-        Field::Resume => "Back to the game. B or FN does the same.",
-        Field::Reset => "Starts the game again from the beginning.",
-        Field::Quit => if cfg!(target_os = "android") { "Back to the game list." } else { "Back to EmulationStation." },
+        Field::TouchSpeed => "How fast the stick moves the touch cursor.",
+        Field::Cursor => "Touch cursor visibility. Auto shows it only while it moves on two screens.",
+        Field::Buttons => "Nintendo or Xbox face button layout.",
+        Field::LeftStick => "What the left stick controls. Off leaves it to button bindings.",
+        Field::Dpad => "What the d-pad controls. A shortcut switches it in game.",
+        Field::RightStick => "What the right stick controls. A shortcut switches it in game.",
+        Field::Invert(_) => "Inverts this stick's axes.",
+        Field::DeadZone(_) => "Ignores small stick movement. Raise it if the stick drifts.",
+        Field::ReverseTiltX => "Inverts left-right tilt (hold L2, move the right stick).",
+        Field::ReverseTiltY => "Inverts up-down tilt (hold L2, move the right stick).",
+        Field::TouchControls => "On-screen buttons. Hidden while a gamepad is in use.",
+        Field::EditControls => "Move and resize the on-screen buttons for this orientation.",
+        Field::Resume => "Return to the game.",
+        Field::Reset => "Restart the game from the beginning.",
+        Field::Quit => if cfg!(target_os = "android") { "Return to the game list." } else { "Return to EmulationStation." },
         Field::Toggle(index) => TOGGLES[index].3,
-        Field::FrameSkip => "The most pictures left out in a row while this game is behind waiting on the GPU. Off is smoother and slower.",
-        Field::Language => "The console language the game is told. Games without it pick one of their own.",
-        Field::Region => "The console region the game is told. A game from another region may want its own.",
-        Field::Name => "The console owner's name every game is told, and their Mii's. A save keeps the name it was made with.",
-        Field::PlayCoins => "The 3DS's play coins, 0 to 300, shared by every game. A game may need a restart to see a change.",
-        Field::Restart => "Starts the game again, for the settings that require a restart.",
-        Field::Compatible => "Turns off every speed hack a game could trip over, then restart. If that helps, turn them back on one at a time.",
-        Field::Defaults => "Back to what this game starts with, the skipping under Speed in Settings too. Frame cap and power stay.",
-        Field::Back => "Back to the page before. B does the same.",
+        Field::FrameSkip => "Skips up to this many frames when the GPU falls behind. Off is smoother.",
+        Field::Language => "System language reported to the game.",
+        Field::Region => "System region reported to the game.",
+        Field::Name => "Console and Mii name for all games. Existing saves keep theirs.",
+        Field::PlayCoins => "Play Coins for all games, 0 to 300. Some games need a restart.",
+        Field::Restart => "Restart the game to apply settings that need it.",
+        Field::Compatible => "Turns off all speed hacks, then restart. If it helps, turn them back on one by one.",
+        Field::Defaults => "Resets this game's advanced settings and frame skipping. Frame cap and power stay.",
+        Field::Back => "Previous page.",
         Field::Open(page) => match page {
             Page::Main => "",
-            Page::Settings => "The screens and what shows over them, and how fast this game runs.",
-            Page::Device => "This handheld's own, for every game: the touch controls, the touch cursor and Play Coins.",
-            Page::Controls => "The buttons, the sticks and d-pad, and tilting.",
-            Page::Game => "This game's own options, and its cheats.",
-            Page::Advanced => "This game's switches for speed and for games that do not run right.",
-            Page::Hacks => "The speed hacks, together or one at a time. Off is the first thing to try when a game looks wrong.",
-            Page::Graphics => "How the GPU draws and builds shaders, for pictures that look wrong and for hitches.",
-            Page::Cpu => "How the game's code runs, on which cores, and the GPU's timing.",
-            Page::Loading => "Exact event timing, and what is built and read ahead while the game starts.",
-            Page::System => "The console language, region and owner's name the game is told, and New 3DS mode.",
-            Page::Buttons => "Which of the handheld's buttons, or stick pushes, press each 3DS button, in this game or in all.",
-            Page::Sticks => "What each stick moves, which way it turns, and how far it goes before it counts.",
-            Page::Shortcuts => "The handheld's combos for the menu, quitting, the screens and the sticks' modes.",
-            Page::Cheats => "Cheat codes as Citra and Azahar keep them, on or off for this game, and importing more.",
+            Page::Settings => "Display, overlay and speed.",
+            Page::Device => "Touch controls, touch cursor and Play Coins.",
+            Page::Controls => "Buttons, sticks, shortcuts and tilt.",
+            Page::Game => "Game options and cheats.",
+            Page::Advanced => "Per-game tweaks for speed and compatibility.",
+            Page::Hacks => "Speed hacks. Turn them off first if a game looks wrong.",
+            Page::Graphics => "GPU and shader options for glitches and stutter.",
+            Page::Cpu => "CPU, cores and timing.",
+            Page::Loading => "Timing and startup options.",
+            Page::System => "Language, region, name and New 3DS mode.",
+            Page::Buttons => "Remap 3DS buttons, for this game or all games.",
+            Page::Sticks => "Stick assignment, invert and dead zone.",
+            Page::Shortcuts => "Shortcuts for the menu, quitting, screens and stick modes.",
+            Page::Cheats => "Turn cheats on or off, or import more.",
         },
-        Field::Map(_) => "A, then the handheld's button or a stick push for it. X clears it, again for as it was. Dim: not set here.",
-        Field::Unmap => "This game's buttons back to those of every game, theirs back to the handheld's own.",
-        Field::Layer => "This game's own buttons, the rest as in every game, or every game's, under each one's own.",
+        Field::Map(_) => "A to bind, X to clear. Dimmed means inherited.",
+        Field::Unmap => "Restores the default bindings.",
+        Field::Layer => "Edit bindings for this game only, or for all games.",
         Field::Shortcut(index) => SHORTCUTS[index].1,
-        Field::Unbind => "Every shortcut back as it was: FN or L3 with L1, R1, Select or Start, a tap of L2, R3.",
-        Field::Cheat(index) if crate::cheats::lock().writes_code(index) => "This one changes the game's own code, which runs recompiled here, so it does nothing. Citra still can.",
-        Field::Cheat(_) => "On writes this cheat into the game's memory every frame. Some only work while a button is held.",
-        Field::Import => "Adds the cheats from this file in the cheats folder beside games, as Citra keeps them. Ones here stay as they are.",
-        Field::NoCheats => "Put Citra or Azahar cheat files, named by title id, in the cheats folder beside games, then Import cheats.",
+        Field::Unbind => "Restores the default shortcuts.",
+        Field::Cheat(index) if crate::cheats::lock().writes_code(index) => "Patches game code, which Pocket Native can't apply.",
+        Field::Cheat(_) => "Some cheats only work while a button is held.",
+        Field::Import => "Adds new cheats from this file in the cheats folder.",
+        Field::NoCheats => "Put Citra or Azahar cheat files here, named by title ID, then import.",
     }
 }
 
@@ -662,14 +662,14 @@ const DEAD_ZONES: [u32; 8] = [0, 5, 8, 11, 15, 20, 25, 30];
 
 /// the shortcuts as the page names them, and their help.
 const SHORTCUTS: [(&str, &str); 8] = [
-    ("Open the menu", "Opens and closes this menu. A tap of FN always does too, whatever this is."),
-    ("Quit", "Quits the game at once, unsaved progress lost."),
-    ("Swap the screens", "Swaps the top and bottom screens. A button alone goes off on a quick tap."),
-    ("One big screen", "Switches between both screens and one big one."),
-    ("Next layout", "Goes on to the next layout, as Layout in Settings does."),
+    ("Open the menu", "Opens this menu. Tapping FN always works too."),
+    ("Quit", "Quits at once. Unsaved progress is lost."),
+    ("Swap screens", "Swaps the top and bottom screens. A single button works on a tap."),
+    ("One big screen", "Toggles between both screens and one big screen."),
+    ("Next layout", "Cycles through screen layouts."),
     ("D-pad mode", "Switches the d-pad between d-pad, circle pad and touch cursor."),
-    ("Right stick mode", "Switches the right stick between the touch cursor and the C-stick, L2 and R2 as ZL and ZR."),
-    ("Show fps", "Shows or hides the fps, as Show fps in Settings does."),
+    ("Right stick mode", "Switches the right stick between touch cursor and C-stick."),
+    ("Show fps", "Toggles the fps counter."),
 ];
 
 /// the key a mapping row shows, the key pressing it now, and whether it is
@@ -947,8 +947,8 @@ impl Menu {
                 let (combos, set) = shortcut(index, settings);
                 (SHORTCUTS[index].0.to_owned(), combos, !set)
             }
-            Field::Layer => ("Editing".into(), if self.all_games { "All games" } else { "This game" }.into(), false),
-            Field::Unmap if self.all_games => ("Every button as it was".into(), String::new(), false),
+            Field::Layer => ("Apply to".into(), if self.all_games { "All games" } else { "This game" }.into(), false),
+            Field::Unmap if self.all_games => ("Reset to defaults".into(), String::new(), false),
             field => {
                 let (name, value) = label(field, settings, game, profile);
                 (name, value, false)
@@ -965,7 +965,7 @@ impl Menu {
             Field::Map(index) => {
                 let key = input::bound(index, settings, mapping, cursor)?;
                 let index = Shortcut::ALL.iter().position(|&shortcut| input::combos(settings, shortcut, input::osh_pb()).iter().any(|combo| combo[..combo.len() - 1].contains(&key) || combo == &[key]))?;
-                Some(format!("{} is also in {}, under Shortcuts.", input::name(key)?, SHORTCUTS[index].0))
+                Some(format!("{} is also used by {} in Shortcuts.", input::name(key)?, SHORTCUTS[index].0))
             }
             Field::Shortcut(index) if Shortcut::ALL[index] != Shortcut::Menu => {
                 let combos = input::combos(settings, Shortcut::ALL[index], input::osh_pb());
@@ -974,7 +974,7 @@ impl Menu {
                     _ => None,
                 });
                 let (key, mapped) = key?;
-                Some(format!("Alone, {} does nothing: it is {} in this game. Hold it with another button.", input::name(key)?, MAPPED[mapped].1))
+                Some(format!("{} is mapped to {} here. Use it in a combo.", input::name(key)?, MAPPED[mapped].1))
             }
             _ => None,
         }
@@ -1010,7 +1010,7 @@ impl Menu {
                 y += ROW;
             }
             if fields.is_empty() {
-                rows.push((y, None, "Nothing to set for this game"));
+                rows.push((y, None, "No options for this game"));
                 y += ROW;
             }
             for field in fields {
@@ -1061,11 +1061,11 @@ impl Menu {
             } else if let Some(binding) = self.binding.as_ref().filter(|_| selected) {
                 let ask = match binding.field {
                     Field::Shortcut(_) if !binding.most.is_empty() => format!("{}...", input::combo_name(&binding.most)),
-                    Field::Shortcut(_) => "Hold the buttons, then let go".into(),
+                    Field::Shortcut(_) => "Hold the combo, then release".into(),
                     _ => format!("Press a button for {name}"),
                 };
                 canvas.text(BIG, &ask, x0 + 22.0, y, rgba(WARNING, 255), false);
-                let wait = if binding.held.is_empty() { format!("{} s", binding.shown) } else { "Let go".into() };
+                let wait = if binding.held.is_empty() { format!("{} s", binding.shown) } else { "Release".into() };
                 canvas.text(SMALL, &wait, x1 - 18.0, y + 2.0, rgba(WARNING, 255), true);
             } else {
                 canvas.text(BIG, &name, x0 + 22.0, y, rgba(TEXT, 255), false);
@@ -1124,8 +1124,8 @@ pub fn preparing(canvas: &mut Canvas, (width, height): (u32, u32), done: usize, 
         None => format!("{done} of {total}"),
     };
     centred(canvas, SMALL, &count, top + 22.0, DIM);
-    centred(canvas, SMALL, "Only on a first start, or when the game used new ones last time", top + 44.0, DIM);
-    centred(canvas, SMALL, "Press B to skip the rest, which build as you play", top + 80.0, TEXT);
+    centred(canvas, SMALL, "Only on first launch, or when the game needs new ones", top + 44.0, DIM);
+    centred(canvas, SMALL, "Press B to skip, the rest build while you play", top + 80.0, TEXT);
 }
 
 /// what the bottom corners show while the game runs: the frame rate and the
@@ -1532,9 +1532,9 @@ mod tests {
         assert_eq!(settings.shortcuts.get("Swap"), Some(&vec!["Select+R1".to_owned()]));
         assert!(menu.said.is_some());
         press(&mut menu, X, &mut settings, &mut game, &profile);
-        assert_eq!(menu.row(Field::Shortcut(2), &settings, &game, &profile), ("Swap the screens".into(), "Off".into(), false));
+        assert_eq!(menu.row(Field::Shortcut(2), &settings, &game, &profile), ("Swap screens".into(), "Off".into(), false));
         press(&mut menu, X, &mut settings, &mut game, &profile);
-        assert_eq!(menu.row(Field::Shortcut(2), &settings, &game, &profile), ("Swap the screens".into(), "FN+L1, L3+L1, L2".into(), true));
+        assert_eq!(menu.row(Field::Shortcut(2), &settings, &game, &profile), ("Swap screens".into(), "FN+L1, L3+L1, L2".into(), true));
         select(&mut menu, Field::Shortcut(0), &profile);
         press(&mut menu, X, &mut settings, &mut game, &profile);
         assert_eq!(menu.row(Field::Shortcut(0), &settings, &game, &profile).1, "FN, L3+R2");

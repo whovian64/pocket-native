@@ -178,7 +178,7 @@ pub(crate) const MAPPED: [(&str, &str, Press, By); 23] = [
     ("CStickDown", "C-stick ↓", Press::CStick(0.0, -1.0), By::Nothing),
     ("CStickLeft", "C-stick ←", Press::CStick(-1.0, 0.0), By::Nothing),
     ("CStickRight", "C-stick →", Press::CStick(1.0, 0.0), By::Nothing),
-    ("Touch", "Touch at the cursor", Press::Touch, By::Cursor(R2)),
+    ("Touch", "Touch", Press::Touch, By::Cursor(R2)),
 ];
 
 /// the key that presses a 3DS input unless a mapping says.
@@ -1104,7 +1104,7 @@ pub fn set_shortcut(settings: &mut Settings, shortcut: Shortcut, combo: &[u16], 
         let mut theirs = combos(settings, other, osh);
         if theirs.iter().any(same) {
             if other == Shortcut::Menu {
-                return Err("Those open the menu. Change the menu's first to use them here.");
+                return Err("Those buttons open the menu.");
             }
             theirs.retain(|other| !same(other));
             settings.shortcuts.insert(other.name().into(), theirs.iter().map(|combo| combo_words(combo)).collect());

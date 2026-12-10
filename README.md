@@ -169,7 +169,7 @@ defaults, and the menu can change all of them:
 - **Controls > Buttons** puts any of your handheld's buttons, or a stick
   pushed one way, on each 3DS button, the D-pad, the circle pad, the New
   3DS's ZL, ZR and C-stick, and touching. Pick a row, press A, then press
-  the button; B cancels and X clears it. **Editing** at the top switches
+  the button; B cancels and X clears it. **Apply to** at the top switches
   between this game's buttons and those of every game: a game takes its
   own where it has them and every game's for the rest. Mappings from
   earlier versions should keep working as they were.
