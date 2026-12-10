@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=Pocket Native Kit
+Comment=Build Nintendo 3DS games for Pocket Native
+Exec=pocket-native-kit
+Icon=pocket-native-kit
+Terminal=false
+Categories=Game;Development;
