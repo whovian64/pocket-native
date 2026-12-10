@@ -219,7 +219,8 @@ pub(crate) mod speedup {
     pub const HALF: u32 = 2;
     /// vertex programs multiplying as the host does.
     pub const PLAIN_MATH: u32 = 4;
-    /// depth tiles one surface drew over another's taken over on the GPU.
+    /// depth tiles one surface drew over another's taken over on the GPU,
+    /// with fast mode off too.
     pub const TILES: u32 = 8;
     /// fills of a whole surface cleared on the GPU alone, and the depth a
     /// fill runs over in part left out of memory.
@@ -247,6 +248,15 @@ pub(crate) mod speedup {
 
 /// whether fast mode is on with this speed-up.
 pub(crate) fn fast_with(speedup: u32) -> bool {
+    fast() && !turned_off(speedup)
+}
+
+/// a speed-up as exact as the way it saves, on with fast mode off too
+pub(crate) fn exact_with(speedup: u32) -> bool {
+    !turned_off(speedup)
+}
+
+fn turned_off(speedup: u32) -> bool {
     static OFF: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
     let off = *OFF.get_or_init(|| {
         let names = std::env::var("ZAKURO_FAST_OFF").unwrap_or_default();
@@ -256,7 +266,7 @@ pub(crate) fn fast_with(speedup: u32) -> bool {
         }
         off
     });
-    fast() && off & speedup == 0
+    off & speedup != 0
 }
 
 pub struct Gpu {

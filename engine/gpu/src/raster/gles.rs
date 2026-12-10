@@ -2749,7 +2749,7 @@ impl Gles {
         if vulkan() {
             return self.texture_source(texture).is_some_and(|(index, _)| self.surfaces[index].dirty.is_some());
         }
-        self.texture_source(texture).is_some_and(|(index, _)| self.surfaces[index].dirty.is_some()) || self.texture_over_drawing(texture).is_some() || crate::fast_with(crate::speedup::TILES) && self.retiled_sources(texture).is_some()
+        self.texture_source(texture).is_some_and(|(index, _)| self.surfaces[index].dirty.is_some()) || self.texture_over_drawing(texture).is_some() || crate::exact_with(crate::speedup::TILES) && self.retiled_sources(texture).is_some()
     }
 
     fn copy_objects(&mut self, texture: &DrawnTexture) -> Result<(([glow::Program; 3], glow::VertexArray), (glow::Texture, glow::Framebuffer)), String> {
@@ -4191,10 +4191,10 @@ impl Gles {
     /// tiles of both line up.
     fn adopt(&mut self, index: usize, other: usize) -> Result<bool, String> {
         let (s, o) = (&self.surfaces[index], &self.surfaces[other]);
-        if matches!((s.kind, o.kind), (Kind::Color(_), Kind::Color(_))) && (s.kind != o.kind || s.tiled != o.tiled) && crate::fast_with(crate::speedup::TILES) {
+        if matches!((s.kind, o.kind), (Kind::Color(_), Kind::Color(_))) && (s.kind != o.kind || s.tiled != o.tiled) && crate::exact_with(crate::speedup::TILES) {
             return self.reinterpret(index, other);
         }
-        if s.kind != o.kind || !s.tiled || !o.tiled || !crate::fast_with(crate::speedup::TILES) || s.width % 8 != 0 || o.width % 8 != 0 || s.height % 8 != 0 || o.height % 8 != 0 {
+        if s.kind != o.kind || !s.tiled || !o.tiled || !crate::exact_with(crate::speedup::TILES) || s.width % 8 != 0 || o.width % 8 != 0 || s.height % 8 != 0 || o.height % 8 != 0 {
             return Ok(false);
         }
         let (across, other_across) = ((s.width / 8) as i64, (o.width / 8) as i64);

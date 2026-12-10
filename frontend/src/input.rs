@@ -202,6 +202,9 @@ pub fn read_pad(path: String, name: String, pad: Arc<Mutex<Pad>>) {
     let osh_pb = osh_pb_pad(&name);
     let usual = rk3566 || !h700 && !rk3562 && !muos && !miyoo && !osh_pb && usual_numbers(&keys);
     pad.lock().unwrap().osh_pb = osh_pb;
+    // an RK3562 pad with no R2 button: its Hall triggers on ABS_Z and ABS_RZ
+    // alone, maybe why R2 never touched on the RG52 Mini under AURKNIX (#131)
+    let analog_triggers = rk3562 && !has_bit(&keys, R2);
     log::info!(
         "buttons from {name}{}",
         if h700 {
@@ -257,7 +260,7 @@ pub fn read_pad(path: String, name: String, pad: Arc<Mutex<Pad>>) {
         // its triggers only on ABS_Z and ABS_RZ, from 0 up, with the right
         // stick on ABS_RX and ABS_RY: L3+R2 never opened the menu on the
         // X55 under ROCKNIX (#112)
-        let triggers = miyoo || usual && ranges[3].is_some() && ranges[4].is_some() && [2, 5].iter().all(|&axis| ranges[axis].is_some_and(|(least, _)| least >= 0));
+        let triggers = miyoo || analog_triggers && ranges[2].is_some() && ranges[5].is_some() || usual && ranges[3].is_some() && ranges[4].is_some() && [2, 5].iter().all(|&axis| ranges[axis].is_some_and(|(least, _)| least >= 0));
         if triggers && !miyoo {
             log::info!("L2 and R2 from ABS_Z and ABS_RZ too");
         }

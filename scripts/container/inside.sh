@@ -159,6 +159,8 @@ if [ "$(dd if="$game" bs=4 skip=64 count=1 2>/dev/null)" = NCSD ]; then
     (( end > 0 && end * unit < size )) && size=$(( end * unit ))
 fi
 head -c "$size" "$game" > "$pn/games/$id/game.3ds"
+# its HOME Menu icon, name, 3D banner and jingle, for frontends
+python3 tools/banner.py "$game" "$pn/games/$id" || echo "== no icon or banner taken from the game"
 rm -rf "${pn:?}/games/${id:?}/vertex"
 [ -f /work/vertex/vertex.txt ] && mkdir -p "$pn/games/$id/vertex" && cp /work/vertex/vertex.txt /work/vertex/*.pica "$pn/games/$id/vertex/"
 [ -f /work/vertex/precache.txt ] && [ -d "$pn/games/$id/vertex" ] && cp /work/vertex/precache.txt "$pn/games/$id/vertex/"

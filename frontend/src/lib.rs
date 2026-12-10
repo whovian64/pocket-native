@@ -266,7 +266,9 @@ pub fn run(mut args: Vec<String>) {
     // ZAKURO_FPS_CAP=n shows the screens at most n times a second whatever
     // the menu says, counted in the title's 60 frames
     let fixed_cap: Option<f64> = std::env::var("ZAKURO_FPS_CAP").ok().and_then(|v| v.parse().ok()).filter(|&n: &f64| n > 0.0);
-    let mut presented = 0u64;
+    // a picture drawn while the cap held the panel back goes up at its next
+    // turn, even when that frame is skipped
+    let (mut presented, mut waiting) = (0u64, false);
     let mut cursor = (160.0f32, 120.0f32);
     // when the stick or the d-pad last moved the cursor
     let mut cursor_moved: Option<Instant> = None;
@@ -326,6 +328,7 @@ pub fn run(mut args: Vec<String>) {
     let mut tick = 0u64;
     let mut frame_number = 0u64;
     let (mut counted_transfers, mut counted_top, mut counted_bottom, mut counted_shown) = (0u64, 0u64, 0u64, 0u64);
+    let mut counted_faults = 0;
     let (mut counted, mut rendered, mut since) = (0u32, 0u32, Instant::now());
     let mut busy = busy::Busy::start();
     let mut logs = 0u32;
@@ -706,6 +709,13 @@ pub fn run(mut args: Vec<String>) {
                 busy.report()
             );
             (counted_transfers, counted_top, counted_bottom, counted_shown) = (transfers, top, bottom, shown);
+            // what reads there through the page tables and the game see from
+            // then on can differ, as hung Dragon Quest VII
+            let faults = zakuro_core::memory::fastmem::FAULTS.load(std::sync::atomic::Ordering::Relaxed);
+            if faults != counted_faults {
+                log::warn!("the game touched {faults} pages with nothing mapped so far, each given a blank page");
+                counted_faults = faults;
+            }
             (counted, rendered, since) = (0, 0, Instant::now());
             logs += 1;
             if logs.is_multiple_of(3) {
@@ -716,8 +726,8 @@ pub fn run(mut args: Vec<String>) {
             rendered += 1;
         }
         let every = if interpolating { 60 / settings.interpolate_to as u64 } else { (60.0 / cap).ceil().max(1.0) as u64 };
-        if !skip && frame_number >= presented + every {
-            presented = frame_number;
+        if frame_number >= presented + every && (!skip || waiting) {
+            (presented, waiting) = (frame_number, false);
             fps += 1;
             let second = fps_since.elapsed() >= Duration::from_secs(1);
             if second {
@@ -750,6 +760,8 @@ pub fn run(mut args: Vec<String>) {
             };
             let pointer = areas[1].filter(|_| cursor_shown).map(|[x, y, width, height]| (x + (cursor.0 * width as f32 / 320.0) as i32, y + (cursor.1 * height as f32 / 240.0) as i32));
             system.present_panel(areas, pointer, overlays(&overlay, &controls_overlay), settings.smooth, interpolating);
+        } else if !skip && !unshown {
+            waiting = true;
         }
 
         if let Some(limit) = slow {

@@ -212,6 +212,14 @@ Uninstalling the app deletes the games and saves it holds, Android
 removes an app's folder along with it. To update, install a newer
 `.apk` over the old one instead.
 
+### For frontends and themes
+
+Each game's folder, `pocket-native/games/<title id>/`, also holds what the
+3DS HOME Menu shows for it: `icon.png` and `name.txt`, and from the game's
+banner `banner.cgfx` (the 3D banner's model and its animations, with
+`banner.<region>.cgfx` where a region has its own), `banner.wav` (its
+jingle), and `banner.bin` and `banner.bcwav` as the game has them.
+
 ## 4. Play
 
 **The first start of each game is slow.** It builds the GPU programs

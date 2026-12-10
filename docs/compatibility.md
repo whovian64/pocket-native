@@ -68,11 +68,19 @@ an RX6H. From 0.5.0 such a crash names the shader in the game's
 | Crimson Shroud | Playable | Reported: H700 (knulli), 0.6 test | The opening video and menu at about 6 fps with choppy sound, then 21 to 30 fps |
 | Donkey Kong Country Returns 3D | Playable | Reported: RX6H, 0.4.6, RG CubeXX, 0.4.7, H700 (muOS), 0.6.5 | Keeps up full speed by skipping pictures, about 20 a second on the RG CubeXX. Crashed once in the Mali driver's shader compiler on the RX6H. On 0.6.5 an H700 plays it a little choppy, with small glitches now and then |
 | Dragon Ball Z: Extreme Butoden | Playable | Reported: H700 (muOS), 0.4.7 | 95% speed on average in a tester's log |
+| Dragon Fantasy: The Black Tome of Ice | Plays well | Reported: RG CubeXX, 0.6.5 | 60 fps, battles included, with **Real-time GPU** on |
+| Dragon Quest Monsters: Joker 3 | Playable | Reported: RG CubeXX, 0.6.5 | About 30 fps in play, the opening videos 20 to 30 fps |
 | Etrian Odyssey Untold | Playable | Reported: RG DS (Android), 0.5.0 | Full speed and 60 fps on the first floor, its videos close to full speed. Menus, portraits and some text flicker every few seconds |
-| Fantasy Life | Plays well | Reported: RG DS (ROCKNIX), 0.5.0 | Full speed through a 48-minute log, dipping only while its shaders built |
+| Fantasy Life | Playable | Reported: RG DS (ROCKNIX), 0.5.0, RG CubeXX, 0.6.6 | Full speed through a 48-minute log on the RG DS, dipping only while its shaders built. On the RG CubeXX 60 fps indoors and about 30 outdoors. The colours to pick from in the character maker show as white squares, and a few glitches went away with **Speed hacks** off |
 | Final Fantasy Explorers | Plays well | Reported: RG DS (ROCKNIX), 0.5.0 | Full speed through a 6-minute log once its first shaders built |
 | Fire Emblem: Awakening | Starts | PC | Reaches the avatar maker. If it stutters, try **Frame skip** off in the advanced settings |
-| Fire Emblem Fates | Slow | Reported: Logitech G Cloud (Android), 0.4.0, 0.4.6 | US Special Edition. Plays without crashing, battles and cutscenes at 10 to 15 fps. From chapter 2 most character sprites on the map show as grey boxes, still on 0.4.6. Didn't start with **Most compatible** on |
+| Fire Emblem Echoes: Shadows of Valentia | Slow | Reported: RG CubeXX, 0.6.6 | The opening video about 10 fps and the splash screen about 5 fps, both with choppy sound. Not played further |
+| Fire Emblem Fates | Slow | Reported: Logitech G Cloud (Android), 0.4.0, 0.4.6 | US Special Edition. Plays without crashing, battles and cutscenes at 10 to 15 fps. From chapter 2 most character sprites on the map show as grey boxes, still on 0.4.6. Didn't start with **Most compatible** on. On 0.6.6 on an RG CubeXX the menus run at 60 fps with **Speed hacks** off (they flicker with them on), the opening video about 14 fps and the character maker about 8 fps |
+| Fluidity: Spin Cycle | Playable | Reported: RG CubeXX, 0.6.6 | Close to 60 fps through the first level, its videos about 14 fps with small sound skips. Tilting is L2 and the right stick |
+| Fractured Soul | Broken | Reported: RG CubeXX, 0.6.6 | Stays on "Accessing save game data..." |
+| Futuridium EP Deluxe | Slow | Reported: RG CubeXX, 0.6.6 | About 15 fps in play with choppy sound. Parts of it ran interpreted, rebuilding with its title.hints may help |
+| Go! Go! Kokopolo 3D: Space Recipe for Disaster | Plays well | Reported: RG CubeXX, 0.6.6 | 60 fps through the tutorial and the opening videos |
+| Go! Go! Kokopolo: Harmonious Forest Revenge | Broken | Reported: RG CubeXX, 0.6.6 | A black screen with sound. Parts of it ran interpreted, rebuilding with its title.hints may help |
 | Hyrule Warriors Legends | Starts | PC | The opening plays, but it keeps the 3DS's CPU three quarters busy, so expect it to be slow on a handheld |
 | Ikachan | Plays well | Reported: H700 (muOS), 0.6.5 | Full speed |
 | Inazuma Eleven 3: Team Ogre Attacks! | Playable | Reported: RG DS (Android), 0.5.5 | European release with an undub patch. 16 to 18 fps, the sound no longer stutters and the touch screen answers. Its intro flashes less than before |
