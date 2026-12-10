@@ -780,10 +780,10 @@ fn memory_total_mib() -> Option<u64> {
 
 /// the most quarters surfaces are drawn at: whole times that keep the
 /// biggest within the longest side the driver takes, and what a title keeps
-/// drawn within a quarter of the memory.
-fn most_quarters(largest: u32, memory_mib: Option<u64>) -> u32 {
+/// drawn within the memory they may take.
+fn most_quarters(largest: u32, room_mib: Option<u64>) -> u32 {
     let fits = (largest / LONGEST_SURFACE) as u64;
-    let room = memory_mib.map_or(u64::MAX, |mib| ((mib << 20) / 4 / KEPT_BYTES).isqrt());
+    let room = room_mib.map_or(u64::MAX, |mib| ((mib << 20) / KEPT_BYTES).isqrt());
     (fits.min(room).max(1) * 4) as u32
 }
 
@@ -2813,15 +2813,16 @@ impl Gles {
     /// where the GPU or the memory would not take it.
     pub fn set_scale(&mut self, scale: f32) -> f32 {
         let asked = (scale * 4.0).round().max(4.0).min(40.0) as u32;
-        // Vulkan's budget for the memory images go in where the driver gives one
+        // Vulkan's budget for the memory images go in where the driver gives
+        // one, as it is what this process may take, else a quarter of it all
         #[cfg(feature = "vulkan")]
         let budget = if vulkan() { self.worker.run(|| vk(|vk| vk.budget_mib())) } else { None };
         #[cfg(not(feature = "vulkan"))]
         let budget = None;
-        let memory = budget.or_else(memory_total_mib);
-        self.quarters = asked.min(most_quarters(self.largest, memory));
+        let room = budget.or_else(|| memory_total_mib().map(|mib| mib / 4));
+        self.quarters = asked.min(most_quarters(self.largest, room));
         if self.quarters < asked {
-            let memory = memory.map_or(String::new(), |mib| format!(" and {mib} MiB of memory"));
+            let memory = room.map_or(String::new(), |mib| format!(" and {mib} MiB of memory for them"));
             log::warn!("{}x is more than {} pixels a side{memory} take, drawing at {}x", asked as f32 / 4.0, self.largest, self.quarters / 4);
         }
         self.quarters as f32 / 4.0
@@ -6478,11 +6479,11 @@ mod tests {
     fn scale_kept_to_the_gpu_and_memory() {
         assert_eq!(most_quarters(16384, None), 64);
         assert_eq!(most_quarters(8192, None), 32);
-        assert_eq!(most_quarters(4096, Some(16 << 10)), 16);
-        // a quarter of 1 GiB holds what a title keeps at 5x, of 4 GiB at 10x
-        assert_eq!(most_quarters(16384, Some(1024)), 20);
-        assert_eq!(most_quarters(16384, Some(4096)), 40);
-        assert_eq!(most_quarters(512, Some(256)), 4);
+        assert_eq!(most_quarters(4096, Some(4 << 10)), 16);
+        // 256 MiB holds what a title keeps at 5x, 1 GiB at 10x
+        assert_eq!(most_quarters(16384, Some(256)), 20);
+        assert_eq!(most_quarters(16384, Some(1024)), 40);
+        assert_eq!(most_quarters(512, Some(64)), 4);
     }
 
     #[test]
