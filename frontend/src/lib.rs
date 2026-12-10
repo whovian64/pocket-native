@@ -152,6 +152,7 @@ pub fn run(mut args: Vec<String>) {
     advanced.export();
     let settings_path = settings::config_dir().join("settings.toml");
     let mut settings: Settings = settings::load(&settings_path);
+    settings.export_renderer();
     // the old default, which games put in every name field
     if settings.name == "Zakuro" {
         settings.name = "Player".into();
@@ -258,6 +259,8 @@ pub fn run(mut args: Vec<String>) {
     let mut building_since: Option<Instant> = None;
     // what the screen says for a moment after a hotkey, and since when
     let mut note: Option<(&str, Instant)> = None;
+    // whether the screen said how Vulkan started, when not as chosen
+    let mut vulkan_said = false;
     let mut fn_alone = false;
     let mut exit_code = 0;
 
@@ -732,6 +735,9 @@ pub fn run(mut args: Vec<String>) {
             let second = fps_since.elapsed() >= Duration::from_secs(1);
             if second {
                 (last_fps, fps, fps_since) = (fps, 0, Instant::now());
+                if let Some(said) = zakuro_gpu::vulkan_note().filter(|_| !vulkan_said) {
+                    (note, vulkan_said) = (Some((said, Instant::now() + Duration::from_secs(4))), true);
+                }
             }
             let said = note.filter(|(_, at)| at.elapsed() < Duration::from_secs(2)).map(|(said, _)| said);
             let saving = zakuro_core::services::host_archive::saving();
@@ -885,3 +891,10 @@ fn overlays(overlay: &Option<Arc<Overlay>>, controls: &Option<Arc<Overlay>>) -> 
 /// what a program around the frontend does with the exit code as a game
 /// ends, before the process does: an Android activity finishes with it.
 pub static BEFORE_EXIT: std::sync::OnceLock<fn(i32)> = std::sync::OnceLock::new();
+
+/// the folder of the Vulkan driver the next game draws with, as the
+/// settings and switches have it, none for the system's or OpenGL ES; and
+/// the drivers folder.
+pub fn vulkan_driver() -> (Option<PathBuf>, PathBuf) {
+    (settings::load::<Settings>(&settings::config_dir().join("settings.toml")).vulkan_driver(), settings::drivers_dir())
+}
