@@ -927,6 +927,8 @@ struct BoundTexture {
     packed: Option<Packed>,
     /// the texture pack's picture drawn in its place, by a GPU.
     replacement: Option<Arc<crate::pack::Material>>,
+    /// what a GPU knows it by.
+    token: Arc<()>,
     drawn: Option<DrawnTexture>,
     /// the six faces of a cube map in the texels, unit 0's type 1.
     cube: bool,
@@ -1127,7 +1129,7 @@ pub struct TextureCache {
     suspects: Vec<(u64, u64, u32, u32)>,
     regions: Vec<u32>,
     /// cube maps' faces and the six together, the last few.
-    cubes: Vec<([Arc<[[u8; 4]]>; 6], Arc<[[u8; 4]]>)>,
+    cubes: Vec<([Arc<[[u8; 4]]>; 6], Arc<[[u8; 4]]>, Arc<()>)>,
 }
 
 /// address, format, size, and whether it is packed for a GPU.
@@ -1137,9 +1139,9 @@ type TextureKey = (u32, TextureFormat, u32, u32, bool, u32);
 /// a texture as a GPU stores it, and how.
 pub(crate) type Packed = (crate::texture::Packing, Arc<[u8]>);
 
-/// a texture's texels, packed or not, and the texture pack's picture
-/// replacing it.
-type Found = (Arc<[[u8; 4]]>, Option<Packed>, Option<Arc<crate::pack::Material>>);
+/// a texture's texels, packed or not, the texture pack's picture
+/// replacing it, and what a GPU knows it by.
+type Found = (Arc<[[u8; 4]]>, Option<Packed>, Option<Arc<crate::pack::Material>>, Arc<()>);
 
 struct Decoded {
     /// the hash of the bytes it was decoded from.
@@ -1147,10 +1149,30 @@ struct Decoded {
     texels: Arc<[[u8; 4]]>,
     packed: Option<Packed>,
     replacement: Option<Arc<crate::pack::Material>>,
+    /// what a GPU knows it by, held by its texture there.
+    token: Arc<()>,
+    /// how many texels it counts for in the cache.
+    size: usize,
     /// the list it was last read in, how many writes that list had made by
     /// then, the journal's stamp when it was last checked, and whether a
     /// flush of everything went over it since it was read.
     checked: (u64, usize, u64, bool),
+}
+
+impl Decoded {
+    /// the texture, its bytes let go of once a GPU holds it, none when they
+    /// are gone and the GPU let go of it too.
+    fn found(&mut self, packs: bool) -> Option<Found> {
+        let held = Arc::strong_count(&self.token) > 1;
+        let hollow = self.texels.is_empty() && self.packed.is_none();
+        if hollow && !held {
+            return None;
+        }
+        if packs && held && !hollow {
+            (self.texels, self.packed) = (Arc::from([]), None);
+        }
+        Some((self.texels.clone(), self.packed.clone(), self.replacement.clone(), self.token.clone()))
+    }
 }
 
 /// set by a renderer whose GPU samples ETC1 itself.
@@ -1221,14 +1243,14 @@ impl TextureCache {
             true => list - checked < lists,
             false => checked == list,
         };
-        trusted.then(|| (decoded.texels.clone(), decoded.packed.clone(), decoded.replacement.clone()))
+        trusted.then(|| decoded.found(key.4)).flatten()
     }
 
     /// a cube map's faces one after the other, each size's rows from the
     /// bottom up, as the PICA's coordinates meet a GPU's cube maps.
-    fn cube(&mut self, faces: [Arc<[[u8; 4]]>; 6], width: u32, height: u32, levels: u32) -> Arc<[[u8; 4]]> {
-        if let Some((_, texels)) = self.cubes.iter().find(|(kept, _)| kept.iter().zip(&faces).all(|(a, b)| Arc::ptr_eq(a, b))) {
-            return texels.clone();
+    fn cube(&mut self, faces: [Arc<[[u8; 4]]>; 6], width: u32, height: u32, levels: u32) -> (Arc<[[u8; 4]]>, Arc<()>) {
+        if let Some((_, texels, token)) = self.cubes.iter().find(|(kept, ..)| kept.iter().zip(&faces).all(|(a, b)| Arc::ptr_eq(a, b))) {
+            return (texels.clone(), token.clone());
         }
         let mut texels = Vec::new();
         for face in &faces {
@@ -1245,8 +1267,9 @@ impl TextureCache {
         if self.cubes.len() >= 8 {
             self.cubes.remove(0);
         }
-        self.cubes.push((faces, texels.clone()));
-        texels
+        let token = Arc::new(());
+        self.cubes.push((faces, texels.clone(), token.clone()));
+        (texels, token)
     }
 
     /// the texture decoded from data, which was read after stamp.
@@ -1268,9 +1291,11 @@ impl TextureCache {
                 self.suspects.push((self.list, stamp, key.0, data.len() as u32));
             }
         }
-        if let Some(decoded) = self.entries.get_mut(&key).filter(|decoded| decoded.hash == hash) {
+        if let Some(found) = self.entries.get_mut(&key).filter(|decoded| decoded.hash == hash).and_then(|decoded| {
             decoded.checked = checked;
-            return (decoded.texels.clone(), decoded.packed.clone(), decoded.replacement.clone());
+            decoded.found(packs)
+        }) {
+            return found;
         }
         let count = texture_levels(format, width, height, levels).map(|(w, h, _)| (w * h) as usize).sum::<usize>();
         // a handheld in fast mode has little memory to spare, a quarter
@@ -1313,12 +1338,14 @@ impl TextureCache {
         }
         // the pack's picture for these bytes, hashed only when there is a pack
         let replacement = self.pack.as_deref().and_then(|pack| pack.find(base, format, width, height, &mut self.rows));
-        let decoded = Decoded { hash, texels: texels.clone(), packed: packed.clone(), replacement: replacement.clone(), checked };
+        let size = texels.len() + packed.as_ref().map_or(0, |(_, bytes): &Packed| bytes.len() / 4);
+        let token = Arc::new(());
+        let decoded = Decoded { hash, texels: texels.clone(), packed: packed.clone(), replacement: replacement.clone(), token: token.clone(), size, checked };
         if let Some(old) = self.entries.insert(key, decoded) {
-            self.texels -= old.texels.len() + old.packed.map_or(0, |(_, bytes)| bytes.len() / 4);
+            self.texels -= old.size;
         }
-        self.texels += texels.len() + packed.as_ref().map_or(0, |(_, bytes)| bytes.len() / 4);
-        (texels, packed, replacement)
+        self.texels += size;
+        (texels, packed, replacement, token)
     }
 }
 
@@ -1475,11 +1502,13 @@ fn color_words(r: &[u32]) -> impl Iterator<Item = u32> + '_ {
 /// male player's cheeks with no texture, squares that an alpha test drops
 /// instead of showing them black.
 fn empty_texture() -> BoundTexture {
-    static TEXELS: std::sync::OnceLock<Arc<[[u8; 4]]>> = std::sync::OnceLock::new();
+    static EMPTY: std::sync::OnceLock<(Arc<[[u8; 4]]>, Arc<()>)> = std::sync::OnceLock::new();
+    let (texels, token) = EMPTY.get_or_init(|| (Arc::from([[0u8; 4]].as_slice()), Arc::new(()))).clone();
     BoundTexture {
-        texels: TEXELS.get_or_init(|| Arc::from([[0u8; 4]].as_slice())).clone(),
+        texels,
         packed: None,
         replacement: None,
+        token,
         drawn: None,
         cube: false,
         linear: false,
@@ -1514,8 +1543,9 @@ fn bind_texture<M: GpuMemory>(
     let cube = packs && unit == 0 && registers[base + 2] >> 28 & 7 == 1;
     let empty = || match cube {
         true => {
-            static FACES: std::sync::OnceLock<Arc<[[u8; 4]]>> = std::sync::OnceLock::new();
-            BoundTexture { texels: FACES.get_or_init(|| Arc::from([[0u8; 4]; 6].as_slice())).clone(), cube: true, ..empty_texture() }
+            static FACES: std::sync::OnceLock<(Arc<[[u8; 4]]>, Arc<()>)> = std::sync::OnceLock::new();
+            let (texels, token) = FACES.get_or_init(|| (Arc::from([[0u8; 4]; 6].as_slice()), Arc::new(()))).clone();
+            BoundTexture { texels, token, cube: true, ..empty_texture() }
         }
         false => empty_texture(),
     };
@@ -1556,11 +1586,12 @@ fn bind_texture<M: GpuMemory>(
             }
         }
     };
-    let (texels, packed, replacement) = match (drawn, faces) {
-        (Some(_), _) => (Arc::from([]), None, None),
+    let (texels, packed, replacement, token) = match (drawn, faces) {
+        (Some(_), _) => (Arc::from([]), None, None, Arc::new(())),
         (None, Some(faces)) => {
             let faces = faces.map(|addr| fetch(addr, false).0);
-            (cache.cube(faces, width, height, levels), None, None)
+            let (texels, token) = cache.cube(faces, width, height, levels);
+            (texels, None, None, token)
         }
         (None, None) => fetch(addr, packs),
     };
@@ -1574,6 +1605,7 @@ fn bind_texture<M: GpuMemory>(
         texels,
         packed,
         replacement,
+        token,
         drawn,
         cube: cube && drawn.is_none(),
         levels,
@@ -2864,8 +2896,9 @@ fn rasterize<M: GpuMemory>(registers: &[u32], memory: &mut M, resources: &mut Re
             log::error!("the GPU could not write back its buffers, {error}");
         }
         // and on textures read from it, which the ones the GPU was to copy
-        // were not, and decoded rather than packed for the GPU
-        if drawn.iter().any(Option::is_some) || state.textures.iter().flatten().any(|texture| texture.packed.is_some()) {
+        // were not, and decoded rather than packed for the GPU or let go of
+        // once it held them
+        if drawn.iter().any(Option::is_some) || state.textures.iter().flatten().any(|texture| texture.texels.is_empty()) {
             let hardware = resources.hardware.take();
             let drawn = rasterize(registers, memory, resources, Vertices::Shaded(shaded));
             resources.hardware = hardware;
@@ -3264,6 +3297,7 @@ mod tests {
             cube: false,
             packed: None,
             replacement: None,
+            token: Arc::new(()),
             texels: vec![[0xFF; 4]; 8 * 8].into(),
             linear: false,
             wrap_s: wrap,
@@ -3313,6 +3347,19 @@ mod tests {
         assert!(Arc::ptr_eq(&first, &again));
         let changed = cache.decoded(key, &[0x22; 256], 0).0;
         assert_ne!(first[0], changed[0]);
+    }
+
+    #[test]
+    fn a_texture_the_gpu_holds_lets_go_of_its_bytes() {
+        let mut cache = TextureCache::default();
+        let key = (0x1000, TextureFormat::Rgba8, 8, 8, true, 1);
+        let (texels, _, _, held) = cache.decoded(key, &[0x11; 256], 0);
+        assert_eq!(texels.len(), 64);
+        let (texels, _, _, token) = cache.decoded(key, &[0x11; 256], 0);
+        assert!(texels.is_empty() && Arc::ptr_eq(&held, &token), "the gpu has them");
+        drop((held, token));
+        let (texels, _, _, _) = cache.decoded(key, &[0x11; 256], 0);
+        assert_eq!(texels.len(), 64, "decoded again once the gpu let go");
     }
 
     /// a texture's smaller sizes follow it as the unit's largest level of

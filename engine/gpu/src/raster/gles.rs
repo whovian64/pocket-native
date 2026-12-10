@@ -736,9 +736,9 @@ struct Texture {
     texture: glow::Texture,
     /// ETC1A4's alpha, which ETC1 leaves out.
     alpha: Option<glow::Texture>,
-    /// what it was made from, which the texture cache holds while the
-    /// texture's memory stays the same.
-    texels: (Arc<[[u8; 4]]>, Option<crate::raster::Packed>),
+    /// what the texture cache knows it by, held there while the texture's
+    /// memory stays the same.
+    token: Arc<()>,
     used: u64,
 }
 
@@ -5121,10 +5121,7 @@ impl Gles {
             // place, is never asked for again: a video's every picture would
             // stay its 600 batches otherwise, memory running out on a 1 GB
             // handheld
-            let replaced = match &texture.texels {
-                (_, Some((_, bytes))) => Arc::strong_count(bytes) == 1,
-                (texels, None) => Arc::strong_count(texels) == 1,
-            };
+            let replaced = Arc::strong_count(&texture.token) == 1;
             let keep = flushes - texture.used < TEXTURE_KEEP_FLUSHES && !replaced;
             if !keep {
                 gone.extend([Some(texture.texture), texture.alpha].into_iter().flatten());
@@ -5506,10 +5503,13 @@ impl Gles {
                 return Ok((texture, None));
             }
         }
-        let key = bound.packed.as_ref().map_or(Arc::as_ptr(&bound.texels) as *const u8, |(_, bytes)| Arc::as_ptr(bytes) as *const u8) as usize;
+        let key = Arc::as_ptr(&bound.token) as usize;
         if let Some(texture) = self.textures.get_mut(&key) {
             texture.used = self.flushes;
             return Ok((texture.texture, texture.alpha));
+        }
+        if bound.texels.is_empty() && bound.packed.is_none() {
+            return Err("the texture's bytes were let go of".into());
         }
         // its texels go up after the draws before
         let texture = self.texture_name()?;
@@ -5631,7 +5631,7 @@ impl Gles {
                 }
             }
         });
-        self.textures.insert(key, Texture { texture, alpha, texels: (bound.texels.clone(), bound.packed.clone()), used: self.flushes });
+        self.textures.insert(key, Texture { texture, alpha, token: bound.token.clone(), used: self.flushes });
         Ok((texture, alpha))
     }
 
@@ -6722,19 +6722,18 @@ mod tests {
                 return;
             }
         };
-        let bound = |texels: Arc<[[u8; 4]]>| BoundTexture { texels, packed: None, replacement: None, drawn: None, cube: false, linear: false, wrap_s: Wrap::ClampToEdge, wrap_t: Wrap::ClampToEdge, width: 8, height: 8, border: [0.0; 4], levels: 1, lod: Lod::default() };
+        let bound = |texels: Arc<[[u8; 4]]>, token: Arc<()>| BoundTexture { texels, packed: None, replacement: None, token, drawn: None, cube: false, linear: false, wrap_s: Wrap::ClampToEdge, wrap_t: Wrap::ClampToEdge, width: 8, height: 8, border: [0.0; 4], levels: 1, lod: Lod::default() };
         // one the cache keeps, and a video's pictures, each held only until
         // the next takes its place
-        let kept: Arc<[[u8; 4]]> = vec![[1, 2, 3, 4]; 64].into();
-        gles.texture(&bound(kept.clone())).unwrap();
+        let kept = Arc::new(());
+        gles.texture(&bound(vec![[1, 2, 3, 4]; 64].into(), kept.clone())).unwrap();
         for picture in 0..50u8 {
-            let texels: Arc<[[u8; 4]]> = vec![[picture; 4]; 64].into();
-            gles.texture(&bound(texels)).unwrap();
+            gles.texture(&bound(vec![[picture; 4]; 64].into(), Arc::new(()))).unwrap();
             gles.worker.clone().run(|| ());
             gles.end_batch();
         }
         assert_eq!(gles.textures.len(), 1, "the kept texture alone");
-        assert!(gles.textures.values().any(|texture| Arc::ptr_eq(&texture.texels.0, &kept)));
+        assert!(gles.textures.values().any(|texture| Arc::ptr_eq(&texture.token, &kept)));
     }
 
     #[test]
