@@ -98,6 +98,14 @@ const PROGRAM_KEEP_FLUSHES: u64 = 600;
 const SURFACE_KEEP_FLUSHES: u64 = 600;
 const RETIRE_EVERY: u64 = 60;
 
+/// the longest side of a buffer the console draws into.
+const LONGEST_SURFACE: u32 = 1024;
+
+/// what a title keeps drawn, at the console's resolution: two dozen
+/// surfaces the top screen's size, room over the most seen, Kid Icarus's
+/// surfaces and copies of them, 526 MiB at 10x, some 14 of them.
+const KEPT_BYTES: u64 = 24 * 400 * 240 * 4;
+
 /// batches a surface's memory goes without being compared with its shadow
 /// while the journal says nothing wrote there.
 const SURFACE_TRUSTED_FLUSHES: u64 = 60;
@@ -723,6 +731,21 @@ fn memory_available_mib() -> Option<(u64, u64)> {
     let text = std::fs::read_to_string("/proc/meminfo").ok()?;
     let field = |name: &str| text.lines().find_map(|line| line.strip_prefix(name)?.split_whitespace().next()?.parse::<u64>().ok()).map(|kib| kib >> 10);
     Some((field("MemAvailable:")?, (field("MemTotal:")? / 5).clamp(128, 256)))
+}
+
+/// all the memory there is, MemTotal.
+fn memory_total_mib() -> Option<u64> {
+    let text = std::fs::read_to_string("/proc/meminfo").ok()?;
+    text.lines().find_map(|line| line.strip_prefix("MemTotal:")?.split_whitespace().next()?.parse::<u64>().ok()).map(|kib| kib >> 10)
+}
+
+/// the most quarters surfaces are drawn at: whole times that keep the
+/// biggest within the longest side the driver takes, and what a title keeps
+/// drawn within a quarter of the memory.
+fn most_quarters(largest: u32, memory_mib: Option<u64>) -> u32 {
+    let fits = (largest / LONGEST_SURFACE) as u64;
+    let room = memory_mib.map_or(u64::MAX, |mib| ((mib << 20) / 4 / KEPT_BYTES).isqrt());
+    (fits.min(room).max(1) * 4) as u32
 }
 
 /// how many arrays stay on the GPU before the oldest go, whatever their
@@ -2012,6 +2035,9 @@ pub struct Gles {
     /// the console's resolution times this over 4 is what the surfaces are
     /// drawn at, 4 native.
     quarters: u32,
+    /// the longest side the driver takes for a texture, a renderbuffer and
+    /// the viewport.
+    largest: u32,
     /// textures and framebuffers the console's size, by depth or not and
     /// size, which a surface drawn bigger goes through to and from memory.
     natives: rustc_hash::FxHashMap<(bool, u32, u32), (glow::Texture, glow::Framebuffer)>,
@@ -2039,6 +2065,10 @@ impl Gles {
                 gl.vertex_attrib_pointer_f32(location, 4, glow::FLOAT, false, VERTEX_SIZE as i32, (location * 16) as i32);
             }
             let align = gl.get_parameter_i32(glow::UNIFORM_BUFFER_OFFSET_ALIGNMENT).max(16) as usize;
+            let mut viewport = [0; 2];
+            gl.get_parameter_i32_slice(glow::MAX_VIEWPORT_DIMS, &mut viewport);
+            let largest = [gl.get_parameter_i32(glow::MAX_TEXTURE_SIZE), gl.get_parameter_i32(glow::MAX_RENDERBUFFER_SIZE), viewport[0], viewport[1]];
+            let largest = largest.into_iter().min().unwrap_or(0).max(0) as u32;
             let uniforms = Ring::new(&gl, glow::UNIFORM_BUFFER, 2 << 20, align)?;
             let shading = Ring::new(&gl, glow::UNIFORM_BUFFER, 2 << 20, align)?;
             let inputs = Ring::new(&gl, glow::ARRAY_BUFFER, 8 << 20, 16)?;
@@ -2142,6 +2172,7 @@ impl Gles {
                 precache_stamp: None,
                 precache: None,
                 quarters: 4,
+                largest,
                 natives: Default::default(),
             };
             gles.prepare_helpers();
@@ -2231,9 +2262,16 @@ impl Gles {
     }
 
     /// draws at scale times the console's resolution from now on, in
-    /// quarters from 1 to 4, and says what it draws at.
+    /// quarters from 1 to 10, and says what it draws at: whole times less
+    /// where the GPU or the memory would not take it.
     pub fn set_scale(&mut self, scale: f32) -> f32 {
-        self.quarters = (scale * 4.0).round().clamp(4.0, 16.0) as u32;
+        let asked = (scale * 4.0).round().max(4.0).min(40.0) as u32;
+        let memory = memory_total_mib();
+        self.quarters = asked.min(most_quarters(self.largest, memory));
+        if self.quarters < asked {
+            let memory = memory.map_or(String::new(), |mib| format!(" and {mib} MiB of memory"));
+            log::warn!("{}x is more than {} pixels a side{memory} take, drawing at {}x", asked as f32 / 4.0, self.largest, self.quarters / 4);
+        }
         self.quarters as f32 / 4.0
     }
 
@@ -5421,6 +5459,17 @@ impl Gles {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn scale_kept_to_the_gpu_and_memory() {
+        assert_eq!(most_quarters(16384, None), 64);
+        assert_eq!(most_quarters(8192, None), 32);
+        assert_eq!(most_quarters(4096, Some(16 << 10)), 16);
+        // a quarter of 1 GiB holds what a title keeps at 5x, of 4 GiB at 10x
+        assert_eq!(most_quarters(16384, Some(1024)), 20);
+        assert_eq!(most_quarters(16384, Some(4096)), 40);
+        assert_eq!(most_quarters(512, Some(256)), 4);
+    }
 
     #[test]
     fn resident_constants_compare_float_bits() {
