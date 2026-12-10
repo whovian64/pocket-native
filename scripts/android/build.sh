@@ -6,6 +6,11 @@
 # signed with the keystore in KEYSTORE (its password in KEYSTORE_PASS), kept
 # by whoever releases it. LLVM_PACK names the compiler the app builds games
 # with, llvm-<version>-android.tar.zst from kit/build-llvm.sh, packed in it.
+# TURNIP_PACK names the Vulkan driver it carries, pocket-native-turnip-
+# <version>.zip as adrenotools packs drivers, and ADRENOTOOLS the folder of
+# libadrenotools built for Android that it loads drivers with
+# (lib/libadrenotools.a and liblinkernsbypass.a, and
+# hooks/arm64-v8a/libhook_impl.so and libmain_hook.so).
 set -euo pipefail
 
 repo="$(cd "$(dirname "$0")/../.." && pwd)"
@@ -30,6 +35,16 @@ sum=$(sed -n 's/.*LLVM_SHA256 = "\(.*\)";/\1/p' "$repo/scripts/android/java/io/g
 [ -n "${LLVM_PACK:-}" ] && [ -f "$LLVM_PACK" ] || { echo "LLVM_PACK names llvm-$llvm-android.tar.zst, which kit/build-llvm.sh android makes"; exit 2; }
 [ "$(sha256sum "$LLVM_PACK" | cut -c1-64)" = "$sum" ] || { echo "$LLVM_PACK isn't the compiler Builder.java expects (LLVM_SHA256)"; exit 2; }
 cp "$LLVM_PACK" "$out/.work-android/llvm-$llvm-android.tar.zst"
+drivers="$repo/scripts/android/java/io/github/pocketnative/Drivers.java"
+turnip=$(sed -n 's/.*String TURNIP = "\(.*\)";/\1/p' "$drivers")
+sum=$(sed -n 's/.*TURNIP_SHA256 = "\(.*\)";/\1/p' "$drivers")
+[ -n "${TURNIP_PACK:-}" ] && [ -f "$TURNIP_PACK" ] || { echo "TURNIP_PACK names pocket-native-turnip-$turnip.zip, which kit/build-turnip.sh makes"; exit 2; }
+[ "$(sha256sum "$TURNIP_PACK" | cut -c1-64)" = "$sum" ] || { echo "$TURNIP_PACK isn't the Turnip Drivers.java expects (TURNIP_SHA256)"; exit 2; }
+cp "$TURNIP_PACK" "$out/.work-android/turnip.zip"
+[ -n "${ADRENOTOOLS:-}" ] && [ -f "$ADRENOTOOLS/lib/libadrenotools.a" ] && [ -f "$ADRENOTOOLS/hooks/arm64-v8a/libmain_hook.so" ] || { echo "ADRENOTOOLS names libadrenotools' folder from kit/build-turnip.sh"; exit 2; }
+rm -rf "${out:?}/.work-android/adrenotools"
+mkdir -p "$out/.work-android/adrenotools"
+cp -r "$ADRENOTOOLS/lib" "$ADRENOTOOLS/hooks" "$out/.work-android/adrenotools/"
 user=(--user "$(id -u):$(id -g)")
 [ "$(basename "$engine")" = podman ] && user=(--userns=keep-id)
 mounts=(-v "$repo:/src:ro" -v "$out/.work-android:/work" -v "$out:/out")
