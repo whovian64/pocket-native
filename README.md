@@ -96,7 +96,7 @@ working or not, with the game's `log.txt`.
 | Android phones | | Android | Works, with touch controls or a gamepad |
 
 Screens other than the R36S's 640x480 work: the layouts follow the
-panel's shape (16:9, square, portrait, 720x480, 1024x768), and **Display >
+panel's shape (16:9, square, portrait, 720x480, 1024x768), and **Settings >
 Rotation** turns the picture for a panel mounted sideways.
 
 ## Systems
@@ -119,9 +119,9 @@ Rotation** turns the picture for a panel mounted sideways.
 
 The 3DS's top screen goes on the top panel and its bottom screen on the
 bottom one, which you can touch. A tap of L2 or FN + L1 swaps them.
-**Display > Aspect ratio** shapes the top screen on its panel as it does
+**Settings > Aspect ratio** shapes the top screen on its panel as it does
 on one screen, and **Crop** there fills the top panel with the top
-screen's 4:3 middle, its sides cut off. **Display > Stretch** fills a
+screen's 4:3 middle, its sides cut off. **Settings > Stretch** fills a
 panel instead of keeping the screen's shape.
 Sway, ROCKNIX's desktop, keeps running while you play: the launcher
 switches the console away from it, which hands the panels to the game,
@@ -170,7 +170,7 @@ On a handheld with no FN button, L3 does what FN does.
 
 On Android, the touch controls cover all of this, with a Menu button in
 place of FN, and a C-stick with ZL and ZR for New 3DS games. They hide
-while you use a gamepad. **Controls > Edit touch controls** in the menu
+while you use a gamepad. **Device > Edit touch controls** in the menu
 moves and resizes them, separately for holding the device upright and
 sideways.
 
@@ -178,19 +178,22 @@ sideways.
 
 Every setting has a line of help at the bottom of the menu.
 
-- **Display:** layout (big top, side by side, one screen, original size
-  and more), aspect ratio, render resolution, smooth scaling, frame
-  interpolation, fps counter, clock and battery, shader and saving popups,
-  rotation
-- **Performance:** frame cap (20, 30 or 60, kept per game) and power
-  (saver, balanced, performance)
-- **This game:** options from the game's profile, where it has some
-- **Controls:** touch cursor speed, the touch cursor shown or hidden
-  (on two screens Auto shows it only while the stick moves it), Nintendo
-  or Xbox A/B, the left stick as circle pad, D-pad or touch cursor, the
-  D-pad's job, the right stick as touch cursor or C-stick, tilt
-  directions, the touch controls on Android, and **Button mapping**
-- **Game:** resume, advanced settings, reset, quit
+- **Settings:** layout (big top, side by side, one screen, original size
+  and more), aspect ratio, render resolution (Native up to 10x), smooth
+  scaling, frame interpolation, rotation, the fps counter, clock and
+  battery, shader and saving popups, and **Speed**, kept per game: frame
+  cap (20, 30 or 60), power (saver, balanced, performance), bottom screen
+  skipping, skipping the right eye, drawing only shown frames and frame
+  skip
+- **Device:** the touch controls on Android and **Edit touch controls**,
+  touch cursor speed, the touch cursor shown or hidden (on two screens
+  Auto shows it only while the stick moves it), and Play Coins
+- **Controls:** Nintendo or Xbox A/B, the left stick as circle pad, D-pad
+  or touch cursor, the D-pad's job, the right stick as touch cursor or
+  C-stick, tilt directions, and **Button mapping**
+- **This game:** options from the game's profile, where it has some, and
+  its cheats
+- **Advanced settings**, **Reset** and **Quit**
 
 The layout and which screen is on top are kept per game, a game played
 for the first time starting with the last one used. Strong devices (PCs,

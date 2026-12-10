@@ -248,7 +248,7 @@ works too: the touch controls hide while you use one and come back when
 you touch the screen.
 
 - The on-screen **Menu** button, or **Back**, opens the menu.
-- **Controls > Edit touch controls** in the menu lets you drag the
+- **Device > Edit touch controls** in the menu lets you drag the
   buttons and sticks where you want them and make them bigger or
   smaller, separately for holding the device upright and sideways. New
   3DS games get a C-stick and ZL/ZR.
@@ -265,11 +265,11 @@ you touch the screen.
 The menu has a line of help for each setting at the bottom. The ones
 worth knowing first:
 
-- **Performance > Frame cap:** 30 fps by default on handhelds, which is
+- **Settings > Speed > Frame cap:** 30 fps by default on handhelds, which is
   what most 3DS games run at, kept per game. 60 is there for the games made
   for 60. Strong devices (PCs, strong phones) start at 60, and at 2x
   resolution.
-- **Display > Layout:** both screens, one big screen, side by side and
+- **Settings > Layout:** both screens, one big screen, side by side and
   more. FN + R1 switches between both screens and one big one in game
   on a Linux handheld.
 - **This game:** options for that game, where it has any.
