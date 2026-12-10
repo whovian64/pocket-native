@@ -335,6 +335,9 @@ game creates on first use.
 When backing up a Pocket Native save, copy the whole `data/user/`
 folder so the archive information travels with the save.
 
+On Android the game's folder is out of a file manager's reach: start the
+game once and save, then use **Import save** on the game's page.
+
 **Windows says it protected your PC, or asks whether to run the file.**
 It does that for anything from the internet. Click **More info**, then
 **Run anyway**.

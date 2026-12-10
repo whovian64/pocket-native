@@ -95,6 +95,7 @@ public final class Launcher extends Activity {
     private static final int IMPORT_CHEATS = 6;
     private static final int IMPORT_DRIVER = 7;
     private static final int IMPORT_TEXTURES = 8;
+    private static final int IMPORT_SAVE = 9;
     /** a shortcut's intent: the game in the "game" extra, played at once. */
     private static final String PLAY_GAME = "io.github.pocketnative.PLAY";
     private static final String RELEASES = "https://api.github.com/repos/whovian64/pocket-native/releases/latest";
@@ -795,6 +796,20 @@ public final class Launcher extends Activity {
                     })
                     .setNegativeButton("Cancel", null).show()), across());
         }
+        page.addView(button("Import save", v -> {
+            if (gameProcess() != 0) {
+                Toast.makeText(this, "Close the game first", Toast.LENGTH_LONG).show();
+                return;
+            }
+            new AlertDialog.Builder(this).setTitle("Replace the save?")
+                    .setMessage("The save you pick replaces this game's save.")
+                    .setPositiveButton("Pick a folder", (picked, button) -> {
+                        prefs().edit().putString("save_for", game.getPath()).apply();
+                        startActivityForResult(new Intent(Intent.ACTION_OPEN_DOCUMENT_TREE), IMPORT_SAVE);
+                    })
+                    .setNegativeButton("Cancel", null).show();
+        }), across());
+        page.addView(help("A save folder from Checkpoint, JKSM or Citra."));
         page.addView(button("Add to the home screen", v -> pin(game)), across());
         page.addView(button("Copy to a handheld or another phone", v -> copyGame(game)), across());
         page.addView(button("Delete", v -> deleteGame(game)), across());
@@ -1348,6 +1363,54 @@ public final class Launcher extends Activity {
             throw error;
         }
         return "Texture pack imported";
+    }
+
+    /**
+     * a picked save folder as the game's save: a save manager's backup, or
+     * Citra's 00000001 or the folder holding it. The game makes its .format
+     * on its first start, which the save needs beside it.
+     */
+    private String importSave(Uri tree, File game, Progress progress) throws IOException {
+        File saves = new File(game, "data/user/savedata");
+        String id = game.getName();
+        if (!new File(saves, id + ".format").isFile()) {
+            return "Start the game once and save, then import";
+        }
+        List<Document> files = new ArrayList<>();
+        packFiles(tree, DocumentsContract.getTreeDocumentId(tree), "", 0, files);
+        List<Document> inner = new ArrayList<>();
+        for (Document file : files) {
+            if (file.name.startsWith("00000001/")) {
+                file.name = file.name.substring("00000001/".length());
+                inner.add(file);
+            }
+        }
+        if (!inner.isEmpty()) {
+            files = inner;
+        }
+        if (files.isEmpty()) {
+            return "No save in that folder";
+        }
+        File part = new File(saves, "." + id + ".part");
+        deleteAll(part);
+        try {
+            for (Document file : files) {
+                copy(open(tree, file.id), new File(part, file.name), "the save", -1, null);
+            }
+            File save = new File(saves, id), kept = new File(game, "data/save-before-import");
+            deleteAll(kept);
+            if (save.exists() && !save.renameTo(kept)) {
+                throw new IOException("could not move the old save aside");
+            }
+            if (!part.renameTo(save)) {
+                kept.renameTo(save);
+                throw new IOException("could not put it in place");
+            }
+        } catch (IOException error) {
+            deleteAll(part);
+            throw error;
+        }
+        return "Save imported";
     }
 
     /** the files under a picked folder, each named by its path inside it. */
@@ -1951,6 +2014,9 @@ public final class Launcher extends Activity {
                 });
                 return said;
             });
+        } else if (request == IMPORT_SAVE) {
+            File game = new File(prefs().getString("save_for", ""));
+            inBackground("Adding", progress -> importSave(uri, game, progress));
         } else if (request == IMPORT_DRIVER) {
             inBackground("Adding", progress -> {
                 String said;
