@@ -337,6 +337,9 @@ pub(super) struct VkExec {
     /// the top and bottom screens' images GL shows, and the semaphores
     /// saying a copy is in and GL is done with it
     shared: [Option<(Image, vk::Semaphore, vk::Semaphore)>; 2],
+    /// on Android, the hardware buffers the shared images are in
+    #[cfg(target_os = "android")]
+    buffers: [Option<vulkan::HardwareBuffer>; 2],
 }
 
 /// what GL needs to take in a screen's shared image: its memory's size and
@@ -636,7 +639,7 @@ impl VkExec {
             .address_mode_v(vk::SamplerAddressMode::CLAMP_TO_EDGE)
             .address_mode_w(vk::SamplerAddressMode::CLAMP_TO_EDGE);
         let nearest = unsafe { device.device.create_sampler(&info, None) }.map_err(vk_error("create a sampler"))?;
-        log::info!("drawing with Vulkan on {} {:?}", device.name, device.caps);
+        log::info!("drawing with Vulkan on {}, {} {:?}", device.name, device.driver, device.caps);
         Ok(VkExec {
             device,
             layout,
@@ -667,6 +670,8 @@ impl VkExec {
             compute_layout: None,
             depth_reader: None,
             shared: [None, None],
+            #[cfg(target_os = "android")]
+            buffers: [None, None],
         })
     }
 
@@ -1177,17 +1182,32 @@ impl VkExec {
             }
             self.device.destroy_image(image);
         }
+        #[cfg(target_os = "android")]
+        {
+            self.buffers[slot] = None;
+        }
         Ok(())
     }
 
     /// the screen copied into the slot's shared image and on to GL, after GL
     /// is done with the last copy when it said so.
     pub(super) fn share(&mut self, texture: glow::Texture, slot: usize, gl_done: bool) -> Result<(), String> {
+        let (ready, done) = self.copy_shared(texture, slot, false)?;
+        self.recorder.submit_with(&self.device, gl_done.then_some(done), Some(ready))
+    }
+
+    /// the copy into the slot's shared image recorded, the image handed to
+    /// another driver's queue after where `foreign`; its semaphores.
+    fn copy_shared(&mut self, texture: glow::Texture, slot: usize, foreign: bool) -> Result<(vk::Semaphore, vk::Semaphore), String> {
         self.flush_clears(|pending| pending == texture.0);
         self.recorder.end_pass(&self.device);
         let (Some(source), Some((target, ready, done))) = (self.images.get_mut(texture.0), self.shared[slot].as_mut()) else { return Err("no such texture".to_owned()) };
         let command = self.recorder.command;
         self.device.transition(command, source, vk::ImageLayout::GENERAL);
+        if foreign {
+            // what GL left in it is drawn over
+            target.layout = vk::ImageLayout::UNDEFINED;
+        }
         self.device.transition(command, target, vk::ImageLayout::GENERAL);
         let layers = vk::ImageSubresourceLayers::default().aspect_mask(vk::ImageAspectFlags::COLOR).layer_count(1);
         let (width, height) = (source.extent.0.min(target.extent.0), source.extent.1.min(target.extent.1));
@@ -1197,8 +1217,77 @@ impl VkExec {
             self.device.device.cmd_copy_image(command, source.image, vk::ImageLayout::GENERAL, target.image, vk::ImageLayout::GENERAL, &[region]);
             self.device.barrier(command);
         }
-        let (ready, done) = (*ready, *done);
-        self.recorder.submit_with(&self.device, gl_done.then_some(done), Some(ready))
+        #[cfg(target_os = "android")]
+        if foreign {
+            let range = vk::ImageSubresourceRange::default().aspect_mask(vk::ImageAspectFlags::COLOR).level_count(1).layer_count(1);
+            let release = vk::ImageMemoryBarrier::default()
+                .old_layout(vk::ImageLayout::GENERAL)
+                .new_layout(vk::ImageLayout::GENERAL)
+                .src_queue_family_index(self.device.family)
+                .dst_queue_family_index(self.device.foreign)
+                .image(target.image)
+                .subresource_range(range)
+                .src_access_mask(vk::AccessFlags::TRANSFER_WRITE);
+            unsafe { self.device.device.cmd_pipeline_barrier(command, vk::PipelineStageFlags::TRANSFER, vk::PipelineStageFlags::BOTTOM_OF_PIPE, vk::DependencyFlags::empty(), &[], &[], &[release]) };
+        }
+        Ok((*ready, *done))
+    }
+
+    pub(super) fn can_share_buffers(&self) -> bool {
+        self.device.caps.buffers
+    }
+
+    /// a new hardware buffer for the slot's screen to share with GL, once GL
+    /// let go of the old one.
+    #[cfg(target_os = "android")]
+    pub(super) fn share_buffer(&mut self, slot: usize, extent: (u32, u32)) -> Result<*mut vk::AHardwareBuffer, String> {
+        self.unshare(slot)?;
+        let (image, buffer) = self.device.buffer_image(extent)?;
+        let semaphores = self.device.sync_semaphore().and_then(|ready| {
+            self.device.sync_semaphore().map(|done| (ready, done)).inspect_err(|_| {
+                // SAFETY: made above, unused
+                unsafe { self.device.device.destroy_semaphore(ready, None) };
+            })
+        });
+        let (ready, done) = match semaphores {
+            Ok(made) => made,
+            Err(error) => {
+                self.device.destroy_image(image);
+                return Err(error);
+            }
+        };
+        let pointer = buffer.0;
+        self.shared[slot] = Some((image, ready, done));
+        self.buffers[slot] = Some(buffer);
+        Ok(pointer)
+    }
+
+    /// the screen copied into the slot's hardware buffer, after GL's sync
+    /// file for its last use of it where there is one; the copy's sync file
+    /// for GL to wait for, -1 for one already done.
+    #[cfg(target_os = "android")]
+    pub(super) fn share_through_buffer(&mut self, texture: glow::Texture, slot: usize, gl_done: Option<i32>) -> Result<i32, String> {
+        let (ready, done) = match self.copy_shared(texture, slot, true) {
+            Ok(semaphores) => semaphores,
+            Err(error) => {
+                if let Some(fd) = gl_done.filter(|&fd| fd >= 0) {
+                    // SAFETY: GL's, given to Vulkan, which never took it
+                    unsafe { libc::close(fd) };
+                }
+                return Err(error);
+            }
+        };
+        if let Some(fd) = gl_done {
+            if let Err(error) = self.device.wait_for_sync_file(done, fd) {
+                if fd >= 0 {
+                    // SAFETY: as above, a failed import leaves it ours
+                    unsafe { libc::close(fd) };
+                }
+                return Err(error);
+            }
+        }
+        self.recorder.submit_with(&self.device, gl_done.map(|_| done), Some(ready))?;
+        self.device.sync_file(ready)
     }
 
     pub(super) fn picture(&mut self, texture: glow::Texture) -> Result<(Vec<u8>, (u32, u32)), String> {

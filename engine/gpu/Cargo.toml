@@ -7,7 +7,7 @@ license.workspace = true
 [features]
 default = []
 gles = ["dep:glow", "dep:glutin_egl_sys", "dep:libloading"]
-vulkan = ["dep:ash", "dep:naga"]
+vulkan = ["dep:ash", "dep:naga", "dep:libloading"]
 
 [dependencies]
 zakuro-common.workspace = true

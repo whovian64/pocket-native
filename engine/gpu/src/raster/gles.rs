@@ -42,6 +42,18 @@ fn vulkan() -> bool {
     false
 }
 
+static VULKAN_NOTE: std::sync::OnceLock<Option<&'static str>> = std::sync::OnceLock::new();
+
+/// what the player should hear of how Vulkan started, when it did not as
+/// chosen: not at all, or with the system's driver in place of theirs.
+pub fn vulkan_note() -> Option<&'static str> {
+    #[cfg(feature = "vulkan")]
+    if crate::raster::vulkan::FELL_BACK.load(std::sync::atomic::Ordering::Relaxed) && vulkan() {
+        return Some("The GPU driver did not load, the system's draws");
+    }
+    VULKAN_NOTE.get().copied().flatten()
+}
+
 use display::*;
 use prepare::Precache;
 use programs::*;
@@ -1413,11 +1425,209 @@ unsafe fn let_go(gl: &glow::Context, fns: &ShareFns, screen: SharedScreen) {
     (fns.delete_semaphores)(2, [screen.ready, screen.done].as_ptr());
 }
 
+/// EGL's and GL's ways to take in an Android hardware buffer and to swap
+/// sync files with Vulkan, which glutin and glow do not all wrap.
+#[cfg(all(feature = "vulkan", target_os = "android"))]
+struct BufferFns {
+    egl: egl::Egl,
+    display: egl::types::EGLDisplay,
+    client_buffer: unsafe extern "system" fn(*const c_void) -> *const c_void,
+    target_texture: unsafe extern "system" fn(u32, *const c_void),
+}
+
+/// a screen's hardware buffer as GL has it: its texture and EGL image, its
+/// size, and whether GL has shown it yet.
+#[cfg(all(feature = "vulkan", target_os = "android"))]
+struct BufferScreen {
+    texture: glow::Texture,
+    image: egl::types::EGLImageKHR,
+    extent: (u32, u32),
+    shown: bool,
+}
+
+#[cfg(all(feature = "vulkan", target_os = "android"))]
+thread_local! {
+    static BUFFERING: std::cell::OnceCell<Option<BufferFns>> = const { std::cell::OnceCell::new() };
+    static BUFFER_SCREENS: std::cell::RefCell<[Option<BufferScreen>; 2]> = const { std::cell::RefCell::new([None, None]) };
+    static BUFFERS_OFF: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// SAFETY: on the GL thread, its context current
+#[cfg(all(feature = "vulkan", target_os = "android"))]
+unsafe fn buffer_fns() -> Result<BufferFns, String> {
+    if !vk(|vk| vk.can_share_buffers()) {
+        return Err("Vulkan has no hardware buffers or sync files".to_owned());
+    }
+    let library = open(&["libEGL.so"])?;
+    let get = library.get::<unsafe extern "system" fn(*const std::ffi::c_char) -> *const c_void>(b"eglGetProcAddress\0").map(|get| *get).map_err(|error| error.to_string())?;
+    let find = |name: &str| match symbol(&library, name) {
+        found if found.is_null() => CString::new(name).map_or(std::ptr::null(), |name| get(name.as_ptr())),
+        found => found,
+    };
+    for name in ["eglCreateImageKHR", "eglDestroyImageKHR", "eglCreateSyncKHR", "eglDestroySyncKHR", "eglWaitSyncKHR", "eglDupNativeFenceFDANDROID", "eglGetNativeClientBufferANDROID", "glEGLImageTargetTexture2DOES"] {
+        if find(name).is_null() {
+            return Err(format!("no {name}"));
+        }
+    }
+    let loaded = egl::Egl::load_with(find);
+    let display = loaded.GetCurrentDisplay();
+    let extensions = match loaded.QueryString(display, egl::EXTENSIONS as i32) {
+        none if none.is_null() => return Err("no EGL display".to_owned()),
+        extensions => std::ffi::CStr::from_ptr(extensions).to_string_lossy().into_owned(),
+    };
+    if let Some(missing) = ["EGL_ANDROID_image_native_buffer", "EGL_ANDROID_native_fence_sync", "EGL_KHR_wait_sync"].into_iter().find(|name| !extensions.split(' ').any(|has| has == *name)) {
+        return Err(format!("EGL has no {missing}"));
+    }
+    let fns = BufferFns {
+        client_buffer: std::mem::transmute::<*const c_void, unsafe extern "system" fn(*const c_void) -> *const c_void>(find("eglGetNativeClientBufferANDROID")),
+        target_texture: std::mem::transmute::<*const c_void, unsafe extern "system" fn(u32, *const c_void)>(find("glEGLImageTargetTexture2DOES")),
+        egl: loaded,
+        display,
+    };
+    // EGL stays loaded with the context
+    std::mem::forget(library);
+    Ok(fns)
+}
+
+/// the screen in the slot's hardware buffer, made again at another size:
+/// GL's sync file for its last use goes to Vulkan to wait for before the
+/// copy, and Vulkan's for the copy to GL to wait for before showing it, on
+/// the GPU.
+/// SAFETY: on the GL thread
+#[cfg(all(feature = "vulkan", target_os = "android"))]
+unsafe fn buffered(gl: &glow::Context, fns: &BufferFns, texture: glow::Texture, slot: usize) -> Result<glow::Texture, String> {
+    let (egl, display) = (&fns.egl, fns.display);
+    let extent = vk(|vk| vk.extent(texture))?;
+    BUFFER_SCREENS.with_borrow_mut(|screens| {
+        if screens[slot].as_ref().is_none_or(|screen| screen.extent != extent) {
+            if let Some(old) = screens[slot].take() {
+                gl.finish();
+                let_go_buffer(gl, fns, old);
+            }
+            while gl.get_error() != glow::NO_ERROR {}
+            let buffer = vk(|vk| vk.share_buffer(slot, extent))?;
+            let client = (fns.client_buffer)(buffer.cast_const());
+            if client.is_null() {
+                return Err(format!("EGL has no client buffer for Vulkan's hardware buffer, 0x{:X}", egl.GetError()));
+            }
+            let attributes = [egl::IMAGE_PRESERVED_KHR as i32, egl::TRUE as i32, egl::NONE as i32];
+            let image = egl.CreateImageKHR(display, egl::NO_CONTEXT, NATIVE_BUFFER_ANDROID, client as egl::types::EGLClientBuffer, attributes.as_ptr());
+            if image.is_null() {
+                return Err(format!("EGL could not take in Vulkan's hardware buffer, 0x{:X}", egl.GetError()));
+            }
+            let texture = match gl.create_texture() {
+                Ok(texture) => texture,
+                Err(error) => {
+                    egl.DestroyImageKHR(display, image);
+                    return Err(error);
+                }
+            };
+            gl.bind_texture(glow::TEXTURE_2D, Some(texture));
+            (fns.target_texture)(glow::TEXTURE_2D, image);
+            let screen = BufferScreen { texture, image, extent, shown: false };
+            match gl.get_error() {
+                glow::NO_ERROR => screens[slot] = Some(screen),
+                error => {
+                    let_go_buffer(gl, fns, screen);
+                    return Err(format!("GL could not take in Vulkan's hardware buffer, 0x{error:X}"));
+                }
+            }
+        }
+        let screen = screens[slot].as_mut().expect("made above");
+        let gl_done = if screen.shown {
+            let sync = egl.CreateSyncKHR(display, egl::SYNC_NATIVE_FENCE_ANDROID, [egl::NONE as i32].as_ptr());
+            if sync.is_null() {
+                return Err(format!("EGL could not make a fence, 0x{:X}", egl.GetError()));
+            }
+            gl.flush();
+            let fd = egl.DupNativeFenceFDANDROID(display, sync);
+            egl.DestroySyncKHR(display, sync);
+            if fd < 0 {
+                // no file for it: Vulkan goes on once GL is done
+                gl.finish();
+            }
+            Some(fd.max(-1))
+        } else {
+            None
+        };
+        let ready = vk(|vk| vk.share_through_buffer(texture, slot, gl_done))?;
+        if ready >= 0 {
+            let attributes = [egl::SYNC_NATIVE_FENCE_FD_ANDROID as i32, ready, egl::NONE as i32];
+            let sync = egl.CreateSyncKHR(display, egl::SYNC_NATIVE_FENCE_ANDROID, attributes.as_ptr());
+            if sync.is_null() {
+                libc::close(ready);
+                return Err(format!("EGL could not take in Vulkan's sync file, 0x{:X}", egl.GetError()));
+            }
+            egl.WaitSyncKHR(display, sync, 0);
+            egl.DestroySyncKHR(display, sync);
+        }
+        screen.shown = true;
+        Ok(screen.texture)
+    })
+}
+
+#[cfg(all(feature = "vulkan", target_os = "android"))]
+const NATIVE_BUFFER_ANDROID: u32 = 0x3140;
+
+/// GL's side of a hardware buffer's screen deleted.
+/// SAFETY: on the GL thread, GL done with it
+#[cfg(all(feature = "vulkan", target_os = "android"))]
+unsafe fn let_go_buffer(gl: &glow::Context, fns: &BufferFns, screen: BufferScreen) {
+    gl.delete_texture(screen.texture);
+    fns.egl.DestroyImageKHR(fns.display, screen.image);
+}
+
+/// a Vulkan screen in a hardware buffer GL takes in, where EGL and Vulkan
+/// have the ways to share them.
+/// SAFETY: on the GL thread
+#[cfg(all(feature = "vulkan", target_os = "android"))]
+unsafe fn through_buffer(gl: &glow::Context, texture: glow::Texture, slot: usize) -> Option<glow::Texture> {
+    if BUFFERS_OFF.get() {
+        return None;
+    }
+    let fns = BUFFERING.with(|buffering| {
+        buffering
+            .get_or_init(|| match buffer_fns() {
+                Ok(fns) => {
+                    log::info!("Vulkan's screens shared with GL through hardware buffers");
+                    Some(fns)
+                }
+                Err(error) => {
+                    log::info!("Vulkan's screens not shared through hardware buffers: {error}");
+                    None
+                }
+            })
+            .as_ref()
+            .map(|fns| fns as *const BufferFns)
+    })?;
+    match buffered(gl, &*fns, texture, slot) {
+        Ok(shown) => Some(shown),
+        Err(error) => {
+            log::error!("Vulkan could not share a screen through a hardware buffer, reading them back from now on: {error}");
+            BUFFERS_OFF.set(true);
+            gl.finish();
+            for (slot, screen) in BUFFER_SCREENS.with_borrow_mut(|screens| screens.each_mut().map(Option::take)).into_iter().enumerate() {
+                if let Some(screen) = screen {
+                    let_go_buffer(gl, &*fns, screen);
+                }
+                if let Err(error) = vk(|vk| vk.unshare(slot)) {
+                    log::error!("Vulkan could not let go of a shared screen, {error}");
+                }
+            }
+            None
+        }
+    }
+}
+
 /// a Vulkan screen as a GL texture of the top or bottom panel's: shared with
 /// GL where it can be, else read back.
 /// SAFETY: on the GL thread
 #[cfg(feature = "vulkan")]
 unsafe fn mirrored(gl: &glow::Context, texture: glow::Texture, slot: usize) -> Result<glow::Texture, String> {
+    #[cfg(target_os = "android")]
+    if let Some(shown) = through_buffer(gl, texture, slot) {
+        return Ok(shown);
+    }
     let fns = SHARING.with(|sharing| {
         if SHARE_OFF.get() {
             return None;
@@ -2328,7 +2538,10 @@ impl Gles {
             gl.bind_buffer_range(glow::SHADER_STORAGE_BUFFER, 4, Some(tables.buffer), 0, TABLES_SIZE as i32);
             #[cfg(feature = "vulkan")]
             if std::env::var_os("ZAKURO_VULKAN").is_some() {
-                vk::start()?;
+                if let Err(error) = vk::start() {
+                    log::error!("Vulkan did not start, drawing through OpenGL ES: {error}");
+                    VULKAN_NOTE.set(Some("Vulkan did not start, OpenGL ES draws")).ok();
+                }
             }
             let blank = gl.create_texture()?;
             gl.bind_texture(glow::TEXTURE_2D, Some(blank));

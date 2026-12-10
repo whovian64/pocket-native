@@ -17,6 +17,9 @@ pub(crate) struct Caps {
     pub(crate) clip_control: bool,
     /// images and semaphores GL can take in through file descriptors
     pub(crate) share: bool,
+    /// images in Android's hardware buffers, and semaphores whose signals
+    /// go out and come in as sync files, which GL takes and gives through EGL
+    pub(crate) buffers: bool,
 }
 
 pub(crate) struct Device {
@@ -29,11 +32,18 @@ pub(crate) struct Device {
     pub(crate) memory: vk::PhysicalDeviceMemoryProperties,
     pub(crate) caps: Caps,
     pub(crate) name: String,
+    /// the driver's name and version, as it gives them
+    pub(crate) driver: String,
     pub(crate) pool: vk::CommandPool,
     pub(crate) push: Option<ash::khr::push_descriptor::Device>,
     pub(crate) dynamic: Option<ash::ext::extended_dynamic_state::Device>,
     pub(crate) memory_fd: Option<ash::khr::external_memory_fd::Device>,
     pub(crate) semaphore_fd: Option<ash::khr::external_semaphore_fd::Device>,
+    #[cfg(target_os = "android")]
+    pub(crate) hardware_buffers: Option<ash::android::external_memory_android_hardware_buffer::Device>,
+    /// the queue family a hardware buffer's image goes to for GL
+    #[cfg(target_os = "android")]
+    pub(crate) foreign: u32,
     /// the device's and the driver's, which GL's must match to share
     pub(crate) uuids: ([u8; 16], [u8; 16]),
 }
@@ -62,11 +72,19 @@ pub(crate) struct Image {
 
 impl Device {
     pub(crate) fn new() -> Result<Device, String> {
-        let entry = unsafe { ash::Entry::load() }.map_err(|e| format!("no Vulkan loader, {e}"))?;
+        let (entry, custom) = entry()?;
         let app = vk::ApplicationInfo::default().application_name(c"pocket-native").api_version(vk::API_VERSION_1_1);
         let instance = unsafe { entry.create_instance(&vk::InstanceCreateInfo::default().application_info(&app), None) }.map_err(vk_error("create an instance"))?;
         match Self::on(entry, instance.clone()) {
-            Ok(device) => Ok(device),
+            Ok(device) => {
+                // adrenotools loads the system's driver when its hook fails
+                let drawing = library_of(device.device.fp_v1_0().cmd_draw as *const std::ffi::c_void);
+                if let Some(library) = custom.filter(|library| std::fs::canonicalize(library).ok() != drawing) {
+                    log::error!("the Vulkan driver fell back to the system's: {} draws, not {}, {}", drawing.unwrap_or_default().display(), library.display(), device.driver);
+                    FELL_BACK.store(true, std::sync::atomic::Ordering::Relaxed);
+                }
+                Ok(device)
+            }
             Err(error) => {
                 unsafe { instance.destroy_instance(None) };
                 Err(error)
@@ -121,12 +139,24 @@ impl Device {
             logic_op: features.logic_op == vk::TRUE,
             clip_control: has(ash::ext::depth_clip_control::NAME) && clip_features.depth_clip_control == vk::TRUE,
             share: has(ash::khr::external_memory_fd::NAME) && has(ash::khr::external_semaphore_fd::NAME),
+            buffers: cfg!(target_os = "android") && has(ash::android::external_memory_android_hardware_buffer::NAME) && has(ash::khr::external_semaphore_fd::NAME) && {
+                let mut sync = vk::ExternalSemaphoreProperties::default();
+                let info = vk::PhysicalDeviceExternalSemaphoreInfo::default().handle_type(vk::ExternalSemaphoreHandleTypeFlags::SYNC_FD);
+                unsafe { instance.get_physical_device_external_semaphore_properties(physical, &info, &mut sync) };
+                sync.external_semaphore_features.contains(vk::ExternalSemaphoreFeatureFlags::EXPORTABLE | vk::ExternalSemaphoreFeatureFlags::IMPORTABLE)
+            },
         };
-        let uuids = {
+        let (uuids, driver) = {
+            let named = properties.api_version >= vk::API_VERSION_1_2 || has(ash::khr::driver_properties::NAME);
             let mut ids = vk::PhysicalDeviceIDProperties::default();
-            let mut properties = vk::PhysicalDeviceProperties2::default().push_next(&mut ids);
-            unsafe { instance.get_physical_device_properties2(physical, &mut properties) };
-            (ids.device_uuid, ids.driver_uuid)
+            let mut driver = vk::PhysicalDeviceDriverProperties::default();
+            let mut both = vk::PhysicalDeviceProperties2::default().push_next(&mut ids);
+            if named {
+                both = both.push_next(&mut driver);
+            }
+            unsafe { instance.get_physical_device_properties2(physical, &mut both) };
+            let text = |name: Result<&std::ffi::CStr, _>| name.map(|name| name.to_string_lossy().into_owned()).unwrap_or_default();
+            ((ids.device_uuid, ids.driver_uuid), if named { format!("{} {} (driver id {})", text(driver.driver_name_as_c_str()), text(driver.driver_info_as_c_str()), driver.driver_id.as_raw()) } else { String::new() })
         };
         let priorities = [1.0];
         let queues = [vk::DeviceQueueCreateInfo::default().queue_family_index(family).queue_priorities(&priorities)];
@@ -140,7 +170,9 @@ impl Device {
             (caps.dynamic_state, ash::ext::extended_dynamic_state::NAME),
             (caps.clip_control, ash::ext::depth_clip_control::NAME),
             (caps.share, ash::khr::external_memory_fd::NAME),
-            (caps.share, ash::khr::external_semaphore_fd::NAME),
+            (caps.share || caps.buffers, ash::khr::external_semaphore_fd::NAME),
+            (caps.buffers, ash::android::external_memory_android_hardware_buffer::NAME),
+            (caps.buffers && has(ash::ext::queue_family_foreign::NAME), ash::ext::queue_family_foreign::NAME),
         ] {
             if on {
                 extensions.push(name.as_ptr());
@@ -169,8 +201,33 @@ impl Device {
         let push = caps.push_descriptor.then(|| ash::khr::push_descriptor::Device::new(&instance, &device));
         let dynamic = caps.dynamic_state.then(|| ash::ext::extended_dynamic_state::Device::new(&instance, &device));
         let memory_fd = caps.share.then(|| ash::khr::external_memory_fd::Device::new(&instance, &device));
-        let semaphore_fd = caps.share.then(|| ash::khr::external_semaphore_fd::Device::new(&instance, &device));
-        Ok(Device { _entry: entry, instance, physical, family, device, queue, memory, caps, name, pool, push, dynamic, memory_fd, semaphore_fd, uuids })
+        let semaphore_fd = (caps.share || caps.buffers).then(|| ash::khr::external_semaphore_fd::Device::new(&instance, &device));
+        #[cfg(target_os = "android")]
+        let hardware_buffers = caps.buffers.then(|| ash::android::external_memory_android_hardware_buffer::Device::new(&instance, &device));
+        #[cfg(target_os = "android")]
+        let foreign = if has(ash::ext::queue_family_foreign::NAME) { vk::QUEUE_FAMILY_FOREIGN_EXT } else { vk::QUEUE_FAMILY_EXTERNAL };
+        Ok(Device {
+            _entry: entry,
+            instance,
+            physical,
+            family,
+            device,
+            queue,
+            memory,
+            caps,
+            name,
+            driver,
+            pool,
+            push,
+            dynamic,
+            memory_fd,
+            semaphore_fd,
+            #[cfg(target_os = "android")]
+            hardware_buffers,
+            #[cfg(target_os = "android")]
+            foreign,
+            uuids,
+        })
     }
 
     // D32S8 where the device has no D24S8: reads round it to 24 bits
@@ -323,11 +380,9 @@ impl Device {
         }
     }
 
-    /// a colour image GL takes in through a file descriptor, with the size
-    /// of its memory and the descriptor.
-    pub(crate) fn shared_image(&self, (width, height): (u32, u32)) -> Result<(Image, u64, i32), String> {
-        let memory_fd = self.memory_fd.as_ref().ok_or("no external memory")?;
-        let (format, handle) = (vk::Format::R8G8B8A8_UNORM, vk::ExternalMemoryHandleTypeFlags::OPAQUE_FD);
+    /// a colour image for GL, its memory made by `allocate` for the image.
+    fn external_image(&self, (width, height): (u32, u32), handle: vk::ExternalMemoryHandleTypeFlags, allocate: impl FnOnce(vk::Image) -> Result<vk::DeviceMemory, String>) -> Result<Image, String> {
+        let format = vk::Format::R8G8B8A8_UNORM;
         let mut external = vk::ExternalMemoryImageCreateInfo::default().handle_types(handle);
         let info = vk::ImageCreateInfo::default()
             .image_type(vk::ImageType::TYPE_2D)
@@ -343,14 +398,7 @@ impl Device {
             .push_next(&mut external);
         unsafe {
             let image = self.device.create_image(&info, None).map_err(vk_error("create a shared image"))?;
-            let requirements = self.device.get_image_memory_requirements(image);
-            let made = self.memory_type(requirements.memory_type_bits, vk::MemoryPropertyFlags::DEVICE_LOCAL).and_then(|kind| {
-                let mut dedicated = vk::MemoryDedicatedAllocateInfo::default().image(image);
-                let mut export = vk::ExportMemoryAllocateInfo::default().handle_types(handle);
-                let info = vk::MemoryAllocateInfo::default().allocation_size(requirements.size).memory_type_index(kind).push_next(&mut dedicated).push_next(&mut export);
-                self.device.allocate_memory(&info, None).map_err(vk_error("allocate shared memory"))
-            });
-            let memory = match made {
+            let memory = match allocate(image) {
                 Ok(memory) => memory,
                 Err(error) => {
                     self.device.destroy_image(image, None);
@@ -362,24 +410,93 @@ impl Device {
                 let info = vk::ImageViewCreateInfo::default().image(image).view_type(vk::ImageViewType::TYPE_2D).format(format).subresource_range(range);
                 self.device.create_image_view(&info, None).map_err(vk_error("create a shared image's view"))
             });
-            let fd = view.and_then(|view| {
-                let info = vk::MemoryGetFdInfoKHR::default().memory(memory).handle_type(handle);
-                memory_fd.get_memory_fd(&info).map(|fd| (view, fd)).map_err(|error| {
-                    self.device.destroy_image_view(view, None);
-                    vk_error("export shared memory")(error)
-                })
-            });
-            let (view, fd) = match fd {
-                Ok(made) => made,
+            match view {
+                Ok(view) => Ok(Image { image, memory, view, sampled: view, stencil: view, atomic: vk::ImageView::null(), format, extent: (width, height), layout: vk::ImageLayout::UNDEFINED, levels: 1, layers: 1 }),
                 Err(error) => {
                     self.device.destroy_image(image, None);
                     self.device.free_memory(memory, None);
-                    return Err(error);
+                    Err(error)
                 }
-            };
-            let image = Image { image, memory, view, sampled: view, stencil: view, atomic: vk::ImageView::null(), format, extent: (width, height), layout: vk::ImageLayout::UNDEFINED, levels: 1, layers: 1 };
-            Ok((image, requirements.size, fd))
+            }
         }
+    }
+
+    /// a colour image GL takes in through a file descriptor, with the size
+    /// of its memory and the descriptor.
+    pub(crate) fn shared_image(&self, extent: (u32, u32)) -> Result<(Image, u64, i32), String> {
+        let memory_fd = self.memory_fd.as_ref().ok_or("no external memory")?;
+        let handle = vk::ExternalMemoryHandleTypeFlags::OPAQUE_FD;
+        let mut size = 0;
+        let image = self.external_image(extent, handle, |image| unsafe {
+            let requirements = self.device.get_image_memory_requirements(image);
+            size = requirements.size;
+            let kind = self.memory_type(requirements.memory_type_bits, vk::MemoryPropertyFlags::DEVICE_LOCAL)?;
+            let mut dedicated = vk::MemoryDedicatedAllocateInfo::default().image(image);
+            let mut export = vk::ExportMemoryAllocateInfo::default().handle_types(handle);
+            let info = vk::MemoryAllocateInfo::default().allocation_size(requirements.size).memory_type_index(kind).push_next(&mut dedicated).push_next(&mut export);
+            self.device.allocate_memory(&info, None).map_err(vk_error("allocate shared memory"))
+        })?;
+        let info = vk::MemoryGetFdInfoKHR::default().memory(image.memory).handle_type(handle);
+        match unsafe { memory_fd.get_memory_fd(&info) } {
+            Ok(fd) => Ok((image, size, fd)),
+            Err(error) => {
+                self.destroy_image(image);
+                Err(vk_error("export shared memory")(error))
+            }
+        }
+    }
+
+    /// a colour image in a new hardware buffer, which GL takes in through an
+    /// EGL image.
+    #[cfg(target_os = "android")]
+    pub(crate) fn buffer_image(&self, (width, height): (u32, u32)) -> Result<(Image, HardwareBuffer), String> {
+        let loader = self.hardware_buffers.as_ref().ok_or("no hardware buffers")?;
+        let buffer = HardwareBuffer::new(width, height)?;
+        let mut format = vk::AndroidHardwareBufferFormatPropertiesANDROID::default();
+        let mut properties = vk::AndroidHardwareBufferPropertiesANDROID::default().push_next(&mut format);
+        unsafe { loader.get_android_hardware_buffer_properties(buffer.0, &mut properties) }.map_err(vk_error("read a hardware buffer's properties"))?;
+        let (size, bits) = (properties.allocation_size, properties.memory_type_bits);
+        if format.format != vk::Format::R8G8B8A8_UNORM {
+            return Err(format!("a hardware buffer in format {} rather than rgba8", format.format.as_raw()));
+        }
+        let kind = (0..self.memory.memory_type_count).find(|&i| bits & (1 << i) != 0).ok_or("no memory type for a hardware buffer")?;
+        let image = self.external_image((width, height), vk::ExternalMemoryHandleTypeFlags::ANDROID_HARDWARE_BUFFER_ANDROID, |image| unsafe {
+            let mut dedicated = vk::MemoryDedicatedAllocateInfo::default().image(image);
+            let mut import = vk::ImportAndroidHardwareBufferInfoANDROID::default().buffer(buffer.0);
+            let info = vk::MemoryAllocateInfo::default().allocation_size(size).memory_type_index(kind).push_next(&mut dedicated).push_next(&mut import);
+            self.device.allocate_memory(&info, None).map_err(vk_error("take in a hardware buffer"))
+        })?;
+        Ok((image, buffer))
+    }
+
+    /// a semaphore whose signal goes out as a sync file, or which waits for
+    /// one.
+    #[cfg(target_os = "android")]
+    pub(crate) fn sync_semaphore(&self) -> Result<vk::Semaphore, String> {
+        let mut export = vk::ExportSemaphoreCreateInfo::default().handle_types(vk::ExternalSemaphoreHandleTypeFlags::SYNC_FD);
+        unsafe { self.device.create_semaphore(&vk::SemaphoreCreateInfo::default().push_next(&mut export), None) }.map_err(vk_error("create a semaphore"))
+    }
+
+    /// the sync file of a signal submitted on the semaphore, -1 for one
+    /// already signalled.
+    #[cfg(target_os = "android")]
+    pub(crate) fn sync_file(&self, semaphore: vk::Semaphore) -> Result<i32, String> {
+        let semaphore_fd = self.semaphore_fd.as_ref().ok_or("no external semaphores")?;
+        let info = vk::SemaphoreGetFdInfoKHR::default().semaphore(semaphore).handle_type(vk::ExternalSemaphoreHandleTypeFlags::SYNC_FD);
+        unsafe { semaphore_fd.get_semaphore_fd(&info) }.map_err(vk_error("export a sync file"))
+    }
+
+    /// the next wait on the semaphore waiting for the sync file instead,
+    /// which it takes. -1 is one already signalled.
+    #[cfg(target_os = "android")]
+    pub(crate) fn wait_for_sync_file(&self, semaphore: vk::Semaphore, fd: i32) -> Result<(), String> {
+        let semaphore_fd = self.semaphore_fd.as_ref().ok_or("no external semaphores")?;
+        let info = vk::ImportSemaphoreFdInfoKHR::default()
+            .semaphore(semaphore)
+            .flags(vk::SemaphoreImportFlags::TEMPORARY)
+            .handle_type(vk::ExternalSemaphoreHandleTypeFlags::SYNC_FD)
+            .fd(fd);
+        unsafe { semaphore_fd.import_semaphore_fd(&info) }.map_err(vk_error("take in a sync file"))
     }
 
     /// a semaphore GL takes in through a file descriptor, and the descriptor.
@@ -787,6 +904,197 @@ fn swapped(words: Vec<u32>) -> Result<Vec<u32>, String> {
     }
     out[3] = bound;
     Ok(out)
+}
+
+/// whether a driver chosen did not load or another drew in its place.
+pub(crate) static FELL_BACK: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// the system's Vulkan loader, or the driver in the folder
+/// ZAKURO_VULKAN_DRIVER names, as adrenotools packs them: meta.json naming
+/// the library beside it; and that library.
+fn entry() -> Result<(ash::Entry, Option<std::path::PathBuf>), String> {
+    if let Some(folder) = std::env::var_os("ZAKURO_VULKAN_DRIVER") {
+        let folder = std::path::Path::new(&folder);
+        match driver(folder) {
+            Ok(loaded) => return Ok(loaded),
+            Err(error) => {
+                log::error!("the Vulkan driver in {} did not load, the system's instead: {error}", folder.display());
+                FELL_BACK.store(true, std::sync::atomic::Ordering::Relaxed);
+            }
+        }
+    }
+    Ok((unsafe { ash::Entry::load() }.map_err(|e| format!("no Vulkan loader, {e}"))?, None))
+}
+
+fn driver(folder: &std::path::Path) -> Result<(ash::Entry, Option<std::path::PathBuf>), String> {
+    let meta = std::fs::read_to_string(folder.join("meta.json")).map_err(|error| format!("no meta.json, {error}"))?;
+    let meta: serde_json::Value = serde_json::from_str(&meta).map_err(|error| format!("meta.json, {error}"))?;
+    let library = meta["libraryName"].as_str().ok_or("meta.json names no libraryName")?;
+    let get = open_driver(folder, library)?;
+    log::info!("Vulkan driver {} {} from {}", meta["name"].as_str().unwrap_or(library), meta["driverVersion"].as_str().unwrap_or(""), folder.display());
+    // SAFETY: the driver's own, which stays loaded
+    Ok((unsafe { ash::Entry::from_static_fn(ash::StaticFn { get_instance_proc_addr: get }) }, Some(folder.join(library))))
+}
+
+/// the library the function is in.
+fn library_of(function: *const std::ffi::c_void) -> Option<std::path::PathBuf> {
+    let mut info: libc::Dl_info = unsafe { std::mem::zeroed() };
+    if unsafe { libc::dladdr(function, &mut info) } == 0 || info.dli_fname.is_null() {
+        return None;
+    }
+    let path = unsafe { std::ffi::CStr::from_ptr(info.dli_fname) }.to_string_lossy().into_owned();
+    std::fs::canonicalize(path).ok()
+}
+
+/// on Android through libadrenotools where the app carries it, which loads
+/// the driver for a private copy of the system's loader, else as a HAL module.
+#[cfg(target_os = "android")]
+fn open_driver(folder: &std::path::Path, library: &str) -> Result<vk::PFN_vkGetInstanceProcAddr, String> {
+    match adrenotools(folder, library) {
+        Ok(get) => return Ok(get),
+        Err(error) => log::info!("the Vulkan driver not through adrenotools, {error}"),
+    }
+    hal_module(&folder.join(library))
+}
+
+#[cfg(not(target_os = "android"))]
+fn open_driver(folder: &std::path::Path, library: &str) -> Result<vk::PFN_vkGetInstanceProcAddr, String> {
+    // SAFETY: a driver's initializers are what loading it takes
+    let library = unsafe { libloading::Library::new(folder.join(library)) }.map_err(|error| error.to_string())?;
+    let get = [&b"vk_icdGetInstanceProcAddr\0"[..], b"vkGetInstanceProcAddr\0"]
+        .iter()
+        .find_map(|name| unsafe { library.get::<vk::PFN_vkGetInstanceProcAddr>(name) }.ok().map(|get| *get))
+        .ok_or("no vk_icdGetInstanceProcAddr in the library")?;
+    std::mem::forget(library);
+    Ok(get)
+}
+
+#[cfg(target_os = "android")]
+fn adrenotools(folder: &std::path::Path, library: &str) -> Result<vk::PFN_vkGetInstanceProcAddr, String> {
+    use std::ffi::{c_char, c_void, CString};
+    type Open = unsafe extern "C" fn(i32, i32, *const c_char, *const c_char, *const c_char, *const c_char, *const c_char, *mut *mut c_void) -> *mut c_void;
+    const CUSTOM: i32 = 1;
+    // SAFETY: libadrenotools and its hooks come with the app
+    unsafe {
+        let tools = libloading::Library::new("libadrenotools.so").map_err(|error| error.to_string())?;
+        let open: Open = *tools.get(b"adrenotools_open_libvulkan\0").map_err(|error| error.to_string())?;
+        let hooks = std::env::var("ZAKURO_ADRENOTOOLS_HOOKS").map_err(|_| "no ZAKURO_ADRENOTOOLS_HOOKS, the folder of its hooks")?;
+        let text = |text: String| CString::new(text).map_err(|error| error.to_string());
+        let (hooks, folder, library) = (text(hooks)?, text(format!("{}/", folder.display()))?, text(library.to_owned())?);
+        let vulkan = open(libc::RTLD_NOW | libc::RTLD_LOCAL, CUSTOM, std::ptr::null(), hooks.as_ptr(), folder.as_ptr(), library.as_ptr(), std::ptr::null(), std::ptr::null_mut());
+        if vulkan.is_null() {
+            return Err(format!("adrenotools could not open Vulkan, hooks in {}", hooks.to_string_lossy()));
+        }
+        let get = libc::dlsym(vulkan, c"vkGetInstanceProcAddr".as_ptr());
+        if get.is_null() {
+            return Err("no vkGetInstanceProcAddr from adrenotools".to_owned());
+        }
+        std::mem::forget(tools);
+        Ok(std::mem::transmute::<*mut c_void, vk::PFN_vkGetInstanceProcAddr>(get))
+    }
+}
+
+/// a driver built for Android's loader, HMI its hw_module_t, opened as the
+/// loader opens it.
+#[cfg(target_os = "android")]
+fn hal_module(path: &std::path::Path) -> Result<vk::PFN_vkGetInstanceProcAddr, String> {
+    use std::ffi::{c_char, c_void};
+    #[repr(C)]
+    struct Module {
+        tag: u32,
+        versions: u32,
+        id: *const c_char,
+        name: *const c_char,
+        author: *const c_char,
+        methods: *const Methods,
+    }
+    #[repr(C)]
+    struct Methods {
+        open: unsafe extern "C" fn(*const Module, *const c_char, *mut *const Hal) -> i32,
+    }
+    #[repr(C)]
+    struct Hal {
+        tag: u32,
+        version: u32,
+        module: *const Module,
+        reserved: [u64; 12],
+        close: *const c_void,
+        enumerate_extensions: *const c_void,
+        create_instance: *const c_void,
+        get_instance_proc_addr: Option<vk::PFN_vkGetInstanceProcAddr>,
+    }
+    // SAFETY: the module and device as hardware/hwvulkan.h lays them out
+    unsafe {
+        let library = libloading::Library::new(path).map_err(|error| error.to_string())?;
+        let module = *library.get::<*const Module>(b"HMI\0").map_err(|error| error.to_string())?;
+        let mut device = std::ptr::null();
+        let opened = ((*(*module).methods).open)(module, c"vk0".as_ptr(), &mut device);
+        let get = (opened == 0 && !device.is_null()).then(|| (*device).get_instance_proc_addr).flatten().ok_or_else(|| format!("the driver's HAL module did not open, {opened}"))?;
+        std::mem::forget(library);
+        Ok(get)
+    }
+}
+
+/// an Android hardware buffer, let go of when dropped.
+#[cfg(target_os = "android")]
+pub(crate) struct HardwareBuffer(pub(crate) *mut vk::AHardwareBuffer);
+
+#[cfg(target_os = "android")]
+#[repr(C)]
+struct BufferDesc {
+    width: u32,
+    height: u32,
+    layers: u32,
+    format: u32,
+    usage: u64,
+    stride: u32,
+    rfu0: u32,
+    rfu1: u64,
+}
+
+#[cfg(target_os = "android")]
+struct BufferFns {
+    allocate: unsafe extern "C" fn(*const BufferDesc, *mut *mut vk::AHardwareBuffer) -> i32,
+    release: unsafe extern "C" fn(*mut vk::AHardwareBuffer),
+}
+
+#[cfg(target_os = "android")]
+fn buffer_fns() -> Result<&'static BufferFns, String> {
+    static FNS: std::sync::OnceLock<Result<BufferFns, String>> = std::sync::OnceLock::new();
+    FNS.get_or_init(|| unsafe {
+        let library = libloading::Library::new("libnativewindow.so").map_err(|error| error.to_string())?;
+        let fns = BufferFns {
+            allocate: *library.get(b"AHardwareBuffer_allocate\0").map_err(|error| error.to_string())?,
+            release: *library.get(b"AHardwareBuffer_release\0").map_err(|error| error.to_string())?,
+        };
+        std::mem::forget(library);
+        Ok(fns)
+    })
+    .as_ref()
+    .map_err(Clone::clone)
+}
+
+#[cfg(target_os = "android")]
+impl HardwareBuffer {
+    fn new(width: u32, height: u32) -> Result<HardwareBuffer, String> {
+        // rgba8, sampled and drawn into on the GPU
+        let desc = BufferDesc { width, height, layers: 1, format: 1, usage: 1 << 8 | 1 << 9, stride: 0, rfu0: 0, rfu1: 0 };
+        let mut buffer = std::ptr::null_mut();
+        match unsafe { (buffer_fns()?.allocate)(&desc, &mut buffer) } {
+            0 if !buffer.is_null() => Ok(HardwareBuffer(buffer)),
+            error => Err(format!("could not allocate a hardware buffer, {error}")),
+        }
+    }
+}
+
+#[cfg(target_os = "android")]
+impl Drop for HardwareBuffer {
+    fn drop(&mut self) {
+        if let Ok(fns) = buffer_fns() {
+            // SAFETY: allocated in new, Vulkan and EGL hold their own references
+            unsafe { (fns.release)(self.0) };
+        }
+    }
 }
 
 impl Drop for Device {
