@@ -90,6 +90,7 @@ fn android_main(app: AndroidApp) {
     ACTIVITY.store(app.activity_as_ptr(), Ordering::Relaxed);
     VM.store(app.vm_as_ptr(), Ordering::Relaxed);
     let _ = pocket_native::BEFORE_EXIT.set(finish);
+    let _ = pocket_native::CLIPBOARD.set(clipboard);
     {
         let pad = pad.clone();
         let _ = std::thread::Builder::new().name("motion".into()).spawn(move || read_motion(&pad));
@@ -412,6 +413,43 @@ fn finish(code: i32) {
     if env.exception_check().unwrap_or(false) {
         let _ = env.exception_clear();
     }
+}
+
+/// the clipboard's text, for the keyboard's Paste: none where it has none,
+/// or the app may not read it.
+fn clipboard() -> Option<String> {
+    let (vm, activity) = (VM.load(Ordering::Relaxed), ACTIVITY.load(Ordering::Relaxed));
+    if vm.is_null() || activity.is_null() {
+        return None;
+    }
+    // SAFETY: the VM and activity android_main was given, which live as long
+    // as the app
+    let vm = unsafe { JavaVM::from_raw(vm.cast()) }.ok()?;
+    let mut env = vm.attach_current_thread_permanently().ok()?;
+    let activity = unsafe { JObject::from_raw(activity.cast()) };
+    // the references made go with the frame, this thread staying attached
+    let text = env.with_local_frame(16, |env| -> jni::errors::Result<Option<String>> {
+        let name = env.new_string("clipboard")?;
+        let manager = env.call_method(&activity, "getSystemService", "(Ljava/lang/String;)Ljava/lang/Object;", &[JValue::Object(&name)])?.l()?;
+        if manager.is_null() {
+            return Ok(None);
+        }
+        let clip = env.call_method(&manager, "getPrimaryClip", "()Landroid/content/ClipData;", &[])?.l()?;
+        if clip.is_null() || env.call_method(&clip, "getItemCount", "()I", &[])?.i()? < 1 {
+            return Ok(None);
+        }
+        let item = env.call_method(&clip, "getItemAt", "(I)Landroid/content/ClipData$Item;", &[JValue::Int(0)])?.l()?;
+        let text = env.call_method(&item, "coerceToText", "(Landroid/content/Context;)Ljava/lang/CharSequence;", &[JValue::Object(&activity)])?.l()?;
+        if text.is_null() {
+            return Ok(None);
+        }
+        let text = env.call_method(&text, "toString", "()Ljava/lang/String;", &[])?.l()?;
+        Ok(Some(env.get_string(&text.into())?.into()))
+    });
+    if env.exception_check().unwrap_or(false) {
+        let _ = env.exception_clear();
+    }
+    text.ok().flatten()
 }
 
 /// the intent's "game" extra, the folder of the game to play.

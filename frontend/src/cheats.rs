@@ -33,6 +33,58 @@ pub struct Cheats {
     code: Range<u32>,
     pub list: Vec<Cheat>,
     pub imported: Option<Imported>,
+    /// cheats typed in, waiting for a name or to be added, and what the
+    /// last add did.
+    pub adding: Option<Adding>,
+    pub added: Option<Imported>,
+}
+
+/// cheats typed or pasted in: the text, the cheats in it, off, and the
+/// lines that aren't codes, which are left out.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Adding {
+    pub text: String,
+    pub list: Vec<Cheat>,
+    pub not_codes: Vec<String>,
+}
+
+/// a line typed as a code, two words of eight hex digits, as Citra writes
+/// it: upper case, a space apart.
+fn code(line: &str) -> Option<String> {
+    let mut words = line.split_whitespace();
+    let (first, second) = (words.next()?, words.next()?);
+    let hex = |word: &str| word.len() == 8 && word.bytes().all(|byte| byte.is_ascii_hexdigit());
+    (words.next().is_none() && hex(first) && hex(second)).then(|| format!("{} {}", first.to_ascii_uppercase(), second.to_ascii_uppercase()))
+}
+
+/// cheats typed or pasted: a cheat file's text, or codes alone, which make
+/// one with no name yet. each comes off, and a line that isn't a name, a
+/// note or a code is given back rather than kept.
+pub fn typed(text: &str) -> (Vec<Cheat>, Vec<String>) {
+    let (mut kept, mut not_codes) = (String::new(), Vec::new());
+    for line in text.trim_start_matches('\u{feff}').lines() {
+        let line = line.replace('\0', "");
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('*') || (line.len() >= 2 && line.starts_with('[')) {
+            kept.push_str(line);
+        } else if let Some(code) = code(line) {
+            kept.push_str(&code);
+        } else {
+            not_codes.push(line.to_owned());
+            continue;
+        }
+        kept.push('\n');
+    }
+    let mut list = cheats::parse(&kept);
+    for cheat in &mut list {
+        cheat.enabled = false;
+    }
+    (list, not_codes)
+}
+
+/// a count and its noun, "1 line", "7 lines".
+fn count(count: usize, one: &str, more: &str) -> String {
+    format!("{count} {}", if count == 1 { one } else { more })
 }
 
 /// a file's text, each byte a character where it isn't UTF-8, which bytes
@@ -71,7 +123,7 @@ fn read(path: &Path) -> std::io::Result<(Vec<Cheat>, bool)> {
 }
 
 impl Cheats {
-    pub const NONE: Cheats = Cheats { file: None, imports: Vec::new(), latin1: false, code: 0..0, list: Vec::new(), imported: None };
+    pub const NONE: Cheats = Cheats { file: None, imports: Vec::new(), latin1: false, code: 0..0, list: Vec::new(), imported: None, adding: None, added: None };
 
     /// the cheats of the game whose data folder this is. the cheats.txt
     /// before is taken in, and the switches the menu kept in the game's
@@ -91,7 +143,7 @@ impl Cheats {
             }
         }
         imports.push(before.clone());
-        let mut cheats = Cheats { file: Some(file.clone()), imports, latin1: false, code, list: Vec::new(), imported: None };
+        let mut cheats = Cheats { file: Some(file.clone()), imports, latin1: false, code, list: Vec::new(), imported: None, adding: None, added: None };
         match read(&file) {
             Ok((list, latin1)) => (cheats.list, cheats.latin1) = (list, latin1),
             Err(error) => {
@@ -213,6 +265,89 @@ impl Cheats {
         log::info!("cheats imported, {imported:?}, {} now", self.list.len());
         self.imported = Some(imported);
         imported
+    }
+
+    /// the text typed before and not added yet, to go on with.
+    pub fn draft(&self) -> String {
+        self.adding.as_ref().map_or_else(String::new, |adding| adding.text.clone())
+    }
+
+    /// cheats typed in, to add once they're named: true while some have no
+    /// name, codes typed alone.
+    pub fn type_in(&mut self, text: String) -> bool {
+        let (list, not_codes) = typed(&text);
+        let unnamed = list.iter().any(|cheat| cheat.name.is_empty());
+        self.adding = Some(Adding { text, list, not_codes });
+        unnamed
+    }
+
+    /// whether a cheat here, or one typed in, has this name.
+    pub fn taken(&self, name: &str) -> bool {
+        self.list.iter().chain(self.adding.iter().flat_map(|adding| &adding.list)).any(|cheat| cheat.name == name)
+    }
+
+    /// the name a cheat typed with none gets when none is given: Cheat 1,
+    /// or the first number free.
+    pub fn free_name(&self) -> String {
+        (1..).map(|number| format!("Cheat {number}")).find(|name| !self.taken(name)).unwrap_or_default()
+    }
+
+    /// names the cheats typed with none, the first as given, Cheat N where
+    /// that is empty, and any more Cheat N too.
+    pub fn name(&mut self, name: &str) {
+        let mut given = Some(name.trim().to_owned()).filter(|name| !name.is_empty());
+        while let Some(index) = self.adding.as_ref().and_then(|adding| adding.list.iter().position(|cheat| cheat.name.is_empty())) {
+            let name = given.take().unwrap_or_else(|| self.free_name());
+            if let Some(adding) = &mut self.adding {
+                adding.list[index].name = name;
+            }
+        }
+    }
+
+    /// whether a cheat typed in goes in: not when one here, or one typed
+    /// before it, has its name.
+    pub fn goes_in(&self, index: usize) -> bool {
+        let Some(adding) = &self.adding else { return false };
+        let Some(cheat) = adding.list.get(index) else { return false };
+        !self.list.iter().chain(&adding.list[..index]).any(|have| have.name == cheat.name)
+    }
+
+    /// the names here and typed in, for a name typed to be none of.
+    pub fn names(&self) -> Vec<String> {
+        self.list.iter().chain(self.adding.iter().flat_map(|adding| &adding.list)).map(|cheat| cheat.name.clone()).filter(|name| !name.is_empty()).collect()
+    }
+
+    /// what adding them does, "2 cheats, 7 lines".
+    pub fn summary(&self) -> String {
+        let Some(adding) = &self.adding else { return "No new cheats".into() };
+        let going: Vec<&Cheat> = (0..adding.list.len()).filter(|&index| self.goes_in(index)).map(|index| &adding.list[index]).collect();
+        let said = match going.len() {
+            0 => vec!["No new cheats".to_owned()],
+            cheats => vec![count(cheats, "cheat", "cheats"), count(going.iter().map(|cheat| cheat.codes.len()).sum(), "line", "lines")],
+        };
+        said.join(", ")
+    }
+
+    /// the cheats typed in added after the others, off, the ones whose
+    /// names are here left as they are: where the first went, none when
+    /// none did.
+    pub fn add(&mut self) -> Option<usize> {
+        let adding = self.adding.take()?;
+        let first = self.list.len();
+        let added = cheats::merge(&mut self.list, adding.list);
+        let result = match added {
+            0 => Imported::Added(0),
+            added => match self.save() {
+                Ok(()) => Imported::Added(added),
+                Err(error) => {
+                    log::warn!("could not save {}, {error}", self.file_name());
+                    Imported::Unsaved(added)
+                }
+            },
+        };
+        log::info!("cheats typed in, {result:?}, {} lines not codes, {} now", adding.not_codes.len(), self.list.len());
+        self.added = Some(result);
+        (added > 0).then_some(first)
     }
 }
 
@@ -336,6 +471,73 @@ mod tests {
         assert!(file(&data).is_dir() && data.parent().unwrap().join("cheats.txt").exists());
         std::fs::remove_dir_all(root).unwrap();
         std::fs::remove_dir_all(other).unwrap();
+    }
+
+    /// typed text gives its cheats off, codes as Citra writes them whatever
+    /// the case, spaces or line ends, and the lines that aren't codes.
+    #[test]
+    fn typed_text_gives_cheats_off_and_the_lines_that_are_not_codes() {
+        let (list, not_codes) = typed("\u{feff}[Max money]\r\n*citra_enabled\r\n*a note\r\n  00123456   0098967f \r\n\r\nnot a code\r\n[ Moon jump ]\r\ndd000000 00000002\r\n10001000\t0000FFFF\r\n123 456\r\nD0000000 00000000 00000000\r\nD0000000 00000000");
+        assert_eq!(cheats::file(&list), "[Max money]\n*a note\n00123456 0098967F\n\n[Moon jump]\nDD000000 00000002\n10001000 0000FFFF\nD0000000 00000000\n\n");
+        assert_eq!(not_codes, ["not a code", "123 456", "D0000000 00000000 00000000"]);
+        // codes alone make one with no name yet, as do codes before a name
+        let (list, not_codes) = typed("0012345G 00000000\n08123456 0098967f\n\n  08123460   00000001  \n");
+        assert_eq!((list.len(), list[0].name.as_str(), list[0].codes.as_slice()), (1, "", &["08123456 0098967F".to_owned(), "08123460 00000001".to_owned()][..]));
+        assert_eq!(not_codes, ["0012345G 00000000"]);
+        let (list, _) = typed("08123456 0098967F\n[Named]\n08200000 00000001\n");
+        assert_eq!(list.iter().map(|cheat| cheat.name.as_str()).collect::<Vec<_>>(), ["", "Named"]);
+        // nothing but lines that aren't codes, a name left with none
+        let (list, not_codes) = typed("hello\n[Empty]\nworld\n0x123456 0x98967F\n");
+        assert!(list.is_empty());
+        assert_eq!(not_codes, ["hello", "world", "0x123456 0x98967F"]);
+    }
+
+    /// codes typed alone take the name given, trimmed, or Cheat N, the
+    /// first number free, and a second with no name the next.
+    #[test]
+    fn codes_typed_alone_get_the_name_given_or_the_next_cheat_n() {
+        let (root, data) = card("name");
+        let (mut cheats, _) = Cheats::load(&data, TITLE, 0..0, &mut BTreeMap::new());
+        assert!(cheats.type_in("08123456 0098967F\n".into()));
+        assert_eq!(cheats.free_name(), "Cheat 1");
+        cheats.name("   ");
+        assert_eq!(cheats.adding.as_ref().unwrap().list[0].name, "Cheat 1");
+        assert_eq!(cheats.add(), Some(0));
+        assert!(cheats.type_in("08200000 00000001\n[]\n08300000 00000002\n[Named]\n08400000 00000003\n".into()));
+        assert!(cheats.taken("Cheat 1") && cheats.taken("Named") && !cheats.taken("Cheat 2"));
+        cheats.name(" Max money ");
+        assert_eq!(cheats.adding.as_ref().unwrap().list.iter().map(|cheat| cheat.name.as_str()).collect::<Vec<_>>(), ["Max money", "Cheat 2", "Named"]);
+        assert!(!cheats.type_in("[Named]\n08400000 00000003\n".into()));
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    /// typed cheats merge by name as an import does, off, into the file,
+    /// and the summary says what goes in and what doesn't.
+    #[test]
+    fn typed_cheats_merge_by_name_off_and_say_what_goes_in() {
+        let (root, data) = card("typed");
+        std::fs::create_dir_all(file(&data).parent().unwrap()).unwrap();
+        std::fs::write(file(&data), "[Max money]\n*citra_enabled\n00123456 0098967F\n").unwrap();
+        let (mut cheats, _) = Cheats::load(&data, TITLE, 0..0, &mut BTreeMap::new());
+        let text = "[Max money]\n00123456 00000001\n[Moon jump]\n*citra_enabled\nDD000000 00000002\n10001000 0000FFFF\nD0000000 00000000\n[All items]\n00200000 00000063\n00200004 00000063\nnot a code\n00200008 00000063\n00200010 00000063\n[Moon jump]\n00000000 00000000\n";
+        assert!(!cheats.type_in(text.into()));
+        assert_eq!(cheats.summary(), "2 cheats, 7 lines");
+        assert_eq!((0..4).map(|index| cheats.goes_in(index)).collect::<Vec<_>>(), [false, true, true, false]);
+        assert_eq!(cheats.draft(), text);
+        assert_eq!(cheats.add(), Some(1));
+        assert_eq!((cheats.added, cheats.draft()), (Some(Imported::Added(2)), String::new()));
+        assert_eq!(
+            std::fs::read_to_string(file(&data)).unwrap(),
+            "[Max money]\n*citra_enabled\n00123456 0098967F\n\n[Moon jump]\nDD000000 00000002\n10001000 0000FFFF\nD0000000 00000000\n\n[All items]\n00200000 00000063\n00200004 00000063\n00200008 00000063\n00200010 00000063\n\n"
+        );
+        cheats.type_in("[All items]\n00200000 00000001\nnope\nnor this\n".into());
+        assert_eq!(cheats.summary(), "No new cheats");
+        assert_eq!(cheats.names(), ["Max money", "Moon jump", "All items", "All items"]);
+        assert_eq!((cheats.add(), cheats.added), (None, Some(Imported::Added(0))));
+        assert_eq!(cheats.summary(), "No new cheats");
+        let (loaded, _) = Cheats::load(&data, TITLE, 0..0, &mut BTreeMap::new());
+        assert_eq!(loaded.list.iter().map(|cheat| (cheat.name.as_str(), cheat.enabled)).collect::<Vec<_>>(), [("Max money", true), ("Moon jump", false), ("All items", false)]);
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     /// a save replaces the file whole, through a temporary beside it that

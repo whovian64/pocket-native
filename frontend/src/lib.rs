@@ -263,9 +263,9 @@ pub fn run(mut args: Vec<String>) {
     let mut controls = touch::Controls::load();
     // whether the menu went up, and with which of the touch controls' overlays
     let (mut menu_drawn, mut menu_controls) = (false, None);
-    // the software keyboard a title or the menu's name has open, whether it
-    // went up, and whether it is the name's
-    let (mut typing, mut typing_drawn, mut naming): (Option<keyboard::Keyboard>, bool, bool) = (None, false, false);
+    // the software keyboard a title or the menu has open, whether it went
+    // up, and what for
+    let (mut typing, mut typing_drawn, mut purpose): (Option<keyboard::Keyboard>, bool, Typing) = (None, false, Typing::Game);
     let (mut fps, mut last_fps, mut status, mut fps_since) = (0u32, 0u32, None, Instant::now());
     // since when shaders have been building, said on screen after a second
     let mut building_since: Option<Instant> = None;
@@ -425,6 +425,7 @@ pub fn run(mut args: Vec<String>) {
         // shortcut does, L3 and R2 unless changed
         let tapped = shortcuts.contains(&Shortcut::Menu);
 
+        zakuro_gpu::set_typing(typing.is_some());
         if let Some(open) = typing.as_mut() {
             // a finger in the keyboard's pixels, over the bottom screen
             let areas = layout::typing(&settings);
@@ -436,22 +437,59 @@ pub fn run(mut args: Vec<String>) {
                 }
                 _ => None,
             };
-            match open.input(&keys, finger) {
+            // the pad's and a finger's, then what a desktop's keyboard typed
+            let outcome = match (open.input(&keys, finger), open.typed(zakuro_gpu::typed())) {
+                (keyboard::Outcome::None | keyboard::Outcome::Redraw, typed @ (keyboard::Outcome::Answer(..) | keyboard::Outcome::Paste)) => typed,
+                (keyboard::Outcome::None, typed) => typed,
+                (pad, _) => pad,
+            };
+            match outcome {
                 keyboard::Outcome::None => {}
                 keyboard::Outcome::Redraw => typing_drawn = false,
+                // an app's clipboard at once, a desktop window's with its next events
+                keyboard::Outcome::Paste => match CLIPBOARD.get().map(|read| read()) {
+                    Some(Some(text)) => {
+                        open.insert(&text);
+                        typing_drawn = false;
+                    }
+                    Some(None) => {}
+                    None => zakuro_gpu::paste(),
+                },
                 keyboard::Outcome::Answer(text, button) => {
-                    if naming {
-                        if button == 1 {
+                    let answered = purpose;
+                    match answered {
+                        Typing::Name if button == 1 => {
                             system.config.user_name = text.clone();
-                            settings.name = text;
+                            settings.name = text.clone();
                             settings::save(&settings_path, &settings);
                         }
-                        (naming, menu_drawn) = (false, false);
-                    } else {
-                        log::info!("keyboard: answered with button {button}, {} characters", text.chars().count());
-                        system.answer_keyboard(&text, button);
+                        Typing::Game => {
+                            log::info!("keyboard: answered with button {button}, {} characters", text.chars().count());
+                            system.answer_keyboard(&text, button);
+                        }
+                        _ => {}
                     }
-                    (typing, overlay, status, next) = (None, None, None, Instant::now());
+                    (typing, overlay, status, next, purpose, menu_drawn) = (None, None, None, Instant::now(), Typing::Game, false);
+                    // adding cheats: the codes, a name for ones typed alone,
+                    // then the menu's page of what goes in
+                    let touching = !fingers.is_empty();
+                    match (answered, button) {
+                        (Typing::Cheats, 1) => {
+                            let unnamed = cheats::lock().type_in(text);
+                            if unnamed {
+                                (typing, typing_drawn, purpose) = (Some(cheat_name_keyboard(&keys, touching)), false, Typing::CheatName);
+                            } else {
+                                menu.adding(&profile);
+                            }
+                        }
+                        (Typing::Cheats, _) => cheats::lock().adding = None,
+                        (Typing::CheatName, 1) => {
+                            cheats::lock().name(&text);
+                            menu.adding(&profile);
+                        }
+                        (Typing::CheatName, _) => (typing, typing_drawn, purpose) = (Some(cheats_keyboard(cheats::lock().draft(), &keys, touching)), false, Typing::Cheats),
+                        _ => {}
+                    }
                 }
             }
             held = keys.clone();
@@ -464,6 +502,10 @@ pub fn run(mut args: Vec<String>) {
                     overlay = Some(Arc::new(drawn));
                     system.present_panel(areas, None, overlays(&overlay, &controls_overlay), settings.smooth, false);
                     typing_drawn = true;
+                } else if zakuro_gpu::clipboard() {
+                    // a desktop window's events, the keys typed among them,
+                    // come as it goes up
+                    system.present_panel(areas, None, overlays(&overlay, &controls_overlay), settings.smooth, false);
                 }
                 std::thread::sleep(frame);
                 continue;
@@ -521,7 +563,11 @@ pub fn run(mut args: Vec<String>) {
                         valid: zakuro_core::services::keyboard::Valid::NotEmptyNotBlank,
                         ..Default::default()
                     };
-                    (typing, typing_drawn, naming) = (Some(keyboard::Keyboard::new(request, &keys, !fingers.is_empty())), false, true);
+                    (typing, typing_drawn, purpose) = (Some(keyboard::Keyboard::new(request, &keys, !fingers.is_empty())), false, Typing::Name);
+                    continue;
+                }
+                Action::TypeCheats => {
+                    (typing, typing_drawn, purpose) = (Some(cheats_keyboard(cheats::lock().draft(), &keys, !fingers.is_empty())), false, Typing::Cheats);
                     continue;
                 }
                 Action::Quit => break,
@@ -684,7 +730,7 @@ pub fn run(mut args: Vec<String>) {
                 let confirm = request.buttons.len().saturating_sub(1);
                 system.answer_keyboard("Zakuro", confirm);
             } else {
-                (typing, typing_drawn) = (Some(keyboard::Keyboard::new(request.clone(), &keys, !fingers.is_empty())), false);
+                (typing, typing_drawn, purpose) = (Some(keyboard::Keyboard::new(request.clone(), &keys, !fingers.is_empty())), false, Typing::Game);
             }
         }
         let audio = system.take_audio();
@@ -897,4 +943,45 @@ pub static BEFORE_EXIT: std::sync::OnceLock<fn(i32)> = std::sync::OnceLock::new(
 /// the drivers folder.
 pub fn vulkan_driver() -> (Option<PathBuf>, PathBuf) {
     (settings::load::<Settings>(&settings::config_dir().join("settings.toml")).vulkan_driver(), settings::drivers_dir())
+}
+
+/// the clipboard's text, from a program around the frontend that has one,
+/// an Android activity.
+pub static CLIPBOARD: std::sync::OnceLock<fn() -> Option<String>> = std::sync::OnceLock::new();
+
+/// what the software keyboard is up for: a title, the owner's name, cheat
+/// codes, and a name for codes typed alone.
+#[derive(Clone, Copy, PartialEq)]
+enum Typing {
+    Game,
+    Name,
+    Cheats,
+    CheatName,
+}
+
+/// the keyboard for cheat codes or a cheat file's text, from what was typed
+/// before.
+fn cheats_keyboard(text: String, keys: &HashSet<u16>, touching: bool) -> keyboard::Keyboard {
+    let request = zakuro_core::services::keyboard::Request {
+        hint: "Cheat codes".into(),
+        text,
+        max_length: 1 << 16,
+        buttons: vec!["Cancel".into(), "OK".into()],
+        valid: zakuro_core::services::keyboard::Valid::NotEmptyNotBlank,
+        ..Default::default()
+    };
+    keyboard::Keyboard::lines(request, keys, touching, CLIPBOARD.get().is_some() || zakuro_gpu::clipboard())
+}
+
+/// the keyboard for a name for codes typed alone, Cheat N left empty, one a
+/// cheat has already turned down.
+fn cheat_name_keyboard(keys: &HashSet<u16>, touching: bool) -> keyboard::Keyboard {
+    let cheats = cheats::lock();
+    let request = zakuro_core::services::keyboard::Request {
+        hint: format!("Cheat name (blank: {})", cheats.free_name()),
+        max_length: 80,
+        buttons: vec!["Back".into(), "OK".into()],
+        ..Default::default()
+    };
+    keyboard::Keyboard::new(request, keys, touching).taking_none_of(cheats.names())
 }

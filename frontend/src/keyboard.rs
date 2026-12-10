@@ -2,14 +2,17 @@
 //! bottom screen as the console's own: the game waits under it, the d-pad
 //! moves over the keys, A types, B deletes, X changes the keys, Y types a
 //! space, Start presses the game's confirming button and Select its first,
-//! and a finger types on the key under it.
+//! and a finger types on the key under it. The menu's for cheat codes has
+//! lines, hex digits first, R for a new line, and a Paste key where there
+//! is a clipboard. A desktop's keyboard types into either.
 
 use std::collections::HashSet;
 
 use zakuro_core::services::keyboard::Request;
+use zakuro_gpu::Typed;
 
 use crate::font::{rgba, Canvas};
-use crate::input::{A, B, DOWN, LEFT, RIGHT, SELECT, START, UP, X, Y};
+use crate::input::{A, B, DOWN, LEFT, R1, RIGHT, SELECT, START, UP, X, Y};
 
 const PANEL: [u8; 3] = [13, 20, 32];
 const EDGE: [u8; 3] = [40, 110, 210];
@@ -28,6 +31,12 @@ const PAGES: [[&str; 4]; 3] = [
     ["àáâäãåæçèé", "êëìíîïñòóô", "õöùúûüýÿßø", "ÀÉÑÖÜÇ¡¿·~"],
 ];
 const PAGE_NAMES: [&str; 3] = ["ABC", "àéñ", "abc"];
+/// the codes' page, before the others where there are lines, and the names
+/// those go by then.
+const HEX: [&str; 4] = ["0123", "4567", "89AB", "CDEF"];
+const LINES_PAGE_NAMES: [&str; 4] = ["abc", "ABC", "àéñ", "0-F"];
+/// the lines of text showing where there are lines.
+const SHOWN_LINES: usize = 4;
 /// where the keys start, their size and the room between them.
 const TOP_EDGE: f32 = 118.0;
 const WIDE: f32 = 58.0;
@@ -42,6 +51,8 @@ enum Item {
     Page,
     Space,
     Delete,
+    NewLine,
+    Paste,
     Button(usize),
 }
 
@@ -50,6 +61,8 @@ pub enum Outcome {
     Redraw,
     /// the text and the button pressed, zero the leftmost.
     Answer(String, usize),
+    /// the clipboard's text wanted, which insert types.
+    Paste,
 }
 
 pub struct Keyboard {
@@ -62,6 +75,11 @@ pub struct Keyboard {
     held: u32,
     touching: bool,
     note: Option<String>,
+    /// lines of cheat codes, the hex digits' page first, and a Paste key.
+    lines: bool,
+    paste: bool,
+    /// text the confirming button turns down, names a cheat has already.
+    taken: Vec<String>,
 }
 
 impl Keyboard {
@@ -70,7 +88,27 @@ impl Keyboard {
     pub fn new(request: Request, keys: &HashSet<u16>, touching: bool) -> Keyboard {
         let text = request.text.clone();
         let row = if request.numpad.is_some() { 0 } else { 1 };
-        Keyboard { request, text, page: 0, row, column: 0, last: keys.clone(), held: 0, touching, note: None }
+        Keyboard { request, text, page: 0, row, column: 0, last: keys.clone(), held: 0, touching, note: None, lines: false, paste: false, taken: Vec::new() }
+    }
+
+    /// one for lines of cheat codes, on the hex digits, with a Paste key
+    /// where there is a clipboard.
+    pub fn lines(request: Request, keys: &HashSet<u16>, touching: bool, paste: bool) -> Keyboard {
+        Keyboard { row: 0, lines: true, paste, ..Keyboard::new(request, keys, touching) }
+    }
+
+    /// one whose confirming button turns these down.
+    pub fn taking_none_of(self, taken: Vec<String>) -> Keyboard {
+        Keyboard { taken, ..self }
+    }
+
+    /// the page's keys, the hex digits' first where there are lines.
+    fn page_keys(&self) -> [&'static str; 4] {
+        match (self.lines, self.page) {
+            (true, 0) => HEX,
+            (true, page) => PAGES[page - 1],
+            (false, page) => PAGES[page],
+        }
     }
 
     /// the rows of keys showing, a number pad's or the page's letters.
@@ -81,7 +119,7 @@ impl Keyboard {
                 rows.push(left.into_iter().chain(['0']).chain(right).collect());
                 rows
             }
-            None => PAGES[self.page].iter().map(|row| row.chars().collect()).collect(),
+            None => self.page_keys().iter().map(|row| row.chars().collect()).collect(),
         }
     }
 
@@ -90,6 +128,14 @@ impl Keyboard {
         let buttons = self.request.buttons.len().max(1);
         let (mut items, from) = match self.request.numpad {
             Some(_) => (vec![(Item::Delete, 0.0, 4.0)], 4.0),
+            None if self.lines => {
+                let mut items = vec![(Item::Page, 0.0, 1.5), (Item::Space, 1.5, 1.5), (Item::NewLine, 3.0, 1.5), (Item::Delete, 4.5, 1.5)];
+                if self.paste {
+                    items.push((Item::Paste, 6.0, 1.0));
+                }
+                let from = if self.paste { 7.0 } else { 6.0 };
+                (items, from)
+            }
             None => (vec![(Item::Page, 0.0, 1.5), (Item::Space, 1.5, 3.0), (Item::Delete, 4.5, 1.5)], 6.0),
         };
         let each = (ACROSS - from) / buttons as f32;
@@ -128,18 +174,84 @@ impl Keyboard {
         Outcome::Redraw
     }
 
+    /// a key of the page typed: a hex digit after eight of them spaced
+    /// from those, and after a whole code on a line of its own.
+    fn type_key(&mut self, c: char) -> Outcome {
+        if self.lines && self.page == 0 {
+            let line = self.text.rsplit('\n').next().unwrap_or_default();
+            let eight = |word: &str| word.len() == 8 && word.bytes().all(|byte| byte.is_ascii_hexdigit());
+            if eight(line) {
+                self.type_char(' ');
+            } else if line.split_once(' ').is_some_and(|(first, second)| eight(first) && eight(second)) {
+                self.type_char('\n');
+            }
+        }
+        self.type_char(c)
+    }
+
+    /// text typed on a keyboard or pasted, as one line where there are no
+    /// lines, and only the pad's keys on a number pad.
+    pub fn insert(&mut self, text: &str) -> Outcome {
+        let text = text.replace("\r\n", "\n").replace('\r', "\n");
+        let text = if self.lines { text } else { text.lines().collect::<Vec<_>>().join(" ") };
+        let pad: Vec<char> = self.request.numpad.map(|_| self.rows().concat()).unwrap_or_default();
+        let mut length = self.text.encode_utf16().count();
+        for c in text.chars().map(|c| if c == '\t' { ' ' } else { c }) {
+            if (c.is_control() && c != '\n') || (!pad.is_empty() && !pad.contains(&c)) {
+                continue;
+            }
+            if length + c.len_utf16() > self.request.max_length {
+                self.note = Some(format!("{} characters at most", self.request.max_length));
+                return Outcome::Redraw;
+            }
+            self.text.push(c);
+            length += c.len_utf16();
+            self.note = None;
+        }
+        Outcome::Redraw
+    }
+
+    /// what a desktop's keyboard typed: text, Backspace, Enter, a new line
+    /// where there are lines and else the confirming button as Ctrl+Enter
+    /// always is, and Escape the first button.
+    pub fn typed(&mut self, typed: Vec<Typed>) -> Outcome {
+        let mut redraw = false;
+        for typed in typed {
+            let outcome = match typed {
+                Typed::Text(text) => self.insert(&text),
+                Typed::Delete => self.press(Item::Delete),
+                Typed::Enter if self.lines => self.insert("\n"),
+                Typed::Enter | Typed::Confirm => self.button(self.request.buttons.len().saturating_sub(1)),
+                Typed::Cancel if self.request.buttons.len() > 1 => self.button(0),
+                Typed::Cancel => Outcome::None,
+            };
+            match outcome {
+                Outcome::None => {}
+                Outcome::Redraw => redraw = true,
+                answer => return answer,
+            }
+        }
+        if redraw {
+            Outcome::Redraw
+        } else {
+            Outcome::None
+        }
+    }
+
     fn press(&mut self, item: Item) -> Outcome {
         match item {
             Item::Page => {
-                self.page = (self.page + 1) % PAGES.len();
+                self.page = (self.page + 1) % (PAGES.len() + self.lines as usize);
                 Outcome::Redraw
             }
             Item::Space => self.type_char(' '),
+            Item::NewLine => self.type_char('\n'),
             Item::Delete => {
                 self.text.pop();
                 self.note = None;
                 Outcome::Redraw
             }
+            Item::Paste => Outcome::Paste,
             Item::Button(button) => self.button(button),
         }
     }
@@ -151,6 +263,10 @@ impl Keyboard {
         if button == last {
             if let Some(refusal) = self.request.refusal(&self.text) {
                 self.note = Some(refusal);
+                return Outcome::Redraw;
+            }
+            if self.taken.iter().any(|name| name == self.text.trim()) {
+                self.note = Some("Name already used".into());
                 return Outcome::Redraw;
             }
         }
@@ -166,7 +282,7 @@ impl Keyboard {
     fn activate(&mut self) -> Outcome {
         let rows = self.rows();
         match rows.get(self.row) {
-            Some(keys) => self.type_char(keys[self.column.min(keys.len() - 1)]),
+            Some(keys) => self.type_key(keys[self.column.min(keys.len() - 1)]),
             None => {
                 let items = self.items();
                 self.press(items[self.column.min(items.len() - 1)].0)
@@ -181,7 +297,7 @@ impl Keyboard {
         self.held = if direction.is_some_and(|key| self.last.contains(&key)) { self.held + 1 } else { 0 };
         let repeat = self.held == 0 || (self.held >= 18 && self.held.is_multiple_of(4));
         let pressed = |key: u16| keys.contains(&key) && !self.last.contains(&key);
-        let (a, b, x, y, start, select) = (pressed(A), pressed(B), pressed(X), pressed(Y), pressed(START), pressed(SELECT));
+        let (a, b, x, y, start, select, r) = (pressed(A), pressed(B), pressed(X), pressed(Y), pressed(START), pressed(SELECT), pressed(R1));
         self.last = keys.clone();
         let touched = finger.is_some() && !self.touching;
         self.touching = finger.is_some();
@@ -226,6 +342,9 @@ impl Keyboard {
         if y && letters {
             return self.press(Item::Space);
         }
+        if r && self.lines {
+            return self.press(Item::NewLine);
+        }
         if start {
             return self.button(self.request.buttons.len().saturating_sub(1));
         }
@@ -242,20 +361,43 @@ impl Keyboard {
         canvas.fill([x0, y0, x1, y0 + 2.0], rgba(EDGE, 255));
         let hint = if self.request.hint.is_empty() { "Type here" } else { &self.request.hint };
         canvas.text(BIG, hint, x0 + 14.0, y0 + 10.0, rgba(DIM, 255), false);
-        // the text so far, hidden for a password, its end showing when it
-        // is longer than the box
-        let field = [x0 + 12.0, y0 + 44.0, x1 - 12.0, y0 + 88.0];
-        canvas.fill(field, rgba(KEY, 255));
-        let room = field[2] - field[0] - 90.0;
-        let mut shown: String = if self.request.password { "*".repeat(self.text.chars().count()) } else { self.text.clone() };
-        while !shown.is_empty() && canvas.measure(BIG, &shown) > room {
-            shown.remove(0);
-        }
-        canvas.text(BIG, &format!("{shown}_"), field[0] + 10.0, field[1] + 11.0, rgba(TEXT, 255), false);
-        let count = format!("{}/{}", self.text.encode_utf16().count(), self.request.max_length);
-        canvas.text(SMALL, &count, field[2] - 10.0, field[1] + 14.0, rgba(DIM, 255), true);
-        if let Some(note) = &self.note {
-            canvas.text(SMALL, note, x0 + 14.0, y0 + 94.0, rgba(WARNING, 255), false);
+        if self.lines {
+            // the last lines, each line's end showing when it is longer
+            // than the box, and how many there are or what went wrong
+            let field = [x0 + 12.0, y0 + 32.0, x1 - 12.0, y0 + 114.0];
+            canvas.fill(field, rgba(KEY, 255));
+            let lines: Vec<&str> = self.text.split('\n').collect();
+            let shown = &lines[lines.len().saturating_sub(SHOWN_LINES)..];
+            for (at, line) in shown.iter().enumerate() {
+                let mut line = if at + 1 == shown.len() { format!("{line}_") } else { (*line).to_owned() };
+                while !line.is_empty() && canvas.measure(BIG, &line) > field[2] - field[0] - 20.0 {
+                    line.remove(0);
+                }
+                canvas.text(BIG, &line, field[0] + 10.0, field[1] + 2.0 + at as f32 * 19.5, rgba(TEXT, 255), false);
+            }
+            let (said, color) = match &self.note {
+                Some(note) => (note.clone(), WARNING),
+                None if self.text.is_empty() => (String::new(), DIM),
+                None if lines.len() == 1 => ("1 line".into(), DIM),
+                None => (format!("{} lines", lines.len()), DIM),
+            };
+            canvas.text(SMALL, &said, x1 - 14.0, y0 + 13.0, rgba(color, 255), true);
+        } else {
+            // the text so far, hidden for a password, its end showing when it
+            // is longer than the box
+            let field = [x0 + 12.0, y0 + 44.0, x1 - 12.0, y0 + 88.0];
+            canvas.fill(field, rgba(KEY, 255));
+            let room = field[2] - field[0] - 90.0;
+            let mut shown: String = if self.request.password { "*".repeat(self.text.chars().count()) } else { self.text.clone() };
+            while !shown.is_empty() && canvas.measure(BIG, &shown) > room {
+                shown.remove(0);
+            }
+            canvas.text(BIG, &format!("{shown}_"), field[0] + 10.0, field[1] + 11.0, rgba(TEXT, 255), false);
+            let count = format!("{}/{}", self.text.encode_utf16().count(), self.request.max_length);
+            canvas.text(SMALL, &count, field[2] - 10.0, field[1] + 14.0, rgba(DIM, 255), true);
+            if let Some(note) = &self.note {
+                canvas.text(SMALL, note, x0 + 14.0, y0 + 94.0, rgba(WARNING, 255), false);
+            }
         }
         let (rows, items, areas) = (self.rows(), self.items(), self.areas());
         let confirm = self.request.buttons.len().saturating_sub(1);
@@ -266,9 +408,11 @@ impl Keyboard {
                 let (label, color) = match rows.get(row) {
                     Some(keys) => (keys[column].to_string(), TEXT),
                     None => match items[column].0 {
-                        Item::Page => (PAGE_NAMES[self.page].to_owned(), TEXT),
+                        Item::Page => ((if self.lines { LINES_PAGE_NAMES[self.page] } else { PAGE_NAMES[self.page] }).to_owned(), TEXT),
                         Item::Space => ("Space".to_owned(), TEXT),
                         Item::Delete => ("Delete".to_owned(), TEXT),
+                        Item::NewLine => ("New line".to_owned(), TEXT),
+                        Item::Paste => ("Paste".to_owned(), TEXT),
                         Item::Button(button) => {
                             let ready = button != confirm || self.request.accepts(&self.text);
                             (self.request.buttons.get(button).cloned().unwrap_or_default(), if ready { TEXT } else { DIM })
@@ -280,7 +424,11 @@ impl Keyboard {
             }
         }
         canvas.fill([x0 + 10.0, y1 - 36.0, x1 - 10.0, y1 - 35.0], rgba([32, 48, 72], 255));
-        let help = if self.request.numpad.is_some() { "A  type    B  delete" } else { "A  type    B  delete    X  keys    Y  space" };
+        let help = match (self.request.numpad, self.lines) {
+            (Some(_), _) => "A  type    B  delete",
+            (None, false) => "A  type    B  delete    X  keys    Y  space",
+            (None, true) => "A  type    B  delete    X  keys    Y  space    R  new line",
+        };
         canvas.text(SMALL, help, x0 + 14.0, y1 - 28.0, rgba(DIM, 255), false);
         let start = self.request.buttons.last().map_or("OK", String::as_str);
         canvas.text(SMALL, &format!("Start  {start}"), x1 - 14.0, y1 - 28.0, rgba(DIM, 255), true);
@@ -306,8 +454,109 @@ mod tests {
     fn every_key_has_a_glyph() {
         let font = Font::load();
         let canvas = Canvas::new(&font, (640, 480));
-        let missing: String = PAGES.iter().flatten().flat_map(|row| row.chars()).filter(|c| canvas.measure(BIG, &c.to_string()) == 0.0).collect();
+        let missing: String = PAGES.iter().flatten().chain(&HEX).flat_map(|row| row.chars()).filter(|c| canvas.measure(BIG, &c.to_string()) == 0.0).collect();
         assert!(missing.is_empty(), "{missing}");
+    }
+
+    fn lines(paste: bool) -> Keyboard {
+        Keyboard::lines(request(100, &["Cancel", "OK"], Valid::NotEmptyNotBlank), &HashSet::new(), false, paste)
+    }
+
+    /// the codes' page types hex digits, a space after eight of them and a
+    /// new line after a whole code, R a new line, X going through the
+    /// letters and back to it.
+    #[test]
+    fn the_codes_page_spaces_and_breaks_lines_itself() {
+        let mut keyboard = lines(false);
+        assert_eq!((keyboard.row, keyboard.column, keyboard.rows()[0].clone()), (0, 0, vec!['0', '1', '2', '3']));
+        for c in "00123456".chars().chain("0098967f".to_uppercase().chars()).chain("D".chars()) {
+            keyboard.type_key(c);
+        }
+        assert_eq!(keyboard.text, "00123456 0098967F\nD");
+        // the d-pad to F, the last key of the last row, and R
+        for key in [LEFT, DOWN, DOWN, DOWN, A, R1] {
+            press(&mut keyboard, key);
+        }
+        assert_eq!(keyboard.text, "00123456 0098967F\nDF\n");
+        let names: Vec<&str> = (0..5).map(|_| {
+            let name = LINES_PAGE_NAMES[keyboard.page];
+            press(&mut keyboard, X);
+            name
+        }).collect();
+        assert_eq!((names, keyboard.page), (vec!["abc", "ABC", "àéñ", "0-F", "abc"], 1));
+        // letters type as they are
+        keyboard.text = "12345678".into();
+        keyboard.type_key('a');
+        assert_eq!(keyboard.text, "12345678a");
+    }
+
+    /// pasted or typed text keeps its lines where there are lines, CRLF or
+    /// not, and is one line where there aren't; a number pad takes only its
+    /// keys, and the longest text stops it.
+    #[test]
+    fn pasted_text_fits_the_keyboard() {
+        let mut keyboard = lines(true);
+        keyboard.insert("[Max money]\r\n00123456\t0098967F\r\n\u{7}\rDD000000 00000002\n");
+        assert_eq!(keyboard.text, "[Max money]\n00123456 0098967F\n\nDD000000 00000002\n");
+        keyboard.insert(&"0".repeat(100));
+        assert_eq!((keyboard.text.len(), keyboard.note.as_deref()), (100, Some("100 characters at most")));
+        let mut name = Keyboard::new(request(20, &["Back", "OK"], Valid::Anything), &HashSet::new(), false);
+        name.insert("Moon\r\njump\n");
+        assert_eq!(name.text, "Moon jump");
+        let pad = Request { numpad: Some([Some('-'), None]), ..request(8, &["OK"], Valid::Anything) };
+        let mut pad = Keyboard::new(pad, &HashSet::new(), false);
+        pad.insert("12a-3 4");
+        assert_eq!(pad.text, "12-34");
+    }
+
+    /// a desktop's keys: Enter is a new line where there are lines and the
+    /// confirming button where there aren't, Ctrl+Enter that always, Escape
+    /// the first button and Backspace deletes.
+    #[test]
+    fn a_desktops_keys_type_and_answer() {
+        let mut keyboard = lines(true);
+        assert!(matches!(keyboard.typed(vec![Typed::Text("0012".into()), Typed::Enter, Typed::Text("ab".into()), Typed::Delete]), Outcome::Redraw));
+        assert_eq!(keyboard.text, "0012\na");
+        assert!(matches!(keyboard.typed(vec![Typed::Confirm, Typed::Text("x".into())]), Outcome::Answer(text, 1) if text == "0012\na"));
+        assert!(matches!(keyboard.typed(vec![Typed::Cancel]), Outcome::Answer(_, 0)));
+        assert!(matches!(keyboard.typed(Vec::new()), Outcome::None));
+        let mut name = Keyboard::new(request(20, &["Back", "OK"], Valid::Anything), &HashSet::new(), false);
+        assert!(matches!(name.typed(vec![Typed::Text("Moon".into()), Typed::Enter]), Outcome::Answer(text, 1) if text == "Moon"));
+    }
+
+    /// a name a cheat has already is turned down.
+    #[test]
+    fn a_taken_name_is_turned_down() {
+        let mut keyboard = Keyboard::new(request(20, &["Back", "OK"], Valid::Anything), &HashSet::new(), false).taking_none_of(vec!["Moon jump".into()]);
+        keyboard.insert(" Moon jump ");
+        assert!(matches!(press(&mut keyboard, START), Outcome::Redraw));
+        assert_eq!(keyboard.note.as_deref(), Some("Name already used"));
+        keyboard.insert("2");
+        assert!(matches!(press(&mut keyboard, START), Outcome::Answer(text, 1) if text == " Moon jump 2"));
+    }
+
+    /// the lines' keys stay on the bottom screen, below the lines, and Paste
+    /// is there only with a clipboard and asks for its text.
+    #[test]
+    fn the_lines_keys_fit_and_paste_asks() {
+        for paste in [false, true] {
+            let mut keyboard = lines(paste);
+            let areas = keyboard.areas();
+            assert!(areas.iter().flatten().all(|&[left, top, right, bottom]| left >= 0.0 && right <= 640.0 && top >= 114.0 && bottom <= 440.0));
+            let items = keyboard.items();
+            assert_eq!(items.iter().any(|&(item, ..)| item == Item::Paste), paste);
+            assert!(items.iter().all(|&(_, first, span)| first + span <= ACROSS + 0.001));
+            if paste {
+                let at = items.iter().position(|&(item, ..)| item == Item::Paste).unwrap();
+                let [left, top, right, bottom] = areas[4][at];
+                assert!(matches!(keyboard.input(&HashSet::new(), Some(((left + right) / 2.0, (top + bottom) / 2.0))), Outcome::Paste));
+            }
+        }
+        let font = Font::load();
+        let canvas = Canvas::new(&font, (640, 480));
+        for (label, span) in [("New line", 1.5), ("Paste", 1.0), ("Cancel", 1.5), ("0-F", 1.5)] {
+            assert!(canvas.measure(BIG, label) <= span * (WIDE + GAP) - GAP - 8.0, "{label}");
+        }
     }
 
     #[test]

@@ -79,6 +79,13 @@ enum Field {
     Cheat(usize),
     Import,
     NoCheats,
+    /// typing cheats in, and on the page of what goes in: a cheat, a line
+    /// that isn't a code, adding them and back to the text.
+    Add,
+    Adding(usize),
+    NotCode(usize),
+    Save,
+    Edit,
 }
 
 const ON_OFF: [&str; 2] = ["Off", "On"];
@@ -144,6 +151,7 @@ enum Page {
     Sticks,
     Shortcuts,
     Cheats,
+    Adding,
 }
 
 impl Page {
@@ -153,6 +161,7 @@ impl Page {
             Page::Hacks | Page::Graphics | Page::Cpu | Page::Loading | Page::System => Page::Advanced,
             Page::Buttons | Page::Sticks | Page::Shortcuts => Page::Controls,
             Page::Cheats => Page::Game,
+            Page::Adding => Page::Cheats,
             _ => Page::Main,
         }
     }
@@ -175,6 +184,7 @@ impl Page {
             Page::Sticks => ("Sticks", "All games"),
             Page::Shortcuts => ("Shortcuts", "All games"),
             Page::Cheats => ("Cheats", "This game"),
+            Page::Adding => ("Add cheats", "This game"),
         }
     }
 }
@@ -182,7 +192,7 @@ impl Page {
 impl Field {
     /// picked with A rather than changed with left and right.
     fn action(self) -> bool {
-        matches!(self, Field::Resume | Field::Reset | Field::Quit | Field::Restart | Field::Compatible | Field::Defaults | Field::Back | Field::EditControls | Field::Name | Field::Open(_) | Field::Unmap | Field::Import | Field::NoCheats | Field::Shortcut(_) | Field::Unbind)
+        matches!(self, Field::Resume | Field::Reset | Field::Quit | Field::Restart | Field::Compatible | Field::Defaults | Field::Back | Field::EditControls | Field::Name | Field::Open(_) | Field::Unmap | Field::Import | Field::NoCheats | Field::Shortcut(_) | Field::Unbind | Field::Add | Field::Adding(_) | Field::NotCode(_) | Field::Save | Field::Edit)
     }
 }
 
@@ -198,6 +208,8 @@ pub enum Action {
     EditControls,
     /// the owner's name to type.
     EditName,
+    /// cheats to type in.
+    TypeCheats,
 }
 
 /// the layouts the menu goes through, with the screens swapped or not.
@@ -315,9 +327,19 @@ fn every(page: Page, profile: &Profile) -> Vec<(&'static str, Vec<Field>)> {
         ],
         Page::Shortcuts => vec![("", (0..Shortcut::ALL.len()).map(Field::Shortcut).collect()), ("", vec![Field::Unbind, Field::Back])],
         Page::Cheats => match crate::cheats::lock().list.len() {
-            0 => vec![("No cheats yet", vec![Field::NoCheats]), ("", vec![Field::Import, Field::Back])],
-            count => vec![("Cheats", (0..count).map(Field::Cheat).collect()), ("", vec![Field::Import, Field::Back])],
+            0 => vec![("No cheats yet", vec![Field::NoCheats]), ("", vec![Field::Import, Field::Add, Field::Back])],
+            count => vec![("Cheats", (0..count).map(Field::Cheat).collect()), ("", vec![Field::Import, Field::Add, Field::Back])],
         },
+        Page::Adding => {
+            let cheats = crate::cheats::lock();
+            let (count, not_codes) = cheats.adding.as_ref().map_or((0, 0), |adding| (adding.list.len(), adding.not_codes.len()));
+            let mut sections = vec![("Cheats", (0..count).map(Field::Adding).collect())];
+            if not_codes > 0 {
+                sections.push(("Invalid lines", (0..not_codes).map(Field::NotCode).collect()));
+            }
+            sections.push(("", vec![Field::Save, Field::Edit, Field::Back]));
+            sections
+        }
     }
 }
 
@@ -502,6 +524,28 @@ fn label(field: Field, settings: &Settings, game: &GameSettings, profile: &Profi
             ("Import cheats", value)
         }
         Field::NoCheats => ("Cheat folder", crate::cheats::lock().folder()),
+        Field::Add => {
+            let value = match crate::cheats::lock().added {
+                None => String::new(),
+                Some(crate::cheats::Imported::Added(0) | crate::cheats::Imported::Nothing) => "No new cheats".into(),
+                Some(crate::cheats::Imported::Added(added)) => format!("{added} added"),
+                Some(crate::cheats::Imported::Unsaved(_)) => "Save failed".into(),
+            };
+            ("Add cheats", value)
+        }
+        Field::Adding(index) => {
+            let cheats = crate::cheats::lock();
+            let Some(cheat) = cheats.adding.as_ref().and_then(|adding| adding.list.get(index)) else { return Default::default() };
+            let value = match (cheats.goes_in(index), cheat.codes.len()) {
+                (false, _) => "Duplicate".into(),
+                (true, 1) => "1 line".into(),
+                (true, lines) => format!("{lines} lines"),
+            };
+            return (cheat.name.clone(), value);
+        }
+        Field::NotCode(index) => return (crate::cheats::lock().adding.as_ref().and_then(|adding| adding.not_codes.get(index).cloned()).unwrap_or_default(), String::new()),
+        Field::Save => ("Add", crate::cheats::lock().summary()),
+        Field::Edit => ("Edit", String::new()),
     };
     (name.to_owned(), value)
 }
@@ -581,7 +625,7 @@ fn change(field: Field, by: isize, settings: &mut Settings, game: &mut GameSetti
         Field::Import => {
             crate::cheats::lock().import();
         }
-        Field::NoCheats => {}
+        Field::NoCheats | Field::Add | Field::Adding(_) | Field::NotCode(_) | Field::Save | Field::Edit => {}
         Field::Resume | Field::Reset | Field::Quit | Field::Restart | Field::Back | Field::EditControls | Field::Name | Field::Open(_) | Field::Layer | Field::Shortcut(_) => {}
     }
 }
@@ -644,6 +688,7 @@ fn help(field: Field, profile: &Profile) -> &str {
             Page::Sticks => "Stick assignment, invert and dead zone.",
             Page::Shortcuts => "Shortcuts for the menu, quitting, screens and stick modes.",
             Page::Cheats => "Turn cheats on or off, or import more.",
+            Page::Adding => "",
         },
         Field::Map(_) => "A to bind, X to clear. Dimmed means inherited.",
         Field::Unmap => "Restores the default bindings.",
@@ -654,6 +699,12 @@ fn help(field: Field, profile: &Profile) -> &str {
         Field::Cheat(_) => "Some cheats only work while a button is held.",
         Field::Import => "Adds new cheats from this file in the cheats folder.",
         Field::NoCheats => "Put Citra or Azahar cheat files here, named by title ID, then import.",
+        Field::Add => "Type or paste Gateway codes.",
+        Field::Adding(index) if !crate::cheats::lock().goes_in(index) => "Name already used, skipped.",
+        Field::Adding(_) => "New cheat, starts off.",
+        Field::NotCode(_) => "Not a valid code, skipped.",
+        Field::Save => "Add these cheats. They start off.",
+        Field::Edit => "Back to the codes.",
     }
 }
 
@@ -773,8 +824,14 @@ impl Menu {
     fn back(&mut self, profile: &Profile) -> Action {
         let from = self.page;
         (self.page, self.confirm) = (from.parent(), None);
-        self.cursor = fields(self.page, profile).iter().position(|&field| field == Field::Open(from)).unwrap_or(0);
+        self.cursor = fields(self.page, profile).iter().position(|&field| field == Field::Open(from) || (from, field) == (Page::Adding, Field::Add)).unwrap_or(0);
         Action::Redraw
+    }
+
+    /// the page of the cheats typed in, on Add.
+    pub fn adding(&mut self, profile: &Profile) {
+        (self.page, self.confirm) = (Page::Adding, None);
+        self.cursor = fields(self.page, profile).iter().position(|&field| field == Field::Save).unwrap_or(0);
     }
 
     /// the keys held this frame, d-pad presses repeating while held.
@@ -854,6 +911,14 @@ impl Menu {
             }
             Field::Map(_) | Field::Shortcut(_) => {
                 self.binding = Some(Binding { field, since: Instant::now(), held: Vec::new(), most: Vec::new(), shown: WAIT.as_secs() });
+                Action::Redraw
+            }
+            Field::Add | Field::Edit => Action::TypeCheats,
+            // onto the first added, to turn it on
+            Field::Save => {
+                let first = crate::cheats::lock().add();
+                self.page = Page::Cheats;
+                self.cursor = crate::menu::fields(self.page, profile).iter().position(|&field| first.map_or(field == Field::Add, |first| field == Field::Cheat(first))).unwrap_or(0);
                 Action::Redraw
             }
             field => {
@@ -1049,7 +1114,8 @@ impl Menu {
             }
             let (name, value, dim) = self.row(field, settings, game, profile);
             // a cheat's name, the file's, cut short to stay clear of its value
-            let name = if matches!(field, Field::Cheat(_)) { shortened(canvas, BIG, &name, x1 - x0 - 52.0 - canvas.measure(BIG, &value)) } else { name };
+            let name = if matches!(field, Field::Cheat(_) | Field::Adding(_) | Field::NotCode(_)) { shortened(canvas, BIG, &name, x1 - x0 - 52.0 - canvas.measure(BIG, &value)) } else { name };
+            let value = if field == Field::Save { shortened(canvas, BIG, &value, x1 - x0 - 52.0 - canvas.measure(BIG, &name)) } else { value };
             if self.confirm == Some(index) {
                 let ask = match field {
                     Field::Quit => "Quit? Unsaved progress is lost",
@@ -1242,7 +1308,10 @@ mod tests {
     use super::*;
     use crate::font::Font;
 
-    const PAGES: [Page; 15] = [Page::Main, Page::Settings, Page::Device, Page::Controls, Page::Game, Page::Advanced, Page::Hacks, Page::Graphics, Page::Cpu, Page::Loading, Page::System, Page::Buttons, Page::Sticks, Page::Shortcuts, Page::Cheats];
+    const PAGES: [Page; 16] = [Page::Main, Page::Settings, Page::Device, Page::Controls, Page::Game, Page::Advanced, Page::Hacks, Page::Graphics, Page::Cpu, Page::Loading, Page::System, Page::Buttons, Page::Sticks, Page::Shortcuts, Page::Cheats, Page::Adding];
+
+    /// the tests that set the game's cheats, one at a time.
+    static CHEATS: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
     /// every field each page can have, on any handheld.
     fn everywhere(profile: &Profile) -> Vec<Field> {
@@ -1302,11 +1371,12 @@ mod tests {
     }
 
     /// every page but the paused one opens from its parent, from one entry,
-    /// and back from it lands on that entry.
+    /// and back from it lands on that entry. the cheats typed in come up
+    /// from the keyboard.
     #[test]
     fn every_page_opens_from_its_parent_and_goes_back() {
         let profile = Profile::default();
-        for page in PAGES.into_iter().skip(1) {
+        for page in PAGES.into_iter().skip(1).filter(|&page| page != Page::Adding) {
             let opened = every(page.parent(), &profile).into_iter().flat_map(|(_, fields)| fields).filter(|&field| field == Field::Open(page)).count();
             assert_eq!(opened, 1, "{page:?}");
             if page.parent() != Page::Main {
@@ -1432,6 +1502,7 @@ mod tests {
     /// and back lands on the row that opened the page.
     #[test]
     fn the_cheats_page_imports_switches_them_and_goes_back() {
+        let _one = CHEATS.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         let root = std::env::temp_dir().join(format!("pn-menu-cheats-{}", std::process::id()));
         let data = root.join("pocket-native").join("games").join("0004000000055D00").join("data");
         std::fs::create_dir_all(&data).unwrap();
@@ -1441,7 +1512,7 @@ mod tests {
         crate::cheats::set(cheats);
         let (mut settings, mut game, profile) = (Settings::default(), GameSettings::default(), Profile::default());
         let mut menu = Menu { page: Page::Cheats, ..Menu::default() };
-        assert_eq!(fields(Page::Cheats, &profile), [Field::NoCheats, Field::Import, Field::Back]);
+        assert_eq!(fields(Page::Cheats, &profile), [Field::NoCheats, Field::Import, Field::Add, Field::Back]);
         assert_eq!(label(Field::NoCheats, &settings, &game, &profile).1, "pocket-native/cheats");
         assert_eq!(label(Field::Import, &settings, &game, &profile).1, "0004000000055D00.txt");
         select(&mut menu, Field::Import, &profile);
@@ -1555,5 +1626,50 @@ mod tests {
         for text in [BIND_KEY, BIND_COMBO, said].into_iter().chain(notes.iter().flatten().map(String::as_str)) {
             assert!(wrap(&canvas, SMALL, text, 400.0 - 28.0).len() <= 2, "{text}");
         }
+    }
+
+    /// Add cheats opens the keyboard; the page after lists what goes in,
+    /// duplicates and invalid lines, with the summary on Add; Edit goes back
+    /// to the keyboard and B onto Add cheats; Add puts them in off, the
+    /// cursor on the first.
+    #[test]
+    fn add_cheats_shows_what_goes_in_then_adds_them_off() {
+        let _one = CHEATS.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let root = std::env::temp_dir().join(format!("pn-menu-add-{}", std::process::id()));
+        let folder = root.join("pocket-native").join("games").join("0004000000055D00");
+        std::fs::create_dir_all(folder.join("data")).unwrap();
+        std::fs::create_dir_all(folder.join("cheats")).unwrap();
+        std::fs::write(folder.join("cheats").join("0004000000055D00.txt"), "[Max money]\n*citra_enabled\n08123456 0098967F\n").unwrap();
+        let (cheats, _) = crate::cheats::Cheats::load(&folder.join("data"), 0x0004_0000_0005_5D00, 0x0010_0000..0x0020_0000, &mut Default::default());
+        crate::cheats::set(cheats);
+        let (mut settings, mut game, profile) = (Settings::default(), GameSettings::default(), Profile::default());
+        let mut menu = Menu { page: Page::Cheats, ..Menu::default() };
+        assert_eq!(fields(Page::Cheats, &profile), [Field::Cheat(0), Field::Import, Field::Add, Field::Back]);
+        select(&mut menu, Field::Add, &profile);
+        assert!(matches!(press(&mut menu, A, &mut settings, &mut game, &profile), Action::TypeCheats));
+        assert!(!crate::cheats::lock().type_in("[Max money]\n00000000 00000001\n[Moon jump]\n*citra_enabled\ndd000000 00000002\n10001000 0000ffff\nnot a code\n".into()));
+        menu.adding(&profile);
+        assert_eq!(fields(Page::Adding, &profile), [Field::Adding(0), Field::Adding(1), Field::NotCode(0), Field::Save, Field::Edit, Field::Back]);
+        assert_eq!(fields(Page::Adding, &profile)[menu.cursor], Field::Save);
+        let labels = [Field::Adding(0), Field::Adding(1), Field::NotCode(0), Field::Save].map(|field| label(field, &settings, &game, &profile));
+        let said = [("Max money", "Duplicate"), ("Moon jump", "2 lines"), ("not a code", ""), ("Add", "1 cheat, 2 lines")];
+        assert_eq!(labels, said.map(|(name, value)| (name.to_owned(), value.to_owned())));
+        let font = Font::load();
+        let mut canvas = Canvas::new(&font, (640, 480));
+        for field in [Field::Add, Field::Adding(0), Field::Adding(1), Field::NotCode(0), Field::Save, Field::Edit] {
+            assert!(wrap(&canvas, SMALL, help(field, &profile), 400.0 - 28.0).len() <= 2, "{field:?}");
+        }
+        menu.draw(&mut canvas, &settings, &game, &profile, "Game");
+        select(&mut menu, Field::Edit, &profile);
+        assert!(matches!(press(&mut menu, A, &mut settings, &mut game, &profile), Action::TypeCheats));
+        press(&mut menu, B, &mut settings, &mut game, &profile);
+        assert_eq!((menu.page, fields(menu.page, &profile)[menu.cursor]), (Page::Cheats, Field::Add));
+        menu.adding(&profile);
+        press(&mut menu, A, &mut settings, &mut game, &profile);
+        assert_eq!((menu.page, fields(menu.page, &profile)[menu.cursor]), (Page::Cheats, Field::Cheat(1)));
+        let labels = [Field::Cheat(0), Field::Cheat(1), Field::Add].map(|field| label(field, &settings, &game, &profile));
+        assert_eq!(labels, [("Max money", "On"), ("Moon jump", "Off"), ("Add cheats", "1 added")].map(|(name, value)| (name.to_owned(), value.to_owned())));
+        assert_eq!(std::fs::read_to_string(folder.join("cheats").join("0004000000055D00.txt")).unwrap(), "[Max money]\n*citra_enabled\n08123456 0098967F\n\n[Moon jump]\nDD000000 00000002\n10001000 0000FFFF\n\n");
+        std::fs::remove_dir_all(root).unwrap();
     }
 }

@@ -205,7 +205,7 @@ Every setting has a line of help at the bottom of the menu.
   each one moves, turned the other way, dead zone, and the D-pad's job),
   **Shortcuts**, Nintendo or Xbox A/B, and tilt directions
 - **This game:** options from the game's profile, where it has some, and
-  **Cheats**, each on or off, with **Import cheats**
+  **Cheats**, each on or off, with **Import cheats** and **Add cheats**
 - **Advanced settings**, **Reset** and **Quit**
 
 The layout and which screen is on top are kept per game, a game played
@@ -258,6 +258,15 @@ adds the ones the game doesn't have yet and leaves the rest, on or off,
 as they are. A `cheats.txt` put in the game's folder is taken in when
 the game starts. Codes that change the game's own code don't do anything
 here, since that code runs recompiled; the menu marks them.
+
+**Add cheats** takes codes typed or pasted in, either codes alone, which
+it asks a name for (Cheat 1 if left blank), or a cheat file's text with
+its names. It shows what it will add first; lines that aren't codes, two
+groups of 8 hex digits, are listed and left out. New ones start off. On a
+handheld the keyboard opens on hex digits, and R starts a new line. In a
+desktop's window a real keyboard should type too, with Ctrl+V to paste,
+and on Android the keyboard has a Paste key; the app's game page has its
+own **Add cheats** as well.
 
 ## For developers
 

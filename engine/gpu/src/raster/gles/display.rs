@@ -1339,6 +1339,83 @@ pub(super) fn show(gl: GlRef, parts: Vec<Part>, frames: u32) -> Result<(), Strin
     })
 }
 
+/// what a desktop's keyboard did in the window while the frontend's
+/// software keyboard is up: text, Backspace, Enter, Ctrl+Enter and Escape.
+/// Ctrl+V or Shift+Insert comes as the clipboard's text.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Typed {
+    Text(String),
+    Delete,
+    Enter,
+    Confirm,
+    Cancel,
+}
+
+static TYPING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static PASTING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static CLIPBOARD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static TYPED: std::sync::Mutex<Vec<Typed>> = std::sync::Mutex::new(Vec::new());
+
+/// while on, what the window's keyboard types is kept for typed, else let go.
+pub fn set_typing(on: bool) {
+    if TYPING.swap(on, std::sync::atomic::Ordering::Relaxed) && !on {
+        TYPED.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clear();
+    }
+}
+
+/// what was typed since the last call.
+pub fn typed() -> Vec<Typed> {
+    std::mem::take(&mut *TYPED.lock().unwrap_or_else(std::sync::PoisonError::into_inner))
+}
+
+/// whether the screens are in a desktop's window, which has a clipboard.
+pub fn clipboard() -> bool {
+    CLIPBOARD.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// the clipboard's text, typed once the window next goes up.
+pub fn paste() {
+    PASTING.store(true, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// SDL2's keyboard events, SDL_KEYDOWN to SDL_TEXTEDITING_EXT and those
+/// after, and an event's size.
+const KEYBOARD_EVENTS: (u32, u32) = (0x300, 0x3FF);
+const EVENT: usize = 56;
+
+#[derive(Debug, PartialEq)]
+enum KeyEvent {
+    Typed(Typed),
+    Paste,
+    Other,
+}
+
+/// an SDL2 keyboard event, an SDL_Event's bytes: SDL_TEXTINPUT's text, and
+/// SDL_KEYDOWN's key and modifiers.
+fn key_event(event: &[u8; EVENT]) -> KeyEvent {
+    let word = |at: usize| u32::from_ne_bytes([event[at], event[at + 1], event[at + 2], event[at + 3]]);
+    match word(0) {
+        0x303 => {
+            let text = &event[12..44];
+            let end = text.iter().position(|&byte| byte == 0).unwrap_or(text.len());
+            KeyEvent::Typed(Typed::Text(String::from_utf8_lossy(&text[..end]).into_owned()))
+        }
+        0x300 => {
+            let modifiers = u16::from_ne_bytes([event[24], event[25]]);
+            let (ctrl, shift) = (modifiers & 0x00C0 != 0, modifiers & 0x0003 != 0);
+            match word(20) {
+                8 => KeyEvent::Typed(Typed::Delete),
+                13 | 0x4000_0058 => KeyEvent::Typed(if ctrl { Typed::Confirm } else { Typed::Enter }),
+                27 => KeyEvent::Typed(Typed::Cancel),
+                0x76 if ctrl => KeyEvent::Paste,
+                0x4000_0049 if shift => KeyEvent::Paste,
+                _ => KeyEvent::Other,
+            }
+        }
+        _ => KeyEvent::Other,
+    }
+}
+
 pub(super) struct WaylandWindow {
     _sdl: libloading::Library,
     window: *mut c_void,
@@ -1350,6 +1427,10 @@ pub(super) struct WaylandWindow {
     delete_context: unsafe extern "C" fn(*mut c_void),
     destroy_window: unsafe extern "C" fn(*mut c_void),
     quit_subsystem: unsafe extern "C" fn(u32),
+    peep_events: unsafe extern "C" fn(*mut [u64; EVENT / 8], i32, i32, u32, u32) -> i32,
+    flush_events: unsafe extern "C" fn(u32, u32),
+    get_clipboard_text: unsafe extern "C" fn() -> *mut c_char,
+    free: unsafe extern "C" fn(*mut c_void),
 }
 
 impl WaylandWindow {
@@ -1362,6 +1443,58 @@ impl WaylandWindow {
         }
         if width > 0 && height > 0 {
             self.size = (width, height);
+        }
+        self.keyboard();
+    }
+
+    /// the keyboard's events into TYPED while the frontend types, the
+    /// clipboard's text for a paste; let go of otherwise.
+    fn keyboard(&mut self) {
+        let (from, to) = KEYBOARD_EVENTS;
+        if !TYPING.load(std::sync::atomic::Ordering::Relaxed) {
+            PASTING.store(false, std::sync::atomic::Ordering::Relaxed);
+            // SAFETY: SDL is up while the window is
+            unsafe { (self.flush_events)(from, to) };
+            return;
+        }
+        let mut typed = Vec::new();
+        let mut events = [[0u64; EVENT / 8]; 16];
+        loop {
+            // SAFETY: room for 16 events, SDL_GETEVENT taking them from the queue
+            let got = unsafe { (self.peep_events)(events.as_mut_ptr(), events.len() as i32, 2, from, to) };
+            for event in &events[..got.max(0) as usize] {
+                let mut bytes = [0u8; EVENT];
+                for (at, word) in event.iter().enumerate() {
+                    bytes[at * 8..at * 8 + 8].copy_from_slice(&word.to_ne_bytes());
+                }
+                match key_event(&bytes) {
+                    KeyEvent::Typed(event) => typed.push(event),
+                    KeyEvent::Paste => typed.extend(self.clipboard_text().map(Typed::Text)),
+                    KeyEvent::Other => {}
+                }
+            }
+            if got < events.len() as i32 {
+                break;
+            }
+        }
+        if PASTING.swap(false, std::sync::atomic::Ordering::Relaxed) {
+            typed.extend(self.clipboard_text().map(Typed::Text));
+        }
+        if !typed.is_empty() {
+            TYPED.lock().unwrap_or_else(std::sync::PoisonError::into_inner).extend(typed);
+        }
+    }
+
+    fn clipboard_text(&self) -> Option<String> {
+        // SAFETY: SDL gives text of its own or null, which SDL_free takes back
+        unsafe {
+            let text = (self.get_clipboard_text)();
+            if text.is_null() {
+                return None;
+            }
+            let copied = CStr::from_ptr(text).to_string_lossy().into_owned();
+            (self.free)(text.cast());
+            Some(copied).filter(|text| !text.is_empty())
         }
     }
 }
@@ -1786,6 +1919,10 @@ impl Egl {
         type SdlDeleteContext = unsafe extern "C" fn(*mut c_void);
         type SdlDestroyWindow = unsafe extern "C" fn(*mut c_void);
         type SdlQuit = unsafe extern "C" fn(u32);
+        type SdlPeepEvents = unsafe extern "C" fn(*mut [u64; EVENT / 8], i32, i32, u32, u32) -> i32;
+        type SdlFlushEvents = unsafe extern "C" fn(u32, u32);
+        type SdlGetClipboardText = unsafe extern "C" fn() -> *mut c_char;
+        type SdlFree = unsafe extern "C" fn(*mut c_void);
 
         macro_rules! sdl_function {
             ($library:expr, $name:literal, $function:ty) => {{
@@ -1810,6 +1947,10 @@ impl Egl {
             let delete_context: SdlDeleteContext = sdl_function!(&sdl, "SDL_GL_DeleteContext", SdlDeleteContext);
             let destroy_window: SdlDestroyWindow = sdl_function!(&sdl, "SDL_DestroyWindow", SdlDestroyWindow);
             let quit_subsystem: SdlQuit = sdl_function!(&sdl, "SDL_QuitSubSystem", SdlQuit);
+            let peep_events: SdlPeepEvents = sdl_function!(&sdl, "SDL_PeepEvents", SdlPeepEvents);
+            let flush_events: SdlFlushEvents = sdl_function!(&sdl, "SDL_FlushEvents", SdlFlushEvents);
+            let get_clipboard_text: SdlGetClipboardText = sdl_function!(&sdl, "SDL_GetClipboardText", SdlGetClipboardText);
+            let free: SdlFree = sdl_function!(&sdl, "SDL_free", SdlFree);
             if init(SDL_INIT_VIDEO) != 0 {
                 return Err(sdl_failure(get_error, "SDL2 video initialization failed"));
             }
@@ -1824,6 +1965,10 @@ impl Egl {
                 delete_context,
                 destroy_window,
                 quit_subsystem,
+                peep_events,
+                flush_events,
+                get_clipboard_text,
+                free,
             };
             let driver = get_video_driver();
             if driver.is_null() || CStr::from_ptr(driver).to_bytes() != b"wayland" {
@@ -1892,6 +2037,7 @@ impl Egl {
                 let Ok(c_name) = CString::new(name) else { return std::ptr::null() };
                 remember(name, loaded.GetProcAddress(c_name.as_ptr()) as *const c_void)
             });
+            CLIPBOARD.store(true, std::sync::atomic::Ordering::Relaxed);
             Ok((
                 Egl { libraries: (library, gles), egl: loaded, display, config, context, surface: std::sync::atomic::AtomicPtr::new(surface as *mut c_void) },
                 gl,
@@ -2046,5 +2192,36 @@ mod tests {
         assert_eq!(wayland(None, false), Wayland::Never);
         assert_eq!(wayland(Some(OsStr::new("1")), false), Wayland::First);
         assert_eq!(wayland(Some(OsStr::new("0")), true), Wayland::Never);
+    }
+
+    /// SDL2's keyboard events as typed: text, Backspace, Enter, Ctrl+Enter,
+    /// Escape, and Ctrl+V and Shift+Insert for the clipboard.
+    #[test]
+    fn sdl_keys_come_as_typed() {
+        let text = |text: &str| {
+            let mut event = [0u8; EVENT];
+            event[..4].copy_from_slice(&0x303u32.to_ne_bytes());
+            event[12..12 + text.len()].copy_from_slice(text.as_bytes());
+            key_event(&event)
+        };
+        let key = |sym: u32, modifiers: u16| {
+            let mut event = [0u8; EVENT];
+            event[..4].copy_from_slice(&0x300u32.to_ne_bytes());
+            event[20..24].copy_from_slice(&sym.to_ne_bytes());
+            event[24..26].copy_from_slice(&modifiers.to_ne_bytes());
+            key_event(&event)
+        };
+        assert_eq!(text("é"), KeyEvent::Typed(Typed::Text("é".into())));
+        assert_eq!(text(&"a".repeat(32)), KeyEvent::Typed(Typed::Text("a".repeat(32))));
+        assert_eq!(key(8, 0), KeyEvent::Typed(Typed::Delete));
+        assert_eq!(key(13, 0), KeyEvent::Typed(Typed::Enter));
+        assert_eq!(key(0x4000_0058, 0x0040), KeyEvent::Typed(Typed::Confirm));
+        assert_eq!(key(27, 0), KeyEvent::Typed(Typed::Cancel));
+        assert_eq!(key(0x76, 0x0080), KeyEvent::Paste);
+        assert_eq!(key(0x76, 0), KeyEvent::Other);
+        assert_eq!(key(0x4000_0049, 0x0001), KeyEvent::Paste);
+        let mut up = [0u8; EVENT];
+        up[..4].copy_from_slice(&0x301u32.to_ne_bytes());
+        assert_eq!(key_event(&up), KeyEvent::Other);
     }
 }
