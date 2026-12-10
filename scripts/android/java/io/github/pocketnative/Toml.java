@@ -42,14 +42,15 @@ final class Toml {
         }
     }
 
-    /** a key and its value as written, a string's text, or each of an array's. */
+    /** a key and its value as written, where in its line the value is, a string's text, or each of an array's. */
     static final class Entry {
         String key;
-        String written;
         String raw;
         String text;
         List<Entry> items;
         int line;
+        int from;
+        int to;
     }
 
     private final List<String> lines = new ArrayList<>();
@@ -138,15 +139,14 @@ final class Toml {
                     continue;
                 }
                 Entry entry = new Entry();
-                int start = reader.at;
                 entry.key = reader.key();
-                entry.written = line.substring(start, reader.at);
                 reader.space();
                 reader.expect("=");
                 reader.space();
-                int value = reader.at;
+                entry.from = reader.at;
                 reader.value(entry);
-                entry.raw = line.substring(value, reader.at);
+                entry.to = reader.at;
+                entry.raw = line.substring(entry.from, entry.to);
                 reader.end();
                 entry.line = i;
                 if (table.entry(entry.key) != null || table.name == null && named(entry.key) != null) {
@@ -199,10 +199,12 @@ final class Toml {
         }
         Entry entry = found.entry(key);
         if (entry != null) {
-            lines.set(entry.line, entry.written + " = " + raw);
+            // the key, its indent, a comment after and the line's end kept as they were
+            String line = lines.get(entry.line);
+            lines.set(entry.line, line.substring(0, entry.from) + raw + line.substring(entry.to));
         } else {
             int at = found.entries.isEmpty() ? found.header + 1 : found.entries.get(found.entries.size() - 1).line + 1;
-            lines.add(at, key(key) + " = " + raw);
+            lines.add(at, key(key) + " = " + raw + end());
         }
         reindex();
     }
@@ -221,9 +223,9 @@ final class Toml {
             return;
         }
         if (!lines.isEmpty() && !lines.get(lines.size() - 1).trim().isEmpty()) {
-            lines.add("");
+            lines.add(end());
         }
-        lines.add("[" + key(table) + "]");
+        lines.add("[" + key(table) + "]" + end());
         reindex();
     }
 
@@ -242,6 +244,18 @@ final class Toml {
         lines.subList(found.header, end).clear();
         reindex();
     }
+
+    /** a new line's end as the file's first has it, \r\n or \n. */
+    private String end() {
+        return !lines.isEmpty() && lines.get(0).endsWith("\r") ? "\r" : "";
+    }
+
+    /** what toml takes as a word or number: a boolean, an integer, a float. */
+    private static final String DECIMAL = "[+-]?(0|[1-9](_?[0-9])*)";
+    private static final java.util.regex.Pattern PLAIN = java.util.regex.Pattern.compile("true|false"
+            + "|" + DECIMAL + "|0x[0-9A-Fa-f](_?[0-9A-Fa-f])*|0o[0-7](_?[0-7])*|0b[01](_?[01])*"
+            + "|" + DECIMAL + "(\\.[0-9](_?[0-9])*([eE][+-]?[0-9](_?[0-9])*)?|[eE][+-]?[0-9](_?[0-9])*)"
+            + "|[+-]?(inf|nan)");
 
     private void reindex() {
         if (!index()) {
@@ -494,11 +508,12 @@ final class Toml {
                 }
                 expect("}");
             } else {
+                // dates and times too are left to the menu in game
                 int start = at;
-                while (!done() && (Character.isLetterOrDigit(peek()) && peek() < 0x80 || "_+-.:".indexOf(peek()) >= 0)) {
+                while (!done() && (Character.isLetterOrDigit(peek()) && peek() < 0x80 || "_+-.".indexOf(peek()) >= 0)) {
                     at++;
                 }
-                if (at == start) {
+                if (!PLAIN.matcher(line.substring(start, at)).matches()) {
                     throw new IllegalArgumentException();
                 }
             }

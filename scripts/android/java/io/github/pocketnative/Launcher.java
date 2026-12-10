@@ -1039,6 +1039,11 @@ public final class Launcher extends Activity {
                 return null;
             }
         }
+        for (String key : new String[] {"language", "region", "layout", "swapped", "frame_cap"}) {
+            if (file.table(key) != null) {
+                return null;
+            }
+        }
         for (String key : new String[] {"language", "region", "frame_cap"}) {
             Toml.Entry entry = file.get(null, key);
             if (entry != null && !number(entry.raw, key.equals("frame_cap") ? 0xFFFFFFFFL : 0xFF)) {
