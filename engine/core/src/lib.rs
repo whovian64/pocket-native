@@ -1349,9 +1349,11 @@ impl System {
     /// shows the screens on the panel the host GPU drives itself, each in
     /// its area, left, top, width and height in the panel's pixels, none
     /// for a screen left off, the overlays over them and the top screen
-    /// filtered when smooth. the GPU thread shows them once it drew them,
-    /// the title going on with the next frame meanwhile.
-    pub fn present_panel(&mut self, areas: [Option<[i32; 4]>; 2], cursor: Option<(i32, i32)>, overlays: Vec<std::sync::Arc<zakuro_gpu::Overlay>>, smooth: bool, interpolate: bool) {
+    /// filtered when smooth, and blended between its last two when
+    /// interpolated, as far as the present's time says. the GPU thread shows
+    /// them once it drew them, the title going on with the next frame
+    /// meanwhile.
+    pub fn present_panel(&mut self, areas: [Option<[i32; 4]>; 2], cursor: Option<(i32, i32)>, overlays: Vec<std::sync::Arc<zakuro_gpu::Overlay>>, smooth: bool, interpolate: Option<zakuro_gpu::Timing>) {
         let black = self.lcd_force_black;
         // the screens go up again when a picture reached one, the buffers
         // shown, the layout or the overlay changed, and every sixth time
@@ -1370,9 +1372,15 @@ impl System {
         }
         self.gpu_work(&[], move |gpu, _, guest| {
             let state = Some((gpu.pictures, gpu.shown_address(0), gpu.shown_address(1)));
-            // a halfway picture went up for something new, which goes up next
+            // pictures between the new one and the one before go up until
+            // the newer, which comes no later than the longest blended after
             let new = gpu.presented != state;
-            let again = interpolate && std::mem::replace(&mut gpu.presented_new, new);
+            let again = interpolate.is_some_and(|timing| {
+                if new {
+                    gpu.presented_new = timing.at;
+                }
+                timing.at - gpu.presented_new <= zakuro_gpu::Timing::LONGEST
+            });
             if !forced && !new && !again {
                 if let Some((presents, waiter)) = presents {
                     if presents.fetch_sub(1, Ordering::SeqCst) == 1 {

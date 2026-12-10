@@ -20,7 +20,22 @@ use registers::*;
 pub use overlay::{fitted, Overlay, OverlayMesh, OverlayTexture, OverlayVertex};
 pub use renderer::{DrawCall, Renderer, SoftwareRenderer};
 #[cfg(feature = "gles")]
-pub use raster::gles::{clipboard, compiling, compiling_stand_ins, preparing, skip_preparing, waited_draws, layout_scale, layout_size, note_compiler_crash, panel_timing, paste, second_window, set_drops, set_second_shows_top, set_second_stretched, set_second_window, set_stacked, set_top_crop, set_typing, set_window, stacked, typed, vulkan_note, vulkan_usable, adreno, Typed, VULKAN_BUILT};
+pub use raster::gles::{clipboard, compiling, compiling_stand_ins, preparing, skip_preparing, waited_draws, layout_scale, layout_size, note_compiler_crash, panel_timing, paste, second_window, set_drops, set_second_shows_top, set_second_stretched, set_second_window, set_stacked, set_top_crop, set_typing, set_window, stacked, typed, vulkan_note, vulkan_usable, adreno, Typed, VULKAN_BUILT, ask_frame_rate, asked_frame_rate, refresh_rate, set_refresh_rate};
+
+/// when a present goes up, for the top screen's pictures between its last
+/// two: the game's frame it goes up in, with the fraction of that frame
+/// gone, and the frames from one present to the next.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Timing {
+    pub at: f64,
+    pub step: f64,
+}
+
+impl Timing {
+    /// past this many of the game's frames between two pictures the newer
+    /// goes up as it is.
+    pub const LONGEST: f64 = 4.0;
+}
 
 /// how the GPU reaches guest memory.
 pub trait GpuMemory {
@@ -320,9 +335,10 @@ pub struct Gpu {
     pub presented: Option<(u64, u32, u32)>,
     /// the frame the last picture went up at.
     pub presented_frame: u64,
-    /// the last present showed something new, which an interpolated
-    /// picture shows once more.
-    pub presented_new: bool,
+    /// when the last present that showed something new went up, as Timing
+    /// counts, the presents after it going up while pictures between it and
+    /// the one before may still be due.
+    pub presented_new: f64,
     /// how many times the panel showed the screens.
     pub shown: u64,
     /// vertices actually rasterized, as opposed to draw calls issued, a
@@ -465,7 +481,7 @@ impl Gpu {
             pictures: 0,
             presented: None,
             presented_frame: 0,
-            presented_new: false,
+            presented_new: f64::NEG_INFINITY,
             shown: 0,
             vertices_drawn: 0,
             skip_draws: false,
@@ -1098,9 +1114,9 @@ impl Gpu {
 
     /// shows the screens on the panel the GPU drives itself, each in its
     /// area, left, top, width and height in the panel's pixels, the overlays
-    /// over them, the top screen filtered when smooth and a picture halfway
-    /// between its last two shown first when interpolating.
-    pub fn present_panel(&mut self, shown: [Option<(PanelImage, [i32; 4])>; 2], cursor: Option<(i32, i32)>, overlays: Vec<std::sync::Arc<Overlay>>, smooth: bool, interpolate: bool, frames: u32) {
+    /// over them, the top screen filtered when smooth and, when interpolated,
+    /// blended between its last two as the present's time says.
+    pub fn present_panel(&mut self, shown: [Option<(PanelImage, [i32; 4])>; 2], cursor: Option<(i32, i32)>, overlays: Vec<std::sync::Arc<Overlay>>, smooth: bool, interpolate: Option<Timing>, frames: u32) {
         #[cfg(feature = "gles")]
         if let Some(hardware) = self.resources.hardware.as_mut().or(self.panel.as_mut()) {
             hardware.present(shown, cursor, overlays, smooth, interpolate, frames);

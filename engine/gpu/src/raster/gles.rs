@@ -72,7 +72,7 @@ use display::*;
 use prepare::Precache;
 use programs::*;
 use sources::*;
-pub use display::{clipboard, layout_scale, layout_size, panel_timing, paste, second_window, set_second_shows_top, set_second_stretched, set_second_window, set_stacked, set_top_crop, set_typing, set_window, stacked, typed, Typed};
+pub use display::{ask_frame_rate, asked_frame_rate, clipboard, layout_scale, layout_size, panel_timing, paste, refresh_rate, second_window, set_second_shows_top, set_second_stretched, set_refresh_rate, set_second_window, set_stacked, set_top_crop, set_typing, set_window, stacked, typed, Typed};
 pub use programs::{compiling, compiling_stand_ins, note_compiler_crash, preparing, skip_preparing, waited_draws};
 pub(crate) use programs::{COMPILING, WAITED};
 
@@ -5193,7 +5193,7 @@ impl Gles {
         link(&self.gl, vertex, fragment)
     }
 
-    pub(crate) fn present(&mut self, shown: [Option<(crate::PanelImage, [i32; 4])>; 2], cursor: Option<(i32, i32)>, overlays: Vec<Arc<crate::Overlay>>, smooth: bool, interpolate: bool, frames: u32) {
+    pub(crate) fn present(&mut self, shown: [Option<(crate::PanelImage, [i32; 4])>; 2], cursor: Option<(i32, i32)>, overlays: Vec<Arc<crate::Overlay>>, smooth: bool, interpolate: Option<crate::Timing>, frames: u32) {
         if self.precache.is_some() {
             self.precache_some(std::time::Duration::from_millis(100));
         }
@@ -5212,7 +5212,7 @@ impl Gles {
                         let top = index == 0;
                         // the bottom screen too once it is drawn bigger, its pixels no longer the console's
                         let smooth = smooth && (top || self.scaled());
-                        parts.push(Part::Surface { texture: s.texture, screen, area, smooth, top, picture: (interpolate && top).then_some(s.version) });
+                        parts.push(Part::Surface { texture: s.texture, screen, area, smooth, top, picture: interpolate.filter(|_| top).map(|timing| (s.version, timing)) });
                     }
                 }
                 crate::PanelImage::Pixels(pixels, width, height) => parts.push(Part::Pixels { index, pixels, width, height, area, smooth: smooth && index == 0 }),

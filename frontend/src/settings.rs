@@ -199,8 +199,13 @@ pub struct Settings {
     /// from the next start.
     #[serde(deserialize_with = "resolution")]
     pub resolution: f32,
-    /// pictures a second the panel is filled up to with ones halfway
-    /// between each two of the top screen's, 30 or 60, 0 for none.
+    /// the top screen's pictures filled in with ones between each two, up
+    /// to the frame cap.
+    pub interpolation: bool,
+    /// the setting interpolation was before, the pictures a second it
+    /// filled up to, 30 or 60, 0 for none: read once into interpolation and
+    /// the frame cap.
+    #[serde(skip_serializing)]
     pub interpolate_to: u32,
     pub show_fps: bool,
     /// the battery and the time under the screens.
@@ -213,8 +218,12 @@ pub struct Settings {
     /// does, which Auto leaves to.
     pub rotation: Rotation,
     /// the frame cap and power a game starts from, before it has its own.
+    /// the cap is in pictures a second, UNLIMITED for the display's rate.
     pub frame_cap: u32,
     pub power: Power,
+    /// how many times as fast the game runs while fast forward is on,
+    /// UNLIMITED for as fast as it goes.
+    pub fast_forward: u32,
     pub touch_speed: Speed,
     pub cursor: Cursor,
     pub buttons: Buttons,
@@ -263,6 +272,7 @@ impl Default for Settings {
             stretched: Stretch::Off,
             aspect: Aspect::Original,
             resolution: if strong() { 2.0 } else { 1.0 },
+            interpolation: false,
             interpolate_to: 0,
             show_fps: false,
             show_clock: true,
@@ -271,6 +281,7 @@ impl Default for Settings {
             rotation: Rotation::Auto,
             frame_cap: if strong() { 60 } else { 30 },
             power: Power::Performance,
+            fast_forward: 2,
             touch_speed: Speed::Normal,
             cursor: Cursor::Auto,
             buttons: Buttons::Nintendo,
@@ -294,7 +305,20 @@ impl Default for Settings {
     }
 }
 
+/// a frame cap or fast forward with no limit, kept as a number above any
+/// display's rate, which a version from before shows every frame at.
+pub const UNLIMITED: u32 = 1000;
+
 impl Settings {
+    /// the settings as this version keeps them: interpolation up to 30 or
+    /// 60 fps is interpolation on with at least that cap.
+    pub fn upgrade(&mut self) {
+        if self.interpolate_to > 0 {
+            (self.interpolation, self.frame_cap) = (true, self.frame_cap.max(self.interpolate_to));
+            self.interpolate_to = 0;
+        }
+    }
+
     /// the folder of the Vulkan driver a game draws with, none for the
     /// system's or OpenGL ES: ZAKURO_VULKAN_DRIVER, a folder or a name in the
     /// drivers folder, over the setting.
@@ -771,5 +795,29 @@ mod tests {
         saved.mapping.insert("ZR".into(), Key::RightStickUp);
         saved.shortcuts.insert("Swap".into(), vec!["Select+R1".into()]);
         assert_eq!(toml::from_str::<Settings>(&toml::to_string(&saved).unwrap()).unwrap(), saved);
+    }
+
+    /// interpolation up to 30 or 60 fps from before is interpolation on,
+    /// with the cap raised to it, and the caps from before stay.
+    #[test]
+    fn interpolation_and_caps_saved_before_still_load() {
+        for (saved, interpolation, cap) in [
+            ("interpolate_to = 60\nframe_cap = 30\n", true, 60),
+            ("interpolate_to = 30\nframe_cap = 20\n", true, 30),
+            ("interpolate_to = 30\nframe_cap = 60\n", true, 60),
+            ("interpolate_to = 0\nframe_cap = 20\n", false, 20),
+            ("frame_cap = 60\n", false, 60),
+        ] {
+            let mut settings: Settings = toml::from_str(saved).unwrap();
+            settings.upgrade();
+            assert_eq!((settings.interpolation, settings.frame_cap, settings.interpolate_to), (interpolation, cap, 0), "{saved}");
+            // kept as this version keeps it, which loads the same again
+            let text = toml::to_string(&settings).unwrap();
+            assert!(!text.contains("interpolate_to"));
+            assert_eq!(toml::from_str::<Settings>(&text).unwrap(), settings);
+        }
+        let game: GameSettings = toml::from_str("frame_cap = 20\n").unwrap();
+        assert_eq!(game.frame_cap(&Settings::default()), 20);
+        assert_eq!(Settings::default().fast_forward, 2);
     }
 }

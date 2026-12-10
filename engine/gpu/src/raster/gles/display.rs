@@ -283,6 +283,34 @@ pub(super) static PANEL_PERIOD: std::sync::atomic::AtomicU64 = std::sync::atomic
 pub(super) static PANEL_ORIENTATION: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(-1);
 pub(super) static PANEL_SLACK: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
+/// the display's refresh rate, its highest where it can change, in
+/// thousandths of a hertz, 0 while not known.
+static REFRESH: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+/// the frame rate the display was asked for, in thousandths of a hertz, 0
+/// for none.
+static FRAME_RATE: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+/// the display's refresh rate, as KMS's mode, the Wayland window's display
+/// or the app says it, its highest where it can change.
+pub fn refresh_rate() -> Option<f64> {
+    let rate = REFRESH.load(std::sync::atomic::Ordering::Relaxed);
+    (rate > 0).then(|| rate as f64 / 1000.0)
+}
+
+pub fn set_refresh_rate(rate: f64) {
+    REFRESH.store((rate * 1000.0).round() as u32, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// asks the display for so many refreshes a second, 0 for whatever it
+/// likes, which an app's window takes up.
+pub fn ask_frame_rate(rate: f64) {
+    FRAME_RATE.store((rate * 1000.0).round() as u32, std::sync::atomic::Ordering::Relaxed);
+}
+
+pub fn asked_frame_rate() -> f64 {
+    FRAME_RATE.load(std::sync::atomic::Ordering::Relaxed) as f64 / 1000.0
+}
+
 /// the panel's refresh period, and how long before its refresh the last
 /// picture was handed over, when one was since the last call.
 pub fn panel_timing() -> Option<(std::time::Duration, Option<std::time::Duration>)> {
@@ -509,6 +537,7 @@ impl Kms {
         }
         let refresh = mode.clock as f64 * 1000.0 / (mode.htotal as f64 * mode.vtotal as f64);
         log::info!("panel {}x{} at {refresh:.3} Hz", mode.hdisplay, mode.vdisplay);
+        set_refresh_rate(refresh);
         if (50.0..70.0).contains(&refresh) {
             PANEL_PERIOD.store((1e9 / refresh) as u64, std::sync::atomic::Ordering::Relaxed);
         }
@@ -810,8 +839,9 @@ impl Fit {
 
 pub(super) enum Part {
     Cursor { x: i32, y: i32 },
-    /// a screen's buffer, the top one's version when it is interpolated.
-    Surface { texture: glow::Texture, screen: [i32; 4], area: [i32; 4], smooth: bool, top: bool, picture: Option<u64> },
+    /// a screen's buffer, the top one's version and the present's time when
+    /// it is interpolated.
+    Surface { texture: glow::Texture, screen: [i32; 4], area: [i32; 4], smooth: bool, top: bool, picture: Option<(u64, crate::Timing)> },
     Pixels { index: usize, pixels: Vec<u8>, width: u32, height: u32, area: [i32; 4], smooth: bool },
     Overlay(Arc<crate::Overlay>),
 }
@@ -1073,25 +1103,25 @@ pub(super) unsafe fn draw_parts(
                     Part::Surface { texture, screen, area, smooth, top, picture } => {
                         let (area, clip) = cropped(fit.area(area), top, height);
                         let step = match picture {
-                            Some(version) => panel.between.step((texture, version)),
+                            Some((version, timing)) => panel.between.step((texture, version), timing),
                             None => {
                                 if top {
                                     panel.between.reset();
                                 }
-                                Step::Plain { keep: false }
+                                Step::Plain { keep: None }
                             }
                         };
                         let keep = match step {
-                            Step::Plain { keep } => keep.then_some(0),
-                            Step::Halfway => Some(1),
+                            Step::Plain { keep } => keep,
+                            Step::Blend { keep, .. } => keep.then_some(1),
                         };
                         if let Some(slot) = keep {
                             panel.between.keep(gl, program, texture, screen, slot)?;
                             gl.bind_framebuffer(glow::FRAMEBUFFER, framebuffer);
                         }
-                        if let Step::Halfway = step {
+                        if let Step::Blend { at, .. } = step {
                             let gl_area = [area[0], height - area[1] - area[3], area[2], area[3]];
-                            panel.between.draw(gl, framebuffer, gl_area, clip, smooth.then_some(linear))?;
+                            panel.between.draw(gl, framebuffer, gl_area, clip, smooth.then_some(linear), at)?;
                             gl.use_program(Some(program));
                             continue;
                         }
@@ -1998,6 +2028,19 @@ impl Egl {
             if width > 0 && height > 0 {
                 window.size = (width, height);
                 window.layout_size = (width, height);
+            }
+            // the refresh rate of the display the window is on, the desktop's
+            let (display_index, desktop_mode) = (symbol(&window._sdl, "SDL_GetWindowDisplayIndex"), symbol(&window._sdl, "SDL_GetDesktopDisplayMode"));
+            if !display_index.is_null() && !desktop_mode.is_null() {
+                let display_index = std::mem::transmute::<*const c_void, unsafe extern "C" fn(*mut c_void) -> i32>(display_index);
+                let desktop_mode = std::mem::transmute::<*const c_void, unsafe extern "C" fn(i32, *mut [i32; 6]) -> i32>(desktop_mode);
+                // SDL_DisplayMode: format, w, h, refresh_rate, driverdata
+                let mut mode = [0i32; 6];
+                let index = display_index(window.window);
+                if index >= 0 && desktop_mode(index, &mut mode) == 0 && mode[3] > 0 {
+                    log::info!("the window's display refreshes at {} Hz", mode[3]);
+                    set_refresh_rate(mode[3] as f64);
+                }
             }
 
             let library = open(&["libEGL.so.1", "libEGL.so"]).map_err(|why| format!("could not load libEGL, {why}"))?;

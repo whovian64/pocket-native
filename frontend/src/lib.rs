@@ -24,6 +24,7 @@ pub mod input;
 mod keyboard;
 mod layout;
 mod menu;
+mod pacing;
 mod probe;
 mod profile;
 mod profiler;
@@ -154,6 +155,7 @@ pub fn run(mut args: Vec<String>) {
     let settings_path = settings::config_dir().join("settings.toml");
     let mut settings: Settings = settings::load(&settings_path);
     settings.export_renderer();
+    settings.upgrade();
     // the old default, which games put in every name field
     if settings.name == "Zakuro" {
         settings.name = "Player".into();
@@ -307,6 +309,12 @@ pub fn run(mut args: Vec<String>) {
     let mut gpu_share = 1.0;
     // interpolation waits for a second without skipping, it has no time then
     let mut last_skip = 0u64;
+    // fast forward, since when, and the sound kept of it; the frames run
+    // in the second the fps counter counts, and how fast they went
+    let mut fast: Option<(Instant, pacing::Skipping)> = None;
+    let (mut ran, mut last_speed) = (0u32, 100u32);
+    // the seconds a frame takes going as fast as it goes
+    let mut fast_frame = 1.0 / 60.0;
     // sound mixes beside the title, as on the console's DSP
     if std::env::var_os("ZAKURO_SYNC_SOUND").is_none() {
         system.enable_async_sound();
@@ -351,6 +359,8 @@ pub fn run(mut args: Vec<String>) {
     let slow: Option<f64> = std::env::var("ZAKURO_SLOW_FRAMES").ok().and_then(|ms| ms.parse().ok());
     prepare_shaders(&mut system, &font, &settings, &pad);
     let hint = if probe.is_none() { hint::Hint::new(frame) } else { None };
+    // ZAKURO_PROBE_PACED keeps a probe to the panel's pace, for loads that take real time
+    let paced = probe.is_none() || std::env::var_os("ZAKURO_PROBE_PACED").is_some();
     loop {
         let began = Instant::now();
         let (mut keys, mut axes, fingers, second_touch, pad_used, motion) = {
@@ -369,7 +379,7 @@ pub fn run(mut args: Vec<String>) {
         // away: nothing runs, the screens only go up now and then, which is
         // when the renderer lets go of a window that went
         if input::PAUSED.load(std::sync::atomic::Ordering::Relaxed) {
-            system.present_panel(layout::shown(&settings), None, Vec::new(), settings.smooth, false);
+            system.present_panel(layout::shown(&settings), None, Vec::new(), settings.smooth, None);
             std::thread::sleep(frame);
             next = Instant::now();
             continue;
@@ -385,7 +395,7 @@ pub fn run(mut args: Vec<String>) {
                 next = Instant::now();
             } else {
                 let edited = controls.edit_overlay(&font);
-                system.present_panel(layout::shown(&settings), None, vec![edited], settings.smooth, false);
+                system.present_panel(layout::shown(&settings), None, vec![edited], settings.smooth, None);
             }
             hotkeys.idle(&keys);
             held = keys;
@@ -500,12 +510,12 @@ pub fn run(mut args: Vec<String>) {
                     let mut drawn = canvas.finish();
                     drawn.bottom = true;
                     overlay = Some(Arc::new(drawn));
-                    system.present_panel(areas, None, overlays(&overlay, &controls_overlay), settings.smooth, false);
+                    system.present_panel(areas, None, overlays(&overlay, &controls_overlay), settings.smooth, None);
                     typing_drawn = true;
                 } else if zakuro_gpu::clipboard() {
                     // a desktop window's events, the keys typed among them,
                     // come as it goes up
-                    system.present_panel(areas, None, overlays(&overlay, &controls_overlay), settings.smooth, false);
+                    system.present_panel(areas, None, overlays(&overlay, &controls_overlay), settings.smooth, None);
                 }
                 std::thread::sleep(frame);
                 continue;
@@ -580,7 +590,7 @@ pub fn run(mut args: Vec<String>) {
                         menu.draw(&mut canvas, &settings, &game, &profile, &title);
                         overlay = Some(Arc::new(canvas.finish()));
                     }
-                    system.present_panel(layout::shown(&settings), None, overlays(&overlay, &controls_overlay), settings.smooth, false);
+                    system.present_panel(layout::shown(&settings), None, overlays(&overlay, &controls_overlay), settings.smooth, None);
                     (menu_drawn, menu_controls) = (true, drawn_controls);
                 }
                 std::thread::sleep(frame);
@@ -613,14 +623,42 @@ pub fn run(mut args: Vec<String>) {
                     (settings.right_stick, note) = (right_stick, Some((said, Instant::now())));
                 }
                 Shortcut::Fps => settings.show_fps = !settings.show_fps,
+                Shortcut::FastForward => {
+                    fast = match fast {
+                        Some(_) => None,
+                        None => Some((Instant::now(), pacing::Skipping::default())),
+                    };
+                    let said = match (fast.is_some(), pacing::fast_speed(settings.fast_forward)) {
+                        (false, _) => "Fast forward: off",
+                        (true, None) => "Fast forward: unlimited",
+                        (true, Some(speed)) if speed >= 4.0 => "Fast forward: 4x",
+                        (true, Some(speed)) if speed >= 3.0 => "Fast forward: 3x",
+                        (true, Some(_)) => "Fast forward: 2x",
+                    };
+                    (note, next) = (Some((said, Instant::now())), Instant::now());
+                    if let Some(hint) = &hint {
+                        hint.aim(match (fast.is_some(), pacing::fast_speed(settings.fast_forward)) {
+                            (false, _) => frame,
+                            (true, Some(speed)) => frame.div_f64(speed),
+                            (true, None) => Duration::from_millis(1),
+                        });
+                    }
+                }
                 Shortcut::Menu | Shortcut::Quit => {}
             }
         }
         held = keys.clone();
 
+        // fast forward makes the frames that much shorter, or none at all
+        let speed = fast.as_ref().map(|_| pacing::fast_speed(settings.fast_forward));
+        let pace = match speed {
+            Some(Some(speed)) => frame.div_f64(speed),
+            Some(None) => Duration::ZERO,
+            None => frame,
+        };
         let behind = match probe.as_mut() {
             Some(probe) => probe.behind(),
-            None => Instant::now() > next + frame / 2,
+            None => speed != Some(None) && Instant::now() > next + pace / 2,
         };
         let waited = waits();
         let took = waited_at.elapsed().as_micros() as u64;
@@ -640,11 +678,19 @@ pub fn run(mut args: Vec<String>) {
         if skip {
             last_skip = frame_number;
         }
-        let interpolating = settings.interpolate_to > 0 && frame_number > last_skip + 60;
+        let interpolating = settings.interpolation && frame_number > last_skip + 60 && fast.is_none();
+        // the pictures a second shown, and every how many frames one goes
+        // up: going fast, as many as go by in a present's time
+        let shown = fixed_cap.unwrap_or_else(|| pacing::shown(game.frame_cap(&settings), zakuro_gpu::refresh_rate()));
+        let every = match speed {
+            None => pacing::every(shown),
+            Some(speed) => pacing::fast_every(speed.map_or(1.0 / fast_frame, |speed| 60.0 * speed), shown),
+        };
+        // an app's display asked to refresh as fast as interpolation fills in
+        zakuro_gpu::ask_frame_rate(if settings.interpolation && shown > 60.0 { shown } else { 0.0 });
         // a frame the panel will not show, which a title making a picture
         // every frame need not draw
-        let cap = fixed_cap.unwrap_or(game.frame_cap(&settings) as f64);
-        let unshown = shown_only && as_played && settings.interpolate_to == 0 && frame_number + 1 < presented + (60.0 / cap).ceil() as u64;
+        let unshown = shown_only && as_played && (!settings.interpolation || fast.is_some()) && frame_number + 1 < presented + every;
         system.skip_frames(skip, unshown, most_skipped);
         // FN or L3 held keeps every key from the game, as do the keys of a
         // combo that went off until they are let go
@@ -734,9 +780,13 @@ pub fn run(mut args: Vec<String>) {
             }
         }
         let audio = system.take_audio();
-        if !audio.is_empty() && probe.is_none() {
+        // going fast, runs of frames' sound go out and the frames between are
+        // left out, the sound as long as the time that went
+        let kept = fast.as_mut().is_none_or(|(since, skipping)| skipping.keep(since.elapsed().as_secs_f64()));
+        if !audio.is_empty() && probe.is_none() && kept {
             let _ = sound.send(audio);
         }
+        ran += 1;
 
         counted += 1;
         if counted == 300 {
@@ -770,50 +820,70 @@ pub fn run(mut args: Vec<String>) {
         if !skip {
             rendered += 1;
         }
-        let every = if interpolating { 60 / settings.interpolate_to as u64 } else { (60.0 / cap).ceil().max(1.0) as u64 };
+        // the time the thread slept between presents, which is no work
+        let mut slept = Duration::ZERO;
         if frame_number >= presented + every && (!skip || waiting) {
             (presented, waiting) = (frame_number, false);
-            fps += 1;
-            let second = fps_since.elapsed() >= Duration::from_secs(1);
-            if second {
-                (last_fps, fps, fps_since) = (fps, 0, Instant::now());
-                if let Some(said) = zakuro_gpu::vulkan_note().filter(|_| !vulkan_said) {
-                    (note, vulkan_said) = (Some((said, Instant::now() + Duration::from_secs(4))), true);
+            // above 60 a second the presents go up evenly through the
+            // game's frames, sleeping between, one too late left out
+            let per_frame = shown / 60.0;
+            let presents = if interpolating && per_frame > 1.0 { pacing::presents(frame_number, per_frame) } else { vec![0.0] };
+            for at in presents {
+                if at > 0.0 && paced {
+                    let (due, now) = (next + frame.mul_f64(at), Instant::now());
+                    if due > now {
+                        std::thread::sleep(due - now);
+                        slept += due - now;
+                    } else if now - due > frame.div_f64(per_frame) {
+                        continue;
+                    }
                 }
-            }
-            let said = note.filter(|(_, at)| at.elapsed() < Duration::from_secs(2)).map(|(said, _)| said);
-            let saving = zakuro_core::services::host_archive::saving();
-            if second || said != status.as_ref().and_then(|status: &Status| status.note) || saving != status.as_ref().is_some_and(|status| status.saving) {
-                let building = zakuro_gpu::compiling();
-                building_since = if building > 0 { building_since.or(Some(Instant::now())) } else { None };
-                let building = building_since.filter(|since| since.elapsed() >= Duration::from_secs(1)).map(|_| (building, zakuro_gpu::compiling_stand_ins()));
-                let now = Status::now(&settings, last_fps, said, building, saving);
-                if now != status {
-                    overlay = now.as_ref().map(|now| {
-                        let mut canvas = Canvas::new(&font, PANEL);
-                        now.draw(&mut canvas, PANEL);
-                        Arc::new(canvas.finish())
-                    });
-                    status = now;
+                fps += 1;
+                let second = fps_since.elapsed() >= Duration::from_secs(1);
+                if second {
+                    last_speed = (ran as f64 * 100.0 / 60.0 / fps_since.elapsed().as_secs_f64()).round() as u32;
+                    (last_fps, fps, fps_since, ran) = (fps, 0, Instant::now(), 0);
+                    if let Some(said) = zakuro_gpu::vulkan_note().filter(|_| !vulkan_said) {
+                        (note, vulkan_said) = (Some((said, Instant::now() + Duration::from_secs(4))), true);
+                    }
                 }
+                let said = note.filter(|(_, at)| at.elapsed() < Duration::from_secs(2)).map(|(said, _)| said);
+                let saving = zakuro_core::services::host_archive::saving();
+                if second || said != status.as_ref().and_then(|status: &Status| status.note) || saving != status.as_ref().is_some_and(|status| status.saving) {
+                    let building = zakuro_gpu::compiling();
+                    building_since = if building > 0 { building_since.or(Some(Instant::now())) } else { None };
+                    let building = building_since.filter(|since| since.elapsed() >= Duration::from_secs(1)).map(|_| (building, zakuro_gpu::compiling_stand_ins()));
+                    // the speed beside the fps when it isn't the game's own
+                    let speed = (fast.is_some() || !(97..=103).contains(&last_speed)).then_some(last_speed);
+                    let now = Status::now(&settings, last_fps, speed, said, building, saving);
+                    if now != status {
+                        overlay = now.as_ref().map(|now| {
+                            let mut canvas = Canvas::new(&font, PANEL);
+                            now.draw(&mut canvas, PANEL);
+                            Arc::new(canvas.finish())
+                        });
+                        status = now;
+                    }
+                }
+                let areas = layout::shown(&settings);
+                // on two screens a finger touches the bottom one, and the
+                // cursor shows only for a moment after the stick moved it
+                let two_screens = zakuro_gpu::stacked() || zakuro_gpu::second_window();
+                let cursor_shown = match settings.cursor {
+                    Cursor::Shown => true,
+                    Cursor::Hidden => false,
+                    Cursor::Auto => !two_screens || cursor_moved.is_some_and(|moved| moved.elapsed() < Duration::from_secs(2)),
+                };
+                let pointer = areas[1].filter(|_| cursor_shown).map(|[x, y, width, height]| (x + (cursor.0 * width as f32 / 320.0) as i32, y + (cursor.1 * height as f32 / 240.0) as i32));
+                let timing = interpolating.then(|| zakuro_gpu::Timing { at: frame_number as f64 + at, step: if per_frame > 1.0 { 1.0 / per_frame } else { every as f64 } });
+                system.present_panel(areas, pointer, overlays(&overlay, &controls_overlay), settings.smooth, timing);
             }
-            let areas = layout::shown(&settings);
-            // on two screens a finger touches the bottom one, and the
-            // cursor shows only for a moment after the stick moved it
-            let two_screens = zakuro_gpu::stacked() || zakuro_gpu::second_window();
-            let cursor_shown = match settings.cursor {
-                Cursor::Shown => true,
-                Cursor::Hidden => false,
-                Cursor::Auto => !two_screens || cursor_moved.is_some_and(|moved| moved.elapsed() < Duration::from_secs(2)),
-            };
-            let pointer = areas[1].filter(|_| cursor_shown).map(|[x, y, width, height]| (x + (cursor.0 * width as f32 / 320.0) as i32, y + (cursor.1 * height as f32 / 240.0) as i32));
-            system.present_panel(areas, pointer, overlays(&overlay, &controls_overlay), settings.smooth, interpolating);
         } else if !skip && !unshown {
             waiting = true;
         }
 
         if let Some(limit) = slow {
-            let took = began.elapsed().as_secs_f64() * 1000.0;
+            let took = (began.elapsed() - slept).as_secs_f64() * 1000.0;
             if took > limit {
                 log::info!("slow frame {}: {took:.0} ms{}", frame_number - 1, if skip { ", skipped" } else { "" });
             }
@@ -821,10 +891,11 @@ pub fn run(mut args: Vec<String>) {
         if probe.as_ref().is_some_and(|probe| frame_number >= probe.frames) {
             break;
         }
-        next += frame;
-        // ZAKURO_PROBE_PACED keeps a probe to the panel's pace, for loads that take real time
-        static PACED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        if probe.is_some() && !*PACED.get_or_init(|| std::env::var_os("ZAKURO_PROBE_PACED").is_some()) {
+        next += pace;
+        if fast.is_some() {
+            fast_frame += ((began.elapsed() - slept).as_secs_f64() - fast_frame) / 30.0;
+        }
+        if !paced {
             continue;
         }
         // a frame lasts as long as the panel's refresh, and the frames move
@@ -832,7 +903,7 @@ pub fn run(mut args: Vec<String>) {
         // a little late or early does not hold one up a refresh longer
         if let Some((period, slack)) = zakuro_gpu::panel_timing() {
             frame = period;
-            if let Some(slack) = slack.filter(|_| !behind) {
+            if let Some(slack) = slack.filter(|_| !behind && fast.is_none()) {
                 let error = slack.as_secs_f64() - period.as_secs_f64() / 2.0;
                 let nudge = Duration::from_secs_f64((error.abs() / 4.0).min(0.001));
                 next = if error > 0.0 { next + nudge } else { next - nudge };
@@ -840,14 +911,14 @@ pub fn run(mut args: Vec<String>) {
         }
         let now = Instant::now();
         if let Some(hint) = &hint {
-            hint.report(now - began);
+            hint.report(now - began - slept);
         }
         if next > now {
             std::thread::sleep(next - now);
-        } else if now - next > frame * 4 {
+        } else if now - next > pace * 4 {
             // a game this far behind stays four frames behind, so the next
             // frame still skips, rather than catching up after a long stall
-            next = now - frame * 4;
+            next = now - pace * 4;
         }
     }
     read_ahead.save();
@@ -924,7 +995,7 @@ fn prepare_shaders(system: &mut System, font: &Font, settings: &Settings, pad: &
             menu::preparing(&mut canvas, PANEL, done, total, remaining);
             Arc::new(canvas.finish())
         });
-        system.present_panel(layout::shown(settings), None, overlays(&screen, &None), settings.smooth, false);
+        system.present_panel(layout::shown(settings), None, overlays(&screen, &None), settings.smooth, None);
         std::thread::sleep(Duration::from_millis(20));
     }
     log::info!("prepared {} shaders in {:.1} s", zakuro_gpu::preparing().0, started.elapsed().as_secs_f64());

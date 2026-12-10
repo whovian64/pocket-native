@@ -1035,10 +1035,11 @@ pub enum Shortcut {
     Dpad,
     RightStick,
     Fps,
+    FastForward,
 }
 
 impl Shortcut {
-    pub const ALL: [Shortcut; 8] = [Shortcut::Menu, Shortcut::Quit, Shortcut::Swap, Shortcut::OneScreen, Shortcut::Layout, Shortcut::Dpad, Shortcut::RightStick, Shortcut::Fps];
+    pub const ALL: [Shortcut; 9] = [Shortcut::Menu, Shortcut::Quit, Shortcut::Swap, Shortcut::OneScreen, Shortcut::Layout, Shortcut::Dpad, Shortcut::RightStick, Shortcut::Fps, Shortcut::FastForward];
 
     /// the name the settings keep it by.
     pub fn name(self) -> &'static str {
@@ -1051,6 +1052,7 @@ impl Shortcut {
             Shortcut::Dpad => "Dpad",
             Shortcut::RightStick => "RightStick",
             Shortcut::Fps => "Fps",
+            Shortcut::FastForward => "FastForward",
         }
     }
 
@@ -1066,7 +1068,7 @@ impl Shortcut {
             Shortcut::OneScreen => vec![vec![FN, R1], vec![L3, R1]],
             Shortcut::Dpad => vec![vec![FN, SELECT], vec![L3, SELECT]],
             Shortcut::RightStick => vec![vec![R3]],
-            Shortcut::Layout | Shortcut::Fps => Vec::new(),
+            Shortcut::Layout | Shortcut::Fps | Shortcut::FastForward => Vec::new(),
         }
     }
 }
@@ -1468,6 +1470,25 @@ mod tests {
         let mut hotkeys = super::Hotkeys::default();
         hotkeys.update(&keys(&[L3, A]), start, &combos, &settings, &none, false);
         assert!(hotkeys.holding() && hotkeys.for_game(&keys(&[L3, A])).is_empty());
+    }
+
+    /// fast forward starts off, every other shortcut's combos as they were,
+    /// and goes off once given one.
+    #[test]
+    fn fast_forward_starts_off() {
+        use super::Shortcut::*;
+        use crate::settings::Settings;
+        let mut settings = Settings::default();
+        for osh in [false, true] {
+            assert!(super::combos(&settings, FastForward, osh).is_empty());
+            let combos = super::Combos::of(&settings, osh);
+            assert!(combos.0.iter().all(|(shortcut, _)| *shortcut != FastForward));
+            let others: Vec<_> = super::Shortcut::ALL.into_iter().filter(|&shortcut| shortcut != FastForward).flat_map(|shortcut| super::combos(&settings, shortcut, osh).into_iter().map(move |combo| (shortcut, combo))).collect();
+            assert_eq!(combos.0, others);
+        }
+        super::set_shortcut(&mut settings, FastForward, &[FN, R2], false).unwrap();
+        assert_eq!(settings.shortcuts.get("FastForward"), Some(&vec!["FN+R2".to_owned()]));
+        assert_eq!(shortcuts_over(&settings, &Default::default(), &[(0, &[FN]), (50, &[FN, R2])]).concat(), [FastForward]);
     }
 
     /// a combo the player sets goes off instead of the ones before, its keys

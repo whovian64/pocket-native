@@ -37,6 +37,7 @@ enum Field {
     ShowSaving,
     Rotation,
     FrameCap,
+    FastForward,
     Power,
     Option(usize),
     TouchSpeed,
@@ -226,7 +227,6 @@ const LAYOUTS: [(Layout, bool, &str); 7] = [
     (Layout::BigBeside, false, "Big top, small beside"),
     (Layout::Original, false, "Original size"),
 ];
-const CAPS: [u32; 3] = [20, 30, 60];
 const RESOLUTIONS: [f32; 10] = [1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0, 10.0];
 /// the languages and regions in cfg's order.
 const LANGUAGES: [&str; 12] = ["Japanese", "English", "French", "German", "Italian", "Spanish", "Chinese (simplified)", "Korean", "Dutch", "Portuguese", "Russian", "Chinese (traditional)"];
@@ -358,7 +358,7 @@ fn every(page: Page, profile: &Profile) -> Vec<(&'static str, Vec<Field>)> {
         Page::Settings => vec![
             ("Screens", vec![Field::Layout, Field::Aspect, Field::Resolution, Field::Smooth, Field::Stretch, Field::Interpolate, Field::Rotation]),
             ("Overlay", vec![Field::ShowFps, Field::ShowClock, Field::ShowBuilding, Field::ShowSaving]),
-            ("Speed", vec![Field::FrameCap, Field::Power, Field::Toggle(0), Field::Toggle(29), Field::Toggle(30), Field::FrameSkip]),
+            ("Speed", vec![Field::FrameCap, Field::Power, Field::Toggle(0), Field::Toggle(29), Field::Toggle(30), Field::FrameSkip, Field::FastForward]),
             back,
         ],
         Page::Device => vec![
@@ -471,7 +471,7 @@ fn label(field: Field, settings: &Settings, game: &GameSettings, profile: &Profi
             }
             .into(),
         ),
-        Field::Interpolate => ("Frame interpolation", if settings.interpolate_to == 0 { "Off".into() } else { format!("Up to {} fps", settings.interpolate_to) }),
+        Field::Interpolate => ("Frame interpolation", ON_OFF[settings.interpolation as usize].into()),
         Field::ShowFps => ("Show fps", if settings.show_fps { "On" } else { "Off" }.into()),
         Field::ShowClock => ("Clock and battery", if settings.show_clock { "On" } else { "Off" }.into()),
         Field::ShowBuilding => ("Shader popup", if settings.show_building { "On" } else { "Off" }.into()),
@@ -486,7 +486,14 @@ fn label(field: Field, settings: &Settings, game: &GameSettings, profile: &Profi
             };
             ("Rotation", rotation.into())
         }
-        Field::FrameCap => ("Frame cap", format!("{} fps", game.frame_cap(settings))),
+        Field::FrameCap => ("Frame cap", match frame_cap(game, settings) {
+            crate::settings::UNLIMITED => "Unlimited".into(),
+            cap => format!("{cap} fps"),
+        }),
+        Field::FastForward => ("Fast forward speed", match crate::pacing::fast_speed(settings.fast_forward) {
+            Some(speed) => format!("{speed}x"),
+            None => "Unlimited".into(),
+        }),
         Field::Power => ("Power", format!("{:?}", game.power(settings))),
         Field::Option(index) => {
             let option = &profile.options[index];
@@ -658,13 +665,14 @@ fn change(field: Field, by: isize, settings: &mut Settings, game: &mut GameSetti
             let at = Stretch::ALL.iter().position(|&stretch| stretch == settings.stretched).unwrap_or(0) as isize;
             settings.stretched = Stretch::ALL[(at + by).rem_euclid(Stretch::ALL.len() as isize) as usize];
         }
-        Field::Interpolate => settings.interpolate_to = step(&[0, 30, 60], settings.interpolate_to, by),
+        Field::Interpolate => settings.interpolation = !settings.interpolation,
         Field::ShowFps => settings.show_fps = !settings.show_fps,
         Field::ShowClock => settings.show_clock = !settings.show_clock,
         Field::ShowBuilding => settings.show_building = !settings.show_building,
         Field::ShowSaving => settings.show_saving = !settings.show_saving,
         Field::Rotation => settings.rotation = step(&[Rotation::Auto, Rotation::Clockwise, Rotation::CounterClockwise, Rotation::UpsideDown, Rotation::Off], settings.rotation, by),
-        Field::FrameCap => game.frame_cap = Some(step(&CAPS, game.frame_cap(settings), by)),
+        Field::FrameCap => game.frame_cap = Some(step(&crate::pacing::caps(zakuro_gpu::refresh_rate()), frame_cap(game, settings), by)),
+        Field::FastForward => settings.fast_forward = step(&crate::pacing::FAST_SPEEDS, settings.fast_forward, by),
         Field::Power => game.power = Some(step(&[Power::Saver, Power::Balanced, Power::Performance], game.power(settings), by)),
         Field::Option(index) => {
             let option = &profile.options[index];
@@ -731,13 +739,14 @@ fn help(field: Field, profile: &Profile) -> &str {
         Field::Resolution => "Internal resolution. Higher is sharper but heavier. Needs a restart.",
         Field::Smooth => "Smooths the image when scaling. Off is sharper, pixels may be uneven.",
         Field::Stretch => "On two displays, stretches each screen to fill its display.",
-        Field::Interpolate => "Adds in-between frames, up to 30 or 60 fps.",
+        Field::Interpolate => "Adds in-between frames, up to the frame cap.",
         Field::ShowFps => "Shows fps and temperatures.",
         Field::ShowClock => "Shows battery and time in the bottom left.",
         Field::ShowBuilding => "Shows a notice while shaders build.",
         Field::ShowSaving => "Shows a notice while the game saves, so you don't power off.",
         Field::Rotation => "Rotates the picture for sideways screens. Needs a restart.",
         Field::FrameCap => "Max fps for this game. Lower saves battery and runs cooler.",
+        Field::FastForward => "Game speed while fast forwarding.",
         Field::Power => "CPU and GPU speed for this game. Saver lasts longest, Performance is fastest.",
         Field::Option(index) => &profile.options[index].help,
         Field::TouchSpeed => "How fast the stick moves the touch cursor.",
@@ -783,7 +792,7 @@ fn help(field: Field, profile: &Profile) -> &str {
             Page::System => "Language, region, name and New 3DS mode.",
             Page::Buttons => "Remap 3DS buttons, for this game or all games.",
             Page::Sticks => "Stick assignment, invert and dead zone.",
-            Page::Shortcuts => "Shortcuts for the menu, quitting, screens and stick modes.",
+            Page::Shortcuts => "Shortcuts for the menu, quitting, screens, sticks and fast forward.",
             Page::Cheats => "Turn cheats on or off, or import more.",
             Page::Adding => "",
         },
@@ -809,7 +818,7 @@ fn help(field: Field, profile: &Profile) -> &str {
 const DEAD_ZONES: [u32; 8] = [0, 5, 8, 11, 15, 20, 25, 30];
 
 /// the shortcuts as the page names them, and their help.
-const SHORTCUTS: [(&str, &str); 8] = [
+const SHORTCUTS: [(&str, &str); 9] = [
     ("Open the menu", "Opens this menu. Tapping FN always works too."),
     ("Quit", "Quits at once. Unsaved progress is lost."),
     ("Swap screens", "Swaps the top and bottom screens. A single button works on a tap."),
@@ -818,6 +827,7 @@ const SHORTCUTS: [(&str, &str); 8] = [
     ("D-pad mode", "Switches the d-pad between d-pad, circle pad and touch cursor."),
     ("Right stick mode", "Switches the right stick between touch cursor and C-stick."),
     ("Show fps", "Toggles the fps counter."),
+    ("Fast forward", "Toggles fast forward."),
 ];
 
 /// the key a mapping row shows, the key pressing it now, and whether it is
@@ -831,6 +841,16 @@ fn mapped(index: usize, settings: &Settings, game: &GameSettings, all_games: boo
         (input::bound(index, settings, &game.buttons, cursor), game.buttons.contains_key(name))
     };
     (key.and_then(input::name).unwrap_or("Off").to_owned(), set)
+}
+
+/// the game's cap as one the menu has: one the display can't show is the
+/// fastest it can.
+fn frame_cap(game: &GameSettings, settings: &Settings) -> u32 {
+    cap_among(game.frame_cap(settings), &crate::pacing::caps(zakuro_gpu::refresh_rate()))
+}
+
+fn cap_among(cap: u32, caps: &[u32]) -> u32 {
+    if caps.contains(&cap) { cap } else { caps.iter().copied().filter(|&shown| shown <= cap).max().unwrap_or(cap) }
 }
 
 /// a shortcut's combos as its row shows them, and whether they were changed.
@@ -1324,12 +1344,19 @@ pub struct Status {
 
 impl Status {
     /// none when the settings show nothing.
-    pub fn now(settings: &Settings, fps: u32, note: Option<&'static str>, building: Option<(usize, (usize, usize))>, saving: bool) -> Option<Status> {
+    /// the speed, in percent, beside the fps when given.
+    pub fn now(settings: &Settings, fps: u32, speed: Option<u32>, note: Option<&'static str>, building: Option<(usize, (usize, usize))>, saving: bool) -> Option<Status> {
         let read = |path: &str| std::fs::read_to_string(path).ok().and_then(|text| text.trim().parse::<i64>().ok());
         let status = Status {
-            fps: settings.show_fps.then(|| match read("/sys/class/thermal/thermal_zone0/temp") {
-                Some(milli) => format!("{fps} fps · {}°C", milli / 1000),
-                None => format!("{fps} fps"),
+            fps: settings.show_fps.then(|| {
+                let mut line = format!("{fps} fps");
+                if let Some(speed) = speed {
+                    line += &format!(" · {speed}%");
+                }
+                if let Some(milli) = read("/sys/class/thermal/thermal_zone0/temp") {
+                    line += &format!(" · {}°C", milli / 1000);
+                }
+                line
             }),
             battery: settings.show_clock.then(battery).flatten(),
             clock: settings.show_clock.then(clock),
@@ -1476,7 +1503,7 @@ mod tests {
         let fields = everywhere(&Profile::default());
         let settings = [
             Field::Layout, Field::Aspect, Field::Resolution, Field::Smooth, Field::Stretch, Field::Interpolate, Field::ShowFps, Field::ShowClock, Field::ShowBuilding, Field::ShowSaving, Field::Rotation,
-            Field::FrameCap, Field::Power, Field::FrameSkip, Field::TouchSpeed, Field::Cursor, Field::Buttons, Field::LeftStick, Field::Dpad, Field::RightStick, Field::ReverseTiltX, Field::ReverseTiltY,
+            Field::FrameCap, Field::FastForward, Field::Power, Field::FrameSkip, Field::TouchSpeed, Field::Cursor, Field::Buttons, Field::LeftStick, Field::Dpad, Field::RightStick, Field::ReverseTiltX, Field::ReverseTiltY,
             Field::TouchControls, Field::EditControls, Field::Language, Field::Region, Field::Name, Field::PlayCoins, Field::Renderer, Field::GpuDriver, Field::ImportDriver, Field::Resume, Field::Reset, Field::Quit, Field::Restart, Field::Compatible, Field::Defaults, Field::Unmap,
         ];
         for setting in settings {
@@ -1532,14 +1559,14 @@ mod tests {
         assert!(matches!(press(&mut menu, B, &mut settings, &mut game, &profile), Action::Resume) && !menu.open);
     }
 
-    /// every row under Speed is this game's, frame cap and power starting
-    /// from the ones every game starts from, beside the screens' for every
-    /// game.
+    /// every row under Speed but fast forward's is this game's, frame cap
+    /// and power starting from the ones every game starts from, beside the
+    /// screens' for every game.
     #[test]
     fn the_settings_page_keeps_this_games_own() {
         let (mut settings, mut game, profile) = (Settings { frame_cap: 20, power: Power::Saver, ..Settings::default() }, GameSettings::default(), Profile::default());
         let speed = every(Page::Settings, &profile).into_iter().find(|(section, _)| *section == "Speed").unwrap().1;
-        assert_eq!(speed, [Field::FrameCap, Field::Power, Field::Toggle(0), Field::Toggle(29), Field::Toggle(30), Field::FrameSkip]);
+        assert_eq!(speed, [Field::FrameCap, Field::Power, Field::Toggle(0), Field::Toggle(29), Field::Toggle(30), Field::FrameSkip, Field::FastForward]);
         assert_eq!(label(Field::FrameCap, &settings, &game, &profile).1, "20 fps");
         let before = settings.clone();
         let skip = Advanced::of(&game, &profile).skip_right_eye;
@@ -1551,6 +1578,44 @@ mod tests {
         assert_eq!(settings, before);
         change(Field::Layout, 1, &mut settings, &mut game, &profile);
         assert_ne!(settings, before);
+    }
+
+    /// the caps step through the ones the display can show, one it can't
+    /// showing as the fastest it can, and old ones step on from where they
+    /// were.
+    #[test]
+    fn caps_step_through_what_the_display_shows() {
+        use crate::settings::UNLIMITED;
+        let walk = |caps: &[u32], from: u32| (0..caps.len()).scan(from, |cap, _| Some(std::mem::replace(cap, step(caps, cap_among(*cap, caps), 1)))).collect::<Vec<_>>();
+        let (sixty, one_twenty) = (crate::pacing::caps(Some(60.0)), crate::pacing::caps(Some(120.0)));
+        assert_eq!(walk(&sixty, 20), [20, 30, 60]);
+        assert_eq!(walk(&one_twenty, 60), [60, 90, 120, UNLIMITED, 20, 30]);
+        assert_eq!([90, 120, UNLIMITED].map(|cap| cap_among(cap, &sixty)), [60, 60, 60]);
+        assert_eq!(step(&sixty, cap_among(UNLIMITED, &sixty), 1), 20);
+        assert_eq!(step(&one_twenty, cap_among(30, &one_twenty), -1), 20);
+        let (mut settings, mut game, profile) = (Settings { interpolation: false, ..Settings::default() }, GameSettings { frame_cap: Some(UNLIMITED), ..GameSettings::default() }, Profile::default());
+        assert!(["Unlimited", "60 fps"].contains(&label(Field::FrameCap, &settings, &game, &profile).1.as_str()));
+        game.frame_cap = Some(90);
+        assert!(["90 fps", "60 fps"].contains(&label(Field::FrameCap, &settings, &game, &profile).1.as_str()));
+        assert_eq!(label(Field::Interpolate, &settings, &game, &profile), ("Frame interpolation".into(), "Off".into()));
+        change(Field::Interpolate, 1, &mut settings, &mut game, &profile);
+        assert_eq!(label(Field::Interpolate, &settings, &game, &profile).1, "On");
+    }
+
+    /// fast forward's speed is every game's, from 2x to unlimited.
+    #[test]
+    fn fast_forward_speed_steps_for_every_game() {
+        let (mut settings, mut game, profile) = (Settings::default(), GameSettings::default(), Profile::default());
+        let mut seen = Vec::new();
+        for _ in 0..5 {
+            seen.push(label(Field::FastForward, &settings, &game, &profile).1);
+            change(Field::FastForward, 1, &mut settings, &mut game, &profile);
+        }
+        assert_eq!(seen, ["2x", "3x", "4x", "Unlimited", "2x"]);
+        settings.fast_forward = 2;
+        change(Field::FastForward, -1, &mut settings, &mut game, &profile);
+        assert_eq!(label(Field::FastForward, &settings, &game, &profile).1, "Unlimited");
+        assert_eq!(game, GameSettings::default());
     }
 
     /// play coins go by tens from what the game had, between 0 and 300,

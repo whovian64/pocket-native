@@ -8,6 +8,8 @@ use std::time::Duration;
 pub struct Hint {
     session: *mut c_void,
     report: unsafe extern "C" fn(*mut c_void, i64) -> i32,
+    /// the frame's time changed, fast forward's shorter.
+    aim: Option<unsafe extern "C" fn(*mut c_void, i64) -> i32>,
 }
 
 impl Hint {
@@ -41,7 +43,17 @@ impl Hint {
                 return None;
             }
             log::info!("performance hints: the game thread's work told to the system each frame, against {:.1} ms", frame.as_secs_f64() * 1000.0);
-            Some(Hint { session, report: std::mem::transmute::<*mut c_void, unsafe extern "C" fn(*mut c_void, i64) -> i32>(report) })
+            let aim = find(c"APerformanceHint_updateTargetWorkDuration");
+            let aim = (!aim.is_null()).then(|| std::mem::transmute::<*mut c_void, unsafe extern "C" fn(*mut c_void, i64) -> i32>(aim));
+            Some(Hint { session, report: std::mem::transmute::<*mut c_void, unsafe extern "C" fn(*mut c_void, i64) -> i32>(report), aim })
+        }
+    }
+
+    /// a frame's work at most from now on.
+    pub fn aim(&self, frame: Duration) {
+        if let Some(aim) = self.aim {
+            // SAFETY: the session made in new
+            unsafe { aim(self.session, frame.as_nanos().max(1) as i64) };
         }
     }
 
