@@ -96,9 +96,46 @@ final class Drivers {
         return (label.length() > 60 ? label.substring(0, 60) : label) + " (added)";
     }
 
-    /** the driver the next game starts with, by folder name. */
-    static String chosen(Context context) {
-        return setting(context, "gpu_driver", "\"system\"").replace("\"", "");
+    /** the driver the next game starts with, by folder name: the one chosen, else the built-in Turnip where it draws by default. */
+    static String chosen(Context context, boolean turnip) {
+        return setting(context, "gpu_driver", turnip ? BUILT_IN : "system").replace("\"", "");
+    }
+
+    /** whether the next game draws with Vulkan: as chosen, else where Turnip draws and Vulkan never crashed by default. */
+    static boolean vulkan(Context context, boolean turnip) {
+        String renderer = setting(context, "renderer", "").replace("\"", "");
+        return renderer.isEmpty() ? turnip && !crashed(context) : renderer.equals("vulkan");
+    }
+
+    /** whether OpenGL ES is the default since Vulkan crashed by default, nothing chosen. */
+    static boolean crashedHere(Context context, boolean turnip) {
+        return turnip && setting(context, "renderer", "").isEmpty() && crashed(context);
+    }
+
+    /** what a crash with Vulkan by default left, as settings.rs keeps it: vulkan.starting still there, or vulkan.crashed. */
+    private static boolean crashed(Context context) {
+        File config = settingsFile(context).getParentFile();
+        return new File(config, "vulkan.starting").exists() || new File(config, "vulkan.crashed").exists();
+    }
+
+    /**
+     * whether GL's name for the GPU is an Adreno of a generation Turnip
+     * draws on, the 6xx, 7xx and 8xx, as settings.rs judges it.
+     */
+    static boolean turnipDraws(String gpu) {
+        int at = gpu.indexOf("Adreno");
+        if (at < 0) {
+            return false;
+        }
+        String rest = gpu.substring(at + "Adreno".length()).trim();
+        if (rest.startsWith("(TM)")) {
+            rest = rest.substring(4).trim();
+        }
+        int digits = 0;
+        while (digits < rest.length() && rest.charAt(digits) >= '0' && rest.charAt(digits) <= '9') {
+            digits++;
+        }
+        return digits == 3 && rest.charAt(0) >= '6' && rest.charAt(0) <= '8';
     }
 
     /** the driver the next game starts with: "system" or a name list gives. */
@@ -121,7 +158,7 @@ final class Drivers {
         }
         // the built-in one comes back out of the app when next chosen
         Launcher.deleteAll(new File(dir(context), name));
-        if (chosen(context).equals(name) && !name.equals(BUILT_IN)) {
+        if (chosen(context, false).equals(name) && !name.equals(BUILT_IN)) {
             choose(context, "system");
         }
     }

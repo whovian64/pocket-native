@@ -2695,8 +2695,10 @@ public final class Launcher extends Activity {
                 which -> putSetting("touch_controls", which == 0 ? "true" : "false")));
         page.addView(help("To move and size them, Edit touch controls is in the menu in game, the Menu button or Back, for the way the phone is held then."));
         page.addView(heading("Graphics"));
-        boolean vulkan = "vulkan".equals(setting("renderer", "\"gles\"").replace("\"", ""));
-        page.addView(choice("Graphics API", "Vulkan may be faster on some devices.", new String[] {"OpenGL ES", "Vulkan"}, vulkan ? 1 : 0, true,
+        boolean turnip = turnip();
+        boolean vulkan = Drivers.vulkan(this, turnip);
+        String why = Drivers.crashedHere(this, turnip) ? "Vulkan crashed last time, using OpenGL ES." : "Vulkan may be faster on some devices.";
+        page.addView(choice("Graphics API", why, new String[] {"OpenGL ES", "Vulkan"}, vulkan ? 1 : 0, true,
                 which -> {
                     try {
                         Drivers.useRenderer(this, which == 1 ? "vulkan" : "gles");
@@ -2712,7 +2714,7 @@ public final class Launcher extends Activity {
                 for (int i = 0; i < labels.length; i++) {
                     labels[i] = Drivers.label(this, drivers.get(i));
                 }
-                page.addView(pick("GPU driver", "Vulkan driver to use.", labels, drivers.indexOf(Drivers.chosen(this)), which -> {
+                page.addView(pick("GPU driver", "Vulkan driver to use.", labels, drivers.indexOf(Drivers.chosen(this, turnip)), which -> {
                     try {
                         Drivers.choose(this, drivers.get(which));
                     } catch (IOException error) {
@@ -2761,9 +2763,19 @@ public final class Launcher extends Activity {
 
     private static boolean adreno() {
         if (adreno == null) {
-            adreno = glRenderer().contains("Adreno");
+            String renderer = glRenderer();
+            adreno = renderer.contains("Adreno");
+            turnip = Drivers.turnipDraws(renderer);
         }
         return adreno;
+    }
+
+    /** whether Turnip draws on the GPU, which makes Vulkan with it the default. */
+    private static Boolean turnip;
+
+    private static boolean turnip() {
+        adreno();
+        return turnip;
     }
 
     /** GL_RENDERER, from a context made for it and let go. */
