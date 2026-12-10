@@ -106,6 +106,9 @@ const LONGEST_SURFACE: u32 = 1024;
 /// surfaces and copies of them, 526 MiB at 10x, some 14 of them.
 const KEPT_BYTES: u64 = 24 * 400 * 240 * 4;
 
+/// batches a surface drawn bigger stays unused for once memory runs low.
+const ROOM_KEEP_FLUSHES: u64 = 60;
+
 /// batches a surface's memory goes without being compared with its shadow
 /// while the journal says nothing wrote there.
 const SURFACE_TRUSTED_FLUSHES: u64 = 60;
@@ -2540,7 +2543,10 @@ impl Gles {
     fn retire<M: GpuMemory>(&mut self, memory: &mut M) -> Result<(), String> {
         self.retire_at = self.flushes + RETIRE_EVERY;
         let flushes = self.flushes;
-        let old: Vec<usize> = (0..self.surfaces.len()).filter(|&i| flushes - self.surfaces[i].used > SURFACE_KEEP_FLUSHES).collect();
+        // drawn bigger, the surfaces are most of what the driver holds: with
+        // memory short the ones not used for a moment go too
+        let keep = if self.scaled() && self.room_made.is_some_and(|at| flushes - at < RETIRE_EVERY) { ROOM_KEEP_FLUSHES } else { SURFACE_KEEP_FLUSHES };
+        let old: Vec<usize> = (0..self.surfaces.len()).filter(|&i| flushes - self.surfaces[i].used > keep).collect();
         if old.is_empty() {
             return Ok(());
         }
@@ -2593,7 +2599,7 @@ impl Gles {
             i += 1;
             remap[i - 1].is_some()
         });
-        log::debug!("let go of {} surfaces nothing used for {SURFACE_KEEP_FLUSHES} batches, {} left", old.len(), self.surfaces.len());
+        log::debug!("let go of {} surfaces nothing used for {keep} batches, {} left", old.len(), self.surfaces.len());
         let gl = self.gl;
         self.worker.post_keeping(move || {
             disturb();
@@ -4348,6 +4354,10 @@ impl Gles {
             return;
         }
         self.room_made = Some(self.flushes);
+        // drawn bigger, the next draw lets go of surfaces, writing them back
+        if self.scaled() {
+            self.retire_at = self.flushes;
+        }
         // the batch being made keeps what its draws already took
         let mut textures = Vec::new();
         let flushes = self.flushes;
