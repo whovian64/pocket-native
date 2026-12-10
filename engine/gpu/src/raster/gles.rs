@@ -3370,26 +3370,34 @@ impl Gles {
                 return Ok(None);
             }
         }
+        // built on the GL thread from the sources made here, where making
+        // them again there doubled the string work of every program
+        let build = |this: &mut Self| {
+            if let Some(&program) = this.programs.get(&key) {
+                return Ok(Some(program));
+            }
+            disturb();
+            let program = match build_program(&this.gl, &compiled, &fragment, cached.as_deref()) {
+                Ok(program) => program,
+                Err(error) if error != REFUSED && this.retried.insert(key.clone()) => {
+                    log::warn!("{error}");
+                    this.make_room("the driver could not build a program");
+                    build_program(&this.gl, &compiled, &fragment, cached.as_deref())?
+                }
+                Err(error) => return Err(error),
+            };
+            this.programs.insert(key.clone(), program);
+            this.fingerprints.1.insert(program, fingerprint);
+            this.note_program(&key);
+            this.cap_programs(&key);
+            Ok(Some(program))
+        };
         if !self.worker.here() {
             let worker = self.worker.clone();
             wait_from("program");
-            return worker.run(|| self.program(constants, writes_depth, lighting, vertex, wait, None));
+            return worker.run(|| build(self));
         }
-        disturb();
-        let program = match build_program(&self.gl, &compiled, &fragment, cached.as_deref()) {
-            Ok(program) => program,
-            Err(error) if error != REFUSED && self.retried.insert(key.clone()) => {
-                log::warn!("{error}");
-                self.make_room("the driver could not build a program");
-                build_program(&self.gl, &compiled, &fragment, cached.as_deref())?
-            }
-            Err(error) => return Err(error),
-        };
-        self.programs.insert(key.clone(), program);
-        self.fingerprints.1.insert(program, fingerprint);
-        self.note_program(&key);
-        self.cap_programs(&key);
-        Ok(Some(program))
+        build(self)
     }
 
     /// past the cap, the programs drawn with longest ago let go of, down to
