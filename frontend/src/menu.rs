@@ -256,7 +256,7 @@ fn label(field: Field, settings: &Settings, game: &GameSettings, profile: &Profi
             }
             .into(),
         ),
-        Field::Resolution => ("Resolution", format!("{}x", settings.resolution)),
+        Field::Resolution => ("Resolution", if settings.resolution == 1.0 { "Native".into() } else { format!("{}x", settings.resolution) }),
         Field::Smooth => ("Smooth scaling", if settings.smooth { "On" } else { "Off" }.into()),
         Field::Stretch => (
             "Fill the display",

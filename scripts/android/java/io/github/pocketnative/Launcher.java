@@ -1837,7 +1837,7 @@ public final class Launcher extends Activity {
                 new String[] {"Original", "Integer scale", "4:3", "16:10", "16:9", "Stretch"},
                 indexOf(aspects, setting("aspect", "\"Original\"").replace("\"", "")), true,
                 which -> putSetting("aspect", "\"" + aspects[which] + "\"")));
-        String[] resolutions = {"1x", "2x", "3x", "4x", "5x", "6x", "7x", "8x", "9x", "10x"};
+        String[] resolutions = {"Native", "2x", "3x", "4x", "5x", "6x", "7x", "8x", "9x", "10x"};
         int resolution = 0;
         try {
             resolution = (int) Math.round(Double.parseDouble(setting("resolution", "1.0"))) - 1;
