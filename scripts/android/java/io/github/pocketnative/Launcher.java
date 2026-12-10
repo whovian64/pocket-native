@@ -94,6 +94,7 @@ public final class Launcher extends Activity {
     private static final int EXPORT_FOLDER = 5;
     private static final int IMPORT_CHEATS = 6;
     private static final int IMPORT_DRIVER = 7;
+    private static final int IMPORT_TEXTURES = 8;
     /** a shortcut's intent: the game in the "game" extra, played at once. */
     private static final String PLAY_GAME = "io.github.pocketnative.PLAY";
     private static final String RELEASES = "https://api.github.com/repos/whovian64/pocket-native/releases/latest";
@@ -773,6 +774,27 @@ public final class Launcher extends Activity {
         page.addView(help("A Citra or Azahar cheat file."));
         page.addView(button("Add cheats", v -> addCheats(game)), across());
         page.addView(help("Type or paste Gateway codes."));
+        page.addView(button("Import texture pack", v -> {
+            if (gameProcess() != 0) {
+                Toast.makeText(this, "Close the game first", Toast.LENGTH_LONG).show();
+                return;
+            }
+            prefs().edit().putString("textures_for", game.getPath()).apply();
+            startActivityForResult(new Intent(Intent.ACTION_OPEN_DOCUMENT_TREE), IMPORT_TEXTURES);
+        }), across());
+        page.addView(help(textures(game).isDirectory() ? "A new one replaces the one this game has." : "A Citra or Azahar texture pack folder."));
+        if (textures(game).isDirectory()) {
+            page.addView(button("Remove texture pack", v -> new AlertDialog.Builder(this).setTitle("Remove the texture pack?")
+                    .setPositiveButton("Remove", (picked, button) -> {
+                        if (gameProcess() != 0) {
+                            Toast.makeText(this, "Close the game first", Toast.LENGTH_LONG).show();
+                            return;
+                        }
+                        deleteAll(textures(game));
+                        showGame(game, gamePart);
+                    })
+                    .setNegativeButton("Cancel", null).show()), across());
+        }
         page.addView(button("Add to the home screen", v -> pin(game)), across());
         page.addView(button("Copy to a handheld or another phone", v -> copyGame(game)), across());
         page.addView(button("Delete", v -> deleteGame(game)), across());
@@ -1285,6 +1307,64 @@ public final class Launcher extends Activity {
             cheats.changed |= added > 0;
             return added == 0 ? "No new cheats" : added + " added";
         });
+    }
+
+    /** where the engine looks for the game's texture pack. */
+    private static File textures(File game) {
+        return new File(new File(game, "data"), "textures");
+    }
+
+    /** a picked texture pack folder as the game's, in place of the one it had. */
+    private String importTextures(Uri tree, File game, Progress progress) throws IOException {
+        if (!new File(game, "game.3ds").isFile()) {
+            throw new IOException("that game is not here any more");
+        }
+        List<Document> files = new ArrayList<>();
+        packFiles(tree, DocumentsContract.getTreeDocumentId(tree), "", 0, files);
+        long total = 0, images = 0;
+        for (Document file : files) {
+            total += Math.max(file.size, 0);
+            String name = file.name.toLowerCase(java.util.Locale.ROOT);
+            images += name.endsWith(".png") || name.endsWith(".dds") || name.endsWith(".ktx") ? 1 : 0;
+        }
+        if (images == 0) {
+            return "No textures in that folder";
+        }
+        File part = new File(new File(game, "data"), ".textures.part");
+        deleteAll(part);
+        try {
+            long done = 0;
+            for (Document file : files) {
+                copy(open(tree, file.id), new File(part, file.name), "the texture pack", -1, null);
+                done += Math.max(file.size, 0);
+                progress.at("Copying the texture pack", done, total);
+            }
+            deleteAll(textures(game));
+            if (!part.renameTo(textures(game))) {
+                throw new IOException("could not put it in place");
+            }
+        } catch (IOException error) {
+            deleteAll(part);
+            throw error;
+        }
+        return "Texture pack imported";
+    }
+
+    /** the files under a picked folder, each named by its path inside it. */
+    private void packFiles(Uri tree, String parent, String path, int depth, List<Document> found) {
+        for (Document document : children(tree, parent)) {
+            if (document.name == null || document.name.contains("/") || document.name.equals(".") || document.name.equals("..")) {
+                continue;
+            }
+            if (document.folder) {
+                if (depth < 8) {
+                    packFiles(tree, document.id, path + document.name + "/", depth + 1, found);
+                }
+            } else {
+                document.name = path + document.name;
+                found.add(document);
+            }
+        }
     }
 
     /** whether the engine takes this phone for a strong one, which its defaults go by: what the phone check calls fine. null where the check isn't in the app. */
@@ -1853,6 +1933,17 @@ public final class Launcher extends Activity {
             File game = new File(prefs().getString("cheats_for", ""));
             inBackground("Adding", progress -> {
                 String said = importCheats(uri, game);
+                runOnUiThread(() -> {
+                    if (game.equals(shownGame)) {
+                        showGame(shownGame, gamePart);
+                    }
+                });
+                return said;
+            });
+        } else if (request == IMPORT_TEXTURES) {
+            File game = new File(prefs().getString("textures_for", ""));
+            inBackground("Adding", progress -> {
+                String said = importTextures(uri, game, progress);
                 runOnUiThread(() -> {
                     if (game.equals(shownGame)) {
                         showGame(shownGame, gamePart);

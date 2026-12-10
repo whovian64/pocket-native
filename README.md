@@ -255,7 +255,9 @@ is small, it's shown by itself while you type.
 folder in the game's `data` folder, next to its `log.txt`: what the pack
 puts in `load/textures/<title id>/`, its PNGs and `pack.json`. It needs
 the GPU drawing, and its pictures take memory, so a big pack may be too
-much for a handheld with 1 GB.
+much for a handheld with 1 GB. On Android the game's folder is in the
+app's own storage, out of a file manager's reach: Import texture pack on
+the game's page picks that folder.
 
 **Cheats.** Cheats are kept the way Citra and Azahar keep them: one file
 per game named after its title id, `cheats/<title id>.txt` in the game's
