@@ -16,6 +16,7 @@ import android.database.Cursor;
 import android.graphics.Bitmap;
 import android.graphics.BitmapFactory;
 import android.graphics.Color;
+import android.graphics.drawable.BitmapDrawable;
 import android.graphics.drawable.ColorDrawable;
 import android.graphics.drawable.Icon;
 import android.graphics.drawable.StateListDrawable;
@@ -64,10 +65,11 @@ import org.json.JSONArray;
 import org.json.JSONObject;
 
 /**
- * Pocket Native's launcher: the games added to it, Add game for one the PC kit
- * built (its folder, or a pack file), Device for how games show, and Update
- * for a newer release from GitHub. A game plays in Game, in a process of its
- * own.
+ * Pocket Native's launcher: Games, the games added to it, each with a page of
+ * its own for its settings, and Add game for one the PC kit built (its
+ * folder, or a pack file); Build for building one on the phone; Settings for
+ * how games show, where they're kept, and Update for a newer release from
+ * GitHub. A game plays in Game, in a process of its own.
  *
  * Each game is a folder named after its title id in games/, in the app's
  * folder on a removable card when there is one, else on shared storage:
@@ -78,6 +80,7 @@ import org.json.JSONObject;
 public final class Launcher extends Activity {
     private static final int GREY = 0xFF3A3A3A;
     private static final int BLUE = 0xFF2F6FE0;
+    private static final int LIGHT_BLUE = 0xFF5A8FF0;
     private static final int ADD_FOLDER = 1;
     private static final int ADD_PACK = 2;
     private static final int BUILD_FOLDER = 3;
@@ -86,14 +89,26 @@ public final class Launcher extends Activity {
     /** a shortcut's intent: the game in the "game" extra, played at once. */
     private static final String PLAY_GAME = "io.github.pocketnative.PLAY";
     private static final String RELEASES = "https://api.github.com/repos/whovian64/pocket-native/releases/latest";
+    /** the bar's pages. */
+    private static final int GAMES = 0, BUILD = 1, SETTINGS = 2;
 
     private final List<File> games = new ArrayList<>();
     private GameList list;
     private TextView empty;
-    /** the game list, and the Device page in its place while Device is lit. */
+    private int tab = GAMES;
+    private Button[] tabs;
+    /** in the bar while a newer release is out. */
+    private Button updateBar;
+    /** that release's version, found as the launcher opened. */
+    private String updateOut;
+    /** the game list, and a game's page in its place while one is open. */
     private View gamesPage;
-    private ScrollView devicePage;
-    private Button deviceButton;
+    private ScrollView gamePage, settingsPage;
+    /** the game whose page is open, and which of its pages, null for its first. */
+    private File shownGame;
+    private String gamePart;
+    /** the settings category open, null for the list of them. */
+    private String category;
 
     @Override
     protected void onCreate(Bundle state) {
@@ -107,12 +122,22 @@ public final class Launcher extends Activity {
         LinearLayout bar = new LinearLayout(this);
         bar.setOrientation(LinearLayout.HORIZONTAL);
         bar.setPadding(dp(8), dp(8), dp(8), dp(8));
-        bar.addView(button("Update", v -> update()), weight());
-        bar.addView(button("Add game", v -> addGame()), weight());
-        buildButton = button("Build games", v -> buildGames());
-        bar.addView(buildButton, weight());
-        deviceButton = button("Device", v -> showDevice(devicePage.getVisibility() != View.VISIBLE));
-        bar.addView(deviceButton, weight());
+        tabs = new Button[] {
+            button("Games", v -> {
+                shownGame = null;
+                showTab(GAMES);
+                refresh();
+            }),
+            button("Build", v -> buildGames()),
+            button("Settings", v -> showSettings(null)),
+        };
+        for (Button button : tabs) {
+            bar.addView(button, weight());
+        }
+        updateBar = button("Update", v -> update());
+        updateBar.setBackground(highlight(BLUE, LIGHT_BLUE));
+        updateBar.setVisibility(View.GONE);
+        bar.addView(updateBar, weight());
         root.addView(bar, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
 
         FrameLayout body = new FrameLayout(this);
@@ -120,16 +145,15 @@ public final class Launcher extends Activity {
         page.setOrientation(LinearLayout.VERTICAL);
         gamesPage = page;
         body.addView(page);
-        devicePage = new ScrollView(this);
-        devicePage.setVisibility(View.GONE);
-        body.addView(devicePage);
+        gamePage = new ScrollView(this);
+        body.addView(gamePage);
         buildPage = new ScrollView(this);
-        buildPage.setVisibility(View.GONE);
         body.addView(buildPage);
+        settingsPage = new ScrollView(this);
+        body.addView(settingsPage);
         root.addView(body, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1));
 
         empty = new TextView(this);
-        empty.setText("No games yet. Build games makes one on this phone from your own ROM, Add game adds a folder or pack file that Pocket Native's kit built on a PC.");
         empty.setTextColor(0xFFBBBBBB);
         empty.setTextSize(TypedValue.COMPLEX_UNIT_SP, 16);
         empty.setPadding(dp(16), dp(24), dp(16), dp(16));
@@ -140,40 +164,63 @@ public final class Launcher extends Activity {
         view.setDividerHeight(1);
         view.setSelector(highlight(Color.TRANSPARENT));
         list = new GameList();
+        view.addFooterView(addRow(), null, true);
         view.setAdapter(list);
-        view.setOnItemClickListener((parent, row, position, id) -> play(games.get(position)));
+        view.setOnItemClickListener((parent, row, position, id) -> {
+            if (position < games.size()) {
+                play(games.get(position));
+            } else {
+                addGame();
+            }
+        });
         view.setOnItemLongClickListener((parent, row, position, id) -> {
-            File game = games.get(position);
-            new AlertDialog.Builder(this).setTitle(name(game))
-                    .setItems(new String[] {"Add to the home screen", "Copy to a handheld or another phone", "Delete"}, (dialog, which) -> {
-                        if (which == 0) {
-                            pin(game);
-                        } else if (gameProcess() != 0 || busyBuilding()) {
-                            Toast.makeText(this, gameProcess() != 0 ? "Close the game first, its saves go too" : "Wait for the build to finish", Toast.LENGTH_LONG).show();
-                        } else if (which == 2) {
-                            new AlertDialog.Builder(this).setTitle("Delete " + name(game) + "?")
-                                    .setMessage("The game and its saves go from this phone. To keep the saves, copy it to a handheld or a folder first.")
-                                    .setPositiveButton("Delete", (picked, button) -> {
-                                        deleteAll(game);
-                                        refresh();
-                                    })
-                                    .setNegativeButton("Cancel", null).show();
-                        } else {
-                            new AlertDialog.Builder(this).setTitle("Copy to a handheld")
-                                    .setMessage("Pick a folder: the handheld card's ports folder, in a card reader, or any folder to copy from later. A Pocket Native folder goes there as the kit makes it, with this game, its saves, and Pocket Native " + version() + " for handhelds. Another phone adds it with Add a game, A folder the kit built.")
-                                    .setPositiveButton("Pick a folder", (picked, button) -> {
-                                        prefs().edit().putString("exporting", game.getPath()).apply();
-                                        startActivityForResult(new Intent(Intent.ACTION_OPEN_DOCUMENT_TREE), EXPORT_FOLDER);
-                                    })
-                                    .setNegativeButton("Cancel", null).show();
-                        }
-                    }).show();
+            if (position >= games.size()) {
+                return false;
+            }
+            showGame(games.get(position), null);
             return true;
         });
         page.addView(view, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1));
         setContentView(root);
+        showTab(GAMES);
         refresh();
         playShortcut(getIntent());
+        lookForUpdate();
+    }
+
+    /** a bar's page shown, the others hidden, its button lit. */
+    private void showTab(int which) {
+        tab = which;
+        for (int i = 0; i < tabs.length; i++) {
+            tabs[i].setSelected(i == which);
+        }
+        gamesPage.setVisibility(which == GAMES && shownGame == null ? View.VISIBLE : View.GONE);
+        gamePage.setVisibility(which == GAMES && shownGame != null ? View.VISIBLE : View.GONE);
+        buildPage.setVisibility(which == BUILD ? View.VISIBLE : View.GONE);
+        settingsPage.setVisibility(which == SETTINGS ? View.VISIBLE : View.GONE);
+    }
+
+    /** the list's last row, Add game, laid out as a game's. */
+    private View addRow() {
+        LinearLayout row = new LinearLayout(this);
+        row.setOrientation(LinearLayout.HORIZONTAL);
+        row.setGravity(Gravity.CENTER_VERTICAL);
+        row.setPadding(dp(12), dp(8), dp(12), dp(8));
+        row.setMinimumHeight(dp(64));
+        TextView plus = new TextView(this);
+        plus.setText("+");
+        plus.setGravity(Gravity.CENTER);
+        plus.setTextColor(Color.WHITE);
+        plus.setTextSize(TypedValue.COMPLEX_UNIT_SP, 26);
+        plus.setBackgroundColor(GREY);
+        row.addView(plus, new LinearLayout.LayoutParams(dp(48), dp(48)));
+        TextView text = new TextView(this);
+        text.setText("Add game");
+        text.setTextColor(Color.WHITE);
+        text.setTextSize(TypedValue.COMPLEX_UNIT_SP, 18);
+        text.setPadding(dp(16), 0, 0, 0);
+        row.addView(text);
+        return row;
     }
 
     /** a game from a shortcut on the home screen, its folder in the extra. */
@@ -233,10 +280,14 @@ public final class Launcher extends Activity {
 
     /** blue when pressed or picked with a pad, the colour given otherwise. */
     private static StateListDrawable highlight(int normal) {
+        return highlight(normal, BLUE);
+    }
+
+    private static StateListDrawable highlight(int normal, int lit) {
         StateListDrawable states = new StateListDrawable();
-        states.addState(new int[] {android.R.attr.state_pressed}, new ColorDrawable(BLUE));
-        states.addState(new int[] {android.R.attr.state_focused}, new ColorDrawable(BLUE));
-        states.addState(new int[] {android.R.attr.state_selected}, new ColorDrawable(BLUE));
+        states.addState(new int[] {android.R.attr.state_pressed}, new ColorDrawable(lit));
+        states.addState(new int[] {android.R.attr.state_focused}, new ColorDrawable(lit));
+        states.addState(new int[] {android.R.attr.state_selected}, new ColorDrawable(lit));
         states.addState(new int[] {}, new ColorDrawable(normal));
         return states;
     }
@@ -444,8 +495,8 @@ public final class Launcher extends Activity {
         }
         Collections.sort(games, (a, b) -> name(a).compareToIgnoreCase(name(b)));
         empty.setText(!Environment.isExternalStorageManager() && prefs().getBoolean("pocket_native_folder", false)
-                ? "Your games are in the PocketNative folder. To see them again, let Pocket Native manage all files: Device, Keep games in a PocketNative folder."
-                : "No games yet. Build games makes one on this phone from your own ROM, Add game adds a folder or pack file that Pocket Native's kit built on a PC.");
+                ? "Your games are in the PocketNative folder. To see them again, let Pocket Native manage all files: Settings, Games and storage, Keep games in a PocketNative folder."
+                : "No games yet. Build makes one on this phone from your own ROM, Add game adds a folder or pack file that Pocket Native's kit built on a PC.");
         empty.setVisibility(games.isEmpty() ? View.VISIBLE : View.GONE);
         list.notifyDataSetChanged();
         // the games as the app's shortcuts too, for launchers that list them
@@ -615,6 +666,573 @@ public final class Launcher extends Activity {
         }).start();
     }
 
+    // ---- a game's page
+
+    /** a game's page in the list's place: its first, or its "advanced", "buttons" or "cheats". */
+    private void showGame(File game, String part) {
+        int y = tab == GAMES && game.equals(shownGame) && java.util.Objects.equals(part, gamePart) ? gamePage.getScrollY() : 0;
+        shownGame = game;
+        gamePart = part;
+        showTab(GAMES);
+        LinearLayout page = page();
+        if ("advanced".equals(part)) {
+            advancedPage(page, game);
+        } else if ("buttons".equals(part)) {
+            buttonsPage(page, game);
+        } else if ("cheats".equals(part)) {
+            cheatsPage(page, game);
+        } else {
+            firstPage(page, game);
+        }
+        gamePage.removeAllViews();
+        gamePage.addView(page);
+        gamePage.post(() -> gamePage.scrollTo(0, y));
+    }
+
+    private void firstPage(LinearLayout page, File game) {
+        page.addView(title(name(game), v -> {
+            shownGame = null;
+            showTab(GAMES);
+            refresh();
+        }));
+        LinearLayout head = new LinearLayout(this);
+        head.setOrientation(LinearLayout.HORIZONTAL);
+        head.setGravity(Gravity.CENTER_VERTICAL);
+        head.setPadding(dp(16), dp(8), dp(16), 0);
+        ImageView icon = new ImageView(this);
+        Bitmap bitmap = BitmapFactory.decodeFile(new File(game, "icon.png").getPath());
+        if (bitmap != null) {
+            // the 48 pixel icon twice its size, kept sharp
+            BitmapDrawable drawable = new BitmapDrawable(getResources(), bitmap);
+            drawable.setFilterBitmap(false);
+            icon.setImageDrawable(drawable);
+        }
+        head.addView(icon, new LinearLayout.LayoutParams(dp(96), dp(96)));
+        String with = builtWith(game);
+        TextView about = text(game.getName() + "\n" + (with.isEmpty() ? "Built with a version not known" : "Built with Pocket Native " + with), 13, 0xFF999999);
+        about.setPadding(dp(16), 0, 0, 0);
+        head.addView(about);
+        page.addView(head);
+        page.addView(button("Play", v -> play(game)), across());
+
+        page.addView(heading("Settings for this game"));
+        String locked = locked(game);
+        Toml file = locked == null ? readGame(game) : null;
+        Toml profile = profile(game);
+        if (file == null) {
+            page.addView(help(locked != null ? locked : CANT));
+        } else {
+            for (Toml.Table option : profile == null ? new ArrayList<Toml.Table>() : profile.all("option")) {
+                String name = words(option, "name", null);
+                Toml.Entry values = option.entry("values");
+                String[] labels = values != null && values.items != null && values.items.size() == 2 && values.items.get(0).text != null && values.items.get(1).text != null
+                        ? new String[] {values.items.get(0).text, values.items.get(1).text} : new String[] {"Off", "On"};
+                Toml.Entry set = file.get("options", name == null ? "" : name);
+                Toml.Entry fallback = option.entry("default");
+                boolean on = set != null ? "true".equals(set.raw) : fallback != null && "true".equals(fallback.raw);
+                if (name != null) {
+                    page.addView(choice(name, words(option, "help", ""), labels, on ? 1 : 0, true,
+                            which -> setGame(game, change -> change.set("options", name, which == 1 ? "true" : "false"))));
+                }
+            }
+            Toml.Table buttons = file.table("buttons");
+            List<String[]> cheats = cheats(game);
+            int on = 0;
+            for (String[] cheat : cheats) {
+                Toml.Entry set = file.get("cheats", cheat[0]);
+                on += "true".equals(set != null ? set.raw : cheat[1]) ? 1 : 0;
+            }
+            View line = new View(this);
+            line.setBackgroundColor(0xFF202020);
+            LinearLayout.LayoutParams params = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 1);
+            params.setMargins(0, dp(16), 0, 0);
+            page.addView(line, params);
+            page.addView(row("Advanced settings", file.table("advanced") != null ? "Changed for this game" : "Speed hacks, and switches for games that don't run right",
+                    v -> showGame(game, "advanced")));
+            page.addView(row("Button mapping", buttons != null && !buttons.entries.isEmpty() ? "Changed for this game" : "As the controls set them", v -> showGame(game, "buttons")));
+            if (!cheats.isEmpty()) {
+                page.addView(row("Cheats", on + " of " + cheats.size() + " on", v -> showGame(game, "cheats")));
+            }
+        }
+        page.addView(button("Add to the home screen", v -> pin(game)), across());
+        page.addView(button("Copy to a handheld or another phone", v -> copyGame(game)), across());
+        page.addView(button("Delete", v -> deleteGame(game)), across());
+    }
+
+    private void copyGame(File game) {
+        if (gameProcess() != 0 || busyBuilding()) {
+            Toast.makeText(this, gameProcess() != 0 ? "Close the game first, its saves go too" : "Wait for the build to finish", Toast.LENGTH_LONG).show();
+            return;
+        }
+        new AlertDialog.Builder(this).setTitle("Copy to a handheld")
+                .setMessage("Pick a folder: the handheld card's ports folder, in a card reader, or any folder to copy from later. A Pocket Native folder goes there as the kit makes it, with this game, its saves, and Pocket Native " + version() + " for handhelds. Another phone adds it with Add a game, A folder the kit built.")
+                .setPositiveButton("Pick a folder", (picked, button) -> {
+                    prefs().edit().putString("exporting", game.getPath()).apply();
+                    startActivityForResult(new Intent(Intent.ACTION_OPEN_DOCUMENT_TREE), EXPORT_FOLDER);
+                })
+                .setNegativeButton("Cancel", null).show();
+    }
+
+    private void deleteGame(File game) {
+        if (gameProcess() != 0 || busyBuilding()) {
+            Toast.makeText(this, gameProcess() != 0 ? "Close the game first, its saves go too" : "Wait for the build to finish", Toast.LENGTH_LONG).show();
+            return;
+        }
+        new AlertDialog.Builder(this).setTitle("Delete " + name(game) + "?")
+                .setMessage("The game and its saves go from this phone. To keep the saves, copy it to a handheld or a folder first.")
+                .setPositiveButton("Delete", (picked, button) -> {
+                    deleteAll(game);
+                    shownGame = null;
+                    showTab(GAMES);
+                    refresh();
+                })
+                .setNegativeButton("Cancel", null).show();
+    }
+
+    private static final String CANT = "Its settings file has something in it this page can't change safely. The menu in game changes them.";
+
+    /**
+     * the advanced settings the menu in game turns on and off: the name, the
+     * key in the game's settings, what off and on show as, and what it does.
+     */
+    private static final String[][] TOGGLES = {
+        {"Bottom screen skipping", "skip_bottom", "Off", "On", "Draws the bottom screen less often while it stands still. Try Off if it flickers, lags or goes black."},
+        {"Speed hacks", "fast", "Off", "On", "Turns the ten speed hacks below on or off together. Off is the first thing to try when a game looks wrong."},
+        {"Quick surface checks", "quick_checks", "Off", "On", "Checks pictures against memory at a few spots only. Try Off if old pictures or garbage stay after a scene change."},
+        {"Half-precision color", "half_precision", "Off", "On", "Faster color math on the GPU. Try Off for banding, wrong colors or speckles."},
+        {"Fast vertex math", "plain_math", "Off", "On", "Faster shape math. Try Off if shapes are missing, stretch into spikes or turn black."},
+        {"Depth tiles on the GPU", "tile_copies", "Off", "On", "Moves depth between buffers on the GPU. Try Off if shadows, fog or outlines go wrong."},
+        {"Clears on the GPU", "gpu_clears", "Off", "On", "Clears whole buffers on the GPU alone. Try Off for leftover pictures or black screens."},
+        {"Vertex arrays on the GPU", "gpu_arrays", "Off", "On", "Keeps shapes in GPU memory. Try Off if shapes flicker or break apart."},
+        {"Trust cached meshes", "trust_meshes", "Off", "On", "Reuses shapes for a few pictures without reading them again. Try Off if things flicker, lag or menus glitch."},
+        {"Trust cached textures", "trust_textures", "Off", "On", "Reuses textures for a few pictures without reading them again. Try Off if a texture is late to change."},
+        {"Small texture cache", "small_cache", "Off", "On", "Keeps a quarter of the textures, to save memory. Try Off if busy scenes stutter."},
+        {"Hide scenery out of view", "cull", "Off", "On", "Skips big shapes that were not on screen a moment ago. Try Off if things pop in or flicker at the edges."},
+        {"Renderer", "gpu_drawing", "Software", "GPU", "Software is far too slow to play, for telling apart whether a glitch is the GPU's."},
+        {"Vertex shading", "gpu_vertices", "CPU", "GPU", "Where shapes are shaded. Try CPU if shapes are wrong, it is slower."},
+        {"Display transfers", "gpu_transfers", "CPU", "GPU", "How pictures reach the screens. Try CPU for garbage, wrong colors or the wrong picture on a screen."},
+        {"Drawn texture copies", "gpu_texture_copies", "Memory", "GPU", "Pictures a game draws and reuses as textures. Try Memory if it crashes or freezes, or for wrong reflections."},
+        {"Drawn textures in place", "in_place", "Off", "On", "Reads those pictures without copying them. Try Off for upside-down or shifted effects."},
+        {"Textures past a drawing", "past_drawing", "Off", "On", "Fills a texture bigger than its picture with the picture's edge. Try Off for streaks or missing glow."},
+        {"Compressed textures", "etc1", "Off", "On", "Leaves compressed textures to the GPU. Try Off for blocky or wrongly colored textures."},
+        {"Generic shaders", "generic_shaders", "Off", "On", "One program for every draw rather than one each. Slower to draw, but nothing new to build. Try On for hitches."},
+        {"Generic lighting", "generic_lighting", "Off", "On", "The same for lit draws only, very slow on the R36S. Try On only for hitches when lights change."},
+        {"Vertex ranges", "draw_ranges", "Off", "On", "Reads only the vertices a draw uses. Try Off if shapes are missing or broken."},
+        {"GPU thread", "gpu_thread", "Off", "On", "Draws on a core of its own. Try Off for crashes or glitches that come and go, it is slower."},
+        {"Real-time GPU", "realtime_gpu", "Off", "On", "Time goes on while the GPU draws, as on the console. Try On if the game runs too fast or its timing is off."},
+        {"CPU", "recompiled", "Interpreter", "Recompiled", "The interpreter is far too slow to play, for telling apart a crash of the recompiled code."},
+        {"Exact event timing", "exact_events", "Off", "On", "Runs the game's code up to each event's exact time. Try On for freezes or sound that stutters, it is a little slower."},
+        {"Shader prewarm", "prewarm", "Off", "On", "Builds the shaders this game used before while it starts. Try Off if it will not start."},
+        {"ROM read-ahead", "read_ahead", "Off", "On", "Reads the parts of the game it loaded last time ahead. Try Off if loading stalls."},
+        {"Shader compiling", "background_shaders", "When needed", "Background", "Background builds new shaders with no pause, a stand-in drawn meanwhile. Try When needed for brief glitches."},
+        {"Skip the right eye", "skip_right_eye", "Off", "On", "Leaves out the right eye's picture, which 2D never shows. Try Off if the top screen flickers or is wrong."},
+        {"Draw only shown frames", "shown_only", "Off", "On", "Leaves out the frames the frame cap never shows, easing the GPU. Try Off if it stutters."},
+        {"Compressed alpha textures", "etc1a4", "Off", "On", "Keeps see-through compressed textures compressed too. Try Off if a game runs slower than on 0.4.0."},
+        {"New 3DS mode", "new3ds", "Off", "On", "Runs a game that has a New 3DS mode in it, with its extra memory and effects. Slower on most handhelds."},
+        {"While shaders build", "stand_ins", "Leave out", "Stand-in", "Stand-in draws new things plainly at once while their shaders build, no pop-in. Leave out keeps frames faster."},
+        {"New 3DS third core", "third_core", "Off", "On", "A New 3DS game's third core on a core of its own. Helps with 6 or more cores, a bit slower on 4: try both."},
+        {"3DS second core", "second_core", "Off", "On", "A game's second core on a core of its own. About even for most games in tests, a few may gain: try it on a slow one."},
+    };
+    private static final int FRAME_SKIP = -1, LANGUAGE = -2, REGION = -3;
+    /** the groups the menu in game puts them in, by their place in TOGGLES. */
+    private static final String[] GROUPS = {"Frames", "Speed hacks", "Graphics", "CPU", "Loading", "System"};
+    private static final int[][] GROUPED = {
+        {0, 29, 30, FRAME_SKIP},
+        {1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11},
+        {12, 13, 14, 15, 16, 17, 18, 31, 19, 20, 21, 22, 28, 33},
+        {23, 24, 34, 35},
+        {25, 26, 27},
+        {LANGUAGE, REGION, 32},
+    };
+    /** what Most compatible sets, as the menu's. */
+    private static final String[][] COMPATIBLE = {
+        {"skip_bottom", "false"}, {"skip_right_eye", "false"}, {"shown_only", "false"}, {"fast", "false"}, {"gpu_texture_copies", "false"},
+        {"in_place", "false"}, {"past_drawing", "false"}, {"draw_ranges", "false"}, {"exact_events", "true"}, {"background_shaders", "false"},
+        {"separable_shaders", "false"}, {"third_core", "false"}, {"second_core", "false"},
+    };
+    /** the languages and regions as the console numbers them. */
+    private static final String[] LANGUAGES = {"Japanese", "English", "French", "German", "Italian", "Spanish", "Chinese (simplified)", "Korean", "Dutch", "Portuguese", "Russian", "Chinese (traditional)"};
+    private static final String[] REGIONS_TOLD = {"Japan", "USA", "Europe", "Australia", "China", "Korea", "Taiwan"};
+
+    /** the advanced settings a game starts with when nothing says otherwise, the engine's, some of which a small device's differ in. */
+    private static java.util.Map<String, String> advancedDefaults(boolean strong) {
+        java.util.Map<String, String> values = new java.util.HashMap<>();
+        for (String key : new String[] {"skip_bottom", "quick_checks", "half_precision", "plain_math", "trust_meshes", "trust_textures", "small_cache"}) {
+            values.put(key, String.valueOf(!strong));
+        }
+        values.put("stand_ins", String.valueOf(strong));
+        for (String key : new String[] {"skip_right_eye", "fast", "tile_copies", "gpu_clears", "gpu_arrays", "cull", "gpu_drawing", "gpu_vertices", "gpu_transfers",
+            "gpu_texture_copies", "in_place", "past_drawing", "etc1", "etc1a4", "draw_ranges", "gpu_thread", "recompiled", "prewarm", "read_ahead", "background_shaders"}) {
+            values.put(key, "true");
+        }
+        for (String key : new String[] {"shown_only", "generic_shaders", "generic_lighting", "realtime_gpu", "exact_events", "separable_shaders", "new3ds", "third_core", "second_core"}) {
+            values.put(key, "false");
+        }
+        values.put("frame_skip", "3");
+        return values;
+    }
+
+    private void advancedPage(LinearLayout page, File game) {
+        page.addView(title("Advanced settings", v -> showGame(game, null)));
+        page.addView(help(name(game) + ": switches for speed, and for games that don't run right. They take effect the next time it starts."));
+        String locked = locked(game);
+        Toml file = locked == null ? readGame(game) : null;
+        Toml profile = profile(game);
+        Boolean strong = strong();
+        if (file == null || profile == null || strong == null || !plainAdvanced(profile.table("advanced"))) {
+            page.addView(help(locked != null ? locked : file == null ? CANT : "They can't be shown here for this game. The menu in game changes them."));
+            return;
+        }
+        // the game's own, else its profile's, else the defaults, as the engine takes them
+        java.util.Map<String, String> values = advancedDefaults(strong);
+        Toml.Table set = file.table("advanced") != null ? file.table("advanced") : profile.table("advanced");
+        for (Toml.Entry entry : set == null ? new ArrayList<Toml.Entry>() : set.entries) {
+            values.put(entry.key, entry.raw);
+        }
+        for (int group = 0; group < GROUPS.length; group++) {
+            page.addView(heading(GROUPS[group]));
+            for (int item : GROUPED[group]) {
+                if (item == FRAME_SKIP) {
+                    int skip = java.util.Arrays.asList("0", "1", "2", "3").indexOf(values.get("frame_skip"));
+                    page.addView(choice("Frame skip", "The most pictures left out in a row while the game is behind waiting on the GPU. Off is smoother and slower.",
+                            new String[] {"Off", "Up to 1", "Up to 2", "Up to 3"}, skip, true,
+                            which -> setGame(game, change -> setAdvanced(change, profile, "frame_skip", String.valueOf(which)))));
+                } else if (item == LANGUAGE || item == REGION) {
+                    String key = item == LANGUAGE ? "language" : "region";
+                    Toml.Entry told = file.get(null, key);
+                    page.addView(pick(item == LANGUAGE ? "Language" : "Region",
+                            item == LANGUAGE ? "The console language the game is told. Games without it pick one of their own." : "The console region the game is told. A game from another region may want its own.",
+                            item == LANGUAGE ? LANGUAGES : REGIONS_TOLD, told == null ? 1 : Integer.parseInt(told.raw),
+                            which -> setGame(game, change -> change.set(null, key, String.valueOf(which)))));
+                } else {
+                    String[] toggle = TOGGLES[item];
+                    page.addView(choice(toggle[0], toggle[4], new String[] {toggle[2], toggle[3]}, "true".equals(values.get(toggle[1])) ? 1 : 0, true,
+                            which -> setGame(game, change -> setAdvanced(change, profile, toggle[1], which == 1 ? "true" : "false"))));
+                }
+            }
+        }
+        page.addView(button("Most compatible", v -> {
+            setGame(game, change -> {
+                for (String[] pair : COMPATIBLE) {
+                    setAdvanced(change, profile, pair[0], pair[1]);
+                }
+            });
+            showGame(game, "advanced");
+        }), across());
+        page.addView(help("Turns off every speed hack a game could trip over. If that helps, turn them back on one at a time."));
+        page.addView(button("Reset to defaults", v -> {
+            setGame(game, change -> change.removeTable("advanced"));
+            showGame(game, "advanced");
+        }), across());
+        page.addView(help("Back to what this game starts with."));
+    }
+
+    /**
+     * an advanced setting into a game's file. the first brings the rest the
+     * game ran with, its profile's, which a table of the game's own would
+     * otherwise hide, as the menu in game keeps them.
+     */
+    private static void setAdvanced(Toml file, Toml profile, String key, String raw) {
+        if (file.table("advanced") == null) {
+            file.addTable("advanced");
+            Toml.Table from = profile.table("advanced");
+            for (Toml.Entry entry : from == null ? new ArrayList<Toml.Entry>() : from.entries) {
+                file.set("advanced", entry.key, entry.raw);
+            }
+        }
+        file.set("advanced", key, raw);
+    }
+
+    /** the 3DS buttons a game's mapping names, and the handheld's that can press them. */
+    private static final String[] BUTTONS = {"A", "B", "X", "Y", "L", "R", "Start", "Select"};
+    private static final String[] KEYS = {"Default", "A", "B", "X", "Y", "L", "R", "Select", "Start", "Off"};
+
+    private void buttonsPage(LinearLayout page, File game) {
+        page.addView(title("Button mapping", v -> showGame(game, null)));
+        page.addView(help(name(game) + ": which of the handheld's buttons press the 3DS's. Default follows the A/B layout in the menu in game."));
+        String locked = locked(game);
+        Toml file = locked == null ? readGame(game) : null;
+        if (file == null) {
+            page.addView(help(locked != null ? locked : CANT));
+            return;
+        }
+        for (String button : BUTTONS) {
+            Toml.Entry entry = file.get("buttons", button);
+            page.addView(pick("3DS " + button, "", KEYS, entry == null ? 0 : indexOf(KEYS, entry.text),
+                    which -> setGame(game, change -> {
+                        if (which == 0) {
+                            change.remove("buttons", button);
+                        } else {
+                            change.set("buttons", button, Toml.string(KEYS[which]));
+                        }
+                    })));
+        }
+        page.addView(button("Every button as it was", v -> {
+            setGame(game, change -> change.removeTable("buttons"));
+            showGame(game, "buttons");
+        }), across());
+        page.addView(help("Every button back as the controls set them."));
+    }
+
+    private void cheatsPage(LinearLayout page, File game) {
+        page.addView(title("Cheats", v -> showGame(game, null)));
+        page.addView(help(name(game) + ": the codes in cheats.txt in its folder, as Citra and Azahar write them. On writes a cheat into the game's memory every frame, some only while a button is held. Ones that change the game's own code do nothing."));
+        String locked = locked(game);
+        Toml file = locked == null ? readGame(game) : null;
+        if (file == null) {
+            page.addView(help(locked != null ? locked : CANT));
+            return;
+        }
+        for (String[] cheat : cheats(game)) {
+            Toml.Entry set = file.get("cheats", cheat[0]);
+            page.addView(choice(cheat[0], "", new String[] {"Off", "On"}, "true".equals(set != null ? set.raw : cheat[1]) ? 1 : 0, true,
+                    which -> setGame(game, change -> change.set("cheats", cheat[0], which == 1 ? "true" : "false"))));
+        }
+    }
+
+    /** a game's own settings, data/settings.toml in its folder, which the menu in game sets. */
+    private static File gameSettings(File game) {
+        return new File(new File(game, "data"), "settings.toml");
+    }
+
+    /**
+     * why a game's own settings can't be changed here now, or null when they
+     * can: while it plays it saves its own over them as it ends, and the
+     * first time a game for another region than the USA's starts, it picks
+     * its console's region where it has no settings yet.
+     */
+    private String locked(File game) {
+        if (playing(game)) {
+            return "Close the game to change its settings here. While it plays, they're in its menu, the Menu button or Back.";
+        } else if (gameSettings(game).exists() ? readGame(game) == null : picksRegion(new File(game, "game.3ds"))) {
+            return gameSettings(game).exists() ? CANT : "Play it once first: it picks its console's region the first time it starts. Then its settings can be changed here.";
+        }
+        return null;
+    }
+
+    /** whether the game process plays this game, or one it can't tell. */
+    private boolean playing(File game) {
+        if (gameProcess() == 0) {
+            return false;
+        }
+        try {
+            return game.getAbsolutePath().equals(new String(readAll(new File(getFilesDir(), "playing")), StandardCharsets.UTF_8).trim());
+        } catch (IOException error) {
+            return true;
+        }
+    }
+
+    /** a game's own settings, null when they hold something the engine wouldn't read as these pages do. */
+    private static Toml readGame(File game) {
+        Toml file = Toml.read(gameSettings(game), false);
+        if (file == null || !plainAdvanced(file.table("advanced"))) {
+            return null;
+        }
+        for (String key : new String[] {"options", "advanced", "buttons", "cheats"}) {
+            if (file.get(null, key) != null) {
+                return null;
+            }
+        }
+        for (String key : new String[] {"language", "region", "frame_cap"}) {
+            Toml.Entry entry = file.get(null, key);
+            if (entry != null && !number(entry.raw, key.equals("frame_cap") ? 0xFFFFFFFFL : 0xFF)) {
+                return null;
+            }
+        }
+        Toml.Entry swapped = file.get(null, "swapped"), layout = file.get(null, "layout");
+        if (swapped != null && !swapped.raw.matches("true|false")
+                || layout != null && (layout.text == null || !layout.text.matches("BigTop|TopOnly|SideBySide|Original|BigBeside"))) {
+            return null;
+        }
+        for (String table : new String[] {"options", "cheats", "buttons"}) {
+            Toml.Table found = file.table(table);
+            for (Toml.Entry entry : found == null ? new ArrayList<Toml.Entry>() : found.entries) {
+                if (table.equals("buttons") ? entry.text == null || indexOf(KEYS, entry.text) == 0 : !entry.raw.matches("true|false")) {
+                    return null;
+                }
+            }
+        }
+        return file;
+    }
+
+    /** whether an [advanced] table's switches are true or false and its frame skip a number, as the engine reads them. */
+    private static boolean plainAdvanced(Toml.Table table) {
+        for (Toml.Entry entry : table == null ? new ArrayList<Toml.Entry>() : table.entries) {
+            if (entry.key.equals("frame_skip") ? !number(entry.raw, 0xFFFFFFFFL) : advancedDefaults(false).containsKey(entry.key) && !entry.raw.matches("true|false")) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    /** a whole number as toml writes it, no more than most. */
+    private static boolean number(String raw, long most) {
+        return raw.matches("0|[1-9][0-9]{0,9}") && Long.parseLong(raw) <= most;
+    }
+
+    /** a game's profile as the engine finds it, an empty one where it has none, null where it can't be read here. */
+    private Toml profile(File game) {
+        return Toml.read(new File(new File(new File(getFilesDir(), "titles"), game.getName()), "profile.toml"), true);
+    }
+
+    /** a string in a table, the fallback where it isn't one. */
+    private static String words(Toml.Table table, String key, String fallback) {
+        Toml.Entry entry = table.entry(key);
+        return entry != null && entry.text != null ? entry.text : fallback;
+    }
+
+    private interface Change {
+        void change(Toml file);
+    }
+
+    /** a change to a game's settings, the file read again first and written whole; the page shown again, as it is, when it can't be made. */
+    private void setGame(File game, Change change) {
+        String locked = locked(game);
+        Toml file = locked == null ? readGame(game) : null;
+        String said = locked != null ? locked : file == null ? CANT : null;
+        if (file != null) {
+            String before = file.text();
+            try {
+                change.change(file);
+                if (!file.text().equals(before)) {
+                    file.write(gameSettings(game));
+                }
+                return;
+            } catch (IOException | IllegalStateException error) {
+                said = "Could not save the setting: " + error.getMessage();
+            }
+        }
+        Toast.makeText(this, said, Toast.LENGTH_LONG).show();
+        showGame(game, gamePart);
+    }
+
+    /** the cheats in a game's cheats.txt as the engine reads them: each one's name, and whether the file has it on. */
+    private static List<String[]> cheats(File game) {
+        List<String[]> found = new ArrayList<>();
+        String text;
+        try {
+            byte[] bytes = readAll(new File(game, "cheats.txt"));
+            text = StandardCharsets.UTF_8.newDecoder().onMalformedInput(java.nio.charset.CodingErrorAction.REPORT)
+                    .decode(java.nio.ByteBuffer.wrap(bytes)).toString();
+        } catch (IOException error) {
+            return found;
+        }
+        for (String line : text.split("\n")) {
+            line = trim(line);
+            if (line.length() >= 2 && line.startsWith("[") && line.endsWith("]")) {
+                found.add(new String[] {trim(line.substring(1, line.length() - 1)), "false"});
+            } else if (!found.isEmpty() && line.equals("*citra_enabled")) {
+                found.get(found.size() - 1)[1] = "true";
+            }
+        }
+        return found;
+    }
+
+    /** text with what Rust takes for whitespace gone from its ends, as the engine trims a line of cheats.txt. */
+    private static String trim(String text) {
+        int start = 0, end = text.length();
+        while (start < end && whitespace(text.charAt(start))) {
+            start++;
+        }
+        while (end > start && whitespace(text.charAt(end - 1))) {
+            end--;
+        }
+        return text.substring(start, end);
+    }
+
+    private static boolean whitespace(char c) {
+        return c >= 0x9 && c <= 0xD || c == ' ' || c == 0x85 || c == 0xA0 || c == 0x1680 || c >= 0x2000 && c <= 0x200A
+                || c == 0x2028 || c == 0x2029 || c == 0x202F || c == 0x205F || c == 0x3000;
+    }
+
+    /** whether the engine takes this phone for a strong one, which its defaults go by: what the phone check calls fine. null where the check isn't in the app. */
+    private static Boolean strong() {
+        try {
+            return "fine".equals(Builder.judge().split("\n", 2)[0]);
+        } catch (LinkageError error) {
+            return null;
+        }
+    }
+
+    /**
+     * whether the engine picks the console's region for a game itself, as it
+     * does while the game has no settings, for a game made for neither the
+     * USA nor Japan alone: its icon's region lockout. true where the ROM
+     * can't be read for sure.
+     */
+    private static boolean picksRegion(File rom) {
+        try (RandomAccessFile in = new RandomAccessFile(rom, "r")) {
+            byte[] magic = new byte[4];
+            in.seek(0x100);
+            in.readFully(magic);
+            long ncch = u32(in, 0x120) * 0x200;
+            if (!"NCSD".equals(new String(magic, StandardCharsets.US_ASCII)) || ncch == 0) {
+                return true;
+            }
+            in.seek(ncch + 0x100);
+            in.readFully(magic);
+            if (!"NCCH".equals(new String(magic, StandardCharsets.US_ASCII))) {
+                return true;
+            }
+            long exefs = ncch + u32(in, ncch + 0x1A0) * 0x200;
+            for (int entry = 0; entry < 10; entry++) {
+                byte[] name = new byte[8];
+                in.seek(exefs + entry * 16);
+                in.readFully(name);
+                int end = 0;
+                while (end < 8 && name[end] != 0) {
+                    end++;
+                }
+                if (!"icon".equals(new String(name, 0, end, StandardCharsets.US_ASCII))) {
+                    continue;
+                }
+                if (u32(in, exefs + entry * 16 + 12) < 0x201C) {
+                    return false;
+                }
+                long regions = u32(in, exefs + 0x200 + u32(in, exefs + entry * 16 + 8) + 0x2018);
+                return (regions & 2) == 0 && ((regions & 0xC) != 0 || (regions & 1) == 0 && (regions & 0x70) != 0);
+            }
+            return false;
+        } catch (IOException error) {
+            return true;
+        }
+    }
+
+    /** a setting of many choices: its name, and a button with the one chosen, which opens the list. */
+    private View pick(String title, String help, String[] labels, int chosen, Pick pick) {
+        LinearLayout section = new LinearLayout(this);
+        section.setOrientation(LinearLayout.VERTICAL);
+        section.setPadding(dp(16), dp(16), dp(16), 0);
+        LinearLayout line = new LinearLayout(this);
+        line.setOrientation(LinearLayout.HORIZONTAL);
+        line.setGravity(Gravity.CENTER_VERTICAL);
+        TextView name = new TextView(this);
+        name.setText(title);
+        name.setTextColor(Color.WHITE);
+        name.setTextSize(TypedValue.COMPLEX_UNIT_SP, 17);
+        line.addView(name, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1));
+        int[] now = {chosen >= 0 && chosen < labels.length ? chosen : -1};
+        Button value = button(now[0] < 0 ? "?" : labels[now[0]], null);
+        value.setOnClickListener(v -> new AlertDialog.Builder(this).setTitle(title)
+                .setSingleChoiceItems(labels, now[0], (dialog, which) -> {
+                    dialog.dismiss();
+                    now[0] = which;
+                    value.setText(labels[which]);
+                    pick.picked(which);
+                })
+                .show());
+        line.addView(value, new LinearLayout.LayoutParams(dp(160), dp(48)));
+        section.addView(line);
+        if (!help.isEmpty()) {
+            TextView about = new TextView(this);
+            about.setText(help);
+            about.setTextColor(0xFF999999);
+            about.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
+            section.addView(about);
+        }
+        return section;
+    }
+
     // ---- adding a game
 
     private void addGame() {
@@ -642,7 +1260,8 @@ public final class Launcher extends Activity {
     private static final String[] ROM_KINDS = {".3ds", ".cci", ".cia", ".zcci", ".zcia"};
     private static final int PROGRESS = 1, GAME_DONE = 2, FINISHED = 3;
     private ScrollView buildPage;
-    private Button buildButton;
+    /** the phone check passed, or built on anyway, not asked again. */
+    private boolean buildChecked;
     /** how many files a build compiles at once, from the phone check. */
     private int buildJobs = 1;
     private boolean building;
@@ -660,8 +1279,11 @@ public final class Launcher extends Activity {
 
     /** the phone check, then the build page: refused on a phone too weak, warned on one that may struggle. */
     private void buildGames() {
-        if (building || busyBuilding()) {
-            showBuild(true);
+        if (tab == BUILD) {
+            return;
+        }
+        if (buildChecked || building || busyBuilding()) {
+            showBuild();
             return;
         }
         String[] verdict;
@@ -678,23 +1300,19 @@ public final class Launcher extends Activity {
                     .setPositiveButton("OK", null).show();
         } else if ("warned".equals(verdict[0])) {
             new AlertDialog.Builder(this).setTitle("This phone may struggle to build games").setMessage(verdict[2] + ".")
-                    .setPositiveButton("Build anyway", (dialog, which) -> showBuild(true))
+                    .setPositiveButton("Build anyway", (dialog, which) -> {
+                        buildChecked = true;
+                        showBuild();
+                    })
                     .setNegativeButton("Cancel", null).show();
         } else {
-            showBuild(true);
+            buildChecked = true;
+            showBuild();
         }
     }
 
-    private void showBuild(boolean shown) {
-        devicePage.setVisibility(View.GONE);
-        deviceButton.setSelected(false);
-        buildPage.setVisibility(shown ? View.VISIBLE : View.GONE);
-        gamesPage.setVisibility(shown ? View.GONE : View.VISIBLE);
-        buildButton.setSelected(shown);
-        if (!shown) {
-            refresh();
-            return;
-        }
+    private void showBuild() {
+        showTab(BUILD);
         if (romList == null) {
             makeBuildPage();
             showList();
@@ -777,7 +1395,6 @@ public final class Launcher extends Activity {
             progressBox.addView(view);
         }
         page.addView(progressBox);
-        page.addView(button("Back to games", v -> showBuild(false)));
         buildPage.addView(page);
         // the folder chosen last time, while the app may still read it
         String last = prefs().getString("build_folder", null);
@@ -1008,7 +1625,7 @@ public final class Launcher extends Activity {
         // back from letting the app manage all files
         if (askedForFiles) {
             askedForFiles = false;
-            showDevice(true);
+            showSettings("Games and storage");
             refresh();
             // the games from before go there at once, none left behind to be added twice
             if (Environment.isExternalStorageManager() && gameProcess() == 0 && !busyBuilding()) {
@@ -1801,7 +2418,7 @@ public final class Launcher extends Activity {
         }
     }
 
-    // ---- the device
+    // ---- settings
 
     private SharedPreferences prefs() {
         return getSharedPreferences("launcher", Context.MODE_PRIVATE);
@@ -1811,27 +2428,63 @@ public final class Launcher extends Activity {
         return new File(new File(getFilesDir(), "config"), "one-screen");
     }
 
-    /** the Device page in the game list's place, or the list back. */
-    private void showDevice(boolean shown) {
-        buildPage.setVisibility(View.GONE);
-        buildButton.setSelected(false);
-        devicePage.setVisibility(shown ? View.VISIBLE : View.GONE);
-        gamesPage.setVisibility(shown ? View.GONE : View.VISIBLE);
-        deviceButton.setSelected(shown);
-        if (!shown) {
-            return;
+    private interface Fill {
+        void fill(LinearLayout page);
+    }
+
+    /** a page in Settings: its name, a line on what's in it, and what fills it. */
+    private static final class Category {
+        final String name, about;
+        final Fill fill;
+
+        Category(String name, String about, Fill fill) {
+            this.name = name;
+            this.about = about;
+            this.fill = fill;
         }
-        LinearLayout page = new LinearLayout(this);
-        page.setOrientation(LinearLayout.VERTICAL);
-        page.setPadding(0, 0, 0, dp(16));
+    }
+
+    /** Settings' pages, as listed. */
+    private List<Category> categories() {
+        return java.util.Arrays.asList(
+                new Category("Display", "Orientation, aspect ratio, resolution, smooth scaling, screens", this::display),
+                new Category("Controls", "Touch controls", this::controls),
+                new Category("Games and storage", "Where games are kept, the games' logs", this::storage),
+                new Category("About", "Pocket Native " + version() + (updateOut == null ? ", updates" : ", " + updateOut + " is out"), this::about));
+    }
+
+    /** Settings, the list of its pages, or the one named. */
+    private void showSettings(String name) {
+        int y = tab == SETTINGS && name != null && name.equals(category) ? settingsPage.getScrollY() : 0;
+        Category shown = null;
+        for (Category each : categories()) {
+            if (each.name.equals(name)) {
+                shown = each;
+            }
+        }
+        category = shown == null ? null : name;
+        showTab(SETTINGS);
+        LinearLayout page = page();
+        if (shown == null) {
+            page.addView(title("Settings", null));
+            for (Category each : categories()) {
+                page.addView(row(each.name, each.about, v -> showSettings(each.name)));
+            }
+        } else {
+            page.addView(title(shown.name, v -> showSettings(null)));
+            shown.fill.fill(page);
+        }
+        settingsPage.removeAllViews();
+        settingsPage.addView(page);
+        settingsPage.post(() -> settingsPage.scrollTo(0, y));
+    }
+
+    private void display(LinearLayout page) {
         String[] orientations = {"auto", "landscape", "portrait"};
         page.addView(choice("Orientation", "How games are held. Auto turns with the device.",
                 new String[] {"Auto", "Landscape", "Portrait"},
                 indexOf(orientations, prefs().getString("orientation", "auto")), true,
                 which -> prefs().edit().putString("orientation", orientations[which]).apply()));
-        page.addView(choice("Touch controls", "Buttons and a circle pad on the screen. They hide while a gamepad is used.",
-                new String[] {"On", "Off"}, "false".equals(setting("touch_controls", "true")) ? 1 : 0, true,
-                which -> putSetting("touch_controls", which == 0 ? "true" : "false")));
         String[] aspects = {"Original", "Integer", "FourThree", "SixteenTen", "SixteenNine", "Stretch"};
         page.addView(choice("Aspect ratio", "The screens' shape: as on the 3DS, scaled by whole pixels, the top one wider or narrower, or both stretched to fill.",
                 new String[] {"Original", "Integer scale", "4:3", "16:10", "16:9", "Stretch"},
@@ -1864,11 +2517,19 @@ public final class Launcher extends Activity {
                         }
                     }
                 }));
-        TextView note = new TextView(this);
-        note.setText("Changes take effect the next time a game starts. More settings are in the menu in game, the Menu button or Back, where Edit touch controls moves and sizes them.\n\nPocket Native " + version());
-        note.setTextColor(0xFF777777);
-        note.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
-        note.setPadding(dp(16), dp(20), dp(16), 0);
+        page.addView(note("Changes take effect the next time a game starts. More settings are in the menu in game, the Menu button or Back."));
+    }
+
+    private void controls(LinearLayout page) {
+        page.addView(choice("Touch controls", "Buttons and a circle pad on the screen. They hide while a gamepad is used.",
+                new String[] {"On", "Off"}, "false".equals(setting("touch_controls", "true")) ? 1 : 0, true,
+                which -> putSetting("touch_controls", which == 0 ? "true" : "false")));
+        page.addView(note("Changes take effect the next time a game starts. More settings are in the menu in game, the Menu button or Back, where Edit touch controls moves and sizes them."));
+    }
+
+    private void storage(LinearLayout page) {
+        List<File> volumes = volumes();
+        page.addView(help(volumes.isEmpty() ? "There's no storage to put games on." : "New games go in " + new File(volumes.get(0), "games").getPath()));
         page.addView(Environment.isExternalStorageManager()
                 ? button("Move games into the PocketNative folder", v -> {
                     if (gameProcess() != 0 || busyBuilding()) {
@@ -1883,11 +2544,107 @@ public final class Launcher extends Activity {
                             askedForFiles = true;
                             startActivity(new Intent(android.provider.Settings.ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION, Uri.parse("package:" + getPackageName())));
                         })
-                        .setNegativeButton("Cancel", null).show()));
-        page.addView(button("Copy game logs to Downloads", v -> copyLogs()));
-        page.addView(note);
-        devicePage.removeAllViews();
-        devicePage.addView(page);
+                        .setNegativeButton("Cancel", null).show()), across());
+        page.addView(help("Games and their saves in a PocketNative folder on your storage, where a file manager can reach them."));
+        page.addView(button("Copy game logs to Downloads", v -> copyLogs()), across());
+        page.addView(help("The last played game's logs, as pocket-native-logs.txt, to send with a report."));
+    }
+
+    private void about(LinearLayout page) {
+        TextView name = text("Pocket Native " + version(), 17, Color.WHITE);
+        name.setPadding(dp(16), dp(16), dp(16), 0);
+        page.addView(name);
+        if (updateOut != null) {
+            page.addView(help("Pocket Native " + updateOut + " is out."));
+            Button update = button("Update", v -> update());
+            update.setBackground(highlight(BLUE, LIGHT_BLUE));
+            page.addView(update, across());
+        } else {
+            page.addView(button("Look for an update", v -> update()), across());
+        }
+        page.addView(help("Downloads the newest release from GitHub and installs it, after asking. Your games and saves stay."));
+    }
+
+    // ---- the pages' parts
+
+    private LinearLayout page() {
+        LinearLayout page = new LinearLayout(this);
+        page.setOrientation(LinearLayout.VERTICAL);
+        page.setPadding(0, 0, 0, dp(24));
+        return page;
+    }
+
+    /** a page's name, with Back before it on a page under another. */
+    private View title(String words, View.OnClickListener back) {
+        LinearLayout row = new LinearLayout(this);
+        row.setOrientation(LinearLayout.HORIZONTAL);
+        row.setGravity(Gravity.CENTER_VERTICAL);
+        row.setPadding(dp(16), dp(8), dp(16), dp(4));
+        if (back != null) {
+            LinearLayout.LayoutParams params = new LinearLayout.LayoutParams(dp(88), dp(40));
+            params.setMargins(0, 0, dp(12), 0);
+            row.addView(button("Back", back), params);
+        }
+        TextView name = text(words, 22, Color.WHITE);
+        name.setMaxLines(2);
+        name.setEllipsize(android.text.TextUtils.TruncateAt.END);
+        row.addView(name, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1));
+        return row;
+    }
+
+    /** a line that opens a page: its name, and what's there under it. */
+    private View row(String name, String about, View.OnClickListener open) {
+        LinearLayout box = new LinearLayout(this);
+        box.setOrientation(LinearLayout.VERTICAL);
+        LinearLayout row = new LinearLayout(this);
+        row.setOrientation(LinearLayout.VERTICAL);
+        row.setGravity(Gravity.CENTER_VERTICAL);
+        row.setPadding(dp(16), dp(10), dp(16), dp(10));
+        row.setMinimumHeight(dp(64));
+        row.setBackground(highlight(Color.TRANSPARENT));
+        row.setFocusable(true);
+        row.setClickable(true);
+        row.setOnClickListener(open);
+        TextView title = text(name, 18, Color.WHITE);
+        title.setPadding(0, 0, 0, 0);
+        row.addView(title);
+        if (!about.isEmpty()) {
+            TextView under = text(about, 13, 0xFF999999);
+            under.setPadding(0, dp(2), 0, 0);
+            row.addView(under);
+        }
+        box.addView(row);
+        View line = new View(this);
+        line.setBackgroundColor(0xFF202020);
+        box.addView(line, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 1));
+        return box;
+    }
+
+    /** a button across the page, in from its edges. */
+    private LinearLayout.LayoutParams across() {
+        LinearLayout.LayoutParams params = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(48));
+        params.setMargins(dp(16), dp(16), dp(16), 0);
+        return params;
+    }
+
+    /** what a button or a page is for, small and grey. */
+    private TextView help(String words) {
+        TextView view = text(words, 13, 0xFF999999);
+        view.setPadding(dp(16), dp(6), dp(16), 0);
+        return view;
+    }
+
+    private TextView note(String words) {
+        TextView view = text(words, 13, 0xFF777777);
+        view.setPadding(dp(16), dp(20), dp(16), 0);
+        return view;
+    }
+
+    /** a group of settings' name. */
+    private TextView heading(String words) {
+        TextView view = text(words, 15, LIGHT_BLUE);
+        view.setPadding(dp(16), dp(24), dp(16), 0);
+        return view;
     }
 
     /**
@@ -1977,7 +2734,9 @@ public final class Launcher extends Activity {
         about.setText(help);
         about.setTextColor(0xFF999999);
         about.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
-        section.addView(about);
+        if (!help.isEmpty()) {
+            section.addView(about);
+        }
         List<Button> buttons = new ArrayList<>();
         // as many to a row as fit at 110dp each, the rows even
         int fit = Math.max(2, (getResources().getConfiguration().screenWidthDp - 32) / 110);
@@ -2061,17 +2820,23 @@ public final class Launcher extends Activity {
     public void onConfigurationChanged(Configuration changed) {
         super.onConfigurationChanged(changed);
         // turned: the choices laid out again for the new width
-        if (devicePage.getVisibility() == View.VISIBLE) {
-            showDevice(true);
+        if (tab == SETTINGS) {
+            showSettings(category);
+        } else if (tab == GAMES && shownGame != null) {
+            showGame(shownGame, gamePart);
         }
     }
 
     @Override
     public void onBackPressed() {
-        if (devicePage.getVisibility() == View.VISIBLE) {
-            showDevice(false);
-        } else if (buildPage.getVisibility() == View.VISIBLE) {
-            showBuild(false);
+        if (tab == GAMES && shownGame != null && gamePart != null) {
+            showGame(shownGame, null);
+        } else if (tab == SETTINGS && category != null) {
+            showSettings(null);
+        } else if (tab != GAMES || shownGame != null) {
+            shownGame = null;
+            showTab(GAMES);
+            refresh();
         } else {
             super.onBackPressed();
         }
@@ -2107,32 +2872,59 @@ public final class Launcher extends Activity {
         }
     }
 
+    /** the latest release on GitHub: its version, and its app's address, null when it has none. */
+    private static String[] latestRelease() throws Exception {
+        HttpURLConnection connection = (HttpURLConnection) new URL(RELEASES).openConnection();
+        connection.setRequestProperty("Accept", "application/vnd.github+json");
+        JSONObject release;
+        try (InputStream in = connection.getInputStream()) {
+            java.io.ByteArrayOutputStream text = new java.io.ByteArrayOutputStream();
+            byte[] buffer = new byte[8192];
+            int read;
+            while ((read = in.read(buffer)) > 0) {
+                text.write(buffer, 0, read);
+            }
+            release = new JSONObject(text.toString("UTF-8"));
+        }
+        String latest = release.getString("tag_name").replaceFirst("^v", "");
+        String apk = null;
+        JSONArray assets = release.getJSONArray("assets");
+        for (int i = 0; i < assets.length(); i++) {
+            JSONObject asset = assets.getJSONObject(i);
+            if (asset.getString("name").endsWith(".apk")) {
+                apk = asset.getString("browser_download_url");
+            }
+        }
+        return new String[] {latest, apk};
+    }
+
+    /** a newer release with an app looked for as the launcher opens, Update in the bar when there is one. */
+    private void lookForUpdate() {
+        new Thread(() -> {
+            try {
+                String[] release = latestRelease();
+                if (release[1] != null && newer(release[0], version())) {
+                    runOnUiThread(() -> {
+                        updateOut = release[0];
+                        updateBar.setVisibility(View.VISIBLE);
+                        if (tab == SETTINGS) {
+                            showSettings(category);
+                        }
+                    });
+                }
+            } catch (Exception ignored) {
+                // offline: Settings, About looks again
+            }
+        }).start();
+    }
+
     private void update() {
         Toast.makeText(this, "Looking for a new version...", Toast.LENGTH_SHORT).show();
         new Thread(() -> {
             String message = null;
             try {
-                HttpURLConnection connection = (HttpURLConnection) new URL(RELEASES).openConnection();
-                connection.setRequestProperty("Accept", "application/vnd.github+json");
-                JSONObject release;
-                try (InputStream in = connection.getInputStream()) {
-                    java.io.ByteArrayOutputStream text = new java.io.ByteArrayOutputStream();
-                    byte[] buffer = new byte[8192];
-                    int read;
-                    while ((read = in.read(buffer)) > 0) {
-                        text.write(buffer, 0, read);
-                    }
-                    release = new JSONObject(text.toString("UTF-8"));
-                }
-                String latest = release.getString("tag_name").replaceFirst("^v", "");
-                String apk = null;
-                JSONArray assets = release.getJSONArray("assets");
-                for (int i = 0; i < assets.length(); i++) {
-                    JSONObject asset = assets.getJSONObject(i);
-                    if (asset.getString("name").endsWith(".apk")) {
-                        apk = asset.getString("browser_download_url");
-                    }
-                }
+                String[] release = latestRelease();
+                String latest = release[0], apk = release[1];
                 if (!newer(latest, version())) {
                     message = "Pocket Native " + version() + " is the latest";
                 } else if (apk == null) {
