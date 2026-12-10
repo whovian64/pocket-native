@@ -397,6 +397,11 @@ fn unmap_memory_block(system: &mut System) {
     if let Some(object) = system.kernel.resolve(handle) {
         if let Some(KObject::SharedMemory(block)) = system.kernel.objects.get(object) {
             let size = block.size;
+            // no more interrupts posted there, one posted to it unmapped spun
+            // forever: Dragon Quest VII
+            if block.name == "GSP" && system.services.gsp.shared_memory_address == addr {
+                system.services.gsp.shared_memory_address = 0;
+            }
             system.memory.unmap(addr, size);
         }
     }

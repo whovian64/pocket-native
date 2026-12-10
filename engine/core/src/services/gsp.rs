@@ -644,6 +644,20 @@ mod tests {
     /// maps the GSP shared memory block and points shared_memory_address
     /// at it, the way svcMapMemoryBlock does for a real title, so a test
     /// can write into the FrameBufferInfo table the way a game would.
+    /// an interrupt after the title unmapped the block, as Dragon Quest VII
+    /// does, spun forever
+    #[test]
+    fn interrupt_after_unmap() {
+        let (mut system, vaddr) = system_with_mapped_gsp_shm();
+        let object = system.services.gsp.shared_memory.unwrap();
+        system.cpu.regs[0] = system.kernel.handles.create(&mut system.kernel.objects, object, "GSP shared memory");
+        system.cpu.regs[1] = vaddr;
+        crate::kernel::svc::dispatch(&mut system, 0x20);
+        signal_interrupt(&mut system, InterruptId::Psc0);
+        signal_interrupt(&mut system, InterruptId::Psc0);
+        assert_eq!(system.services.gsp.shared_memory_address, 0);
+    }
+
     fn system_with_mapped_gsp_shm() -> (System, u32) {
         let mut system = System::new(Config::default());
         let object = ensure_shared_memory(&mut system);
@@ -724,3 +738,4 @@ mod tests {
         let _ = vaddr;
     }
 }
+
