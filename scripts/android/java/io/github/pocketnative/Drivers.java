@@ -19,6 +19,7 @@ import java.util.Collections;
 import java.util.Enumeration;
 import java.util.List;
 import java.util.zip.ZipEntry;
+import java.util.zip.ZipException;
 import java.util.zip.ZipFile;
 import org.json.JSONException;
 import org.json.JSONObject;
@@ -43,6 +44,13 @@ final class Drivers {
     private static final String NAME = "[A-Za-z0-9_][A-Za-z0-9._-]*";
 
     private Drivers() {
+    }
+
+    /** a file that isn't a driver, as against one that could not be read or kept. */
+    static final class NotDriver extends IOException {
+        NotDriver(String why) {
+            super(why);
+        }
     }
 
     static File dir(Context context) {
@@ -149,7 +157,7 @@ final class Drivers {
             } else if (head.length == 4 && head[0] == 0x7f && head[1] == 'E' && head[2] == 'L' && head[3] == 'F') {
                 meta = fromLibrary(part, fileName, incoming);
             } else {
-                throw new IOException("it is neither a driver zip nor a .so");
+                throw new NotDriver("it is neither a driver zip nor a .so");
             }
             String name = folderName(meta.optString("name", ""));
             if (name.isEmpty()) {
@@ -168,7 +176,9 @@ final class Drivers {
             }
             return free;
         } catch (JSONException error) {
-            throw new IOException("its meta.json is not one adrenotools reads, " + error.getMessage());
+            throw new NotDriver("its meta.json is not one adrenotools reads, " + error.getMessage());
+        } catch (ZipException error) {
+            throw new NotDriver("the zip does not read, " + error.getMessage());
         } finally {
             part.delete();
             Launcher.deleteAll(incoming);
@@ -184,7 +194,7 @@ final class Drivers {
     private static JSONObject fromZip(File zipped, File to) throws IOException, JSONException {
         try (ZipFile zip = new ZipFile(zipped)) {
             if (zip.size() > 1024) {
-                throw new IOException("the zip has more files than a driver");
+                throw new NotDriver("the zip has more files than a driver");
             }
             String folder = null;
             List<ZipEntry> entries = new ArrayList<>();
@@ -192,7 +202,7 @@ final class Drivers {
                 ZipEntry entry = all.nextElement();
                 String path = entry.getName();
                 if (path.startsWith("/") || path.contains("\\") || path.contains(":") || ("/" + path + "/").contains("/../")) {
-                    throw new IOException("the zip has a path out of it, " + path);
+                    throw new NotDriver("the zip has a path out of it, " + path);
                 }
                 entries.add(entry);
                 if (path.endsWith("meta.json") && (path.equals("meta.json") || path.indexOf('/') == path.length() - "/meta.json".length())) {
@@ -203,7 +213,7 @@ final class Drivers {
                 }
             }
             if (folder == null) {
-                throw new IOException("the zip has no meta.json");
+                throw new NotDriver("the zip has no meta.json");
             }
             ZipEntry metaEntry = zip.getEntry(folder + "meta.json");
             byte[] metaBytes;
@@ -213,7 +223,7 @@ final class Drivers {
             JSONObject meta = new JSONObject(new String(metaBytes, StandardCharsets.UTF_8));
             String library = meta.getString("libraryName");
             if (!plainLibrary(library)) {
-                throw new IOException("its libraryName is not a library's name, " + library);
+                throw new NotDriver("its libraryName is not a library's name, " + library);
             }
             to.mkdirs();
             try (OutputStream out = new FileOutputStream(new File(to, "meta.json"))) {
@@ -232,7 +242,7 @@ final class Drivers {
                 checkLibrary(file);
             }
             if (!new File(to, library).isFile()) {
-                throw new IOException("the zip has no " + library);
+                throw new NotDriver("the zip has no " + library);
             }
             // the library and the ones beside it it needs, nothing else
             List<String> kept = new ArrayList<>();
@@ -282,7 +292,7 @@ final class Drivers {
                 break;
             }
         } catch (RuntimeException error) {
-            throw new IOException(library.getName() + " is not a library that loads");
+            throw new NotDriver(library.getName() + " is not a library that loads");
         }
         return names;
     }
@@ -329,7 +339,7 @@ final class Drivers {
         byte[] head = read(file, 20);
         boolean elf = head.length == 20 && head[0] == 0x7f && head[1] == 'E' && head[2] == 'L' && head[3] == 'F';
         if (!elf || head[4] != 2 || ((head[18] & 0xff) | (head[19] & 0xff) << 8) != ARM64) {
-            throw new IOException(file.getName() + " is not a 64-bit ARM library");
+            throw new NotDriver(file.getName() + " is not a 64-bit ARM library");
         }
     }
 
@@ -353,7 +363,7 @@ final class Drivers {
             while ((read = in.read(buffer)) > 0) {
                 done += read;
                 if (done > most) {
-                    throw new IOException("it is bigger than a driver should be");
+                    throw new NotDriver("it is bigger than a driver should be");
                 }
                 out.write(buffer, 0, read);
             }
