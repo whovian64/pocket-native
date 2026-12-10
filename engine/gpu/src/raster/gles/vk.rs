@@ -258,9 +258,13 @@ struct VkRing {
 }
 
 impl VkRing {
-    fn touch(&mut self, at: usize, serial: u64) {
-        let quarter = at / (self.buffer.size as usize / 4);
-        self.serials[quarter] = self.serials[quarter].max(serial);
+    /// whether what went in at `at` on lap `laps` can be used again: only in
+    /// the quarter being filled, whose serial is set as it is left. one used
+    /// again further back held its quarter to the open commands, and the ring
+    /// doubled each time it came round to it, 8 MiB to 512 in a minute
+    fn holds(&self, laps: u64, at: usize) -> bool {
+        let quarter = self.buffer.size as usize / 4;
+        laps == self.laps && at / quarter == self.offset.saturating_sub(1) / quarter
     }
 
     fn new(device: &Device, size: usize, usage: vk::BufferUsageFlags, align: usize) -> Result<VkRing, String> {
@@ -1259,13 +1263,9 @@ impl VkExec {
             self.atomic(texture.0)?;
         }
         let device = &self.device;
-        let serial = self.recorder.serial;
         if let Some((id, bytes)) = &job.tables {
-            match self.table_sets.get(id).filter(|(laps, _)| *laps == self.tables.laps) {
-                Some(&(_, at)) => {
-                    self.tables.touch(at, serial);
-                    self.tables_at = at;
-                }
+            match self.table_sets.get(id).filter(|&&(laps, at)| self.tables.holds(laps, at)) {
+                Some(&(_, at)) => self.tables_at = at,
                 None => {
                     let at = self.tables.push(device, &mut self.recorder, bytes, 0)?;
                     if self.table_sets.len() > 1024 {
@@ -1276,11 +1276,8 @@ impl VkExec {
                 }
             }
         }
-        let draw_at = match self.last_uniforms.filter(|&(hash, laps, _)| hash == job.uniforms_hash && laps == self.uniforms.laps) {
-            Some((.., at)) => {
-                self.uniforms.touch(at, serial);
-                at
-            }
+        let draw_at = match self.last_uniforms.filter(|&(hash, laps, at)| hash == job.uniforms_hash && self.uniforms.holds(laps, at)) {
+            Some((.., at)) => at,
             None => {
                 let at = self.uniforms.push(device, &mut self.recorder, word_bytes(&job.uniforms), 0)?;
                 self.last_uniforms = Some((job.uniforms_hash, self.uniforms.laps, at));
@@ -1304,11 +1301,8 @@ impl VkExec {
                 (None, None)
             }
             Submit::Shaded { uniforms, uniforms_hash, attributes, indices, count, resident_indices, .. } => {
-                let shading_at = match self.last_shading.filter(|&(hash, laps, _)| hash == *uniforms_hash && laps == self.shading.laps) {
-                    Some((.., at)) => {
-                        self.shading.touch(at, serial);
-                        at
-                    }
+                let shading_at = match self.last_shading.filter(|&(hash, laps, at)| hash == *uniforms_hash && self.shading.holds(laps, at)) {
+                    Some((.., at)) => at,
                     None => {
                         let at = self.shading.push(device, &mut self.recorder, word_bytes(uniforms), 0)?;
                         self.last_shading = Some((*uniforms_hash, self.shading.laps, at));
@@ -1377,11 +1371,8 @@ impl VkExec {
                     match arrays[slot] {
                         Some((at, stride)) => (offsets[slot], strides[slot]) = (at as u64, stride as u64),
                         None => {
-                            let at = match self.current_at[slot].filter(|&(laps, _)| laps == self.inputs.laps) {
-                                Some((_, at)) => {
-                                    self.inputs.touch(at, serial);
-                                    at
-                                }
+                            let at = match self.current_at[slot].filter(|&(laps, at)| self.inputs.holds(laps, at)) {
+                                Some((_, at)) => at,
                                 None => {
                                     let mut bytes = [0u8; 16];
                                     for (word, value) in bytes.chunks_exact_mut(4).zip(self.current[slot]) {
