@@ -267,6 +267,9 @@ pub fn finish(kit: &Kit, prepared: &Prepared, events: &(dyn Fn(Event) + Sync)) -
         }
     }
     let _ = std::fs::remove_dir_all(kit.work.join("zig-cache"));
+    // the game's sources, objects and unstripped library, never read again:
+    // 2.2 GB of them for smash
+    let _ = std::fs::remove_dir_all(kit.work.join("recomp").join(id));
     Ok(())
 }
 
