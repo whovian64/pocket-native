@@ -204,7 +204,7 @@ pub fn read_pad(path: String, name: String, pad: Arc<Mutex<Pad>>) {
     pad.lock().unwrap().osh_pb = osh_pb;
     // an RK3562 pad with no R2 button: its Hall triggers on ABS_Z and ABS_RZ
     // alone, maybe why R2 never touched on the RG52 Mini under AURKNIX (#131)
-    let analog_triggers = rk3562 && !has_bit(&keys, R2);
+    let analog_triggers = rk3562 && !keys.is_empty() && !has_bit(&keys, R2);
     log::info!(
         "buttons from {name}{}",
         if h700 {

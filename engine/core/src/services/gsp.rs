@@ -641,9 +641,6 @@ mod tests {
         assert_eq!(physical_to_virtual(&system, 0x315B_8810), 0x315B_8810);
     }
 
-    /// maps the GSP shared memory block and points shared_memory_address
-    /// at it, the way svcMapMemoryBlock does for a real title, so a test
-    /// can write into the FrameBufferInfo table the way a game would.
     /// an interrupt after the title unmapped the block, as Dragon Quest VII
     /// does, spun forever
     #[test]
@@ -658,6 +655,9 @@ mod tests {
         assert_eq!(system.services.gsp.shared_memory_address, 0);
     }
 
+    /// maps the GSP shared memory block and points shared_memory_address
+    /// at it, the way svcMapMemoryBlock does for a real title, so a test
+    /// can write into the FrameBufferInfo table the way a game would.
     fn system_with_mapped_gsp_shm() -> (System, u32) {
         let mut system = System::new(Config::default());
         let object = ensure_shared_memory(&mut system);
