@@ -737,11 +737,15 @@ public final class Launcher extends Activity {
                 }
             }
             Toml.Table buttons = file.table("buttons");
-            List<String[]> cheats = cheats(game);
+            List<Cheats.Cheat> cheats = new ArrayList<>();
+            try {
+                cheats = cheats(game).list;
+            } catch (IOException error) {
+                // no row for them
+            }
             int on = 0;
-            for (String[] cheat : cheats) {
-                Toml.Entry set = file.get("cheats", cheat[0]);
-                on += "true".equals(set != null ? set.raw : cheat[1]) ? 1 : 0;
+            for (Cheats.Cheat cheat : cheats) {
+                on += cheat.enabled ? 1 : 0;
             }
             View line = new View(this);
             line.setBackgroundColor(0xFF202020);
@@ -759,7 +763,9 @@ public final class Launcher extends Activity {
             prefs().edit().putString("cheats_for", game.getPath()).apply();
             startActivityForResult(openable(), IMPORT_CHEATS);
         }), across());
-        page.addView(help("A .txt of cheats as Citra and Azahar keep them, put in the game's folder as cheats/" + game.getName() + ".txt, after any there already. Cheats turns them on."));
+        page.addView(help("A Citra or Azahar cheat file."));
+        page.addView(button("Add cheats", v -> addCheats(game)), across());
+        page.addView(help("Type or paste Gateway codes."));
         page.addView(button("Add to the home screen", v -> pin(game)), across());
         page.addView(button("Copy to a handheld or another phone", v -> copyGame(game)), across());
         page.addView(button("Delete", v -> deleteGame(game)), across());
@@ -982,18 +988,145 @@ public final class Launcher extends Activity {
 
     private void cheatsPage(LinearLayout page, File game) {
         page.addView(title("Cheats", v -> showGame(game, null)));
-        page.addView(help(name(game) + ": the codes in its folder's cheats.txt and cheats/" + game.getName() + ".txt, as Citra and Azahar write them. On writes a cheat into the game's memory every frame, some only while a button is held. Ones that change the game's own code do nothing."));
-        String locked = locked(game);
-        Toml file = locked == null ? readGame(game) : null;
-        if (file == null) {
-            page.addView(help(locked != null ? locked : CANT));
+        page.addView(help("Gateway codes in cheats/" + game.getName() + ".txt."));
+        List<Cheats.Cheat> list;
+        try {
+            list = cheats(game).list;
+        } catch (IOException error) {
+            page.addView(help(error.getMessage()));
             return;
         }
-        for (String[] cheat : cheats(game)) {
-            Toml.Entry set = file.get("cheats", cheat[0]);
-            page.addView(choice(cheat[0], "", new String[] {"Off", "On"}, "true".equals(set != null ? set.raw : cheat[1]) ? 1 : 0, true,
-                    which -> setGame(game, change -> change.set("cheats", cheat[0], which == 1 ? "true" : "false"))));
+        for (int i = 0; i < list.size(); i++) {
+            int index = i;
+            String name = list.get(i).name;
+            page.addView(choice(name, "", new String[] {"Off", "On"}, list.get(i).enabled ? 1 : 0, true, which -> {
+                String said = changeCheats(game, cheats -> {
+                    Cheats.Cheat cheat = index < cheats.list.size() ? cheats.list.get(index) : null;
+                    if (cheat != null && cheat.name.equals(name)) {
+                        cheats.changed |= cheat.enabled != (which == 1);
+                        cheat.enabled = which == 1;
+                    }
+                    return null;
+                });
+                if (said != null) {
+                    Toast.makeText(this, said, Toast.LENGTH_LONG).show();
+                    showGame(game, gamePart);
+                }
+            }));
         }
+    }
+
+    /** a game's cheats as its next start takes them, an IOException saying why where they can't be changed here now. */
+    private Cheats cheats(File game) throws IOException {
+        if (playing(game)) {
+            throw new IOException("Close the game first");
+        }
+        Toml file = Toml.read(gameSettings(game), false);
+        Toml.Table table = file == null ? null : file.table("cheats");
+        java.util.Map<String, Boolean> switched = new java.util.HashMap<>();
+        for (Toml.Entry entry : table == null ? new ArrayList<Toml.Entry>() : table.entries) {
+            if (!entry.raw.matches("true|false")) {
+                throw new IOException(CANT);
+            }
+            switched.put(entry.key, entry.raw.equals("true"));
+        }
+        if (file == null || file.get(null, "cheats") != null) {
+            throw new IOException(CANT);
+        }
+        return Cheats.read(game, switched);
+    }
+
+    /**
+     * a change to a game's cheats, saved at once with what its next start
+     * would take in, the switches its settings kept gone with it: what came
+     * of it, or why it couldn't be made.
+     */
+    private String changeCheats(File game, java.util.function.Function<Cheats, String> change) {
+        try {
+            Cheats cheats = cheats(game);
+            String said = change.apply(cheats);
+            cheats.save();
+            Toml file = Toml.read(gameSettings(game), false);
+            if (file != null && file.table("cheats") != null) {
+                file.removeTable("cheats");
+                file.write(gameSettings(game));
+            }
+            return said;
+        } catch (IOException | IllegalStateException error) {
+            return error.getMessage();
+        }
+    }
+
+    /** cheats typed or pasted in, as the menu in game adds them: a name for codes alone, and what goes in shown first. */
+    private void addCheats(File game) {
+        Cheats have;
+        try {
+            have = cheats(game);
+        } catch (IOException error) {
+            Toast.makeText(this, error.getMessage(), Toast.LENGTH_LONG).show();
+            return;
+        }
+        LinearLayout box = new LinearLayout(this);
+        box.setOrientation(LinearLayout.VERTICAL);
+        box.setPadding(dp(20), dp(8), dp(20), 0);
+        android.widget.EditText name = new android.widget.EditText(this);
+        name.setHint("Name");
+        name.setSingleLine(true);
+        android.widget.EditText codes = new android.widget.EditText(this);
+        codes.setHint("Codes");
+        codes.setTypeface(android.graphics.Typeface.MONOSPACE);
+        codes.setInputType(android.text.InputType.TYPE_CLASS_TEXT | android.text.InputType.TYPE_TEXT_FLAG_MULTI_LINE
+                | android.text.InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS);
+        codes.setMinLines(6);
+        codes.setGravity(Gravity.TOP | Gravity.START);
+        TextView said = text("", 13, 0xFF999999);
+        box.addView(name);
+        box.addView(codes);
+        box.addView(said);
+        ScrollView scroll = new ScrollView(this);
+        scroll.addView(box);
+        AlertDialog dialog = new AlertDialog.Builder(this).setTitle("Add cheats").setView(scroll)
+                .setNegativeButton("Cancel", null)
+                .setPositiveButton("Add", (shown, which) -> {
+                    String text = codes.getText().toString(), given = name.getText().toString();
+                    String result = changeCheats(game, cheats -> {
+                        int added = cheats.add(cheats.typed(text, given));
+                        return added == 0 ? "No new cheats" : added + " added";
+                    });
+                    Toast.makeText(this, result, Toast.LENGTH_LONG).show();
+                    showGame(game, gamePart);
+                })
+                .show();
+        Runnable update = () -> {
+            Cheats.Typed typed = have.typed(codes.getText().toString(), name.getText().toString());
+            StringBuilder text = new StringBuilder(codes.length() == 0 ? "" : have.summary(typed));
+            for (int i = 0; i < Math.min(5, typed.notCodes.size()); i++) {
+                text.append('\n').append(typed.notCodes.get(i));
+            }
+            said.setText(text);
+            boolean going = false;
+            for (int i = 0; i < typed.list.size(); i++) {
+                going |= have.goesIn(typed, i);
+            }
+            dialog.getButton(AlertDialog.BUTTON_POSITIVE).setEnabled(going);
+        };
+        android.text.TextWatcher watcher = new android.text.TextWatcher() {
+            @Override
+            public void beforeTextChanged(CharSequence text, int start, int count, int after) {
+            }
+
+            @Override
+            public void onTextChanged(CharSequence text, int start, int before, int count) {
+            }
+
+            @Override
+            public void afterTextChanged(android.text.Editable text) {
+                update.run();
+            }
+        };
+        name.addTextChangedListener(watcher);
+        codes.addTextChangedListener(watcher);
+        update.run();
     }
 
     /** a game's own settings, data/settings.toml in its folder, which the menu in game sets. */
@@ -1117,57 +1250,7 @@ public final class Launcher extends Activity {
         showGame(game, gamePart);
     }
 
-    /** a game's cheats, its cheats.txt's and its cheats/<title id>.txt's, each once: its name, and whether its file has it on. */
-    private static List<String[]> cheats(File game) {
-        List<String[]> found = new ArrayList<>();
-        for (File file : new File[] {new File(game, "cheats.txt"), cheatsFile(game)}) {
-            try {
-                for (String[] cheat : cheats(utf8(readAll(file)))) {
-                    boolean seen = false;
-                    for (String[] other : found) {
-                        seen |= other[0].equals(cheat[0]);
-                    }
-                    if (!seen) {
-                        found.add(cheat);
-                    }
-                }
-            } catch (IOException error) {
-                // none, or not text, which the engine leaves out too
-            }
-        }
-        return found;
-    }
-
-    /** where imported cheats go, as Citra and Azahar keep them for a title. */
-    private static File cheatsFile(File game) {
-        return new File(new File(game, "cheats"), game.getName() + ".txt");
-    }
-
-    /** cheats as the engine reads them: a line's [name] starts one, *citra_enabled turns it on. */
-    private static List<String[]> cheats(String text) {
-        List<String[]> found = new ArrayList<>();
-        for (String line : text.split("\n")) {
-            line = trim(line);
-            if (line.length() >= 2 && line.startsWith("[") && line.endsWith("]")) {
-                found.add(new String[] {trim(line.substring(1, line.length() - 1)), "false"});
-            } else if (!found.isEmpty() && line.equals("*citra_enabled")) {
-                found.get(found.size() - 1)[1] = "true";
-            }
-        }
-        return found;
-    }
-
-    /** bytes as UTF-8, an IOException where they aren't, as the engine refuses such a file. */
-    private static String utf8(byte[] bytes) throws IOException {
-        return StandardCharsets.UTF_8.newDecoder().onMalformedInput(java.nio.charset.CodingErrorAction.REPORT)
-                .decode(java.nio.ByteBuffer.wrap(bytes)).toString();
-    }
-
-    /**
-     * a picked file of cheats into the game's folder, after a blank line when
-     * there are some already. what comes before its first cheat, which alone
-     * it had no use for, is left out, as after another's it would join that.
-     */
+    /** a picked file of cheats into the game's, the ones with names it doesn't have. */
     private String importCheats(Uri uri, File game) throws IOException {
         if (!new File(game, "game.3ds").isFile()) {
             throw new IOException("that game is not here any more");
@@ -1186,51 +1269,15 @@ public final class Launcher extends Activity {
         if (bytes.size() > (4 << 20)) {
             throw new IOException("that file is too big for cheats");
         }
-        String text = utf8(bytes.toByteArray());
-        if (text.startsWith("\uFEFF")) {
-            text = text.substring(1);
+        List<Cheats.Cheat> list = Cheats.parse(bytes.toByteArray());
+        if (list.isEmpty()) {
+            return "No cheats in that file";
         }
-        int count = cheats(text).size();
-        if (count == 0) {
-            return "No cheats in that file: each starts with its name in [brackets]";
-        }
-        int at = 0;
-        while (cheats(text.substring(at, text.indexOf('\n', at) < 0 ? text.length() : text.indexOf('\n', at) + 1)).isEmpty()) {
-            at = text.indexOf('\n', at) + 1;
-        }
-        text = text.substring(at);
-        File file = cheatsFile(game);
-        byte[] before = file.isFile() ? readAll(file) : new byte[0];
-        String gap = before.length == 0 ? "" : before[before.length - 1] == '\n' ? "\n" : "\n\n";
-        File part = new File(file.getPath() + ".part");
-        file.getParentFile().mkdirs();
-        try (FileOutputStream out = new FileOutputStream(part)) {
-            out.write(before);
-            out.write((gap + text).getBytes(StandardCharsets.UTF_8));
-            out.getFD().sync();
-        }
-        if (!part.renameTo(file)) {
-            part.delete();
-            throw new IOException("could not put them in place");
-        }
-        return count == 1 ? "Added a cheat" : "Added " + count + " cheats";
-    }
-
-    /** text with what Rust takes for whitespace gone from its ends, as the engine trims a line of cheats.txt. */
-    private static String trim(String text) {
-        int start = 0, end = text.length();
-        while (start < end && whitespace(text.charAt(start))) {
-            start++;
-        }
-        while (end > start && whitespace(text.charAt(end - 1))) {
-            end--;
-        }
-        return text.substring(start, end);
-    }
-
-    private static boolean whitespace(char c) {
-        return c >= 0x9 && c <= 0xD || c == ' ' || c == 0x85 || c == 0xA0 || c == 0x1680 || c >= 0x2000 && c <= 0x200A
-                || c == 0x2028 || c == 0x2029 || c == 0x202F || c == 0x205F || c == 0x3000;
+        return changeCheats(game, cheats -> {
+            int added = Cheats.merge(cheats.list, list);
+            cheats.changed |= added > 0;
+            return added == 0 ? "No new cheats" : added + " added";
+        });
     }
 
     /** whether the engine takes this phone for a strong one, which its defaults go by: what the phone check calls fine. null where the check isn't in the app. */
