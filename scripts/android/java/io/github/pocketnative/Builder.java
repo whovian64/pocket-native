@@ -30,8 +30,6 @@ import java.util.ArrayList;
 import java.security.DigestInputStream;
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
-import java.util.zip.ZipEntry;
-import java.util.zip.ZipInputStream;
 
 /**
  * Builds a game on the phone from a ROM, in a process of its own kept up by
@@ -49,10 +47,12 @@ public final class Builder extends Service {
 
     /** the error, or null when it built. */
     private static native String build(String[] paths, int jobs, boolean precache, Builder listener);
+    /** the error, or null when it unpacked. */
+    private static native String unpack(String from, String to);
 
     static final String LLVM = "18.1.8";
-    /** the zip's SHA-256, it being a program the app runs, packed in the app. */
-    private static final String LLVM_SHA256 = "081ace64ec1d34f510e39cac291d2a42f6bfe98e775d0bff76002d3d3b876614";
+    /** the archive's SHA-256, it being a program the app runs, packed in the app. */
+    private static final String LLVM_SHA256 = "4231acf7da2a290502cf2296f16fb27bb45531be0f692c9a91536a595b6b0116";
     private static final String CHANNEL = "build";
     private static final int SHOWN = 1;
     private static final long LOG_LIMIT = 4 << 20;
@@ -271,7 +271,9 @@ public final class Builder extends Service {
             return dir;
         }
         File part = new File(getFilesDir(), "llvm.part");
+        File packed = new File(getFilesDir(), "llvm.tar.zst");
         Launcher.deleteAll(part);
+        packed.delete();
         note("== unpacking the C compiler, LLVM " + LLVM + ", once");
         shown.setContentText("Unpacking the C compiler, once");
         getSystemService(NotificationManager.class).notify(SHOWN, shown.build());
@@ -283,36 +285,16 @@ public final class Builder extends Service {
         }
         InputStream source;
         try {
-            source = getAssets().open("llvm-" + LLVM + "-android.zip");
+            source = getAssets().open("llvm-" + LLVM + "-android.tar.zst");
         } catch (IOException error) {
             throw new IOException("this app was built without the C compiler, so it can't build games");
         }
         try (InputStream raw = new DigestInputStream(new BufferedInputStream(source), digest);
-             ZipInputStream zip = new ZipInputStream(raw)) {
-            String root = part.getCanonicalPath() + File.separator;
+             OutputStream file = new FileOutputStream(packed)) {
             byte[] buffer = new byte[1 << 16];
-            ZipEntry entry;
-            while ((entry = zip.getNextEntry()) != null) {
-                File to = new File(part, entry.getName());
-                if (!to.getCanonicalPath().startsWith(root)) {
-                    throw new IOException("the compiler's zip names a file outside it");
-                }
-                if (entry.isDirectory()) {
-                    to.mkdirs();
-                    continue;
-                }
-                to.getParentFile().mkdirs();
-                try (OutputStream file = new FileOutputStream(to)) {
-                    int read;
-                    while ((read = zip.read(buffer)) > 0) {
-                        file.write(buffer, 0, read);
-                    }
-                }
-                // Android loads code only from files that can't be written
-                to.setReadOnly();
-            }
-            while (raw.read(buffer) > 0) {
-                // the rest of the zip, for its digest
+            int read;
+            while ((read = raw.read(buffer)) > 0) {
+                file.write(buffer, 0, read);
             }
         }
         StringBuilder hex = new StringBuilder();
@@ -320,8 +302,14 @@ public final class Builder extends Service {
             hex.append(String.format("%02x", b));
         }
         if (!hex.toString().equals(LLVM_SHA256)) {
-            Launcher.deleteAll(part);
+            packed.delete();
             throw new IOException("the compiler packed in this app isn't the one it expects");
+        }
+        String error = unpack(packed.getPath(), part.getPath());
+        packed.delete();
+        if (error != null) {
+            Launcher.deleteAll(part);
+            throw new IOException(error);
         }
         for (String alias : new String[] {"clang", "ld.lld", "llvm-strip"}) {
             Os.symlink("llvm", new File(part, "bin/" + alias).getPath());

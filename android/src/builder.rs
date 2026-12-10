@@ -29,6 +29,66 @@ fn text(env: JNIEnv, text: &str) -> jstring {
     env.new_string(text).map_or(std::ptr::null_mut(), JString::into_raw)
 }
 
+/// unpacks the compiler the app came with, a tar in zstd at from, into to,
+/// its files read-only as Android runs code only from those. Answers the
+/// error, or null when it's unpacked.
+#[no_mangle]
+extern "system" fn Java_io_github_pocketnative_Builder_unpack<'a>(mut env: JNIEnv<'a>, _class: JClass<'a>, from: JString<'a>, to: JString<'a>) -> jstring {
+    let outcome = (|| -> Result<(), String> {
+        let from: String = env.get_string(&from).map_err(|e| e.to_string())?.into();
+        let to: String = env.get_string(&to).map_err(|e| e.to_string())?.into();
+        let file = std::fs::File::open(&from).map_err(|e| format!("{from}, {e}"))?;
+        let mut tar = ruzstd::decoding::StreamingDecoder::new(std::io::BufReader::new(file)).map_err(|e| e.to_string())?;
+        untar(&mut tar, Path::new(&to))
+    })();
+    match outcome {
+        Ok(()) => std::ptr::null_mut(),
+        Err(error) => text(env, &error),
+    }
+}
+
+fn untar(tar: &mut impl std::io::Read, to: &Path) -> Result<(), String> {
+    use std::os::unix::fs::PermissionsExt;
+    let failed = |e: std::io::Error| format!("unpacking the compiler, {e}");
+    fn at(path: &Path) -> impl Fn(std::io::Error) -> String + '_ {
+        move |e| format!("unpacking the compiler, {}, {e}", path.display())
+    }
+    let mut header = [0u8; 512];
+    loop {
+        tar.read_exact(&mut header).map_err(failed)?;
+        if header.iter().all(|&b| b == 0) {
+            return Ok(());
+        }
+        let field = |at: std::ops::Range<usize>| {
+            let field = &header[at];
+            String::from_utf8_lossy(&field[..field.iter().position(|&b| b == 0).unwrap_or(field.len())]).trim().to_owned()
+        };
+        let octal = |at| u64::from_str_radix(&field(at), 8).map_err(|_| "a size in the compiler's archive isn't a number".to_owned());
+        let name = match field(345..500) {
+            prefix if prefix.is_empty() => field(0..100),
+            prefix => format!("{prefix}/{}", field(0..100)),
+        };
+        if !Path::new(&name).components().all(|c| matches!(c, std::path::Component::Normal(_) | std::path::Component::CurDir)) {
+            return Err(format!("the compiler's archive names {name}, outside it"));
+        }
+        let path = to.join(Path::new(&name).components().filter(|c| matches!(c, std::path::Component::Normal(_))).collect::<std::path::PathBuf>());
+        let (size, mode) = (octal(124..136)?, octal(100..108)? as u32);
+        match header[156] {
+            b'5' => std::fs::create_dir_all(&path).map_err(at(&path))?,
+            b'0' | 0 => {
+                std::fs::create_dir_all(path.parent().unwrap_or(to)).map_err(at(&path))?;
+                let mut file = std::fs::File::create(&path).map_err(at(&path))?;
+                if std::io::copy(&mut std::io::Read::take(&mut *tar, size), &mut file).map_err(failed)? != size {
+                    return Err("the compiler's archive is cut short".to_owned());
+                }
+                std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode & 0o555)).map_err(at(&path))?;
+            }
+            kind => return Err(format!("the compiler's archive holds {name} of a kind not unpacked, {kind}")),
+        }
+        std::io::copy(&mut std::io::Read::take(&mut *tar, (512 - size % 512) % 512), &mut std::io::sink()).map_err(failed)?;
+    }
+}
+
 /// builds the game at paths[0], its folder going in paths[1]'s "Pocket
 /// Native", with the kit's titles at paths[2], working in paths[3], with
 /// the keys at paths[4] when not empty and the compiler in paths[5], the
