@@ -5060,6 +5060,16 @@ impl Gles {
         for surface in &mut self.surfaces {
             surface.checked = false;
         }
+        // the batch to the GPU now, as GL's driver sends it, rather than when
+        // something waits for it: a GPU left idle meanwhile clocks down
+        #[cfg(feature = "vulkan")]
+        if vulkan() {
+            self.worker.post_keeping(|| {
+                if let Err(error) = vk(|vk| vk.send()) {
+                    log::error!("Vulkan could not send a batch, {error}");
+                }
+            });
+        }
         self.flushes += 1;
         let flushes = self.flushes;
         if flushes.is_multiple_of(60) && std::env::var_os("ZAKURO_GLES_TIMES").is_some() {

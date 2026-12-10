@@ -28,6 +28,10 @@ const VK_STENCIL_OPS: [vk::StencilOp; 8] = [
 
 const TRIANGLES: [u8; 16] = [0xFF; 16];
 
+/// draws recorded before the next pass starts in a new submit: Mario Kart 7
+/// draws some 160 a frame in two or three passes
+const SUBMIT_DRAWS: u32 = 64;
+
 fn vk_error(what: &'static str) -> impl Fn(vk::Result) -> String {
     move |error| format!("could not {what}, {error}")
 }
@@ -143,6 +147,8 @@ struct Recorder {
     pass: Option<NonZeroU32>,
     pipeline: vk::Pipeline,
     cache: Cache,
+    /// draws and dispatches recorded since the last submit
+    recorded: u32,
 }
 
 #[derive(Default)]
@@ -165,7 +171,7 @@ impl Recorder {
     fn new(device: &Device) -> Result<Recorder, String> {
         let info = vk::CommandPoolCreateInfo::default().queue_family_index(device.family).flags(vk::CommandPoolCreateFlags::RESET_COMMAND_BUFFER);
         let pool = unsafe { device.device.create_command_pool(&info, None) }.map_err(vk_error("create a command pool"))?;
-        let mut recorder = Recorder { pool, command: vk::CommandBuffer::null(), serial: 1, done: 0, flying: VecDeque::new(), spare: Vec::new(), doomed: VecDeque::new(), pass: None, pipeline: vk::Pipeline::null(), cache: Cache::default() };
+        let mut recorder = Recorder { pool, command: vk::CommandBuffer::null(), serial: 1, done: 0, flying: VecDeque::new(), spare: Vec::new(), doomed: VecDeque::new(), pass: None, pipeline: vk::Pipeline::null(), cache: Cache::default(), recorded: 0 };
         recorder.begin(device)?;
         Ok(recorder)
     }
@@ -212,6 +218,7 @@ impl Recorder {
             self.flying.push_back((self.serial, fence, self.command));
         }
         self.serial += 1;
+        self.recorded = 0;
         self.retire(device, 0)?;
         self.begin(device)
     }
@@ -1077,6 +1084,7 @@ impl VkExec {
 
     /// a compute shader run over groups, reading images[0] and writing images[1].
     pub(super) fn dispatch(&mut self, program: glow::Program, images: [glow::Texture; 2], values: &[(&str, &[i32])], groups: (u32, u32)) -> Result<(), String> {
+        self.recorder.recorded += 1;
         for texture in images {
             self.flush_clears(|pending| pending == texture.0);
         }
@@ -1317,6 +1325,14 @@ impl VkExec {
     pub(super) fn clear(&mut self, texture: glow::Texture, kind: Kind, pixel: &[u8]) {
         self.clears.retain(|(old, ..)| *old != texture.0);
         self.clears.push((texture.0, kind, pixel.to_vec()));
+    }
+
+    /// what was recorded sent to the GPU, nothing waiting on it.
+    pub(super) fn send(&mut self) -> Result<(), String> {
+        if self.recorder.recorded == 0 {
+            return Ok(());
+        }
+        self.recorder.submit(&self.device)
     }
 
     pub(super) fn finish(&mut self) -> Result<(), String> {
@@ -1709,6 +1725,12 @@ impl VkExec {
         if self.clears.iter().any(|(texture, ..)| sampled().any(|bound| bound == *texture)) {
             self.flush_clears(|texture| sampled().any(|bound| bound == texture));
         }
+        // a long run of draws goes to the GPU between passes, as GL's drivers
+        // send theirs, to be drawn while the rest are recorded
+        if self.recorder.pass.is_none() && self.recorder.recorded >= SUBMIT_DRAWS {
+            self.recorder.submit(&self.device)?;
+        }
+        self.recorder.recorded += 1;
         let device = &self.device;
         let dynamic = device.dynamic.as_ref().ok_or("no extended dynamic state")?;
         let push = device.push.as_ref().ok_or("no push descriptors")?;
