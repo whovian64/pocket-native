@@ -949,6 +949,12 @@ pub fn vulkan_driver() -> (Option<PathBuf>, PathBuf) {
 /// an Android activity.
 pub static CLIPBOARD: std::sync::OnceLock<fn() -> Option<String>> = std::sync::OnceLock::new();
 
+/// the system's file picker for a Vulkan driver, from a program around the
+/// frontend that has one, an Android activity, false where it could not ask;
+/// how it went comes back through driver_picked.
+pub static PICK_DRIVER: std::sync::OnceLock<fn() -> bool> = std::sync::OnceLock::new();
+pub use menu::{driver_picked, Picked};
+
 /// what the software keyboard is up for: a title, the owner's name, cheat
 /// codes, and a name for codes typed alone.
 #[derive(Clone, Copy, PartialEq)]

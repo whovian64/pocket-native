@@ -26,7 +26,7 @@ use std::time::Duration;
 
 use android_activity::input::{Axis, InputEvent, KeyAction, Keycode, MotionAction};
 use android_activity::{AndroidApp, InputStatus, MainEvent, PollEvent};
-use jni::objects::{JClass, JObject, JValue};
+use jni::objects::{JClass, JObject, JString, JValue};
 use jni::sys::{jboolean, jfloat, jint, JNI_TRUE};
 use jni::{JNIEnv, JavaVM, NativeMethod};
 
@@ -91,6 +91,12 @@ fn android_main(app: AndroidApp) {
     VM.store(app.vm_as_ptr(), Ordering::Relaxed);
     let _ = pocket_native::BEFORE_EXIT.set(finish);
     let _ = pocket_native::CLIPBOARD.set(clipboard);
+    match register_picker(&app) {
+        Ok(()) => {
+            let _ = pocket_native::PICK_DRIVER.set(pick_driver);
+        }
+        Err(error) => log::warn!("no driver picker, {error}"),
+    }
     {
         let pad = pad.clone();
         let _ = std::thread::Builder::new().name("motion".into()).spawn(move || read_motion(&pad));
@@ -450,6 +456,58 @@ fn clipboard() -> Option<String> {
         let _ = env.exception_clear();
     }
     text.ok().flatten()
+}
+
+/// registers Game's driverPicked, which the menu's Import driver waits on.
+fn register_picker(app: &AndroidApp) -> Result<(), String> {
+    // SAFETY: the activity's VM and activity, which live as long as the app
+    let (vm, activity) = unsafe { (JavaVM::from_raw(app.vm_as_ptr().cast()).map_err(|e| e.to_string())?, JObject::from_raw(app.activity_as_ptr().cast())) };
+    let mut env = vm.attach_current_thread_permanently().map_err(|e| e.to_string())?;
+    let done = (|| -> jni::errors::Result<()> {
+        let class = env.get_object_class(&activity)?;
+        let method = NativeMethod { name: "driverPicked".into(), sig: "(ILjava/lang/String;)V".into(), fn_ptr: driver_picked as *mut c_void };
+        env.register_native_methods(&class, &[method])
+    })();
+    if env.exception_check().unwrap_or(false) {
+        let _ = env.exception_describe();
+        let _ = env.exception_clear();
+    }
+    done.map_err(|e| e.to_string())
+}
+
+/// the system's file picker for a driver, over the game, which goes on at
+/// once: false where it could not be asked.
+fn pick_driver() -> bool {
+    let (vm, activity) = (VM.load(Ordering::Relaxed), ACTIVITY.load(Ordering::Relaxed));
+    if vm.is_null() || activity.is_null() {
+        return false;
+    }
+    // SAFETY: the VM and activity android_main was given, which live as long
+    // as the app
+    let Ok(vm) = (unsafe { JavaVM::from_raw(vm.cast()) }) else { return false };
+    let Ok(mut env) = vm.attach_current_thread_permanently() else { return false };
+    let activity = unsafe { JObject::from_raw(activity.cast()) };
+    let asked = env.call_method(&activity, "pickDriver", "()V", &[]).is_ok();
+    if env.exception_check().unwrap_or(false) {
+        let _ = env.exception_clear();
+        return false;
+    }
+    asked
+}
+
+/// how Game's picker went: nothing picked, the driver going in, in under its
+/// folder's name, not a driver, or failed.
+extern "system" fn driver_picked(mut env: JNIEnv, _class: JClass, outcome: jint, name: JString) {
+    let name: Option<String> = if name.is_null() { None } else { env.get_string(&name).ok().map(Into::into) };
+    let picked = match (outcome, name) {
+        (0, _) => pocket_native::Picked::Nothing,
+        (1, _) => pocket_native::Picked::Installing,
+        (2, Some(name)) => pocket_native::Picked::Installed(name),
+        (3, _) => pocket_native::Picked::NotDriver,
+        _ => pocket_native::Picked::Failed,
+    };
+    log::info!("driver picked: {picked:?}");
+    pocket_native::driver_picked(picked);
 }
 
 /// the intent's "game" extra, the folder of the game to play.

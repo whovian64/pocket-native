@@ -2,6 +2,7 @@
 //! changes, A picks, B or FN goes back to the game.
 
 use std::collections::{BTreeMap, HashSet};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use crate::font::{rgba, Canvas};
@@ -59,6 +60,7 @@ enum Field {
     PlayCoins,
     Renderer,
     GpuDriver,
+    ImportDriver,
     Restart,
     Compatible,
     Defaults,
@@ -194,7 +196,7 @@ impl Page {
 impl Field {
     /// picked with A rather than changed with left and right.
     fn action(self) -> bool {
-        matches!(self, Field::Resume | Field::Reset | Field::Quit | Field::Restart | Field::Compatible | Field::Defaults | Field::Back | Field::EditControls | Field::Name | Field::Open(_) | Field::Unmap | Field::Import | Field::NoCheats | Field::Shortcut(_) | Field::Unbind | Field::Add | Field::Adding(_) | Field::NotCode(_) | Field::Save | Field::Edit)
+        matches!(self, Field::Resume | Field::Reset | Field::Quit | Field::Restart | Field::Compatible | Field::Defaults | Field::Back | Field::EditControls | Field::Name | Field::Open(_) | Field::Unmap | Field::Import | Field::NoCheats | Field::Shortcut(_) | Field::Unbind | Field::Add | Field::Adding(_) | Field::NotCode(_) | Field::Save | Field::Edit | Field::ImportDriver)
     }
 }
 
@@ -270,8 +272,8 @@ const BIND_COMBO: &str = "Hold the combo, then release. B to cancel.";
 /// displays with a screen on each; turning a panel the frontend drives
 /// itself, which an Android window does on its own; and power where the
 /// launcher gives a program for it; the renderer where the build has Vulkan
-/// and it did not fail to start, or is chosen, and the driver with Vulkan
-/// chosen and one to pick, on Android on an Adreno.
+/// and it did not fail to start, or is chosen, the driver with Vulkan
+/// chosen and one to pick, on Android on an Adreno, and adding one there.
 fn useful(field: Field, settings: &Settings) -> bool {
     match field {
         Field::TouchControls | Field::EditControls => crate::input::shared().is_some(),
@@ -280,15 +282,67 @@ fn useful(field: Field, settings: &Settings) -> bool {
         Field::Power => std::env::var_os("POCKET_NATIVE_POWER").is_some(),
         Field::Renderer => zakuro_gpu::vulkan_usable() || (zakuro_gpu::VULKAN_BUILT && settings.renderer == Renderer::Vulkan),
         Field::GpuDriver => useful(Field::Renderer, settings) && settings.renderer == Renderer::Vulkan && drivers().len() > 1 && (!cfg!(target_os = "android") || zakuro_gpu::adreno()),
+        Field::ImportDriver => adds_drivers(cfg!(target_os = "android"), zakuro_gpu::adreno(), settings),
         _ => true,
     }
 }
 
-/// the Vulkan drivers to pick from, read once.
-static DRIVERS: std::sync::OnceLock<Vec<(String, String)>> = std::sync::OnceLock::new();
+/// where a driver can be added: in the Android app on an Adreno, with
+/// Vulkan to draw with, whether or not one was added yet.
+fn adds_drivers(android: bool, adreno: bool, settings: &Settings) -> bool {
+    android && adreno && useful(Field::Renderer, settings)
+}
 
-fn drivers() -> &'static [(String, String)] {
-    DRIVERS.get_or_init(|| crate::settings::drivers(&crate::settings::drivers_dir(), cfg!(target_os = "android")))
+/// the Vulkan drivers to pick from, read again once one is added.
+static DRIVERS: Mutex<Option<Arc<Vec<(String, String)>>>> = Mutex::new(None);
+
+fn drivers() -> Arc<Vec<(String, String)>> {
+    let mut drivers = DRIVERS.lock().unwrap_or_else(PoisonError::into_inner);
+    drivers.get_or_insert_with(|| Arc::new(crate::settings::drivers(&crate::settings::drivers_dir(), cfg!(target_os = "android")))).clone()
+}
+
+/// a driver from the system's file picker, as far as it got: picked, being
+/// put in, then what came of it.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub enum Picked {
+    #[default]
+    Nothing,
+    Picking,
+    Installing,
+    Installed(String),
+    NotDriver,
+    Failed,
+}
+
+/// where the picker got to, and whether the menu has seen it since.
+static PICKED: Mutex<(Picked, bool)> = Mutex::new((Picked::Nothing, true));
+
+fn picked() -> std::sync::MutexGuard<'static, (Picked, bool)> {
+    PICKED.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// how the picker went, from the program around the frontend that shows
+/// it, for the menu's next frame.
+pub fn driver_picked(outcome: Picked) {
+    *picked() = (outcome, false);
+}
+
+/// what the picker came to, once.
+fn picked_news() -> Option<Picked> {
+    let mut picked = picked();
+    let seen = std::mem::replace(&mut picked.1, true);
+    (!seen).then(|| picked.0.clone())
+}
+
+/// the picker over the game, unless a driver is still going in.
+fn pick_driver() {
+    if picked().0 == Picked::Installing {
+        return;
+    }
+    *picked() = (Picked::Picking, true);
+    if !crate::PICK_DRIVER.get().is_some_and(|pick| pick()) {
+        *picked() = (Picked::Failed, true);
+    }
 }
 
 /// a page's sections, titled, with every field it has on any handheld.
@@ -310,7 +364,7 @@ fn every(page: Page, profile: &Profile) -> Vec<(&'static str, Vec<Field>)> {
         Page::Device => vec![
             ("Touch", vec![Field::TouchControls, Field::EditControls, Field::TouchSpeed, Field::Cursor]),
             ("Console", vec![Field::PlayCoins]),
-            ("Graphics", vec![Field::Renderer, Field::GpuDriver]),
+            ("Graphics", vec![Field::Renderer, Field::GpuDriver, Field::ImportDriver]),
             back,
         ],
         Page::Controls => vec![
@@ -505,6 +559,16 @@ fn label(field: Field, settings: &Settings, game: &GameSettings, profile: &Profi
         Field::PlayCoins => ("Play Coins", play_coins(settings).to_string()),
         Field::Renderer => ("Graphics API", if settings.renderer == Renderer::Vulkan { "Vulkan" } else { "OpenGL ES" }.into()),
         Field::GpuDriver => ("GPU driver", drivers().iter().find(|(name, _)| *name == settings.gpu_driver).map_or_else(|| settings.gpu_driver.clone(), |(_, label)| label.clone())),
+        Field::ImportDriver => {
+            let value = match picked().0 {
+                Picked::Nothing | Picked::Picking => "",
+                Picked::Installing => "Installing",
+                Picked::Installed(_) => "Installed",
+                Picked::NotDriver => "Not a driver",
+                Picked::Failed => "Failed",
+            };
+            ("Import driver", value.into())
+        }
         Field::Restart => ("Restart game", String::new()),
         Field::Compatible => ("Most compatible", String::new()),
         Field::Defaults => ("Reset to defaults", String::new()),
@@ -654,7 +718,7 @@ fn change(field: Field, by: isize, settings: &mut Settings, game: &mut GameSetti
         Field::Import => {
             crate::cheats::lock().import();
         }
-        Field::NoCheats | Field::Add | Field::Adding(_) | Field::NotCode(_) | Field::Save | Field::Edit => {}
+        Field::NoCheats | Field::Add | Field::Adding(_) | Field::NotCode(_) | Field::Save | Field::Edit | Field::ImportDriver => {}
         Field::Resume | Field::Reset | Field::Quit | Field::Restart | Field::Back | Field::EditControls | Field::Name | Field::Open(_) | Field::Layer | Field::Shortcut(_) => {}
     }
 }
@@ -699,6 +763,7 @@ fn help(field: Field, profile: &Profile) -> &str {
         Field::PlayCoins => "Play Coins for all games, 0 to 300. Some games need a restart.",
         Field::Renderer => "Vulkan may be faster on some devices. Needs a restart.",
         Field::GpuDriver => "Vulkan driver to use. Needs a restart.",
+        Field::ImportDriver => "Pick a driver .zip or .so file.",
         Field::Restart => "Restart the game to apply settings that need it.",
         Field::Compatible => "Turns off all speed hacks, then restart. If it helps, turn them back on one by one.",
         Field::Defaults => "Resets this game's advanced settings and frame skipping. Frame cap and power stay.",
@@ -868,6 +933,16 @@ impl Menu {
 
     /// the keys held this frame, d-pad presses repeating while held.
     pub fn input(&mut self, keys: &HashSet<u16>, settings: &mut Settings, game: &mut GameSettings, profile: &Profile) -> Action {
+        // a driver the picker put in, chosen
+        match picked_news() {
+            Some(Picked::Installed(name)) => {
+                *DRIVERS.lock().unwrap_or_else(PoisonError::into_inner) = None;
+                settings.gpu_driver = name;
+                return Action::Changed;
+            }
+            Some(_) => return Action::Redraw,
+            None => {}
+        }
         if self.binding.is_some() {
             return self.bind(keys, settings, game, Instant::now());
         }
@@ -946,6 +1021,10 @@ impl Menu {
                 Action::Redraw
             }
             Field::Add | Field::Edit => Action::TypeCheats,
+            Field::ImportDriver => {
+                pick_driver();
+                Action::Redraw
+            }
             // onto the first added, to turn it on
             Field::Save => {
                 let first = crate::cheats::lock().add();
@@ -1345,6 +1424,9 @@ mod tests {
     /// the tests that set the game's cheats, one at a time.
     static CHEATS: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
+    /// the tests that set the drivers listed or the picker's, one at a time.
+    static PICKER: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
     /// every field each page can have, on any handheld.
     fn everywhere(profile: &Profile) -> Vec<Field> {
         PAGES.into_iter().flat_map(|page| every(page, profile).into_iter().flat_map(|(_, fields)| fields)).collect()
@@ -1395,7 +1477,7 @@ mod tests {
         let settings = [
             Field::Layout, Field::Aspect, Field::Resolution, Field::Smooth, Field::Stretch, Field::Interpolate, Field::ShowFps, Field::ShowClock, Field::ShowBuilding, Field::ShowSaving, Field::Rotation,
             Field::FrameCap, Field::Power, Field::FrameSkip, Field::TouchSpeed, Field::Cursor, Field::Buttons, Field::LeftStick, Field::Dpad, Field::RightStick, Field::ReverseTiltX, Field::ReverseTiltY,
-            Field::TouchControls, Field::EditControls, Field::Language, Field::Region, Field::Name, Field::PlayCoins, Field::Renderer, Field::GpuDriver, Field::Resume, Field::Reset, Field::Quit, Field::Restart, Field::Compatible, Field::Defaults, Field::Unmap,
+            Field::TouchControls, Field::EditControls, Field::Language, Field::Region, Field::Name, Field::PlayCoins, Field::Renderer, Field::GpuDriver, Field::ImportDriver, Field::Resume, Field::Reset, Field::Quit, Field::Restart, Field::Compatible, Field::Defaults, Field::Unmap,
         ];
         for setting in settings {
             assert_eq!(fields.iter().filter(|&&field| field == setting).count(), 1, "{setting:?}");
@@ -1533,6 +1615,7 @@ mod tests {
     /// driver gone since showing its folder's name.
     #[test]
     fn the_renderer_and_driver_cycle() {
+        let _one = PICKER.lock().unwrap_or_else(PoisonError::into_inner);
         let (mut settings, mut game, profile) = (Settings::default(), GameSettings::default(), Profile::default());
         let mut renderers = Vec::new();
         for by in [1, 1, -1] {
@@ -1544,7 +1627,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("pn-menu-drivers-{}", std::process::id()));
         std::fs::create_dir_all(dir.join("mesa-25")).unwrap();
         std::fs::write(dir.join("mesa-25").join("meta.json"), r#"{"name": "Mesa Turnip", "driverVersion": "25.1.0", "libraryName": "libvulkan_freedreno.so"}"#).unwrap();
-        DRIVERS.set(crate::settings::drivers(&dir, true)).unwrap();
+        *DRIVERS.lock().unwrap() = Some(Arc::new(crate::settings::drivers(&dir, true)));
         std::fs::remove_dir_all(&dir).unwrap();
         assert_eq!(useful(Field::GpuDriver, &settings), zakuro_gpu::VULKAN_BUILT);
         let mut picked = Vec::new();
@@ -1559,6 +1642,70 @@ mod tests {
         change(Field::GpuDriver, 1, &mut settings, &mut game, &profile);
         assert_eq!(settings.gpu_driver, "turnip");
         assert_eq!(game, GameSettings::default());
+    }
+
+    /// Import driver shows in the Android app on an Adreno where Vulkan can
+    /// draw, with OpenGL ES chosen too and no driver added yet, and not on a
+    /// PC or a Linux handheld.
+    #[test]
+    fn import_driver_shows_in_the_app_on_an_adreno() {
+        let profile = Profile::default();
+        let (gles, vulkan) = (Settings::default(), Settings { renderer: Renderer::Vulkan, ..Settings::default() });
+        for settings in [&gles, &vulkan] {
+            let shown = [(true, true), (true, false), (false, true), (false, false)].map(|(android, adreno)| adds_drivers(android, adreno, settings));
+            assert_eq!(shown, [zakuro_gpu::VULKAN_BUILT, false, false, false]);
+            assert!(!useful(Field::ImportDriver, settings));
+            assert!(!fields(Page::Device, &profile, settings).contains(&Field::ImportDriver));
+        }
+        let graphics = every(Page::Device, &profile).into_iter().find(|(section, _)| *section == "Graphics").map(|(_, fields)| fields);
+        assert_eq!(graphics, Some(vec![Field::Renderer, Field::GpuDriver, Field::ImportDriver]));
+    }
+
+    /// Import driver asks for the picker, and not again while a driver goes
+    /// in; one put in is chosen and the list read again; the row says how it
+    /// went, Failed with no picker to ask.
+    #[test]
+    fn an_imported_driver_is_chosen_and_the_row_says_how_it_went() {
+        let _one = PICKER.lock().unwrap_or_else(PoisonError::into_inner);
+        static ASKED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let (mut settings, mut game, profile) = (Settings { renderer: Renderer::Vulkan, ..Settings::default() }, GameSettings::default(), Profile::default());
+        let mut menu = Menu { open: true, page: Page::Device, ..Menu::default() };
+        let mut frame = |settings: &mut Settings| menu.input(&HashSet::new(), settings, &mut game, &profile);
+        let row = |settings: &Settings| label(Field::ImportDriver, settings, &GameSettings::default(), &Profile::default()).1;
+        assert_eq!(label(Field::ImportDriver, &settings, &GameSettings::default(), &profile), ("Import driver".into(), String::new()));
+        pick_driver();
+        assert_eq!(row(&settings), "Failed");
+        crate::PICK_DRIVER.set(|| ASKED.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 2).unwrap();
+        pick_driver();
+        assert_eq!((row(&settings), ASKED.load(std::sync::atomic::Ordering::Relaxed)), (String::new(), 1));
+        assert!(matches!(frame(&mut settings), Action::None));
+        driver_picked(Picked::Installing);
+        assert!(matches!(frame(&mut settings), Action::Redraw));
+        assert!(matches!(frame(&mut settings), Action::None));
+        assert_eq!(row(&settings), "Installing");
+        pick_driver();
+        assert_eq!(ASKED.load(std::sync::atomic::Ordering::Relaxed), 1);
+        let listed = drivers();
+        driver_picked(Picked::Installed("mesa-25".into()));
+        assert!(matches!(frame(&mut settings), Action::Changed));
+        assert_eq!((settings.gpu_driver.as_str(), row(&settings).as_str()), ("mesa-25", "Installed"));
+        assert!(DRIVERS.lock().unwrap().as_ref().is_none_or(|now| !Arc::ptr_eq(now, &listed)));
+        let dir = std::env::temp_dir().join(format!("pn-menu-imported-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("mesa-25")).unwrap();
+        std::fs::write(dir.join("mesa-25").join("meta.json"), r#"{"name": "Mesa Turnip", "driverVersion": "25.1.0", "libraryName": "libvulkan_freedreno.so"}"#).unwrap();
+        *DRIVERS.lock().unwrap() = Some(Arc::new(crate::settings::drivers(&dir, true)));
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(label(Field::GpuDriver, &settings, &GameSettings::default(), &profile).1, "Mesa Turnip 25.1.0 (added)");
+        for (outcome, said) in [(Picked::NotDriver, "Not a driver"), (Picked::Failed, "Failed"), (Picked::Nothing, "")] {
+            driver_picked(outcome);
+            assert!(matches!(frame(&mut settings), Action::Redraw));
+            assert_eq!(row(&settings), said);
+        }
+        pick_driver();
+        assert_eq!((row(&settings), ASKED.load(std::sync::atomic::Ordering::Relaxed)), (String::new(), 2));
+        pick_driver();
+        assert_eq!(row(&settings), "Failed");
+        assert_eq!(settings.gpu_driver, "mesa-25");
     }
 
     /// a 3DS button steps through the handheld's, back to default, and back

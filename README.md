@@ -202,7 +202,8 @@ Every setting has a line of help at the bottom of the menu.
   touch cursor speed, the touch cursor shown or hidden (on two screens
   Auto shows it only while the stick moves it), Play Coins, and on
   Android the graphics API (OpenGL ES or Vulkan) and, with Vulkan on an
-  Adreno, the GPU driver, both from the next start
+  Adreno, the GPU driver, both from the next start, and on an Adreno
+  **Import driver**, which adds a driver .zip or .so and picks it
 - **Controls:** **Buttons** (this game's or every game's), **Sticks** (what
   each one moves, turned the other way, dead zone, and the D-pad's job),
   **Shortcuts**, Nintendo or Xbox A/B, and tilt directions

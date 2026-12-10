@@ -1,8 +1,10 @@
 package io.github.pocketnative;
 
 import android.app.NativeActivity;
+import android.content.ActivityNotFoundException;
 import android.content.Intent;
 import android.content.pm.ActivityInfo;
+import android.net.Uri;
 import android.os.Bundle;
 import android.view.WindowInsets;
 import android.view.WindowInsetsController;
@@ -20,6 +22,13 @@ import java.util.concurrent.TimeUnit;
  * comes in the "game" extra, which android_main reads.
  */
 public final class Game extends NativeActivity {
+    private static final int PICK_DRIVER = 1;
+    /** how a driver from the picker went, as driverPicked tells the game */
+    private static final int NOTHING = 0, INSTALLING = 1, INSTALLED = 2, NOT_DRIVER = 3, FAILED = 4;
+
+    /** how a driver from the picker went, to the game's menu, with its folder's name once in. */
+    private static native void driverPicked(int outcome, String name);
+
     @Override
     protected void onCreate(Bundle state) {
         String orientation = getIntent().getStringExtra("orientation");
@@ -56,6 +65,45 @@ public final class Game extends NativeActivity {
             bars.hide(WindowInsets.Type.systemBars());
             bars.setSystemBarsBehavior(WindowInsetsController.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE);
         }
+    }
+
+    /**
+     * the system's file picker for a Vulkan driver, from the game's thread,
+     * which goes on at once: how it went comes back through driverPicked.
+     */
+    public void pickDriver() {
+        runOnUiThread(() -> {
+            Intent pick = new Intent(Intent.ACTION_OPEN_DOCUMENT).addCategory(Intent.CATEGORY_OPENABLE).setType("*/*");
+            try {
+                startActivityForResult(pick, PICK_DRIVER);
+            } catch (ActivityNotFoundException error) {
+                driverPicked(FAILED, null);
+            }
+        });
+    }
+
+    /** the driver picked, put in off the UI thread, being tens of megabytes. */
+    @Override
+    protected void onActivityResult(int request, int result, Intent data) {
+        super.onActivityResult(request, result, data);
+        if (request != PICK_DRIVER) {
+            return;
+        }
+        final Uri picked = result == RESULT_OK && data != null ? data.getData() : null;
+        if (picked == null) {
+            driverPicked(NOTHING, null);
+            return;
+        }
+        driverPicked(INSTALLING, null);
+        new Thread(() -> {
+            try {
+                driverPicked(INSTALLED, Drivers.install(this, picked));
+            } catch (Drivers.NotDriver error) {
+                driverPicked(NOT_DRIVER, null);
+            } catch (IOException | RuntimeException error) {
+                driverPicked(FAILED, null);
+            }
+        }, "driver").start();
     }
 
     /**
