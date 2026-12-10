@@ -185,6 +185,7 @@ pub struct Settings {
     /// the picture turned onto a sideways panel, as ZAKURO_PANEL_ROTATE
     /// does, which Auto leaves to.
     pub rotation: Rotation,
+    /// the frame cap and power a game starts from, before it has its own.
     pub frame_cap: u32,
     pub power: Power,
     pub touch_speed: Speed,
@@ -205,6 +206,9 @@ pub struct Settings {
     pub touch_controls: bool,
     /// the owner's name games are told.
     pub name: String,
+    /// the play coins every game is told once set, each game's own until
+    /// then.
+    pub play_coins: Option<u16>,
 }
 
 impl Default for Settings {
@@ -234,6 +238,7 @@ impl Default for Settings {
             reverse_tilt_y: false,
             touch_controls: cfg!(target_os = "android"),
             name: "Player".into(),
+            play_coins: None,
         }
     }
 }
@@ -252,7 +257,9 @@ pub struct GameSettings {
     /// the screens' layout and swap the game was last left in.
     pub layout: Option<Layout>,
     pub swapped: Option<bool>,
+    /// the game's own frame cap and power.
     pub frame_cap: Option<u32>,
+    pub power: Option<Power>,
     /// the game's own buttons: a 3DS button, by name, to the handheld's that
     /// presses it, the others as the controls set them.
     pub buttons: BTreeMap<String, Key>,
@@ -276,7 +283,18 @@ pub enum Key {
 
 impl Default for GameSettings {
     fn default() -> Self {
-        GameSettings { language: LANGUAGE_ENGLISH, region: REGION_USA, options: BTreeMap::new(), advanced: None, layout: None, swapped: None, frame_cap: None, buttons: BTreeMap::new(), cheats: BTreeMap::new() }
+        GameSettings { language: LANGUAGE_ENGLISH, region: REGION_USA, options: BTreeMap::new(), advanced: None, layout: None, swapped: None, frame_cap: None, power: None, buttons: BTreeMap::new(), cheats: BTreeMap::new() }
+    }
+}
+
+impl GameSettings {
+    /// the game's frame cap and power, else the ones it starts from.
+    pub fn frame_cap(&self, settings: &Settings) -> u32 {
+        self.frame_cap.unwrap_or(settings.frame_cap)
+    }
+
+    pub fn power(&self, settings: &Settings) -> Power {
+        self.power.unwrap_or(settings.power)
     }
 }
 

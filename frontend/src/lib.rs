@@ -158,7 +158,6 @@ pub fn run(mut args: Vec<String>) {
     }
     // the layout this game was left in, over the one used last
     (settings.layout, settings.swapped) = (game.layout.unwrap_or(settings.layout), game.swapped.unwrap_or(settings.swapped));
-    settings.frame_cap = game.frame_cap.unwrap_or(settings.frame_cap);
     // the menu's rotation over ZAKURO_PANEL_ROTATE, before the panel starts
     let rotate = match settings.rotation {
         Rotation::Auto => None,
@@ -184,8 +183,14 @@ pub fn run(mut args: Vec<String>) {
         // ZAKURO_CLOCK=milliseconds since 1900 starts the clock there, as boot
         // takes it, so that a scripted run meets the same encounters
         clock: std::env::var("ZAKURO_CLOCK").ok().and_then(|v| v.parse().ok()),
+        play_coins: settings.play_coins.unwrap_or(zakuro_core::services::fs::FIRST_PLAY_COINS),
         ..Config::default()
     };
+    // the play coins every game shares once the menu set them
+    match settings.play_coins {
+        Some(coins) => zakuro_core::services::fs::set_play_coins(&data, coins),
+        None => menu::set_play_coins(zakuro_core::services::fs::play_coins(&data)),
+    }
     let mut system = match loader::load(&path, config) {
         Ok(system) => system,
         Err(error) => {
@@ -213,7 +218,7 @@ pub fn run(mut args: Vec<String>) {
     let mut probe = probing.then(|| probe::Probe::new(title_id, args.get(1).and_then(|frames| frames.parse().ok()).unwrap_or(3600)));
     let looks = std::env::var_os("ZAKURO_PROBE_LOOKS").is_some();
     if probe.is_none() {
-        apply_power(settings.power);
+        apply_power(game.power(&settings));
     }
 
     let read_ahead = readahead::ReadAhead::start(&path, &data, advanced.read_ahead);
@@ -473,12 +478,16 @@ pub fn run(mut args: Vec<String>) {
                     apply_options(&mut system, &game, &profile, &base_drops);
                     let advanced = Advanced::of(&game, &profile);
                     (most_skipped, shown_only) = (fixed_skip.unwrap_or(advanced.frame_skip), advanced.shown_only);
-                    apply_power(settings.power);
+                    apply_power(game.power(&settings));
+                    if let Some(coins) = settings.play_coins {
+                        system.config.play_coins = coins;
+                        zakuro_core::services::fs::set_play_coins(&data, coins);
+                    }
                     menu_drawn = false;
                 }
                 Action::Resume => {
                     settings::save(&settings_path, &settings);
-                    (game.layout, game.swapped, game.frame_cap) = (Some(settings.layout), Some(settings.swapped), Some(settings.frame_cap));
+                    (game.layout, game.swapped) = (Some(settings.layout), Some(settings.swapped));
                     settings::save(&game_path, &game);
                     (overlay, status, next) = (None, None, Instant::now());
                 }
@@ -592,7 +601,7 @@ pub fn run(mut args: Vec<String>) {
         let interpolating = settings.interpolate_to > 0 && frame_number > last_skip + 60;
         // a frame the panel will not show, which a title making a picture
         // every frame need not draw
-        let cap = fixed_cap.unwrap_or(settings.frame_cap as f64);
+        let cap = fixed_cap.unwrap_or(game.frame_cap(&settings) as f64);
         let unshown = shown_only && as_played && settings.interpolate_to == 0 && frame_number + 1 < presented + (60.0 / cap).ceil() as u64;
         system.skip_frames(skip, unshown, most_skipped);
         let (mut buttons, circle_x, circle_y) = if hotkey { (Default::default(), 0.0, 0.0) } else { input::controls(&keys, &axes, &settings, &game.buttons) };
@@ -813,8 +822,12 @@ pub fn run(mut args: Vec<String>) {
         system.stop_gpu();
         std::process::exit(code);
     }
+    // what the game did with the play coins, for the next one
+    if settings.play_coins.is_some() {
+        settings.play_coins = zakuro_core::services::fs::play_coins(&data).or(settings.play_coins);
+    }
     settings::save(&settings_path, &settings);
-    (game.layout, game.swapped, game.frame_cap) = (Some(settings.layout), Some(settings.swapped), Some(settings.frame_cap));
+    (game.layout, game.swapped) = (Some(settings.layout), Some(settings.swapped));
     settings::save(&game_path, &game);
     system.stop_gpu();
     if let Some(before) = BEFORE_EXIT.get() {

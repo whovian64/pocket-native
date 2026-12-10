@@ -62,6 +62,8 @@ pub struct Config {
     /// the time the console's clock starts at, in milliseconds since 1900,
     /// the host's when none, a fixed one makes runs repeat exactly.
     pub clock: Option<u64>,
+    /// the play coins the shared extra data is made with.
+    pub play_coins: u16,
 }
 
 impl Default for Config {
@@ -81,6 +83,7 @@ impl Default for Config {
             software_draws: false,
             resolution: 1.0,
             clock: None,
+            play_coins: services::fs::FIRST_PLAY_COINS,
         }
     }
 }

@@ -55,6 +55,7 @@ enum Field {
     Language,
     Region,
     Name,
+    PlayCoins,
     Restart,
     Compatible,
     Defaults,
@@ -74,7 +75,7 @@ const ON_OFF: [&str; 2] = ["Off", "On"];
 /// name, the setting, what off and on show as, and the help under the list.
 #[allow(clippy::type_complexity)]
 const TOGGLES: [(&str, fn(&mut Advanced) -> &mut bool, [&str; 2], &str); 36] = [
-    ("Bottom screen skipping", |a| &mut a.skip_bottom, ON_OFF, "Draws the bottom screen less often while it stands still. Try Off if it flickers, lags or goes black."),
+    ("Bottom screen skipping", |a| &mut a.skip_bottom, ON_OFF, "Draws this game's bottom screen less often while it stands still. Try Off if it flickers, lags or goes black."),
     ("Speed hacks", |a| &mut a.fast, ON_OFF, "Turns the ten speed hacks below on or off together. Off is the first thing to try when a game looks wrong."),
     ("Quick surface checks", |a| &mut a.quick_checks, ON_OFF, "Checks pictures against memory at a few spots only. Try Off if old pictures or garbage stay after a scene change."),
     ("Half-precision color", |a| &mut a.half_precision, ON_OFF, "Faster color math on the GPU. Try Off for banding, wrong colors or speckles."),
@@ -103,8 +104,8 @@ const TOGGLES: [(&str, fn(&mut Advanced) -> &mut bool, [&str; 2], &str); 36] = [
     ("Shader prewarm", |a| &mut a.prewarm, ON_OFF, "Builds the shaders this game used before while it starts. Try Off if it will not start."),
     ("ROM read-ahead", |a| &mut a.read_ahead, ON_OFF, "Reads the parts of the game it loaded last time ahead. Try Off if loading stalls."),
     ("Shader compiling", |a| &mut a.background_shaders, ["When needed", "Background"], "Background builds new shaders with no pause, a stand-in drawn meanwhile. Try When needed for brief glitches."),
-    ("Skip the right eye", |a| &mut a.skip_right_eye, ON_OFF, "Leaves out the right eye's picture, which 2D never shows. Try Off if the top screen flickers or is wrong."),
-    ("Draw only shown frames", |a| &mut a.shown_only, ON_OFF, "Leaves out the frames the frame cap never shows, easing the GPU. Try Off if it stutters."),
+    ("Skip the right eye", |a| &mut a.skip_right_eye, ON_OFF, "Leaves out this game's right eye picture, which 2D never shows. Try Off if the top screen flickers or is wrong."),
+    ("Draw only shown frames", |a| &mut a.shown_only, ON_OFF, "Leaves out the frames this game's frame cap never shows, easing the GPU. Try Off if it stutters."),
     ("Compressed alpha textures", |a| &mut a.etc1a4, ON_OFF, "Keeps see-through compressed textures compressed too. Try Off if a game runs slower than on 0.4.0."),
     ("New 3DS mode", |a| &mut a.new3ds, ON_OFF, "Runs a game that has a New 3DS mode in it, with its extra memory and effects. Slower on most handhelds."),
     ("While shaders build", |a| &mut a.stand_ins, ["Leave out", "Stand-in"], "Stand-in draws new things plainly at once while their shaders build, no pop-in. Leave out keeps frames faster."),
@@ -118,6 +119,7 @@ enum Page {
     #[default]
     Main,
     Settings,
+    Device,
     Controls,
     Game,
     Advanced,
@@ -146,6 +148,7 @@ impl Page {
         match self {
             Page::Main => ("Pocket Native", "Paused"),
             Page::Settings => ("Settings", "Paused"),
+            Page::Device => ("Device", "Paused"),
             Page::Controls => ("Controls", "Paused"),
             Page::Game => ("This game", "Paused"),
             Page::Advanced => ("Advanced", "This game"),
@@ -248,20 +251,19 @@ fn every(page: Page, profile: &Profile) -> Vec<(&'static str, Vec<Field>)> {
     let restart = "Requires restart";
     match page {
         Page::Main => vec![
-            ("", vec![Field::Resume, Field::Open(Page::Settings), Field::Open(Page::Controls), Field::Open(Page::Game), Field::Open(Page::Advanced)]),
+            ("", vec![Field::Resume, Field::Open(Page::Settings), Field::Open(Page::Device), Field::Open(Page::Controls), Field::Open(Page::Game), Field::Open(Page::Advanced)]),
             ("", vec![Field::Reset, Field::Quit]),
         ],
         Page::Settings => vec![
             ("Screens", vec![Field::Layout, Field::Aspect, Field::Resolution, Field::Smooth, Field::Stretch, Field::Interpolate, Field::Rotation]),
             ("Show", vec![Field::ShowFps, Field::ShowClock, Field::ShowBuilding, Field::ShowSaving]),
-            ("Speed", vec![Field::FrameCap, Field::Power]),
-            ("Speed - this game only", vec![Field::Toggle(0), Field::Toggle(29), Field::Toggle(30), Field::FrameSkip]),
+            ("Speed", vec![Field::FrameCap, Field::Power, Field::Toggle(0), Field::Toggle(29), Field::Toggle(30), Field::FrameSkip]),
             back,
         ],
+        Page::Device => vec![("Touch", vec![Field::TouchControls, Field::EditControls, Field::TouchSpeed, Field::Cursor]), ("Console", vec![Field::PlayCoins]), back],
         Page::Controls => vec![
             ("Buttons", vec![Field::Open(Page::Buttons), Field::Buttons]),
             ("Sticks and d-pad", vec![Field::LeftStick, Field::Dpad, Field::RightStick]),
-            ("Touch", vec![Field::TouchSpeed, Field::Cursor, Field::TouchControls, Field::EditControls]),
             ("Tilt", vec![Field::ReverseTiltX, Field::ReverseTiltY]),
             back,
         ],
@@ -344,8 +346,8 @@ fn label(field: Field, settings: &Settings, game: &GameSettings, profile: &Profi
             };
             ("Rotation", rotation.into())
         }
-        Field::FrameCap => ("Frame cap", format!("{} fps", settings.frame_cap)),
-        Field::Power => ("Power", format!("{:?}", settings.power)),
+        Field::FrameCap => ("Frame cap", format!("{} fps", game.frame_cap(settings))),
+        Field::Power => ("Power", format!("{:?}", game.power(settings))),
         Field::Option(index) => {
             let option = &profile.options[index];
             let on = game.options.get(&option.name).copied().unwrap_or(option.default);
@@ -391,6 +393,7 @@ fn label(field: Field, settings: &Settings, game: &GameSettings, profile: &Profi
         Field::Language => ("Language", LANGUAGES.get(game.language as usize).copied().unwrap_or("?").into()),
         Field::Region => ("Region", REGIONS.get(game.region as usize).copied().unwrap_or("?").into()),
         Field::Name => ("Your name", settings.name.clone()),
+        Field::PlayCoins => ("Play Coins", play_coins(settings).to_string()),
         Field::Restart => ("Restart game", String::new()),
         Field::Compatible => ("Most compatible", String::new()),
         Field::Defaults => ("Reset to defaults", String::new()),
@@ -444,8 +447,8 @@ fn change(field: Field, by: isize, settings: &mut Settings, game: &mut GameSetti
         Field::ShowBuilding => settings.show_building = !settings.show_building,
         Field::ShowSaving => settings.show_saving = !settings.show_saving,
         Field::Rotation => settings.rotation = step(&[Rotation::Auto, Rotation::Clockwise, Rotation::CounterClockwise, Rotation::UpsideDown, Rotation::Off], settings.rotation, by),
-        Field::FrameCap => settings.frame_cap = step(&CAPS, settings.frame_cap, by),
-        Field::Power => settings.power = step(&[Power::Saver, Power::Balanced, Power::Performance], settings.power, by),
+        Field::FrameCap => game.frame_cap = Some(step(&CAPS, game.frame_cap(settings), by)),
+        Field::Power => game.power = Some(step(&[Power::Saver, Power::Balanced, Power::Performance], game.power(settings), by)),
         Field::Option(index) => {
             let option = &profile.options[index];
             let on = game.options.get(&option.name).copied().unwrap_or(option.default);
@@ -473,6 +476,12 @@ fn change(field: Field, by: isize, settings: &mut Settings, game: &mut GameSetti
         }
         Field::Language => game.language = (game.language as isize + by).rem_euclid(LANGUAGES.len() as isize) as u8,
         Field::Region => game.region = (game.region as isize + by).rem_euclid(REGIONS.len() as isize) as u8,
+        Field::PlayCoins => {
+            // tens, from 0 to 300
+            let coins = play_coins(settings) as isize;
+            let coins = if by > 0 { coins / 10 * 10 + 10 } else { (coins + 9) / 10 * 10 - 10 };
+            settings.play_coins = Some(coins.clamp(0, 300) as u16);
+        }
         Field::Compatible => game.advanced = Some(Advanced::compatible(Advanced::of(game, profile))),
         Field::Defaults => game.advanced = None,
         Field::Map(index) => {
@@ -506,8 +515,8 @@ fn help(field: Field, profile: &Profile) -> &str {
         Field::ShowBuilding => "The box in the top left corner while new shaders build. Off hides it, they still build.",
         Field::ShowSaving => "The word in the top right corner while the game saves, to leave the power on. Off hides it.",
         Field::Rotation => "Turns the picture for a screen that shows it the wrong way round. Takes effect when the game starts again.",
-        Field::FrameCap => "The most pictures shown a second. Lower lasts longer and runs cooler.",
-        Field::Power => "How fast the CPU and GPU run. Performance is fastest and warmest, Saver lasts longest.",
+        Field::FrameCap => "The most pictures shown a second in this game. Lower lasts longer and runs cooler.",
+        Field::Power => "How fast the CPU and GPU run in this game. Performance is fastest and warmest, Saver lasts longest.",
         Field::Option(index) => &profile.options[index].help,
         Field::TouchSpeed => "How fast the right stick moves the touch cursor. R2 or R3 touches.",
         Field::Cursor => "The cursor over the bottom screen. Auto hides it on two screens but while the stick moves it.",
@@ -523,18 +532,20 @@ fn help(field: Field, profile: &Profile) -> &str {
         Field::Reset => "Starts the game again from the beginning.",
         Field::Quit => if cfg!(target_os = "android") { "Back to the game list." } else { "Back to EmulationStation." },
         Field::Toggle(index) => TOGGLES[index].3,
-        Field::FrameSkip => "The most pictures left out in a row while the game is behind waiting on the GPU. Off is smoother and slower.",
+        Field::FrameSkip => "The most pictures left out in a row while this game is behind waiting on the GPU. Off is smoother and slower.",
         Field::Language => "The console language the game is told. Games without it pick one of their own.",
         Field::Region => "The console region the game is told. A game from another region may want its own.",
         Field::Name => "The console owner's name every game is told, and their Mii's. A save keeps the name it was made with.",
+        Field::PlayCoins => "The 3DS's play coins, 0 to 300, shared by every game. A game may need a restart to see a change.",
         Field::Restart => "Starts the game again, for the settings that require a restart.",
         Field::Compatible => "Turns off every speed hack a game could trip over, then restart. If that helps, turn them back on one at a time.",
-        Field::Defaults => "Back to what this game starts with.",
+        Field::Defaults => "Back to what this game starts with, the skipping under Speed in Settings too. Frame cap and power stay.",
         Field::Back => "Back to the page before. B does the same.",
         Field::Open(page) => match page {
             Page::Main => "",
-            Page::Settings => "The screens, what shows over them, and how fast the game runs.",
-            Page::Controls => "The buttons, the sticks and d-pad, the touch cursor and tilting.",
+            Page::Settings => "The screens and what shows over them, and how fast this game runs.",
+            Page::Device => "This handheld's own, for every game: the touch controls, the touch cursor and Play Coins.",
+            Page::Controls => "The buttons, the sticks and d-pad, and tilting.",
             Page::Game => "This game's own options, and its cheats.",
             Page::Advanced => "This game's switches for speed and for games that do not run right.",
             Page::Hacks => "The speed hacks, together or one at a time. Off is the first thing to try when a game looks wrong.",
@@ -591,6 +602,18 @@ fn wrap(canvas: &Canvas, face: usize, text: &str, width: f32) -> Vec<String> {
         }
     }
     lines
+}
+
+/// the play coins the game had when it started, shown until the menu sets
+/// them for every game.
+static PLAY_COINS: std::sync::OnceLock<Option<u16>> = std::sync::OnceLock::new();
+
+pub fn set_play_coins(coins: Option<u16>) {
+    let _ = PLAY_COINS.set(coins);
+}
+
+fn play_coins(settings: &Settings) -> u16 {
+    settings.play_coins.or(PLAY_COINS.get().copied().flatten()).unwrap_or(zakuro_core::services::fs::FIRST_PLAY_COINS)
 }
 
 impl Menu {
@@ -904,7 +927,7 @@ mod tests {
     use super::*;
     use crate::font::Font;
 
-    const PAGES: [Page; 12] = [Page::Main, Page::Settings, Page::Controls, Page::Game, Page::Advanced, Page::Hacks, Page::Graphics, Page::Cpu, Page::Loading, Page::System, Page::Buttons, Page::Cheats];
+    const PAGES: [Page; 13] = [Page::Main, Page::Settings, Page::Device, Page::Controls, Page::Game, Page::Advanced, Page::Hacks, Page::Graphics, Page::Cpu, Page::Loading, Page::System, Page::Buttons, Page::Cheats];
 
     /// every field each page can have, on any handheld.
     fn everywhere(profile: &Profile) -> Vec<Field> {
@@ -956,7 +979,7 @@ mod tests {
         let settings = [
             Field::Layout, Field::Aspect, Field::Resolution, Field::Smooth, Field::Stretch, Field::Interpolate, Field::ShowFps, Field::ShowClock, Field::ShowBuilding, Field::ShowSaving, Field::Rotation,
             Field::FrameCap, Field::Power, Field::FrameSkip, Field::TouchSpeed, Field::Cursor, Field::Buttons, Field::LeftStick, Field::Dpad, Field::RightStick, Field::ReverseTiltX, Field::ReverseTiltY,
-            Field::TouchControls, Field::EditControls, Field::Language, Field::Region, Field::Name, Field::Resume, Field::Reset, Field::Quit, Field::Restart, Field::Compatible, Field::Defaults, Field::Unmap,
+            Field::TouchControls, Field::EditControls, Field::Language, Field::Region, Field::Name, Field::PlayCoins, Field::Resume, Field::Reset, Field::Quit, Field::Restart, Field::Compatible, Field::Defaults, Field::Unmap,
         ];
         for setting in settings {
             assert_eq!(fields.iter().filter(|&&field| field == setting).count(), 1, "{setting:?}");
@@ -1011,19 +1034,38 @@ mod tests {
         assert!(matches!(press(&mut menu, B, &mut settings, &mut game, &profile), Action::Resume) && !menu.open);
     }
 
-    /// the settings that apply at once stay this game's, beside the ones
-    /// for every game.
+    /// every row under Speed is this game's, frame cap and power starting
+    /// from the ones every game starts from, beside the screens' for every
+    /// game.
     #[test]
     fn the_settings_page_keeps_this_games_own() {
-        let (mut settings, mut game, profile) = (Settings::default(), GameSettings::default(), Profile::default());
-        let page = fields(Page::Settings, &profile);
-        for field in [Field::Toggle(0), Field::Toggle(29), Field::Toggle(30), Field::FrameSkip, Field::Layout, Field::FrameCap] {
-            assert!(page.contains(&field), "{field:?}");
-        }
+        let (mut settings, mut game, profile) = (Settings { frame_cap: 20, power: Power::Saver, ..Settings::default() }, GameSettings::default(), Profile::default());
+        let speed = every(Page::Settings, &profile).into_iter().find(|(section, _)| *section == "Speed").unwrap().1;
+        assert_eq!(speed, [Field::FrameCap, Field::Power, Field::Toggle(0), Field::Toggle(29), Field::Toggle(30), Field::FrameSkip]);
+        assert_eq!(label(Field::FrameCap, &settings, &game, &profile).1, "20 fps");
+        let before = settings.clone();
         let skip = Advanced::of(&game, &profile).skip_right_eye;
-        change(Field::Toggle(29), 1, &mut settings, &mut game, &profile);
+        for field in [Field::FrameCap, Field::Power, Field::Toggle(29)] {
+            change(field, 1, &mut settings, &mut game, &profile);
+        }
+        assert_eq!((game.frame_cap, game.power), (Some(30), Some(Power::Balanced)));
         assert_eq!(game.advanced.as_ref().map(|advanced| advanced.skip_right_eye), Some(!skip));
-        assert_eq!(settings, Settings::default());
+        assert_eq!(settings, before);
+        change(Field::Layout, 1, &mut settings, &mut game, &profile);
+        assert_ne!(settings, before);
+    }
+
+    /// play coins go by tens from what the game had, between 0 and 300,
+    /// for every game.
+    #[test]
+    fn play_coins_go_by_tens() {
+        let (mut settings, mut game, profile) = (Settings::default(), GameSettings::default(), Profile::default());
+        for (from, by, to) in [(None, 1, 50), (Some(42), -1, 40), (Some(295), 1, 300), (Some(300), 1, 300), (Some(5), -1, 0), (Some(0), -1, 0)] {
+            settings.play_coins = from;
+            change(Field::PlayCoins, by, &mut settings, &mut game, &profile);
+            assert_eq!(settings.play_coins, Some(to), "{from:?} {by}");
+        }
+        assert_eq!(game, GameSettings::default());
     }
 
     #[test]

@@ -2,7 +2,7 @@
 //! hands out.
 
 use std::collections::{HashMap, HashSet};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use zakuro_common::result::{errors, ResultCode};
 
@@ -267,7 +267,7 @@ fn open_host_archive(system: &System, archive_id: u32, path: &[u8]) -> Result<Ho
     let id = path.get(4..8).map_or(0, |b| u32::from_le_bytes(b.try_into().unwrap()));
     if archive_id == ARCHIVE_SHARED_EXTDATA && id == PLAY_COINS {
         if !archive.exists() {
-            make_play_coins(&archive)?;
+            make_play_coins(&archive, system.config.play_coins)?;
         }
         make_mii_database(&archive, &system.config.user_name)?;
     }
@@ -294,19 +294,49 @@ fn make_mii_database(archive: &HostArchive, name: &str) -> Result<(), ResultCode
     std::fs::write(file, super::mii_selector::database(name)).map_err(|_| errors::FS_NOT_FORMATTED)
 }
 
+/// the play coins a console that never walked anywhere has.
+pub const FIRST_PLAY_COINS: u16 = 42;
+const PLAY_COINS_MAGIC: u32 = 0x4F00;
+
 /// makes the play coins' extra data the way a console that never walked
-/// anywhere has it, a magic, 42 coins, no steps and the date they were
+/// anywhere has it, a magic, the coins, no steps and the date they were
 /// last counted.
-fn make_play_coins(archive: &HostArchive) -> Result<(), ResultCode> {
+fn make_play_coins(archive: &HostArchive, count: u16) -> Result<(), ResultCode> {
     archive.format(FormatInfo::default())?;
     let mut coins = Vec::with_capacity(20);
-    coins.extend_from_slice(&0x4F00u32.to_le_bytes());
-    coins.extend_from_slice(&42u16.to_le_bytes());
+    coins.extend_from_slice(&PLAY_COINS_MAGIC.to_le_bytes());
+    coins.extend_from_slice(&count.to_le_bytes());
     coins.extend_from_slice(&[0; 10]);
     coins.extend_from_slice(&2014u16.to_le_bytes());
     coins.extend_from_slice(&[12, 29]);
     let file = archive.resolve("gamecoin.dat")?;
     std::fs::write(file, coins).map_err(|_| errors::FS_NOT_FORMATTED)
+}
+
+/// gamecoin.dat in the shared extra data under a data directory.
+fn play_coins_file(data_dir: &Path) -> PathBuf {
+    HostArchive::ext_data(&data_dir.join("user"), PLAY_COINS as u64, true).resolve("gamecoin.dat").unwrap_or_default()
+}
+
+/// the play coins under a data directory, none before a title made them.
+pub fn play_coins(data_dir: &Path) -> Option<u16> {
+    let file = std::fs::read(play_coins_file(data_dir)).ok()?;
+    let head = file.get(..6)?;
+    (head[..4] == PLAY_COINS_MAGIC.to_le_bytes()).then(|| u16::from_le_bytes([head[4], head[5]]))
+}
+
+/// changes the play coins a title made under a data directory, the steps
+/// and date as they were.
+pub fn set_play_coins(data_dir: &Path, count: u16) {
+    let path = play_coins_file(data_dir);
+    let Ok(mut file) = std::fs::read(&path) else { return };
+    if file.len() < 6 || file[..4] != PLAY_COINS_MAGIC.to_le_bytes() || file[4..6] == count.to_le_bytes() {
+        return;
+    }
+    file[4..6].copy_from_slice(&count.to_le_bytes());
+    if let Err(error) = std::fs::write(&path, file) {
+        log::warn!("fs: could not write {}, {error}", path.display());
+    }
 }
 
 /// the writable archive an archive handle refers to.
@@ -1254,6 +1284,22 @@ mod tests {
         assert_eq!(call(&mut system, &[Header::new(0x0835, 2, 0).0, 1, 0xAE4]), 0);
         assert!(!archive.exists());
         assert!(system.services.unimplemented.is_empty());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// the play coins are made with the count given, and changing them
+    /// keeps the rest of the file.
+    #[test]
+    fn play_coins_change_keeping_the_rest() {
+        let dir = std::env::temp_dir().join(format!("pn-play-coins-{}", std::process::id()));
+        assert_eq!(play_coins(&dir), None);
+        make_play_coins(&HostArchive::ext_data(&dir.join("user"), PLAY_COINS as u64, true), 120).unwrap();
+        assert_eq!(play_coins(&dir), Some(120));
+        let made = std::fs::read(play_coins_file(&dir)).unwrap();
+        set_play_coins(&dir, 300);
+        let changed = std::fs::read(play_coins_file(&dir)).unwrap();
+        assert_eq!((play_coins(&dir), changed.len()), (Some(300), 20));
+        assert_eq!((&made[..4], &made[6..]), (&changed[..4], &changed[6..]));
         let _ = std::fs::remove_dir_all(dir);
     }
 }
