@@ -328,6 +328,7 @@ pub fn run(mut args: Vec<String>) {
     let mut tick = 0u64;
     let mut frame_number = 0u64;
     let (mut counted_transfers, mut counted_top, mut counted_bottom, mut counted_shown) = (0u64, 0u64, 0u64, 0u64);
+    let mut counted_faults = 0;
     let (mut counted, mut rendered, mut since) = (0u32, 0u32, Instant::now());
     let mut busy = busy::Busy::start();
     let mut logs = 0u32;
@@ -708,6 +709,13 @@ pub fn run(mut args: Vec<String>) {
                 busy.report()
             );
             (counted_transfers, counted_top, counted_bottom, counted_shown) = (transfers, top, bottom, shown);
+            // what reads there through the page tables and the game see from
+            // then on can differ, as hung Dragon Quest VII
+            let faults = zakuro_core::memory::fastmem::FAULTS.load(std::sync::atomic::Ordering::Relaxed);
+            if faults != counted_faults {
+                log::warn!("the game touched {faults} pages with nothing mapped so far, each given a blank page");
+                counted_faults = faults;
+            }
             (counted, rendered, since) = (0, 0, Instant::now());
             logs += 1;
             if logs.is_multiple_of(3) {
