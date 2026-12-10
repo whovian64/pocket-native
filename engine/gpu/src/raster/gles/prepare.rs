@@ -73,7 +73,9 @@ impl Gles {
                 Some("0") => 0,
                 Some(field) => {
                     let Ok(parts) = field.split(':').map(|part| u64::from_str_radix(part, 16)).collect::<Result<Vec<u64>, _>>() else { continue };
-                    let Some((&[fingerprint, entry], semantics)) = parts.split_first_chunk::<2>() else { continue };
+                    let Some((&[fingerprint, entry], rest)) = parts.split_first_chunk::<2>() else { continue };
+                    // the key of the binary the title uploaded may follow, for the kit
+                    let Some(semantics) = rest.get(..SEMANTICS).filter(|_| rest.len() <= SEMANTICS + 1) else { continue };
                     let Ok(semantics) = <[u32; SEMANTICS]>::try_from(semantics.iter().map(|&value| value as u32).collect::<Vec<u32>>()) else { continue };
                     let unit = units.entry(fingerprint).or_insert_with(|| {
                         let bytes = std::fs::read(vertex_path(&path, fingerprint)).ok().filter(|bytes| bytes.len() == (PROGRAM_SIZE + DESCRIPTOR_SIZE) * 4)?;

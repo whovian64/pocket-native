@@ -61,6 +61,10 @@ pub struct ShaderUnit {
     /// upload cursors, driven by the command list.
     pub program_write_offset: usize,
     pub descriptor_write_offset: usize,
+    /// the uploads went in from the start of each memory at one go, as a
+    /// title uploads a shader binary whole.
+    program_from_start: bool,
+    descriptors_from_start: bool,
     float_uniform_index: usize,
     float_uniform_component: usize,
     float_uniform_wide: bool,
@@ -89,6 +93,8 @@ impl ShaderUnit {
             entry_point: 0,
             program_write_offset: 0,
             descriptor_write_offset: 0,
+            program_from_start: true,
+            descriptors_from_start: true,
             float_uniform_index: 0,
             float_uniform_component: 0,
             float_uniform_wide: false,
@@ -102,6 +108,16 @@ impl ShaderUnit {
         for &word in words {
             self.upload_program(word);
         }
+    }
+
+    pub fn set_program_offset(&mut self, offset: usize) {
+        self.program_from_start = offset == 0 || self.program_from_start && offset == self.program_write_offset;
+        self.program_write_offset = offset;
+    }
+
+    pub fn set_descriptor_offset(&mut self, offset: usize) {
+        self.descriptors_from_start = offset == 0 || self.descriptors_from_start && offset == self.descriptor_write_offset;
+        self.descriptor_write_offset = offset;
     }
 
     pub fn upload_program(&mut self, word: u32) {
@@ -403,6 +419,9 @@ pub struct Program {
     outputs: u16,
     /// a hash of the words it came from, which the GPU keeps programs by.
     fingerprint: u64,
+    /// the key of the shader binary the title uploaded, as a title's shader
+    /// list knows it: FNV-1a over the program and descriptors it sent.
+    pub(crate) key: Option<u64>,
 }
 
 impl Program {
@@ -427,7 +446,11 @@ impl Program {
                 outputs |= 1 << op.destination;
             }
         }
-        Program { ops, inputs, outputs, fingerprint: unit.fingerprint() }
+        let key = (unit.program_from_start && unit.descriptors_from_start).then(|| {
+            let words = unit.program[..unit.program_write_offset].iter().chain(&unit.descriptors[..unit.descriptor_write_offset]);
+            words.flat_map(|word| word.to_le_bytes()).fold(0xCBF2_9CE4_8422_2325, |hash, byte| (hash ^ byte as u64).wrapping_mul(0x100_0000_01B3))
+        });
+        Program { ops, inputs, outputs, fingerprint: unit.fingerprint(), key }
     }
 }
 

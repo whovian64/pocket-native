@@ -2488,7 +2488,7 @@ pub struct Gles {
     spirv_ready: rustc_hash::FxHashSet<ProgramKey>,
     vertex_sources: HashMap<u64, String>,
     /// what each translation came from, for the manifest.
-    vertex_inputs: HashMap<u64, (u64, u32, [u32; SEMANTICS])>,
+    vertex_inputs: HashMap<u64, (u64, u32, [u32; SEMANTICS], Option<u64>)>,
     /// what each program being made came from, for the manifest.
     inputs: HashMap<ProgramKey, String>,
     shaded_array: glow::VertexArray,
@@ -4265,8 +4265,8 @@ impl Gles {
         let vertex = match vertex {
             0 => "0".to_owned(),
             hash => {
-                let Some((fingerprint, entry, semantics)) = self.vertex_inputs.get(&hash) else { return };
-                [*fingerprint, *entry as u64].into_iter().chain(semantics.iter().map(|&value| value as u64)).map(|value| format!("{value:x}")).collect::<Vec<_>>().join(":")
+                let Some((fingerprint, entry, semantics, uploaded)) = self.vertex_inputs.get(&hash) else { return };
+                [*fingerprint, *entry as u64].into_iter().chain(semantics.iter().map(|&value| value as u64)).chain(*uploaded).map(|value| format!("{value:x}")).collect::<Vec<_>>().join(":")
             }
         };
         let line = format!("{vertex} {inputs}");
@@ -6267,8 +6267,9 @@ impl Gles {
         if let Some(found) = self.translated.get(&key) {
             return found.ok_or_else(|| "the vertex program stays on the CPU".to_owned());
         }
-        let translated = unit
-            .prepared()
+        let prepared = unit.prepared();
+        let uploaded = prepared.as_ref().and_then(|program| program.key);
+        let translated = prepared
             .ok_or_else(|| "the program was not prepared".to_owned())
             .and_then(|program| {
                 std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| glsl::translate(&program, key.1, &key.2)))
@@ -6279,7 +6280,7 @@ impl Gles {
             Ok(source) => {
                 let hash = fnv(&[&source]);
                 self.vertex_sources.insert(hash, source);
-                self.vertex_inputs.insert(hash, key);
+                self.vertex_inputs.insert(hash, (key.0, key.1, key.2, uploaded));
                 // the manifest's lines need it, a vertex shader from the
                 // kit's list included
                 if let Some(path) = manifest_path() {

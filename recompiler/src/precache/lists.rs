@@ -112,6 +112,7 @@ pub fn learn(files: &Files, found: &[Shbin], recorded: &Path) -> std::io::Result
     let mut memories: HashMap<String, (Vec<u32>, Vec<u32>)> = HashMap::new();
     let mut raw: Vec<(String, String, String)> = Vec::new();
     let (mut lines, mut unknown) = (BTreeSet::new(), 0);
+    let uploaded: HashSet<u64> = found.iter().map(Shbin::key).collect();
     for line in text.lines().skip(1) {
         let Some((vertex, setup)) = line.split_once(' ') else { continue };
         if vertex == "0" {
@@ -120,6 +121,11 @@ pub fn learn(files: &Files, found: &[Shbin], recorded: &Path) -> std::io::Result
         }
         let mut parts = vertex.split(':');
         let (Some(fingerprint), Some(entry)) = (parts.next(), parts.next()) else { continue };
+        // the key of the binary the title uploaded, after the output map's 24
+        if let Some(key) = parts.nth(24).and_then(|key| u64::from_str_radix(key, 16).ok()).filter(|key| uploaded.contains(key)) {
+            lines.insert(format!("{key:016x}:{entry} {setup}"));
+            continue;
+        }
         // the program memory the run saw: the binary at its start, and what
         // an earlier, longer one left after it
         let key = *keys.entry(fingerprint.to_owned()).or_insert_with(|| {
@@ -135,7 +141,7 @@ pub fn learn(files: &Files, found: &[Shbin], recorded: &Path) -> std::io::Result
         });
         match key {
             Some(key) => _ = lines.insert(format!("{key:016x}:{entry} {setup}")),
-            None if memories.contains_key(fingerprint) => raw.push((fingerprint.to_owned(), vertex.split_once(':').map_or("", |(_, rest)| rest).to_owned(), setup.to_owned())),
+            None if memories.contains_key(fingerprint) => raw.push((fingerprint.to_owned(), vertex.split(':').skip(1).take(25).collect::<Vec<_>>().join(":"), setup.to_owned())),
             None => unknown += 1,
         }
     }

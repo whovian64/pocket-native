@@ -1960,11 +1960,11 @@ fn configure_shader(unit: &mut shader::ShaderUnit, offset: usize, value: u32) {
         SHADER_UNIFORM_INDEX => unit.set_float_uniform_index(value),
         SHADER_UNIFORM_DATA..=SHADER_UNIFORM_DATA_END => unit.upload_float_uniform(value),
         SHADER_PROGRAM_INDEX => {
-            unit.program_write_offset = value as usize & (shader::PROGRAM_SIZE - 1);
+            unit.set_program_offset(value as usize & (shader::PROGRAM_SIZE - 1));
         }
         SHADER_PROGRAM_DATA..=SHADER_PROGRAM_DATA_END => unit.upload_program(value),
         SHADER_DESCRIPTOR_INDEX => {
-            unit.descriptor_write_offset = value as usize & (shader::DESCRIPTOR_SIZE - 1);
+            unit.set_descriptor_offset(value as usize & (shader::DESCRIPTOR_SIZE - 1));
         }
         SHADER_DESCRIPTOR_DATA..=SHADER_DESCRIPTOR_DATA_END => unit.upload_descriptor(value),
         _ => {}
