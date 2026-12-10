@@ -1450,6 +1450,7 @@ thread_local! {
     static BUFFERING: std::cell::OnceCell<Option<BufferFns>> = const { std::cell::OnceCell::new() };
     static BUFFER_SCREENS: std::cell::RefCell<[Option<BufferScreen>; 2]> = const { std::cell::RefCell::new([None, None]) };
     static BUFFERS_OFF: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static BUFFER_WAITS_ON_CPU: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 /// SAFETY: on the GL thread, its context current
@@ -1464,7 +1465,7 @@ unsafe fn buffer_fns() -> Result<BufferFns, String> {
         found if found.is_null() => CString::new(name).map_or(std::ptr::null(), |name| get(name.as_ptr())),
         found => found,
     };
-    for name in ["eglCreateImageKHR", "eglDestroyImageKHR", "eglCreateSyncKHR", "eglDestroySyncKHR", "eglWaitSyncKHR", "eglDupNativeFenceFDANDROID", "eglGetNativeClientBufferANDROID", "glEGLImageTargetTexture2DOES"] {
+    for name in ["eglCreateImageKHR", "eglDestroyImageKHR", "eglCreateSyncKHR", "eglDestroySyncKHR", "eglWaitSyncKHR", "eglClientWaitSyncKHR", "eglDupNativeFenceFDANDROID", "eglGetNativeClientBufferANDROID", "glEGLImageTargetTexture2DOES"] {
         if find(name).is_null() {
             return Err(format!("no {name}"));
         }
@@ -1495,9 +1496,8 @@ unsafe fn buffer_fns() -> Result<BufferFns, String> {
 /// the GPU.
 /// SAFETY: on the GL thread
 #[cfg(all(feature = "vulkan", target_os = "android"))]
-unsafe fn buffered(gl: &glow::Context, fns: &BufferFns, texture: glow::Texture, slot: usize) -> Result<glow::Texture, String> {
+unsafe fn buffered(gl: &glow::Context, fns: &BufferFns, texture: glow::Texture, slot: usize, extent: (u32, u32)) -> Result<glow::Texture, String> {
     let (egl, display) = (&fns.egl, fns.display);
-    let extent = vk(|vk| vk.extent(texture))?;
     BUFFER_SCREENS.with_borrow_mut(|screens| {
         if screens[slot].as_ref().is_none_or(|screen| screen.extent != extent) {
             if let Some(old) = screens[slot].take() {
@@ -1558,8 +1558,17 @@ unsafe fn buffered(gl: &glow::Context, fns: &BufferFns, texture: glow::Texture, 
                 libc::close(ready);
                 return Err(format!("EGL could not take in Vulkan's sync file, 0x{:X}", egl.GetError()));
             }
-            egl.WaitSyncKHR(display, sync, 0);
+            // GL waits on the GPU, or where EGL can't, here
+            let waited = egl.WaitSyncKHR(display, sync, 0) == egl::TRUE as i32 || {
+                if !BUFFER_WAITS_ON_CPU.replace(true) {
+                    log::warn!("EGL could not wait for Vulkan's copy on the GPU, 0x{:X}, waiting for it here", egl.GetError());
+                }
+                egl.ClientWaitSyncKHR(display, sync, 0, egl::FOREVER) == egl::CONDITION_SATISFIED as i32
+            };
             egl.DestroySyncKHR(display, sync);
+            if !waited {
+                return Err(format!("EGL could not wait for Vulkan's copy, 0x{:X}", egl.GetError()));
+            }
         }
         screen.shown = true;
         Ok(screen.texture)
@@ -1577,6 +1586,22 @@ unsafe fn let_go_buffer(gl: &glow::Context, fns: &BufferFns, screen: BufferScree
     fns.egl.DestroyImageKHR(fns.display, screen.image);
 }
 
+/// both sides of every hardware buffer's screen let go of.
+/// SAFETY: on the GL thread
+#[cfg(all(feature = "vulkan", target_os = "android"))]
+unsafe fn let_go_buffers(gl: &glow::Context) {
+    let Some(fns) = BUFFERING.with(|buffering| buffering.get().and_then(Option::as_ref).map(|fns| fns as *const BufferFns)) else { return };
+    gl.finish();
+    for (slot, screen) in BUFFER_SCREENS.with_borrow_mut(|screens| screens.each_mut().map(Option::take)).into_iter().enumerate() {
+        if let Some(screen) = screen {
+            let_go_buffer(gl, &*fns, screen);
+        }
+        if let Err(error) = vk(|vk| vk.unshare(slot)) {
+            log::error!("Vulkan could not let go of a shared screen, {error}");
+        }
+    }
+}
+
 /// a Vulkan screen in a hardware buffer GL takes in, where EGL and Vulkan
 /// have the ways to share them.
 /// SAFETY: on the GL thread
@@ -1585,6 +1610,8 @@ unsafe fn through_buffer(gl: &glow::Context, texture: glow::Texture, slot: usize
     if BUFFERS_OFF.get() {
         return None;
     }
+    // a picture that isn't Vulkan's goes the other way, this time only
+    let extent = vk(|vk| vk.extent(texture)).ok()?;
     let fns = BUFFERING.with(|buffering| {
         buffering
             .get_or_init(|| match buffer_fns() {
@@ -1600,20 +1627,12 @@ unsafe fn through_buffer(gl: &glow::Context, texture: glow::Texture, slot: usize
             .as_ref()
             .map(|fns| fns as *const BufferFns)
     })?;
-    match buffered(gl, &*fns, texture, slot) {
+    match buffered(gl, &*fns, texture, slot, extent) {
         Ok(shown) => Some(shown),
         Err(error) => {
             log::error!("Vulkan could not share a screen through a hardware buffer, reading them back from now on: {error}");
             BUFFERS_OFF.set(true);
-            gl.finish();
-            for (slot, screen) in BUFFER_SCREENS.with_borrow_mut(|screens| screens.each_mut().map(Option::take)).into_iter().enumerate() {
-                if let Some(screen) = screen {
-                    let_go_buffer(gl, &*fns, screen);
-                }
-                if let Err(error) = vk(|vk| vk.unshare(slot)) {
-                    log::error!("Vulkan could not let go of a shared screen, {error}");
-                }
-            }
+            let_go_buffers(gl);
             None
         }
     }
@@ -5985,6 +6004,12 @@ impl Gles {
         if let Some(Compiler { jobs, thread, done, .. }) = self.compiler.take() {
             drop((jobs, done));
             let _ = thread.join();
+        }
+        #[cfg(all(feature = "vulkan", target_os = "android"))]
+        {
+            let gl = self.gl;
+            // SAFETY: run on the GL thread
+            self.worker.run(move || unsafe { let_go_buffers(&gl) });
         }
         self.worker.run(|| ());
     }
