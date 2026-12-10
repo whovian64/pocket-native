@@ -77,6 +77,12 @@ one that isn't on it? Please
 [open an issue](https://github.com/whovian64/pocket-native/issues),
 working or not, with the game's `log.txt`.
 
+Played a game a while? Rebuild it with the kit, **Precache shaders**
+ticked, and send us `Pocket Native/shaders to share/<title id>.txt`: it
+lists the shaders your play needed, with nothing of the game in it, and
+goes into the lists that ship so the next build has them ready at the
+first start.
+
 ## Handhelds
 
 | Handheld | Chip | Systems | State |
