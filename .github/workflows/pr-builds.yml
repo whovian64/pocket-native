@@ -87,6 +87,12 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           shared-key: pr-apk
+      # Build Tools 34's D8 cannot read some metadata emitted by newer javac.
+      # Match the JDK used by scripts/android/Containerfile.
+      - uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: '17'
       - run: rustup target add aarch64-linux-android
       - name: Prepare Android packaging tools
         run: |

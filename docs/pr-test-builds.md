@@ -41,6 +41,8 @@ The APK reuses the LLVM compiler from the pinned official v0.6.6 APK,
 checking both that APK's digest and the embedded compiler's digest against
 `Builder.java`. It rebuilds the app, not LLVM. If the compiler changes,
 update the source release and digest in `.github/scripts/android-compiler.py`.
+Java compilation and D8 use Java 17, matching the Android build container;
+the SDK's Build Tools 34 are not compatible with all newer javac metadata.
 
 The workflow uses `pull_request`, a read-only repository token, and hosted
 runners. Fork PRs may need maintainer approval before Actions runs. Only
