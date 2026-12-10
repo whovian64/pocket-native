@@ -37,15 +37,15 @@ use std::path::PathBuf;
 use std::sync::{mpsc, Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use zakuro_core::services::hid::{parse_input_script, scripted_input, InputState, PadState};
+use zakuro_core::services::hid::{parse_input_script, scripted_input, InputState};
 use zakuro_core::{loader, Config, FrameOutcome, System};
 use zakuro_gpu::Overlay;
 
 use crate::font::{Canvas, Font};
-use crate::input::{Pad, B, FN, L1, L2, L3, R1, R2, R3, SELECT, START};
+use crate::input::{Pad, Shortcut, B, FN, START};
 use crate::menu::{Action, Menu, Status};
 use crate::profile::Profile;
-use crate::settings::{Advanced, Cursor, Dpad, GameSettings, Layout, Power, RightStick, Rotation, Settings, Stick};
+use crate::settings::{Advanced, Cursor, Dpad, GameSettings, Layout, Power, RightStick, Rotation, Settings};
 
 /// the exit code that asks the launcher to start the game again.
 const RESET: i32 = 3;
@@ -270,7 +270,9 @@ pub fn run(mut args: Vec<String>) {
     let mut building_since: Option<Instant> = None;
     // what the screen says for a moment after a hotkey, and since when
     let mut note: Option<(&str, Instant)> = None;
-    let mut fn_alone = false;
+    // the shortcuts, and what they go by
+    let mut hotkeys = input::Hotkeys::default();
+    let mut combos = input::Combos::of(&settings, input::osh_pb());
     let mut exit_code = 0;
 
     let mut frame = Duration::from_secs_f64(1.0 / 60.0);
@@ -285,8 +287,6 @@ pub fn run(mut args: Vec<String>) {
     // when the stick or the d-pad last moved the cursor
     let mut cursor_moved: Option<Instant> = None;
     let mut held = HashSet::new();
-    // when L2 went down, and whether the stick tilted the console since
-    let mut tilt_from = (Instant::now(), false);
     let fixed_skip: Option<u32> = std::env::var("ZAKURO_FRAMESKIP").ok().and_then(|value| value.parse().ok());
     let mut most_skipped = fixed_skip.unwrap_or(advanced.frame_skip);
     let mut shown_only = advanced.shown_only;
@@ -350,13 +350,13 @@ pub fn run(mut args: Vec<String>) {
     let hint = if probe.is_none() { hint::Hint::new(frame) } else { None };
     loop {
         let began = Instant::now();
-        let (mut keys, mut axes, fingers, second_touch, pad_used, osh_pb, motion) = {
+        let (mut keys, mut axes, fingers, second_touch, pad_used, motion) = {
             let mut pad = pad.lock().unwrap();
             let keys: HashSet<u16> = pad.keys.union(&pad.let_go).copied().collect();
             let fingers: Vec<(i32, f32, f32)> = pad.fingers.iter().chain(&pad.lifted).copied().collect();
             pad.let_go.clear();
             pad.lifted.clear();
-            (keys, pad.axes, fingers, pad.second_touch, pad.pad_used, pad.osh_pb, pad.motion)
+            (keys, pad.axes, fingers, pad.second_touch, pad.pad_used, pad.motion)
         };
         layout::PAD_USED.store(pad_used, std::sync::atomic::Ordering::Relaxed);
         if input::QUIT.load(std::sync::atomic::Ordering::Relaxed) {
@@ -384,6 +384,7 @@ pub fn run(mut args: Vec<String>) {
                 let edited = controls.edit_overlay(&font);
                 system.present_panel(layout::shown(&settings), None, vec![edited], settings.smooth, false);
             }
+            hotkeys.idle(&keys);
             held = keys;
             std::thread::sleep(frame);
             continue;
@@ -408,19 +409,18 @@ pub fn run(mut args: Vec<String>) {
         };
         let controls_overlay = on_screen.as_ref().map(|held| controls.overlay(&font, held));
         tick += 1;
-        let pressed = |key: u16| keys.contains(&key) && !held.contains(&key);
-        let [fn_pressed, start, select, l1, l2, r1] = [FN, START, SELECT, L1, L2, R1].map(pressed);
-        // FN pressed and let go on its own opens and closes the menu
-        if fn_pressed {
-            fn_alone = true;
-        }
-        if keys.contains(&FN) && keys.iter().any(|key| *key != FN && !held.contains(key)) {
-            fn_alone = false;
-        }
-        let tapped = fn_alone && held.contains(&FN) && !keys.contains(&FN);
-        fn_alone &= !tapped;
-        // L3 and R2 together do the same, for handhelds with no FN
-        let tapped = tapped || [L3, R2].iter().all(|key| keys.contains(key)) && ![L3, R2].iter().all(|key| held.contains(key));
+        input::stick_keys(&mut keys, &held, &axes, &settings);
+        let tilt = input::tilt(&keys, &axes, &settings);
+        // none while the menu waits for a key to bind
+        let shortcuts = if menu.binding() {
+            hotkeys.idle(&keys);
+            Vec::new()
+        } else {
+            hotkeys.update(&keys, Instant::now(), &combos, &settings, &game.buttons, tilt != (0.0, 0.0))
+        };
+        // FN pressed and let go on its own opens and closes the menu, as its
+        // shortcut does, L3 and R2 unless changed
+        let tapped = shortcuts.contains(&Shortcut::Menu);
 
         if let Some(open) = typing.as_mut() {
             // a finger in the keyboard's pixels, over the bottom screen
@@ -490,6 +490,7 @@ pub fn run(mut args: Vec<String>) {
                         system.config.play_coins = coins;
                         zakuro_core::services::fs::set_play_coins(&data, coins);
                     }
+                    combos = input::Combos::of(&settings, input::osh_pb());
                     menu_drawn = false;
                 }
                 Action::Resume => {
@@ -538,48 +539,33 @@ pub fn run(mut args: Vec<String>) {
             }
         }
 
-        // L3 stands in for FN on handhelds with no FN
-        let hotkey = keys.contains(&FN) || keys.contains(&L3);
-        if input::exit_combo(&keys, start, osh_pb) {
+        if shortcuts.contains(&Shortcut::Quit) {
             break;
         }
-        if l2 {
-            tilt_from = (Instant::now(), false);
-        }
-        // the right stick as the C-stick, L2 and R2 as ZL and ZR, which
-        // leaves tilting and touching to the cursor's way; the touch
-        // controls' C-stick, ZL and ZR always are
-        let c_stick = settings.right_stick == RightStick::CStick || on_screen.is_some();
-        let reversed = |reverse: bool| if reverse { -1.0 } else { 1.0 };
-        let tilt = if keys.contains(&L2) && !c_stick {
-            (input::stick(axes[3]) * reversed(settings.reverse_tilt_x), input::stick(axes[4]) * reversed(settings.reverse_tilt_y))
-        } else {
-            (0.0, 0.0)
-        };
-        tilt_from.1 |= tilt != (0.0, 0.0);
-        // L2 let go soon and without tilting swaps the screens
-        let l2_tapped = !c_stick && held.contains(&L2) && !keys.contains(&L2) && !tilt_from.1 && tilt_from.0.elapsed() < Duration::from_millis(300);
-        if hotkey && l1 || l2_tapped {
-            settings.swapped = !settings.swapped;
-        }
-        if hotkey && r1 {
-            settings.layout = if settings.layout == Layout::TopOnly { Layout::BigTop } else { Layout::TopOnly };
-        }
-        if hotkey && select {
-            let (dpad, said) = match settings.dpad {
-                Dpad::Dpad => (Dpad::CirclePad, "D-pad: circle pad"),
-                Dpad::CirclePad => (Dpad::Touch, "D-pad: touch cursor"),
-                Dpad::Touch => (Dpad::Dpad, "D-pad: d-pad"),
-            };
-            (settings.dpad, note) = (dpad, Some((said, Instant::now())));
-        }
-        // R3 switches the right stick between the touch cursor and the C-stick
-        if !hotkey && keys.contains(&R3) && !held.contains(&R3) {
-            let (right_stick, said) = match settings.right_stick {
-                RightStick::Cursor => (RightStick::CStick, "Right stick: C-stick"),
-                RightStick::CStick => (RightStick::Cursor, "Right stick: touch cursor"),
-            };
-            (settings.right_stick, note) = (right_stick, Some((said, Instant::now())));
+        for shortcut in shortcuts {
+            match shortcut {
+                Shortcut::Swap => settings.swapped = !settings.swapped,
+                Shortcut::OneScreen => settings.layout = if settings.layout == Layout::TopOnly { Layout::BigTop } else { Layout::TopOnly },
+                Shortcut::Layout => note = Some((menu::next_layout(&mut settings), Instant::now())),
+                Shortcut::Dpad => {
+                    let (dpad, said) = match settings.dpad {
+                        Dpad::Dpad => (Dpad::CirclePad, "D-pad: circle pad"),
+                        Dpad::CirclePad => (Dpad::Touch, "D-pad: touch cursor"),
+                        Dpad::Touch => (Dpad::Dpad, "D-pad: d-pad"),
+                    };
+                    (settings.dpad, note) = (dpad, Some((said, Instant::now())));
+                }
+                // between the touch cursor and the C-stick
+                Shortcut::RightStick => {
+                    let (right_stick, said) = match settings.right_stick {
+                        RightStick::CStick => (RightStick::Cursor, "Right stick: touch cursor"),
+                        _ => (RightStick::CStick, "Right stick: C-stick"),
+                    };
+                    (settings.right_stick, note) = (right_stick, Some((said, Instant::now())));
+                }
+                Shortcut::Fps => settings.show_fps = !settings.show_fps,
+                Shortcut::Menu | Shortcut::Quit => {}
+            }
         }
         held = keys.clone();
 
@@ -611,27 +597,23 @@ pub fn run(mut args: Vec<String>) {
         let cap = fixed_cap.unwrap_or(game.frame_cap(&settings) as f64);
         let unshown = shown_only && as_played && settings.interpolate_to == 0 && frame_number + 1 < presented + (60.0 / cap).ceil() as u64;
         system.skip_frames(skip, unshown, most_skipped);
-        let (mut buttons, circle_x, circle_y) = if hotkey { (Default::default(), 0.0, 0.0) } else { input::controls(&keys, &axes, &settings, &game.buttons) };
-        let (c_stick_x, c_stick_y) = if c_stick && !hotkey { (input::stick(axes[3]), -input::stick(axes[4])) } else { (0.0, 0.0) };
-        if c_stick && !hotkey {
-            buttons.set(PadState::ZL, keys.contains(&L2));
-            buttons.set(PadState::ZR, keys.contains(&R2));
-        }
+        // FN or L3 held keeps every key from the game, as do the keys of a
+        // combo that went off until they are let go
+        let game_keys = hotkeys.for_game(&keys);
+        let ((buttons, circle_x, circle_y), (c_stick_x, c_stick_y)) = if hotkeys.holding() {
+            Default::default()
+        } else {
+            (input::controls(&game_keys, &axes, &settings, &game.buttons), input::c_stick(&game_keys, &axes, &settings, &game.buttons))
+        };
         let step = input::cursor_step(settings.touch_speed);
-        if c_stick || !keys.contains(&L2) {
-            let (mut across, mut down) = if settings.dpad == Dpad::Touch { input::dpad(&keys) } else { (0.0, 0.0) };
-            if settings.left_stick == Stick::Touch {
-                (across, down) = (across + input::stick(axes[0]), down + input::stick(axes[1]));
-            }
-            let (x, y) = if c_stick { (0.0, 0.0) } else { (input::stick(axes[3]), input::stick(axes[4])) };
-            let was = cursor;
-            cursor.0 = (cursor.0 + (x + across).clamp(-1.0, 1.0) * step).clamp(0.0, 319.0);
-            cursor.1 = (cursor.1 + (y + down).clamp(-1.0, 1.0) * step).clamp(0.0, 239.0);
-            if cursor != was {
-                cursor_moved = Some(Instant::now());
-            }
+        let (across, down) = input::cursor_move(&keys, &axes, &settings);
+        let was = cursor;
+        cursor.0 = (cursor.0 + across * step).clamp(0.0, 319.0);
+        cursor.1 = (cursor.1 + down * step).clamp(0.0, 239.0);
+        if cursor != was {
+            cursor_moved = Some(Instant::now());
         }
-        let mut touching = !c_stick && keys.contains(&R2);
+        let mut touching = input::touching(&game_keys, &settings, &game.buttons);
         // a finger on the bottom screen where it is shown touches there, and
         // moves the cursor along: on the panel, unless the bottom screen is on
         // a second window by itself, or there

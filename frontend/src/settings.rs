@@ -115,11 +115,15 @@ pub enum Buttons {
     Xbox,
 }
 
+/// what a stick moves: the circle pad, the d-pad, the touch cursor, the
+/// C-stick, or nothing but what its pushes are bound to.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Stick {
     CirclePad,
     Dpad,
     Touch,
+    CStick,
+    Off,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -130,11 +134,24 @@ pub enum Dpad {
 }
 
 /// the right stick as the touch cursor, or as the New 3DS's C-stick with L2
-/// and R2 as ZL and ZR.
+/// and R2 as ZL and ZR, or the circle pad or the d-pad, or nothing.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum RightStick {
     Cursor,
     CStick,
+    CirclePad,
+    Dpad,
+    Off,
+}
+
+/// a stick's axes the other way: across, up and down, or both.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum Invert {
+    #[default]
+    Off,
+    X,
+    Y,
+    Both,
 }
 
 /// whether the touch cursor is drawn over the bottom screen: always, never,
@@ -201,6 +218,18 @@ pub struct Settings {
     /// or up and down.
     pub reverse_tilt_x: bool,
     pub reverse_tilt_y: bool,
+    pub left_invert: Invert,
+    pub right_invert: Invert,
+    /// how far each stick goes before it counts, in percent of its travel.
+    pub left_dead_zone: u32,
+    pub right_dead_zone: u32,
+    /// the buttons of every game, as a game's own are kept, which a game's
+    /// own go over one by one.
+    #[serde(deserialize_with = "known_keys")]
+    pub mapping: BTreeMap<String, Key>,
+    /// the shortcuts changed, each to its combos of the handheld's buttons,
+    /// "FN+L1", held in that order; none for one turned off.
+    pub shortcuts: BTreeMap<String, Vec<String>>,
     /// buttons and sticks drawn over the screens, for a touch screen with
     /// no gamepad.
     pub touch_controls: bool,
@@ -236,6 +265,12 @@ impl Default for Settings {
             right_stick: RightStick::Cursor,
             reverse_tilt_x: false,
             reverse_tilt_y: false,
+            left_invert: Invert::Off,
+            right_invert: Invert::Off,
+            left_dead_zone: 11,
+            right_dead_zone: 11,
+            mapping: BTreeMap::new(),
+            shortcuts: BTreeMap::new(),
             touch_controls: cfg!(target_os = "android"),
             name: "Player".into(),
             play_coins: None,
@@ -261,14 +296,16 @@ pub struct GameSettings {
     pub frame_cap: Option<u32>,
     pub power: Option<Power>,
     /// the game's own buttons: a 3DS button, by name, to the handheld's that
-    /// presses it, the others as the controls set them.
+    /// presses it, the others as every game has them.
+    #[serde(deserialize_with = "known_keys")]
     pub buttons: BTreeMap<String, Key>,
     /// the cheats the menu switched, by name, before their file kept it,
     /// which goes there when the game starts.
     pub cheats: BTreeMap<String, bool>,
 }
 
-/// a handheld button in a game's mapping, or none.
+/// a handheld button in a game's mapping, or a stick pushed one way, or
+/// none.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Key {
     A,
@@ -280,6 +317,30 @@ pub enum Key {
     Select,
     Start,
     Off,
+    L2,
+    R2,
+    L3,
+    R3,
+    Up,
+    Down,
+    Left,
+    Right,
+    LeftStickUp,
+    LeftStickDown,
+    LeftStickLeft,
+    LeftStickRight,
+    RightStickUp,
+    RightStickDown,
+    RightStickLeft,
+    RightStickRight,
+}
+
+/// a mapping with the keys this version knows, one from a later version's
+/// left out rather than the whole file.
+fn known_keys<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<BTreeMap<String, Key>, D::Error> {
+    use serde::de::IntoDeserializer;
+    let names = BTreeMap::<String, String>::deserialize(deserializer)?;
+    Ok(names.into_iter().filter_map(|(button, key)| Some((button, Key::deserialize(key.as_str().into_deserializer()).map_err(|_: serde::de::value::Error| ()).ok()?))).collect())
 }
 
 impl Default for GameSettings {
@@ -553,4 +614,25 @@ pub fn write_safely(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     file.write_all(bytes)?;
     file.sync_all()?;
     std::fs::rename(&temporary, path)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// a mapping and controls saved before still load as they were, a key
+    /// from a later version left out rather than the whole file.
+    #[test]
+    fn mappings_saved_before_still_load() {
+        let game: GameSettings = toml::from_str("language = 1\n[buttons]\nA = \"Y\"\nStart = \"Off\"\nL = \"R\"\nZL = \"Z9\"\n").unwrap();
+        assert_eq!(game.buttons, BTreeMap::from([("A".to_owned(), Key::Y), ("Start".to_owned(), Key::Off), ("L".to_owned(), Key::R)]));
+        assert_eq!(game.language, 1);
+        let settings: Settings = toml::from_str("left_stick = \"Touch\"\nright_stick = \"CStick\"\ndpad = \"CirclePad\"\nbuttons = \"Xbox\"\n").unwrap();
+        assert_eq!((settings.left_stick, settings.right_stick, settings.dpad, settings.buttons), (Stick::Touch, RightStick::CStick, Dpad::CirclePad, Buttons::Xbox));
+        assert!(settings.mapping.is_empty() && settings.shortcuts.is_empty() && settings.left_dead_zone == 11);
+        let mut saved = Settings::default();
+        saved.mapping.insert("ZR".into(), Key::RightStickUp);
+        saved.shortcuts.insert("Swap".into(), vec!["Select+R1".into()]);
+        assert_eq!(toml::from_str::<Settings>(&toml::to_string(&saved).unwrap()).unwrap(), saved);
+    }
 }

@@ -1,12 +1,13 @@
 //! the menu a tap of FN opens: the game pauses under it, the d-pad moves and
 //! changes, A picks, B or FN goes back to the game.
 
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
+use std::time::{Duration, Instant};
 
 use crate::font::{rgba, Canvas};
-use crate::input::{A, B, DOWN, LEFT, MAPPED, RIGHT, UP};
+use crate::input::{self, Shortcut, A, B, DOWN, FN, LEFT, MAPPED, RIGHT, UP, X};
 use crate::profile::Profile;
-use crate::settings::{Advanced, Aspect, Buttons, Cursor, Dpad, GameSettings, Key, Layout, Power, RightStick, Rotation, Settings, Speed, Stick, Stretch};
+use crate::settings::{Advanced, Aspect, Buttons, Cursor, Dpad, GameSettings, Invert, Key, Layout, Power, RightStick, Rotation, Settings, Speed, Stick, Stretch};
 
 const PANEL: [u8; 3] = [13, 20, 32];
 const EDGE: [u8; 3] = [40, 110, 210];
@@ -62,9 +63,17 @@ enum Field {
     Back,
     /// a page this one opens.
     Open(Page),
-    /// a 3DS button on the button mapping page, and clearing them.
+    /// a 3DS input on the buttons page, and clearing them, of this game or
+    /// of every game.
     Map(usize),
     Unmap,
+    Layer,
+    /// a shortcut, and clearing them.
+    Shortcut(usize),
+    Unbind,
+    /// the left stick's or the right one's.
+    Invert(usize),
+    DeadZone(usize),
     /// a cheat on the cheats page, the import, and where the files go while
     /// there are none.
     Cheat(usize),
@@ -132,6 +141,8 @@ enum Page {
     Loading,
     System,
     Buttons,
+    Sticks,
+    Shortcuts,
     Cheats,
 }
 
@@ -140,7 +151,7 @@ impl Page {
     fn parent(self) -> Page {
         match self {
             Page::Hacks | Page::Graphics | Page::Cpu | Page::Loading | Page::System => Page::Advanced,
-            Page::Buttons => Page::Controls,
+            Page::Buttons | Page::Sticks | Page::Shortcuts => Page::Controls,
             Page::Cheats => Page::Game,
             _ => Page::Main,
         }
@@ -161,6 +172,8 @@ impl Page {
             Page::Loading => ("Loading", "This game"),
             Page::System => ("System", "This game"),
             Page::Buttons => ("Buttons", "This game"),
+            Page::Sticks => ("Sticks", "All games"),
+            Page::Shortcuts => ("Shortcuts", "All games"),
             Page::Cheats => ("Cheats", "This game"),
         }
     }
@@ -169,7 +182,7 @@ impl Page {
 impl Field {
     /// picked with A rather than changed with left and right.
     fn action(self) -> bool {
-        matches!(self, Field::Resume | Field::Reset | Field::Quit | Field::Restart | Field::Compatible | Field::Defaults | Field::Back | Field::EditControls | Field::Name | Field::Open(_) | Field::Unmap | Field::Import | Field::NoCheats)
+        matches!(self, Field::Resume | Field::Reset | Field::Quit | Field::Restart | Field::Compatible | Field::Defaults | Field::Back | Field::EditControls | Field::Name | Field::Open(_) | Field::Unmap | Field::Import | Field::NoCheats | Field::Shortcut(_) | Field::Unbind)
     }
 }
 
@@ -212,7 +225,31 @@ pub struct Menu {
     confirm: Option<usize>,
     last: HashSet<u16>,
     held: u32,
+    /// the buttons page on every game's mapping rather than this game's.
+    all_games: bool,
+    /// a row waiting for the key or combo to bind.
+    binding: Option<Binding>,
+    /// what the help line says in place of the help, until the next key.
+    said: Option<&'static str>,
 }
+
+/// a row of the buttons or shortcuts page waiting for a key, or a combo.
+struct Binding {
+    field: Field,
+    /// since when nothing was held, which gives up after a while.
+    since: Instant,
+    /// the keys held in the order pressed, and the most held together.
+    held: Vec<u16>,
+    most: Vec<u16>,
+    /// the seconds left as last drawn.
+    shown: u64,
+}
+
+/// how long a row waits for a key to bind with nothing held.
+const WAIT: Duration = Duration::from_secs(5);
+/// what the help line says while it waits.
+const BIND_KEY: &str = "Press the handheld's button for it, or push a stick. B cancels, or wait 5 s.";
+const BIND_COMBO: &str = "Hold the buttons together, the last one pressed last, then let go. B alone cancels, or wait.";
 
 /// whether a field does anything on this handheld: touch controls where a
 /// program around the frontend gives touches, an Android app's; filling the
@@ -247,8 +284,7 @@ fn every(page: Page, profile: &Profile) -> Vec<(&'static str, Vec<Field>)> {
         ],
         Page::Device => vec![("Touch", vec![Field::TouchControls, Field::EditControls, Field::TouchSpeed, Field::Cursor]), ("Console", vec![Field::PlayCoins]), back],
         Page::Controls => vec![
-            ("Buttons", vec![Field::Open(Page::Buttons), Field::Buttons]),
-            ("Sticks and d-pad", vec![Field::LeftStick, Field::Dpad, Field::RightStick]),
+            ("", vec![Field::Open(Page::Buttons), Field::Open(Page::Sticks), Field::Open(Page::Shortcuts), Field::Buttons]),
             ("Tilt", vec![Field::ReverseTiltX, Field::ReverseTiltY]),
             back,
         ],
@@ -262,7 +298,22 @@ fn every(page: Page, profile: &Profile) -> Vec<(&'static str, Vec<Field>)> {
         Page::Cpu => vec![(restart, [toggles(23..=24), toggles(34..=35)].concat()), back],
         Page::Loading => vec![(restart, toggles(25..=27)), back],
         Page::System => vec![(restart, vec![Field::Language, Field::Region, Field::Name, Field::Toggle(32)]), back],
-        Page::Buttons => vec![("The handheld's button for each 3DS one", (0..MAPPED.len()).map(Field::Map).collect()), ("", vec![Field::Unmap, Field::Back])],
+        Page::Buttons => vec![
+            ("", vec![Field::Layer]),
+            ("The handheld's button for each 3DS one", [0, 1, 2, 3, 4, 5, 8, 9, 6, 7].map(Field::Map).to_vec()),
+            ("D-pad", (10..14).map(Field::Map).collect()),
+            ("Circle pad", (14..18).map(Field::Map).collect()),
+            ("C-stick, New 3DS", (18..22).map(Field::Map).collect()),
+            ("Touch screen", vec![Field::Map(22)]),
+            ("", vec![Field::Unmap, Field::Back]),
+        ],
+        Page::Sticks => vec![
+            ("What each one moves", vec![Field::LeftStick, Field::RightStick, Field::Dpad]),
+            ("Left stick", vec![Field::Invert(0), Field::DeadZone(0)]),
+            ("Right stick", vec![Field::Invert(1), Field::DeadZone(1)]),
+            back,
+        ],
+        Page::Shortcuts => vec![("Hold the first buttons, then press the last", (0..Shortcut::ALL.len()).map(Field::Shortcut).collect()), ("", vec![Field::Unbind, Field::Back])],
         Page::Cheats => match crate::cheats::lock().list.len() {
             0 => vec![("No cheats yet", vec![Field::NoCheats]), ("", vec![Field::Import, Field::Back])],
             count => vec![("From the game's cheat file", (0..count).map(Field::Cheat).collect()), ("", vec![Field::Import, Field::Back])],
@@ -350,6 +401,8 @@ fn label(field: Field, settings: &Settings, game: &GameSettings, profile: &Profi
                 Stick::CirclePad => "Circle pad",
                 Stick::Dpad => "D-pad",
                 Stick::Touch => "Touch cursor",
+                Stick::CStick => "C-stick",
+                Stick::Off => "Off",
             }
             .into(),
         ),
@@ -361,7 +414,28 @@ fn label(field: Field, settings: &Settings, game: &GameSettings, profile: &Profi
             };
             ("D-pad", dpad.into())
         }
-        Field::RightStick => ("Right stick", if settings.right_stick == RightStick::CStick { "C-stick" } else { "Touch cursor" }.into()),
+        Field::RightStick => (
+            "Right stick",
+            match settings.right_stick {
+                RightStick::Cursor => "Touch cursor",
+                RightStick::CStick => "C-stick",
+                RightStick::CirclePad => "Circle pad",
+                RightStick::Dpad => "D-pad",
+                RightStick::Off => "Off",
+            }
+            .into(),
+        ),
+        Field::Invert(which) => (
+            "Invert",
+            match if which == 0 { settings.left_invert } else { settings.right_invert } {
+                Invert::Off => "Off",
+                Invert::X => "Left-right",
+                Invert::Y => "Up-down",
+                Invert::Both => "Both ways",
+            }
+            .into(),
+        ),
+        Field::DeadZone(which) => ("Dead zone", format!("{}%", if which == 0 { settings.left_dead_zone } else { settings.right_dead_zone })),
         Field::ReverseTiltX => ("Reverse tilt X", if settings.reverse_tilt_x { "On" } else { "Off" }.into()),
         Field::ReverseTiltY => ("Reverse tilt Y", if settings.reverse_tilt_y { "On" } else { "Off" }.into()),
         Field::TouchControls => ("Touch controls", if settings.touch_controls { "On" } else { "Off" }.into()),
@@ -389,11 +463,11 @@ fn label(field: Field, settings: &Settings, game: &GameSettings, profile: &Profi
         Field::Open(page) => {
             let name = match page {
                 Page::Advanced => "Advanced settings",
-                Page::Buttons => "Button mapping",
                 page => page.heading().0,
             };
             let value = match page {
-                Page::Buttons if !game.buttons.is_empty() => "Changed →".into(),
+                Page::Buttons if !game.buttons.is_empty() || !settings.mapping.is_empty() => "Changed →".into(),
+                Page::Shortcuts if !settings.shortcuts.is_empty() => "Changed →".into(),
                 Page::Cheats => match crate::cheats::lock().list.iter().filter(|cheat| cheat.enabled).count() {
                     0 => "→".into(),
                     on => format!("{on} on →"),
@@ -402,11 +476,11 @@ fn label(field: Field, settings: &Settings, game: &GameSettings, profile: &Profi
             };
             (name, value)
         }
-        Field::Map(index) => {
-            let name = MAPPED[index].0;
-            return (format!("3DS {name}"), game.buttons.get(name).map_or("Default".into(), |&key| key_name(key).into()));
-        }
-        Field::Unmap => ("Every button as it was", String::new()),
+        Field::Map(index) => return (MAPPED[index].1.to_owned(), mapped(index, settings, game, false).0),
+        Field::Unmap => ("Every button as for all games", String::new()),
+        Field::Layer => ("Editing", "This game".into()),
+        Field::Shortcut(index) => return (SHORTCUTS[index].0.to_owned(), shortcut(index, settings).0),
+        Field::Unbind => ("Every shortcut as it was", String::new()),
         Field::Cheat(index) => {
             let cheats = crate::cheats::lock();
             let Some(cheat) = cheats.list.get(index) else { return Default::default() };
@@ -465,9 +539,17 @@ fn change(field: Field, by: isize, settings: &mut Settings, game: &mut GameSetti
         Field::TouchSpeed => settings.touch_speed = step(&[Speed::Slow, Speed::Normal, Speed::Fast], settings.touch_speed, by),
         Field::Cursor => settings.cursor = step(&[Cursor::Auto, Cursor::Shown, Cursor::Hidden], settings.cursor, by),
         Field::Buttons => settings.buttons = step(&[Buttons::Nintendo, Buttons::Xbox], settings.buttons, by),
-        Field::LeftStick => settings.left_stick = step(&[Stick::CirclePad, Stick::Dpad, Stick::Touch], settings.left_stick, by),
+        Field::LeftStick => settings.left_stick = step(&[Stick::CirclePad, Stick::Dpad, Stick::Touch, Stick::CStick, Stick::Off], settings.left_stick, by),
         Field::Dpad => settings.dpad = step(&[Dpad::Dpad, Dpad::CirclePad, Dpad::Touch], settings.dpad, by),
-        Field::RightStick => settings.right_stick = step(&[RightStick::Cursor, RightStick::CStick], settings.right_stick, by),
+        Field::RightStick => settings.right_stick = step(&[RightStick::Cursor, RightStick::CStick, RightStick::CirclePad, RightStick::Dpad, RightStick::Off], settings.right_stick, by),
+        Field::Invert(which) => {
+            let invert = if which == 0 { &mut settings.left_invert } else { &mut settings.right_invert };
+            *invert = step(&[Invert::Off, Invert::X, Invert::Y, Invert::Both], *invert, by);
+        }
+        Field::DeadZone(which) => {
+            let dead = if which == 0 { &mut settings.left_dead_zone } else { &mut settings.right_dead_zone };
+            *dead = step(&DEAD_ZONES, *dead, by);
+        }
         Field::ReverseTiltX => settings.reverse_tilt_x = !settings.reverse_tilt_x,
         Field::ReverseTiltY => settings.reverse_tilt_y = !settings.reverse_tilt_y,
         Field::TouchControls => settings.touch_controls = !settings.touch_controls,
@@ -492,21 +574,15 @@ fn change(field: Field, by: isize, settings: &mut Settings, game: &mut GameSetti
         }
         Field::Compatible => game.advanced = Some(Advanced::compatible(Advanced::of(game, profile))),
         Field::Defaults => game.advanced = None,
-        Field::Map(index) => {
-            let name = MAPPED[index].0;
-            let choices = [None, Some(Key::A), Some(Key::B), Some(Key::X), Some(Key::Y), Some(Key::L), Some(Key::R), Some(Key::Select), Some(Key::Start), Some(Key::Off)];
-            match step(&choices, game.buttons.get(name).copied(), by) {
-                Some(key) => game.buttons.insert(name.to_owned(), key),
-                None => game.buttons.remove(name),
-            };
-        }
+        Field::Map(index) => map_step(&mut game.buttons, MAPPED[index].0, by),
         Field::Unmap => game.buttons.clear(),
+        Field::Unbind => settings.shortcuts.clear(),
         Field::Cheat(index) => crate::cheats::lock().switch(index),
         Field::Import => {
             crate::cheats::lock().import();
         }
         Field::NoCheats => {}
-        Field::Resume | Field::Reset | Field::Quit | Field::Restart | Field::Back | Field::EditControls | Field::Name | Field::Open(_) => {}
+        Field::Resume | Field::Reset | Field::Quit | Field::Restart | Field::Back | Field::EditControls | Field::Name | Field::Open(_) | Field::Layer | Field::Shortcut(_) => {}
     }
 }
 
@@ -530,9 +606,11 @@ fn help(field: Field, profile: &Profile) -> &str {
         Field::TouchSpeed => "How fast the right stick moves the touch cursor. R2 or R3 touches.",
         Field::Cursor => "The cursor over the bottom screen. Auto hides it on two screens but while the stick moves it.",
         Field::Buttons => "Which face buttons are A and B: where Nintendo puts them, or where Xbox does.",
-        Field::LeftStick => "The left stick as the circle pad, the d-pad, or the touch cursor, for handhelds with one stick.",
+        Field::LeftStick => "The left stick as the circle pad, d-pad, touch cursor or C-stick, or Off, for only its pushes bound on Buttons.",
         Field::Dpad => "The d-pad as itself, the circle pad or the touch cursor. FN or L3 with Select switches it in game.",
-        Field::RightStick => "The touch cursor, or the C-stick with L2 and R2 as ZL and ZR for New 3DS games. R3 switches it in game.",
+        Field::RightStick => "The touch cursor, L2 tilting and R2 touching, or the C-stick, L2 and R2 as ZL and ZR, or more. R3 switches.",
+        Field::Invert(_) => "Turns this stick the other way: left and right, up and down, or both.",
+        Field::DeadZone(_) => "How far this stick goes before it counts. Higher for a stick that drifts, lower for small moves.",
         Field::ReverseTiltX => "Holding L2, the right stick tilts the console. On tilts it the other way left and right.",
         Field::ReverseTiltY => "Holding L2, the right stick tilts the console. On tilts it the other way up and down.",
         Field::TouchControls => "Buttons and a circle pad on the touch screen. They hide while a gamepad is used.",
@@ -562,11 +640,16 @@ fn help(field: Field, profile: &Profile) -> &str {
             Page::Cpu => "How the game's code runs, on which cores, and the GPU's timing.",
             Page::Loading => "Exact event timing, and what is built and read ahead while the game starts.",
             Page::System => "The console language, region and owner's name the game is told, and New 3DS mode.",
-            Page::Buttons => "Which of the handheld's buttons press the 3DS's, for this game.",
+            Page::Buttons => "Which of the handheld's buttons, or stick pushes, press each 3DS button, in this game or in all.",
+            Page::Sticks => "What each stick moves, which way it turns, and how far it goes before it counts.",
+            Page::Shortcuts => "The handheld's combos for the menu, quitting, the screens and the sticks' modes.",
             Page::Cheats => "Cheat codes as Citra and Azahar keep them, on or off for this game, and importing more.",
         },
-        Field::Map(_) => "The handheld button that presses this 3DS button in this game. Default follows the A/B layout.",
-        Field::Unmap => "Every button back as the controls set them.",
+        Field::Map(_) => "A, then the handheld's button or a stick push for it. X clears it, again for as it was. Dim: not set here.",
+        Field::Unmap => "This game's buttons back to those of every game, theirs back to the handheld's own.",
+        Field::Layer => "This game's own buttons, the rest as in every game, or every game's, under each one's own.",
+        Field::Shortcut(index) => SHORTCUTS[index].1,
+        Field::Unbind => "Every shortcut back as it was: FN or L3 with L1, R1, Select or Start, a tap of L2, R3.",
         Field::Cheat(index) if crate::cheats::lock().writes_code(index) => "This one changes the game's own code, which runs recompiled here, so it does nothing. Citra still can.",
         Field::Cheat(_) => "On writes this cheat into the game's memory every frame. Some only work while a button is held.",
         Field::Import => "Adds the cheats from this file in the cheats folder beside games, as Citra keeps them. Ones here stay as they are.",
@@ -574,19 +657,63 @@ fn help(field: Field, profile: &Profile) -> &str {
     }
 }
 
-/// a handheld button as the mapping page names it.
-fn key_name(key: Key) -> &'static str {
-    match key {
-        Key::A => "A",
-        Key::B => "B",
-        Key::X => "X",
-        Key::Y => "Y",
-        Key::L => "L",
-        Key::R => "R",
-        Key::Select => "Select",
-        Key::Start => "Start",
-        Key::Off => "Off",
+/// the dead zones a stick can have, in percent of its travel.
+const DEAD_ZONES: [u32; 8] = [0, 5, 8, 11, 15, 20, 25, 30];
+
+/// the shortcuts as the page names them, and their help.
+const SHORTCUTS: [(&str, &str); 8] = [
+    ("Open the menu", "Opens and closes this menu. A tap of FN always does too, whatever this is."),
+    ("Quit", "Quits the game at once, unsaved progress lost."),
+    ("Swap the screens", "Swaps the top and bottom screens. A button alone goes off on a quick tap."),
+    ("One big screen", "Switches between both screens and one big one."),
+    ("Next layout", "Goes on to the next layout, as Layout in Settings does."),
+    ("D-pad mode", "Switches the d-pad between d-pad, circle pad and touch cursor."),
+    ("Right stick mode", "Switches the right stick between the touch cursor and the C-stick, L2 and R2 as ZL and ZR."),
+    ("Show fps", "Shows or hides the fps, as Show fps in Settings does."),
+];
+
+/// the key a mapping row shows, the key pressing it now, and whether it is
+/// set in the mapping it edits rather than come from under it.
+fn mapped(index: usize, settings: &Settings, game: &GameSettings, all_games: bool) -> (String, bool) {
+    let name = MAPPED[index].0;
+    let cursor = input::cursor_mode(settings);
+    let (key, set) = if all_games {
+        (input::bound(index, settings, &BTreeMap::new(), cursor), settings.mapping.contains_key(name))
+    } else {
+        (input::bound(index, settings, &game.buttons, cursor), game.buttons.contains_key(name))
+    };
+    (key.and_then(input::name).unwrap_or("Off").to_owned(), set)
+}
+
+/// a shortcut's combos as its row shows them, and whether they were changed.
+fn shortcut(index: usize, settings: &Settings) -> (String, bool) {
+    let combos = input::combos(settings, Shortcut::ALL[index], input::osh_pb());
+    let shown = if combos.is_empty() { "Off".into() } else { combos.iter().map(|combo| input::combo_name(combo)).collect::<Vec<_>>().join(", ") };
+    (shown, settings.shortcuts.contains_key(Shortcut::ALL[index].name()))
+}
+
+/// a 3DS input's key stepped through the handheld's, from unset to off.
+fn map_step(map: &mut BTreeMap<String, Key>, name: &str, by: isize) {
+    let choices: Vec<Option<Key>> = std::iter::once(None).chain(input::keys().map(Some)).chain([Some(Key::Off)]).collect();
+    match step(&choices, map.get(name).copied(), by) {
+        Some(key) => map.insert(name.to_owned(), key),
+        None => map.remove(name),
+    };
+}
+
+/// a 3DS input's key turned off, or unset when it was off.
+fn map_clear(map: &mut BTreeMap<String, Key>, name: &str) {
+    if map.get(name) == Some(&Key::Off) {
+        map.remove(name);
+    } else {
+        map.insert(name.to_owned(), Key::Off);
     }
+}
+
+/// the layout after the one shown, for its shortcut, and its name.
+pub fn next_layout(settings: &mut Settings) -> &'static str {
+    change(Field::Layout, 1, settings, &mut GameSettings::default(), &Profile::default());
+    LAYOUTS.iter().find(|(layout, swapped, _)| (*layout, *swapped) == (settings.layout, settings.swapped)).map_or("", |(.., name)| name)
 }
 
 /// text cut short with "..." to be no wider than width.
@@ -634,7 +761,12 @@ impl Menu {
         if self.page != Page::Main {
             self.cursor = 0;
         }
-        (self.open, self.page, self.confirm) = (true, Page::Main, None);
+        (self.open, self.page, self.confirm, self.binding, self.said) = (true, Page::Main, None, None, None);
+    }
+
+    /// whether a row waits for a key to bind, which the shortcuts leave be.
+    pub fn binding(&self) -> bool {
+        self.open && self.binding.is_some()
     }
 
     /// back up a page, onto the entry that opened this one.
@@ -647,11 +779,15 @@ impl Menu {
 
     /// the keys held this frame, d-pad presses repeating while held.
     pub fn input(&mut self, keys: &HashSet<u16>, settings: &mut Settings, game: &mut GameSettings, profile: &Profile) -> Action {
+        if self.binding.is_some() {
+            return self.bind(keys, settings, game, Instant::now());
+        }
         let direction = [UP, DOWN, LEFT, RIGHT].into_iter().find(|key| keys.contains(key));
         self.held = if direction.is_some_and(|key| self.last.contains(&key)) { self.held + 1 } else { 0 };
         let repeat = self.held == 0 || (self.held >= 18 && self.held.is_multiple_of(5));
         let pressed = |key: u16| keys.contains(&key) && !self.last.contains(&key);
-        let (a, b) = (pressed(A), pressed(B));
+        let (a, b, x) = (pressed(A), pressed(B), pressed(X));
+        let said = if keys.iter().any(|key| !self.last.contains(key)) { self.said.take() } else { None };
         self.last = keys.clone();
         let fields = fields(self.page, profile);
         self.cursor = self.cursor.min(fields.len() - 1);
@@ -663,10 +799,18 @@ impl Menu {
                 return Action::Redraw;
             }
             Some(key) if !field.action() => {
-                change(field, if key == LEFT { -1 } else { 1 }, settings, game, profile);
+                self.change(field, if key == LEFT { -1 } else { 1 }, settings, game, profile);
                 return Action::Changed;
             }
             _ => {}
+        }
+        if x {
+            match field {
+                Field::Map(index) => map_clear(if self.all_games { &mut settings.mapping } else { &mut game.buttons }, MAPPED[index].0),
+                Field::Shortcut(index) => input::clear_shortcut(settings, Shortcut::ALL[index]),
+                _ => return if said.is_some() { Action::Redraw } else { Action::None },
+            }
+            return Action::Changed;
         }
         if b {
             if self.confirm.take().is_some() {
@@ -679,7 +823,7 @@ impl Menu {
             return Action::Resume;
         }
         if !a {
-            return Action::None;
+            return if said.is_some() { Action::Redraw } else { Action::None };
         }
         match field {
             Field::Resume => {
@@ -708,10 +852,131 @@ impl Menu {
                 self.cursor = crate::menu::fields(self.page, profile).iter().position(|&field| field == Field::Import).unwrap_or(0);
                 Action::Changed
             }
+            Field::Map(_) | Field::Shortcut(_) => {
+                self.binding = Some(Binding { field, since: Instant::now(), held: Vec::new(), most: Vec::new(), shown: WAIT.as_secs() });
+                Action::Redraw
+            }
             field => {
-                change(field, 1, settings, game, profile);
+                self.change(field, 1, settings, game, profile);
                 Action::Changed
             }
+        }
+    }
+
+    /// a field changed, the buttons page's on the mapping it edits.
+    fn change(&mut self, field: Field, by: isize, settings: &mut Settings, game: &mut GameSettings, profile: &Profile) {
+        match field {
+            Field::Layer => self.all_games = !self.all_games,
+            Field::Map(index) if self.all_games => map_step(&mut settings.mapping, MAPPED[index].0, by),
+            Field::Unmap if self.all_games => settings.mapping.clear(),
+            field => change(field, by, settings, game, profile),
+        }
+    }
+
+    /// the keys held while a row waits for its key: the first pressed binds
+    /// a 3DS input, the most held together until all are let go a shortcut.
+    /// B or FN alone cancels, and so does nothing held for five seconds.
+    fn bind(&mut self, keys: &HashSet<u16>, settings: &mut Settings, game: &mut GameSettings, now: Instant) -> Action {
+        let mut pressed: Vec<u16> = keys.iter().copied().filter(|&key| !self.last.contains(&key) && input::name(key).is_some()).collect();
+        pressed.sort_unstable();
+        self.last = keys.clone();
+        let Some(binding) = self.binding.as_mut() else { return Action::None };
+        match binding.field {
+            Field::Map(index) => {
+                if pressed.contains(&B) || pressed.contains(&FN) {
+                    self.binding = None;
+                    return Action::Redraw;
+                }
+                if let Some(key) = pressed.iter().find_map(|&code| input::key_of(code)) {
+                    let map = if self.all_games { &mut settings.mapping } else { &mut game.buttons };
+                    map.insert(MAPPED[index].0.to_owned(), key);
+                    self.binding = None;
+                    return Action::Changed;
+                }
+            }
+            Field::Shortcut(index) => {
+                binding.held.retain(|key| keys.contains(key));
+                binding.held.extend(pressed.iter().filter(|key| input::name(**key).is_some()));
+                if binding.held.len() > binding.most.len() {
+                    binding.most = binding.held.clone();
+                }
+                if !binding.held.is_empty() {
+                    binding.since = now;
+                    if !pressed.is_empty() {
+                        return Action::Redraw;
+                    }
+                } else if !binding.most.is_empty() {
+                    let combo = std::mem::take(&mut binding.most);
+                    self.binding = None;
+                    if combo == [B] || combo == [FN] {
+                        return Action::Redraw;
+                    }
+                    return match input::set_shortcut(settings, Shortcut::ALL[index], &combo, input::osh_pb()) {
+                        Ok(()) => Action::Changed,
+                        Err(said) => {
+                            self.said = Some(said);
+                            Action::Redraw
+                        }
+                    };
+                }
+            }
+            _ => {}
+        }
+        let waited = now.saturating_duration_since(binding.since);
+        if waited >= WAIT {
+            self.binding = None;
+            return Action::Redraw;
+        }
+        let left = (WAIT - waited).as_secs_f32().ceil() as u64;
+        if left != binding.shown {
+            binding.shown = left;
+            return Action::Redraw;
+        }
+        Action::None
+    }
+
+    /// a field's name and value as its row shows them, and whether the value
+    /// is dim: a mapping's or a shortcut's that was not set here.
+    fn row(&self, field: Field, settings: &Settings, game: &GameSettings, profile: &Profile) -> (String, String, bool) {
+        match field {
+            Field::Map(index) => {
+                let (key, set) = mapped(index, settings, game, self.all_games);
+                (MAPPED[index].1.to_owned(), key, !set)
+            }
+            Field::Shortcut(index) => {
+                let (combos, set) = shortcut(index, settings);
+                (SHORTCUTS[index].0.to_owned(), combos, !set)
+            }
+            Field::Layer => ("Editing".into(), if self.all_games { "All games" } else { "This game" }.into(), false),
+            Field::Unmap if self.all_games => ("Every button as it was".into(), String::new(), false),
+            field => {
+                let (name, value) = label(field, settings, game, profile);
+                (name, value, false)
+            }
+        }
+    }
+
+    /// what the help line says of a row whose key is something more too, a
+    /// shortcut's, or a shortcut's key that is a 3DS button's.
+    fn note(&self, field: Field, settings: &Settings, game: &GameSettings) -> Option<String> {
+        let cursor = input::cursor_mode(settings);
+        let mapping = if self.all_games { &BTreeMap::new() } else { &game.buttons };
+        match field {
+            Field::Map(index) => {
+                let key = input::bound(index, settings, mapping, cursor)?;
+                let index = Shortcut::ALL.iter().position(|&shortcut| input::combos(settings, shortcut, input::osh_pb()).iter().any(|combo| combo[..combo.len() - 1].contains(&key) || combo == &[key]))?;
+                Some(format!("{} is also in {}, under Shortcuts.", input::name(key)?, SHORTCUTS[index].0))
+            }
+            Field::Shortcut(index) if Shortcut::ALL[index] != Shortcut::Menu => {
+                let combos = input::combos(settings, Shortcut::ALL[index], input::osh_pb());
+                let key = combos.iter().find_map(|combo| match combo.as_slice() {
+                    &[key] => (0..MAPPED.len()).find(|&mapped| input::bound(mapped, settings, &game.buttons, cursor) == Some(key)).map(|mapped| (key, mapped)),
+                    _ => None,
+                });
+                let (key, mapped) = key?;
+                Some(format!("Alone, {} does nothing: it is {} in this game. Hold it with another button.", input::name(key)?, MAPPED[mapped].1))
+            }
+            _ => None,
         }
     }
 
@@ -722,6 +987,7 @@ impl Menu {
         canvas.fill([x0 + 2.0, y0 + 2.0, x1 - 2.0, y0 + 30.0], rgba(HEADER, 255));
         canvas.outline([x0, y0, x1, y1], 2.0, rgba(EDGE, 255));
         let (heading, state) = self.page.heading();
+        let state = if self.page == Page::Buttons && self.all_games { "All games" } else { state };
         canvas.text(BIG, heading, x0 + 14.0, y0 + 7.0, rgba(TEXT, 255), false);
         let mut left = x0 + 14.0 + canvas.measure(BIG, heading) + 16.0;
         if self.page == Page::Main {
@@ -781,7 +1047,7 @@ impl Menu {
             if selected {
                 canvas.fill([x0 + 8.0, y - 2.0, x1 - 8.0, y + 17.0], rgba(HIGHLIGHT, 255));
             }
-            let (name, value) = label(field, settings, game, profile);
+            let (name, value, dim) = self.row(field, settings, game, profile);
             // a cheat's name, the file's, cut short to stay clear of its value
             let name = if matches!(field, Field::Cheat(_)) { shortened(canvas, BIG, &name, x1 - x0 - 52.0 - canvas.measure(BIG, &value)) } else { name };
             if self.confirm == Some(index) {
@@ -792,22 +1058,51 @@ impl Menu {
                 };
                 canvas.text(BIG, ask, x0 + 22.0, y, rgba(WARNING, 255), false);
                 canvas.text(SMALL, "A again", x1 - 18.0, y + 2.0, rgba(WARNING, 255), true);
+            } else if let Some(binding) = self.binding.as_ref().filter(|_| selected) {
+                let ask = match binding.field {
+                    Field::Shortcut(_) if !binding.most.is_empty() => format!("{}...", input::combo_name(&binding.most)),
+                    Field::Shortcut(_) => "Hold the buttons, then let go".into(),
+                    _ => format!("Press a button for {name}"),
+                };
+                canvas.text(BIG, &ask, x0 + 22.0, y, rgba(WARNING, 255), false);
+                let wait = if binding.held.is_empty() { format!("{} s", binding.shown) } else { "Let go".into() };
+                canvas.text(SMALL, &wait, x1 - 18.0, y + 2.0, rgba(WARNING, 255), true);
             } else {
                 canvas.text(BIG, &name, x0 + 22.0, y, rgba(TEXT, 255), false);
                 let value = if selected && field == Field::Layout { format!("<  {value}  >") } else { value };
-                canvas.text(BIG, &value, x1 - 18.0, y, rgba(if selected { TEXT } else { ACCENT }, 255), true);
+                let color = match (selected, dim) {
+                    (true, _) => TEXT,
+                    (false, true) => DIM,
+                    (false, false) => ACCENT,
+                };
+                let value = shortened(canvas, BIG, &value, x1 - 18.0 - (x0 + 22.0) - canvas.measure(BIG, &name) - 16.0);
+                canvas.text(BIG, &value, x1 - 18.0, y, rgba(color, 255), true);
             }
         }
         canvas.fill([x0 + 10.0, help_top, x1 - 10.0, help_top + 1.0], rgba([32, 48, 72], 255));
         if let Some(&field) = fields(self.page, profile).get(self.cursor) {
-            let lines = wrap(canvas, SMALL, help(field, profile), x1 - x0 - 28.0);
+            let (text, color) = match (&self.binding, self.said) {
+                (Some(Binding { field: Field::Shortcut(_), .. }), _) => (BIND_COMBO.into(), WARNING),
+                (Some(_), _) => (BIND_KEY.into(), WARNING),
+                (None, Some(said)) => (said.to_owned(), WARNING),
+                (None, None) => match self.note(field, settings, game) {
+                    Some(note) => (note, WARNING),
+                    None => (help(field, profile).to_owned(), DIM),
+                },
+            };
+            let lines = wrap(canvas, SMALL, &text, x1 - x0 - 28.0);
             for (line, text) in lines.iter().take(2).enumerate() {
-                canvas.text(SMALL, text, x0 + 14.0, help_top + 6.0 + line as f32 * 16.0, rgba(DIM, 255), false);
+                canvas.text(SMALL, text, x0 + 14.0, help_top + 6.0 + line as f32 * 16.0, rgba(color, 255), false);
             }
         }
         canvas.fill([x0 + 10.0, y1 - 27.0, x1 - 10.0, y1 - 26.0], rgba([32, 48, 72], 255));
-        canvas.text(SMALL, "A  select    B  back", x0 + 14.0, y1 - 21.0, rgba(DIM, 255), false);
-        canvas.text(SMALL, "Left/right  change", x1 - 14.0, y1 - 21.0, rgba(DIM, 255), true);
+        let (keys, change) = match self.page {
+            Page::Buttons => ("A  bind    X  clear    B  back", "Left/right  change"),
+            Page::Shortcuts => ("A  bind    X  clear    B  back", ""),
+            _ => ("A  select    B  back", "Left/right  change"),
+        };
+        canvas.text(SMALL, keys, x0 + 14.0, y1 - 21.0, rgba(DIM, 255), false);
+        canvas.text(SMALL, change, x1 - 14.0, y1 - 21.0, rgba(DIM, 255), true);
     }
 }
 
@@ -947,7 +1242,7 @@ mod tests {
     use super::*;
     use crate::font::Font;
 
-    const PAGES: [Page; 13] = [Page::Main, Page::Settings, Page::Device, Page::Controls, Page::Game, Page::Advanced, Page::Hacks, Page::Graphics, Page::Cpu, Page::Loading, Page::System, Page::Buttons, Page::Cheats];
+    const PAGES: [Page; 15] = [Page::Main, Page::Settings, Page::Device, Page::Controls, Page::Game, Page::Advanced, Page::Hacks, Page::Graphics, Page::Cpu, Page::Loading, Page::System, Page::Buttons, Page::Sticks, Page::Shortcuts, Page::Cheats];
 
     /// every field each page can have, on any handheld.
     fn everywhere(profile: &Profile) -> Vec<Field> {
@@ -1166,5 +1461,99 @@ mod tests {
         menu.back(&profile);
         assert_eq!((menu.page, fields(menu.page, &profile)[menu.cursor]), (Page::Game, Field::Open(Page::Cheats)));
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    /// a row of the buttons page binds the next key pressed, or stick
+    /// pushed, on this game's mapping or every game's; B, FN or waiting
+    /// cancels, X clears it and clears it again back to unset.
+    #[test]
+    fn a_button_binds_by_pressing_it() {
+        let (mut settings, mut game, profile) = (Settings::default(), GameSettings::default(), Profile::default());
+        let mut menu = Menu { open: true, page: Page::Buttons, ..Menu::default() };
+        select(&mut menu, Field::Map(8), &profile);
+        press(&mut menu, A, &mut settings, &mut game, &profile);
+        assert!(menu.binding());
+        assert!(matches!(press(&mut menu, input::R3, &mut settings, &mut game, &profile), Action::Changed));
+        assert_eq!((game.buttons.get("ZL"), menu.binding()), (Some(&Key::R3), false));
+        press(&mut menu, A, &mut settings, &mut game, &profile);
+        press(&mut menu, input::LEFT_STICK[1], &mut settings, &mut game, &profile);
+        assert_eq!(game.buttons.get("ZL"), Some(&Key::LeftStickDown));
+        for cancel in [B, FN] {
+            press(&mut menu, A, &mut settings, &mut game, &profile);
+            press(&mut menu, cancel, &mut settings, &mut game, &profile);
+            assert_eq!((game.buttons.get("ZL"), menu.binding()), (Some(&Key::LeftStickDown), false));
+        }
+        press(&mut menu, A, &mut settings, &mut game, &profile);
+        menu.bind(&HashSet::new(), &mut settings, &mut game, Instant::now() + WAIT);
+        assert!(!menu.binding());
+        press(&mut menu, X, &mut settings, &mut game, &profile);
+        assert_eq!(game.buttons.get("ZL"), Some(&Key::Off));
+        assert_eq!(menu.row(Field::Map(8), &settings, &game, &profile), ("3DS ZL".into(), "Off".into(), false));
+        press(&mut menu, X, &mut settings, &mut game, &profile);
+        assert_eq!(game.buttons.get("ZL"), None);
+        // every game's, which this game's goes over
+        select(&mut menu, Field::Layer, &profile);
+        press(&mut menu, RIGHT, &mut settings, &mut game, &profile);
+        select(&mut menu, Field::Map(0), &profile);
+        press(&mut menu, A, &mut settings, &mut game, &profile);
+        press(&mut menu, input::Y, &mut settings, &mut game, &profile);
+        assert_eq!((settings.mapping.get("A"), game.buttons.get("A")), (Some(&Key::Y), None));
+        assert_eq!(menu.row(Field::Map(0), &settings, &game, &profile).1, "Y");
+        game.buttons.insert("A".into(), Key::L2);
+        assert_eq!(menu.row(Field::Map(0), &settings, &game, &profile).1, "Y");
+        menu.all_games = false;
+        assert_eq!(menu.row(Field::Map(0), &settings, &game, &profile), ("3DS A".into(), "L2".into(), false));
+        assert_eq!(menu.row(Field::Map(1), &settings, &game, &profile), ("3DS B".into(), "B".into(), true));
+    }
+
+    /// a shortcut binds the most keys held together once they are let go;
+    /// B alone cancels, and the menu's combos stay its own.
+    #[test]
+    fn a_shortcut_binds_by_holding_it() {
+        let (mut settings, mut game, profile) = (Settings::default(), GameSettings::default(), Profile::default());
+        let mut menu = Menu { open: true, page: Page::Shortcuts, ..Menu::default() };
+        select(&mut menu, Field::Shortcut(2), &profile);
+        press(&mut menu, A, &mut settings, &mut game, &profile);
+        let mut hold = |keys: &[u16], menu: &mut Menu| menu.input(&keys.iter().copied().collect(), &mut settings, &mut game, &profile);
+        hold(&[input::SELECT], &mut menu);
+        hold(&[input::SELECT, input::R1], &mut menu);
+        hold(&[input::R1], &mut menu);
+        assert!(menu.binding());
+        assert!(matches!(hold(&[], &mut menu), Action::Changed));
+        assert!(!menu.binding());
+        assert_eq!(settings.shortcuts.get("Swap"), Some(&vec!["Select+R1".to_owned()]));
+        press(&mut menu, A, &mut settings, &mut game, &profile);
+        press(&mut menu, B, &mut settings, &mut game, &profile);
+        assert_eq!((settings.shortcuts.get("Swap").map(Vec::len), menu.binding()), (Some(1), false));
+        press(&mut menu, A, &mut settings, &mut game, &profile);
+        for keys in [&[input::L3][..], &[input::L3, input::R2], &[]] {
+            menu.input(&keys.iter().copied().collect(), &mut settings, &mut game, &profile);
+        }
+        assert_eq!(settings.shortcuts.get("Swap"), Some(&vec!["Select+R1".to_owned()]));
+        assert!(menu.said.is_some());
+        press(&mut menu, X, &mut settings, &mut game, &profile);
+        assert_eq!(menu.row(Field::Shortcut(2), &settings, &game, &profile), ("Swap the screens".into(), "Off".into(), false));
+        press(&mut menu, X, &mut settings, &mut game, &profile);
+        assert_eq!(menu.row(Field::Shortcut(2), &settings, &game, &profile), ("Swap the screens".into(), "FN+L1, L3+L1, L2".into(), true));
+        select(&mut menu, Field::Shortcut(0), &profile);
+        press(&mut menu, X, &mut settings, &mut game, &profile);
+        assert_eq!(menu.row(Field::Shortcut(0), &settings, &game, &profile).1, "FN, L3+R2");
+    }
+
+    /// what the help line says while a row waits, and of a key that is two
+    /// things, fits its two lines, with the longest names.
+    #[test]
+    fn the_binding_words_fit_their_two_lines() {
+        let font = Font::load();
+        let canvas = Canvas::new(&font, (640, 480));
+        let (mut settings, game) = (Settings { right_stick: RightStick::CStick, ..Settings::default() }, GameSettings { buttons: [("Touch".to_owned(), Key::RightStickRight)].into(), ..GameSettings::default() });
+        settings.shortcuts.insert("RightStick".into(), vec!["RightStickRight".into()]);
+        let menu = Menu::default();
+        let said = input::set_shortcut(&mut settings.clone(), Shortcut::Quit, &[input::L3, input::R2], false).unwrap_err();
+        let notes = [menu.note(Field::Map(8), &settings, &game), menu.note(Field::Shortcut(6), &settings, &game)];
+        assert!(notes.iter().all(Option::is_some), "{notes:?}");
+        for text in [BIND_KEY, BIND_COMBO, said].into_iter().chain(notes.iter().flatten().map(String::as_str)) {
+            assert!(wrap(&canvas, SMALL, text, 400.0 - 28.0).len() <= 2, "{text}");
+        }
     }
 }
