@@ -50,6 +50,7 @@ fn android_main(app: AndroidApp) {
     let _ = std::fs::create_dir_all(&data);
     let _ = std::fs::create_dir_all(own.join("config"));
     set_up(&own, &folder, &data);
+    unpack_drivers(&app, &own);
     std::panic::set_hook(Box::new(|info| {
         log::error!("{info}");
         let _ = std::fs::write("data/panic.txt", info.to_string());
@@ -163,6 +164,7 @@ fn set_up(own: &Path, folder: &Path, data: &Path) {
     std::env::set_var("ZAKURO_VERTEX_LIST", folder.join("vertex").join("vertex.txt"));
     std::env::set_var("POCKET_NATIVE_TITLES", own.join("titles"));
     std::env::set_var("POCKET_NATIVE_CONFIG", own.join("config"));
+    std::env::set_var("POCKET_NATIVE_DRIVERS", own.join("drivers"));
     let drops = data.join("drops.txt");
     if let Ok(rules) = std::fs::read_to_string(drops) {
         std::env::set_var("ZAKURO_DROP_DRAWS", rules.trim());
@@ -196,6 +198,56 @@ fn set_up(own: &Path, folder: &Path, data: &Path) {
         }
         std::env::set_var("POCKET_NATIVE_NOTE", format!("switches from data/env.txt: {}", taken.join(", ")));
     }
+}
+
+/// the Turnip the app carries, and libadrenotools' hooks, out of the APK
+/// into the app's own storage, where a driver loads from, the first time a
+/// game draws with a driver of its own.
+fn unpack_drivers(app: &AndroidApp, own: &Path) {
+    let (Some(folder), drivers) = pocket_native::vulkan_driver() else { return };
+    let hooks = own.join("adrenotools");
+    let mut notes = Vec::new();
+    match unpack(app, "adrenotools", &["libhook_impl.so", "libmain_hook.so"], &hooks) {
+        Ok(()) => std::env::set_var("ZAKURO_ADRENOTOOLS_HOOKS", hooks),
+        Err(error) => notes.push(format!("libadrenotools' hooks did not unpack, {error}")),
+    }
+    if folder == drivers.join("turnip") {
+        if let Err(error) = unpack(app, "drivers/turnip", &["meta.json", "libvulkan_freedreno.so"], &folder) {
+            notes.push(format!("the Turnip in the app did not unpack, {error}"));
+        }
+    }
+    if !notes.is_empty() {
+        let before = std::env::var("POCKET_NATIVE_NOTE").map(|note| note + "; ").unwrap_or_default();
+        std::env::set_var("POCKET_NATIVE_NOTE", before + &notes.join("; "));
+    }
+}
+
+/// the assets in the APK's folder into the folder, unless it has them
+/// already: a new folder beside it, put in its place once whole.
+fn unpack(app: &AndroidApp, dir: &str, names: &[&str], to: &Path) -> Result<(), String> {
+    use std::io::Read;
+    let assets = app.asset_manager();
+    let open = |name: &str| std::ffi::CString::new(format!("{dir}/{name}")).ok().and_then(|path| assets.open(&path)).ok_or_else(|| format!("no {dir}/{name} in the app"));
+    // the small ones byte for byte, the driver by its size
+    let same = names.iter().all(|name| {
+        let Ok(mut asset) = open(name) else { return false };
+        let (length, mut bytes) = (asset.length(), Vec::new());
+        std::fs::metadata(to.join(name)).is_ok_and(|file| file.len() == length as u64)
+            && (length > 1 << 20 || (asset.read_to_end(&mut bytes).is_ok() && std::fs::read(to.join(name)).is_ok_and(|file| file == bytes)))
+    });
+    if same {
+        return Ok(());
+    }
+    let part = to.with_file_name(format!(".{}.part", to.file_name().and_then(|name| name.to_str()).unwrap_or("unpacking")));
+    let _ = std::fs::remove_dir_all(&part);
+    std::fs::create_dir_all(&part).map_err(|error| error.to_string())?;
+    for name in names {
+        let mut asset = open(name)?;
+        let mut file = std::fs::File::create(part.join(name)).map_err(|error| error.to_string())?;
+        std::io::copy(&mut asset, &mut file).and_then(|_| file.sync_all()).map_err(|error| format!("{name}, {error}"))?;
+    }
+    let _ = std::fs::remove_dir_all(to);
+    std::fs::rename(&part, to).map_err(|error| error.to_string())
 }
 
 /// one event into the pad, handled when it was the gamepad's or the touch

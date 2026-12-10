@@ -31,6 +31,28 @@ mod display;
 mod prepare;
 mod programs;
 mod sources;
+#[cfg(feature = "vulkan")]
+#[cfg_attr(not(test), allow(dead_code))]
+mod vk;
+#[cfg(feature = "vulkan")]
+use vk::{vk, vulkan};
+
+#[cfg(not(feature = "vulkan"))]
+fn vulkan() -> bool {
+    false
+}
+
+static VULKAN_NOTE: std::sync::OnceLock<Option<&'static str>> = std::sync::OnceLock::new();
+
+/// what the player should hear of how Vulkan started, when it did not as
+/// chosen: not at all, or with the system's driver in place of theirs.
+pub fn vulkan_note() -> Option<&'static str> {
+    #[cfg(feature = "vulkan")]
+    if crate::raster::vulkan::FELL_BACK.load(std::sync::atomic::Ordering::Relaxed) && vulkan() {
+        return Some("The GPU driver did not load, the system's draws");
+    }
+    VULKAN_NOTE.get().copied().flatten()
+}
 
 use display::*;
 use prepare::Precache;
@@ -907,6 +929,15 @@ struct DrawJob {
 
 impl DrawJob {
     fn submit_logged(self, gl: GlRef) {
+        #[cfg(feature = "vulkan")]
+        if vulkan() {
+            if let Err(error) = vk(|vk| vk.submit(self)) {
+                if super::first_time(&error) {
+                    log::error!("Vulkan could not draw, {error}");
+                }
+            }
+            return;
+        }
         if let Err(error) = self.submit(gl) {
             if super::first_time(&error) {
                 log::error!("the GPU could not draw, {error}");
@@ -1263,6 +1294,444 @@ impl DrawJob {
     }
 }
 
+#[cfg(feature = "vulkan")]
+thread_local! {
+    static MIRRORS: std::cell::RefCell<[Option<(glow::Texture, (u32, u32))>; 2]> = const { std::cell::RefCell::new([None, None]) };
+}
+
+/// GL_EXT_memory_object_fd and GL_EXT_semaphore_fd, which glow does not wrap.
+#[cfg(feature = "vulkan")]
+struct ShareFns {
+    create_memory: unsafe extern "system" fn(i32, *mut u32),
+    delete_memory: unsafe extern "system" fn(i32, *const u32),
+    memory_parameter: unsafe extern "system" fn(u32, u32, *const i32),
+    import_memory: unsafe extern "system" fn(u32, u64, u32, i32),
+    storage: unsafe extern "system" fn(u32, i32, u32, i32, i32, u32, u64),
+    gen_semaphores: unsafe extern "system" fn(i32, *mut u32),
+    delete_semaphores: unsafe extern "system" fn(i32, *const u32),
+    import_semaphore: unsafe extern "system" fn(u32, u32, i32),
+    wait: unsafe extern "system" fn(u32, u32, *const u32, u32, *const u32, *const u32),
+    signal: unsafe extern "system" fn(u32, u32, *const u32, u32, *const u32, *const u32),
+    bytes: unsafe extern "system" fn(u32, *mut u8),
+    bytes_at: unsafe extern "system" fn(u32, u32, *mut u8),
+}
+
+#[cfg(feature = "vulkan")]
+const OPAQUE_FD: u32 = 0x9586;
+#[cfg(feature = "vulkan")]
+const LAYOUT_GENERAL: u32 = 0x958D;
+
+/// a screen's image Vulkan shares with GL: GL's texture, memory object and
+/// semaphores, its size, and whether GL has shown it yet.
+#[cfg(feature = "vulkan")]
+struct SharedScreen {
+    texture: glow::Texture,
+    memory: u32,
+    ready: u32,
+    done: u32,
+    extent: (u32, u32),
+    shown: bool,
+}
+
+#[cfg(feature = "vulkan")]
+thread_local! {
+    static SHARING: std::cell::OnceCell<Option<ShareFns>> = const { std::cell::OnceCell::new() };
+    static SCREENS: std::cell::RefCell<[Option<SharedScreen>; 2]> = const { std::cell::RefCell::new([None, None]) };
+    /// after anything went wrong sharing, read back for good
+    static SHARE_OFF: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// GL's ways into Vulkan's memory, where GL has them and runs on the same
+/// device and driver.
+/// SAFETY: on the GL thread
+#[cfg(feature = "vulkan")]
+unsafe fn share_fns(gl: &glow::Context) -> Result<ShareFns, String> {
+    let extensions = gl.supported_extensions();
+    if !["GL_EXT_memory_object_fd", "GL_EXT_semaphore_fd"].iter().all(|name| extensions.contains(*name)) {
+        return Err("GL has no external memory and semaphores".to_owned());
+    }
+    let uuids = vk(|vk| Ok::<_, String>(vk.can_share()))?.ok_or("Vulkan has no external memory and semaphores")?;
+    let egl = ["libEGL.so.1", "libEGL.so"].iter().find_map(|name| libloading::Library::new(name).ok()).ok_or("no EGL")?;
+    let get: unsafe extern "system" fn(*const std::ffi::c_char) -> *const c_void = *egl.get(b"eglGetProcAddress\0").map_err(|e| e.to_string())?;
+    // EGL stays loaded with the context
+    std::mem::forget(egl);
+    let load = |name: &std::ffi::CStr| {
+        let address = get(name.as_ptr());
+        (!address.is_null()).then_some(address).ok_or_else(|| format!("no {name:?}"))
+    };
+    let fns = ShareFns {
+        create_memory: std::mem::transmute(load(c"glCreateMemoryObjectsEXT")?),
+        delete_memory: std::mem::transmute(load(c"glDeleteMemoryObjectsEXT")?),
+        memory_parameter: std::mem::transmute(load(c"glMemoryObjectParameterivEXT")?),
+        import_memory: std::mem::transmute(load(c"glImportMemoryFdEXT")?),
+        storage: std::mem::transmute(load(c"glTexStorageMem2DEXT")?),
+        gen_semaphores: std::mem::transmute(load(c"glGenSemaphoresEXT")?),
+        delete_semaphores: std::mem::transmute(load(c"glDeleteSemaphoresEXT")?),
+        import_semaphore: std::mem::transmute(load(c"glImportSemaphoreFdEXT")?),
+        wait: std::mem::transmute(load(c"glWaitSemaphoreEXT")?),
+        signal: std::mem::transmute(load(c"glSignalSemaphoreEXT")?),
+        bytes: std::mem::transmute(load(c"glGetUnsignedBytevEXT")?),
+        bytes_at: std::mem::transmute(load(c"glGetUnsignedBytei_vEXT")?),
+    };
+    let mut driver = [0u8; 16];
+    (fns.bytes)(0x9598, driver.as_mut_ptr());
+    let same_device = (0..gl.get_parameter_i32(0x9596).max(0) as u32).any(|index| {
+        let mut device = [0u8; 16];
+        (fns.bytes_at)(0x9597, index, device.as_mut_ptr());
+        device == uuids.0
+    });
+    if driver != uuids.1 || !same_device {
+        return Err("GL and Vulkan run on different devices or drivers".to_owned());
+    }
+    Ok(fns)
+}
+
+/// the screen in the slot's image shared with GL, made again at another size:
+/// GL signals it is done with the last before Vulkan copies the new one in,
+/// and waits for the copy before showing it, on the GPU.
+/// SAFETY: on the GL thread
+#[cfg(feature = "vulkan")]
+unsafe fn shared(gl: &glow::Context, fns: &ShareFns, texture: glow::Texture, slot: usize) -> Result<glow::Texture, String> {
+    let extent = vk(|vk| vk.extent(texture))?;
+    SCREENS.with_borrow_mut(|screens| {
+        if screens[slot].as_ref().is_none_or(|screen| screen.extent != extent) {
+            if let Some(old) = screens[slot].take() {
+                gl.finish();
+                let_go(gl, fns, old);
+            }
+            // errors from before are not the import's
+            while gl.get_error() != glow::NO_ERROR {}
+            let texture = gl.create_texture()?;
+            let exported = match vk(|vk| vk.share_image(slot, extent)) {
+                Ok(exported) => exported,
+                Err(error) => {
+                    gl.delete_texture(texture);
+                    return Err(error);
+                }
+            };
+            let mut memory = 0;
+            (fns.create_memory)(1, &mut memory);
+            (fns.memory_parameter)(memory, 0x9581, &1);
+            (fns.import_memory)(memory, exported.memory.0, OPAQUE_FD, exported.memory.1);
+            gl.bind_texture(glow::TEXTURE_2D, Some(texture));
+            gl.tex_parameter_i32(glow::TEXTURE_2D, 0x9580, 0x9584);
+            (fns.storage)(glow::TEXTURE_2D, 1, glow::RGBA8, extent.0 as i32, extent.1 as i32, memory, 0);
+            let mut semaphores = [0u32; 2];
+            (fns.gen_semaphores)(2, semaphores.as_mut_ptr());
+            (fns.import_semaphore)(semaphores[0], OPAQUE_FD, exported.ready);
+            (fns.import_semaphore)(semaphores[1], OPAQUE_FD, exported.done);
+            let screen = SharedScreen { texture, memory, ready: semaphores[0], done: semaphores[1], extent, shown: false };
+            match gl.get_error() {
+                glow::NO_ERROR => screens[slot] = Some(screen),
+                error => {
+                    let_go(gl, fns, screen);
+                    return Err(format!("GL could not take in Vulkan's image, 0x{error:X}"));
+                }
+            }
+        }
+        let screen = screens[slot].as_mut().expect("made above");
+        let (textures, layouts) = ([screen.texture.0.get()], [LAYOUT_GENERAL]);
+        if screen.shown {
+            (fns.signal)(screen.done, 0, std::ptr::null(), 1, textures.as_ptr(), layouts.as_ptr());
+            gl.flush();
+        }
+        vk(|vk| vk.share(texture, slot, screen.shown))?;
+        (fns.wait)(screen.ready, 0, std::ptr::null(), 1, textures.as_ptr(), layouts.as_ptr());
+        screen.shown = true;
+        Ok(screen.texture)
+    })
+}
+
+/// GL's side of a shared screen deleted.
+/// SAFETY: on the GL thread, GL done with it
+#[cfg(feature = "vulkan")]
+unsafe fn let_go(gl: &glow::Context, fns: &ShareFns, screen: SharedScreen) {
+    gl.delete_texture(screen.texture);
+    (fns.delete_memory)(1, &screen.memory);
+    (fns.delete_semaphores)(2, [screen.ready, screen.done].as_ptr());
+}
+
+/// EGL's and GL's ways to take in an Android hardware buffer and to swap
+/// sync files with Vulkan, which glutin and glow do not all wrap.
+#[cfg(all(feature = "vulkan", target_os = "android"))]
+struct BufferFns {
+    egl: egl::Egl,
+    display: egl::types::EGLDisplay,
+    client_buffer: unsafe extern "system" fn(*const c_void) -> *const c_void,
+    target_texture: unsafe extern "system" fn(u32, *const c_void),
+}
+
+/// a screen's hardware buffer as GL has it: its texture and EGL image, its
+/// size, and whether GL has shown it yet.
+#[cfg(all(feature = "vulkan", target_os = "android"))]
+struct BufferScreen {
+    texture: glow::Texture,
+    image: egl::types::EGLImageKHR,
+    extent: (u32, u32),
+    shown: bool,
+}
+
+#[cfg(all(feature = "vulkan", target_os = "android"))]
+thread_local! {
+    static BUFFERING: std::cell::OnceCell<Option<BufferFns>> = const { std::cell::OnceCell::new() };
+    static BUFFER_SCREENS: std::cell::RefCell<[Option<BufferScreen>; 2]> = const { std::cell::RefCell::new([None, None]) };
+    static BUFFERS_OFF: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static BUFFER_WAITS_ON_CPU: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// SAFETY: on the GL thread, its context current
+#[cfg(all(feature = "vulkan", target_os = "android"))]
+unsafe fn buffer_fns() -> Result<BufferFns, String> {
+    if !vk(|vk| vk.can_share_buffers()) {
+        return Err("Vulkan has no hardware buffers or sync files".to_owned());
+    }
+    let library = open(&["libEGL.so"])?;
+    let get = library.get::<unsafe extern "system" fn(*const std::ffi::c_char) -> *const c_void>(b"eglGetProcAddress\0").map(|get| *get).map_err(|error| error.to_string())?;
+    let find = |name: &str| match symbol(&library, name) {
+        found if found.is_null() => CString::new(name).map_or(std::ptr::null(), |name| get(name.as_ptr())),
+        found => found,
+    };
+    for name in ["eglCreateImageKHR", "eglDestroyImageKHR", "eglCreateSyncKHR", "eglDestroySyncKHR", "eglWaitSyncKHR", "eglClientWaitSyncKHR", "eglDupNativeFenceFDANDROID", "eglGetNativeClientBufferANDROID", "glEGLImageTargetTexture2DOES"] {
+        if find(name).is_null() {
+            return Err(format!("no {name}"));
+        }
+    }
+    let loaded = egl::Egl::load_with(find);
+    let display = loaded.GetCurrentDisplay();
+    let extensions = match loaded.QueryString(display, egl::EXTENSIONS as i32) {
+        none if none.is_null() => return Err("no EGL display".to_owned()),
+        extensions => std::ffi::CStr::from_ptr(extensions).to_string_lossy().into_owned(),
+    };
+    if let Some(missing) = ["EGL_ANDROID_image_native_buffer", "EGL_ANDROID_native_fence_sync", "EGL_KHR_wait_sync"].into_iter().find(|name| !extensions.split(' ').any(|has| has == *name)) {
+        return Err(format!("EGL has no {missing}"));
+    }
+    let fns = BufferFns {
+        client_buffer: std::mem::transmute::<*const c_void, unsafe extern "system" fn(*const c_void) -> *const c_void>(find("eglGetNativeClientBufferANDROID")),
+        target_texture: std::mem::transmute::<*const c_void, unsafe extern "system" fn(u32, *const c_void)>(find("glEGLImageTargetTexture2DOES")),
+        egl: loaded,
+        display,
+    };
+    // EGL stays loaded with the context
+    std::mem::forget(library);
+    Ok(fns)
+}
+
+/// the screen in the slot's hardware buffer, made again at another size:
+/// GL's sync file for its last use goes to Vulkan to wait for before the
+/// copy, and Vulkan's for the copy to GL to wait for before showing it, on
+/// the GPU.
+/// SAFETY: on the GL thread
+#[cfg(all(feature = "vulkan", target_os = "android"))]
+unsafe fn buffered(gl: &glow::Context, fns: &BufferFns, texture: glow::Texture, slot: usize, extent: (u32, u32)) -> Result<glow::Texture, String> {
+    let (egl, display) = (&fns.egl, fns.display);
+    BUFFER_SCREENS.with_borrow_mut(|screens| {
+        if screens[slot].as_ref().is_none_or(|screen| screen.extent != extent) {
+            if let Some(old) = screens[slot].take() {
+                gl.finish();
+                let_go_buffer(gl, fns, old);
+            }
+            while gl.get_error() != glow::NO_ERROR {}
+            let buffer = vk(|vk| vk.share_buffer(slot, extent))?;
+            let client = (fns.client_buffer)(buffer.cast_const());
+            if client.is_null() {
+                return Err(format!("EGL has no client buffer for Vulkan's hardware buffer, 0x{:X}", egl.GetError()));
+            }
+            let attributes = [egl::IMAGE_PRESERVED_KHR as i32, egl::TRUE as i32, egl::NONE as i32];
+            let image = egl.CreateImageKHR(display, egl::NO_CONTEXT, NATIVE_BUFFER_ANDROID, client as egl::types::EGLClientBuffer, attributes.as_ptr());
+            if image.is_null() {
+                return Err(format!("EGL could not take in Vulkan's hardware buffer, 0x{:X}", egl.GetError()));
+            }
+            let texture = match gl.create_texture() {
+                Ok(texture) => texture,
+                Err(error) => {
+                    egl.DestroyImageKHR(display, image);
+                    return Err(error);
+                }
+            };
+            gl.bind_texture(glow::TEXTURE_2D, Some(texture));
+            (fns.target_texture)(glow::TEXTURE_2D, image);
+            let screen = BufferScreen { texture, image, extent, shown: false };
+            match gl.get_error() {
+                glow::NO_ERROR => screens[slot] = Some(screen),
+                error => {
+                    let_go_buffer(gl, fns, screen);
+                    return Err(format!("GL could not take in Vulkan's hardware buffer, 0x{error:X}"));
+                }
+            }
+        }
+        let screen = screens[slot].as_mut().expect("made above");
+        let gl_done = if screen.shown {
+            let sync = egl.CreateSyncKHR(display, egl::SYNC_NATIVE_FENCE_ANDROID, [egl::NONE as i32].as_ptr());
+            if sync.is_null() {
+                return Err(format!("EGL could not make a fence, 0x{:X}", egl.GetError()));
+            }
+            gl.flush();
+            let fd = egl.DupNativeFenceFDANDROID(display, sync);
+            egl.DestroySyncKHR(display, sync);
+            if fd < 0 {
+                // no file for it: Vulkan goes on once GL is done
+                gl.finish();
+            }
+            Some(fd.max(-1))
+        } else {
+            None
+        };
+        let ready = vk(|vk| vk.share_through_buffer(texture, slot, gl_done))?;
+        if ready >= 0 {
+            let attributes = [egl::SYNC_NATIVE_FENCE_FD_ANDROID as i32, ready, egl::NONE as i32];
+            let sync = egl.CreateSyncKHR(display, egl::SYNC_NATIVE_FENCE_ANDROID, attributes.as_ptr());
+            if sync.is_null() {
+                libc::close(ready);
+                return Err(format!("EGL could not take in Vulkan's sync file, 0x{:X}", egl.GetError()));
+            }
+            // GL waits on the GPU, or where EGL can't, here
+            let waited = egl.WaitSyncKHR(display, sync, 0) == egl::TRUE as i32 || {
+                if !BUFFER_WAITS_ON_CPU.replace(true) {
+                    log::warn!("EGL could not wait for Vulkan's copy on the GPU, 0x{:X}, waiting for it here", egl.GetError());
+                }
+                egl.ClientWaitSyncKHR(display, sync, 0, egl::FOREVER) == egl::CONDITION_SATISFIED as i32
+            };
+            egl.DestroySyncKHR(display, sync);
+            if !waited {
+                return Err(format!("EGL could not wait for Vulkan's copy, 0x{:X}", egl.GetError()));
+            }
+        }
+        screen.shown = true;
+        Ok(screen.texture)
+    })
+}
+
+#[cfg(all(feature = "vulkan", target_os = "android"))]
+const NATIVE_BUFFER_ANDROID: u32 = 0x3140;
+
+/// GL's side of a hardware buffer's screen deleted.
+/// SAFETY: on the GL thread, GL done with it
+#[cfg(all(feature = "vulkan", target_os = "android"))]
+unsafe fn let_go_buffer(gl: &glow::Context, fns: &BufferFns, screen: BufferScreen) {
+    gl.delete_texture(screen.texture);
+    fns.egl.DestroyImageKHR(fns.display, screen.image);
+}
+
+/// both sides of every hardware buffer's screen let go of.
+/// SAFETY: on the GL thread
+#[cfg(all(feature = "vulkan", target_os = "android"))]
+unsafe fn let_go_buffers(gl: &glow::Context) {
+    let Some(fns) = BUFFERING.with(|buffering| buffering.get().and_then(Option::as_ref).map(|fns| fns as *const BufferFns)) else { return };
+    gl.finish();
+    for (slot, screen) in BUFFER_SCREENS.with_borrow_mut(|screens| screens.each_mut().map(Option::take)).into_iter().enumerate() {
+        if let Some(screen) = screen {
+            let_go_buffer(gl, &*fns, screen);
+        }
+        if let Err(error) = vk(|vk| vk.unshare(slot)) {
+            log::error!("Vulkan could not let go of a shared screen, {error}");
+        }
+    }
+}
+
+/// a Vulkan screen in a hardware buffer GL takes in, where EGL and Vulkan
+/// have the ways to share them.
+/// SAFETY: on the GL thread
+#[cfg(all(feature = "vulkan", target_os = "android"))]
+unsafe fn through_buffer(gl: &glow::Context, texture: glow::Texture, slot: usize) -> Option<glow::Texture> {
+    if BUFFERS_OFF.get() {
+        return None;
+    }
+    // a picture that isn't Vulkan's goes the other way, this time only
+    let extent = vk(|vk| vk.extent(texture)).ok()?;
+    let fns = BUFFERING.with(|buffering| {
+        buffering
+            .get_or_init(|| match buffer_fns() {
+                Ok(fns) => {
+                    log::info!("Vulkan's screens shared with GL through hardware buffers");
+                    Some(fns)
+                }
+                Err(error) => {
+                    log::info!("Vulkan's screens not shared through hardware buffers: {error}");
+                    None
+                }
+            })
+            .as_ref()
+            .map(|fns| fns as *const BufferFns)
+    })?;
+    match buffered(gl, &*fns, texture, slot, extent) {
+        Ok(shown) => Some(shown),
+        Err(error) => {
+            log::error!("Vulkan could not share a screen through a hardware buffer, reading them back from now on: {error}");
+            BUFFERS_OFF.set(true);
+            let_go_buffers(gl);
+            None
+        }
+    }
+}
+
+/// a Vulkan screen as a GL texture of the top or bottom panel's: shared with
+/// GL where it can be, else read back.
+/// SAFETY: on the GL thread
+#[cfg(feature = "vulkan")]
+unsafe fn mirrored(gl: &glow::Context, texture: glow::Texture, slot: usize) -> Result<glow::Texture, String> {
+    #[cfg(target_os = "android")]
+    if let Some(shown) = through_buffer(gl, texture, slot) {
+        return Ok(shown);
+    }
+    let fns = SHARING.with(|sharing| {
+        if SHARE_OFF.get() {
+            return None;
+        }
+        sharing
+            .get_or_init(|| match share_fns(gl) {
+                Ok(fns) => {
+                    log::info!("Vulkan's screens shared with GL");
+                    Some(fns)
+                }
+                Err(error) => {
+                    log::info!("Vulkan's screens read back for GL: {error}");
+                    None
+                }
+            })
+            .as_ref()
+            .map(|fns| fns as *const ShareFns)
+    });
+    if let Some(fns) = fns {
+        match shared(gl, &*fns, texture, slot) {
+            Ok(shown) => return Ok(shown),
+            Err(error) => {
+                // a semaphore may be left signalled with nothing waiting:
+                // both sides let go of everything and sharing stops
+                log::error!("Vulkan could not share a screen with GL, reading them back from now on: {error}");
+                SHARE_OFF.set(true);
+                gl.finish();
+                for (slot, screen) in SCREENS.with_borrow_mut(|screens| screens.each_mut().map(Option::take)).into_iter().enumerate() {
+                    if let Some(screen) = screen {
+                        let_go(gl, &*fns, screen);
+                    }
+                    if let Err(error) = vk(|vk| vk.unshare(slot)) {
+                        log::error!("Vulkan could not let go of a shared screen, {error}");
+                    }
+                }
+            }
+        }
+    }
+    let (pixels, (width, height)) = vk(|vk| vk.picture(texture))?;
+    MIRRORS.with_borrow_mut(|mirrors| {
+        let mirror = match mirrors[slot] {
+            Some((mirror, size)) if size == (width, height) => mirror,
+            made => {
+                if let Some((old, _)) = made {
+                    gl.delete_texture(old);
+                }
+                let mirror = gl.create_texture()?;
+                gl.bind_texture(glow::TEXTURE_2D, Some(mirror));
+                gl.tex_storage_2d(glow::TEXTURE_2D, 1, glow::RGBA8, width as i32, height as i32);
+                mirrors[slot] = Some((mirror, (width, height)));
+                mirror
+            }
+        };
+        gl.bind_texture(glow::TEXTURE_2D, Some(mirror));
+        gl.tex_sub_image_2d(glow::TEXTURE_2D, 0, 0, 0, width as i32, height as i32, glow::RGBA, glow::UNSIGNED_BYTE, glow::PixelUnpackData::Slice(Some(&pixels)));
+        Ok(mirror)
+    })
+}
+
 #[derive(Clone, Copy)]
 struct GlRef(*const glow::Context);
 
@@ -1517,7 +1986,38 @@ fn sim_wait(gl: &glow::Context) {
 
 /// does the clears left for a draw into their surfaces, all of them or the
 /// one surface's.
+fn make_program(gl: &glow::Context, vertex: &str, fragment: &str, cached: Option<&std::path::Path>) -> Result<glow::Program, String> {
+    #[cfg(feature = "vulkan")]
+    if vulkan() {
+        return vk(|vk| vk.program(vertex, fragment));
+    }
+    build_program(gl, vertex, fragment, cached)
+}
+
+/// SAFETY: on the GL thread, after every draw that used it
+unsafe fn delete_texture(gl: &glow::Context, texture: glow::Texture) {
+    #[cfg(feature = "vulkan")]
+    if vulkan() {
+        return vk(|vk| vk.delete_texture(texture));
+    }
+    unsafe { gl.delete_texture(texture) }
+}
+
+/// SAFETY: on the GL thread, after every draw that used it
+unsafe fn delete_framebuffer(gl: &glow::Context, framebuffer: glow::Framebuffer) {
+    #[cfg(feature = "vulkan")]
+    if vulkan() {
+        return vk(|vk| vk.delete_framebuffer(framebuffer));
+    }
+    unsafe { gl.delete_framebuffer(framebuffer) }
+}
+
 fn flush_clears(only: Option<glow::Texture>) {
+    #[cfg(feature = "vulkan")]
+    if vulkan() {
+        vk(|vk| vk.apply_clears(only));
+        return;
+    }
     let Some(gl) = GL_CONTEXT.get() else { return };
     LOCAL.with(|local| {
         let Ok(mut local) = local.try_borrow_mut() else { return };
@@ -1951,6 +2451,8 @@ pub struct Gles {
     compiler: Option<Compiler>,
     shades: bool,
     translated: rustc_hash::FxHashMap<(u64, u32, [u32; SEMANTICS]), Option<u64>>,
+    /// programs whose SPIR-V a translator saved, made at the next draw
+    spirv_ready: rustc_hash::FxHashSet<ProgramKey>,
     vertex_sources: HashMap<u64, String>,
     /// what each translation came from, for the manifest.
     vertex_inputs: HashMap<u64, (u64, u32, [u32; SEMANTICS])>,
@@ -2086,10 +2588,26 @@ impl Gles {
             // tables whatever the draw, which Panfrost faults on with nothing
             // bound there: the ring's start stands in until a draw's go up
             gl.bind_buffer_range(glow::SHADER_STORAGE_BUFFER, 4, Some(tables.buffer), 0, TABLES_SIZE as i32);
+            #[cfg(feature = "vulkan")]
+            if std::env::var_os("ZAKURO_VULKAN").is_some() {
+                if let Err(error) = vk::start() {
+                    log::error!("Vulkan did not start, drawing through OpenGL ES: {error}");
+                    VULKAN_NOTE.set(Some("Vulkan did not start, OpenGL ES draws")).ok();
+                }
+            }
             let blank = gl.create_texture()?;
             gl.bind_texture(glow::TEXTURE_2D, Some(blank));
             gl.tex_storage_2d(glow::TEXTURE_2D, 1, glow::RGBA8, 1, 1);
             gl.tex_sub_image_2d(glow::TEXTURE_2D, 0, 0, 0, 1, 1, glow::RGBA, glow::UNSIGNED_BYTE, glow::PixelUnpackData::Slice(Some(&[0, 0, 0, 255])));
+            #[cfg(feature = "vulkan")]
+            let blank = match vulkan() {
+                true => vk(|vk| {
+                    let blank = vk.reserve_texture();
+                    vk.storage(blank, glow::RGBA8, (1, 1), 1, false, None)?;
+                    vk.upload_to(blank, 0, 0, (0, 0, 1, 1), &[0, 0, 0, 255]).map(|_| blank)
+                })?,
+                false => blank,
+            };
             gl.pixel_store_i32(glow::UNPACK_ALIGNMENT, 1);
             gl.pixel_store_i32(glow::PACK_ALIGNMENT, 1);
             gl.disable(glow::CULL_FACE);
@@ -2102,8 +2620,10 @@ impl Gles {
                 if extensions.contains("GL_ARB_parallel_shader_compile") { "yes" } else { "no" }
             );
             ADRENO.store(name.contains("Adreno"), std::sync::atomic::Ordering::Relaxed);
-            SHADOW_WRITES.store(extensions.contains("GL_OES_shader_image_atomic"), std::sync::atomic::Ordering::Relaxed);
-            if gl.supported_extensions().contains("GL_OES_compressed_ETC1_RGB8_texture") && !crate::switch("ZAKURO_NO_ETC1", "ETC1 textures decoded") {
+            if !vulkan() {
+                SHADOW_WRITES.store(extensions.contains("GL_OES_shader_image_atomic"), std::sync::atomic::Ordering::Relaxed);
+            }
+            if !vulkan() && gl.supported_extensions().contains("GL_OES_compressed_ETC1_RGB8_texture") && !crate::switch("ZAKURO_NO_ETC1", "ETC1 textures decoded") {
                 crate::raster::SAMPLES_ETC1.store(true, std::sync::atomic::Ordering::Relaxed);
                 let split = !crate::switch("ZAKURO_NO_ETC1A4", "ETC1A4 textures decoded");
                 crate::raster::SAMPLES_ETC1A4.store(split, std::sync::atomic::Ordering::Relaxed);
@@ -2119,7 +2639,12 @@ impl Gles {
                 presenting: Arc::default(),
                 name,
                 programs: Default::default(),
-                compiler,
+                compiler: match vulkan() {
+                    #[cfg(feature = "vulkan")]
+                    true => Compiler::translator(),
+                    _ => compiler,
+                },
+                spirv_ready: Default::default(),
                 shades,
                 translated: Default::default(),
                 vertex_sources: HashMap::new(),
@@ -2195,6 +2720,9 @@ impl Gles {
     fn prepare_helpers(&mut self) {
         let mut build = || -> Result<(), String> {
             self.transfer = Some(self.compute(TRANSFER_SOURCE)?);
+            if vulkan() {
+                return Ok(());
+            }
             self.reinterpreter = Some(self.compute(REINTERPRET_SOURCE)?);
             self.upright = Some(self.compute(UPRIGHT_SOURCE)?);
             let depth = self.graphics(PACK_VERTEX_SOURCE, PACK_DEPTH_SOURCE)?;
@@ -2268,7 +2796,7 @@ impl Gles {
     /// quarters from 1 to 10, and says what it draws at: whole times less
     /// where the GPU or the memory would not take it.
     pub fn set_scale(&mut self, scale: f32) -> f32 {
-        let asked = (scale * 4.0).round().max(4.0).min(40.0) as u32;
+        let asked = if vulkan() { 4 } else { (scale * 4.0).round().max(4.0).min(40.0) as u32 };
         let memory = memory_total_mib();
         self.quarters = asked.min(most_quarters(self.largest, memory));
         if self.quarters < asked {
@@ -2353,7 +2881,7 @@ impl Gles {
         let tile_rows = 8 * texture.width * Kind::Color(texture.format).bytes();
         let end = texture.addr as u64 + (texture.height / 8 * tile_rows) as u64;
         static FROM_MEMORY: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        let past = !*FROM_MEMORY.get_or_init(|| crate::switch("ZAKURO_NO_PAST_DRAWING", "textures past a drawing read from memory"));
+        let past = !vulkan() && !*FROM_MEMORY.get_or_init(|| crate::switch("ZAKURO_NO_PAST_DRAWING", "textures past a drawing read from memory"));
         (0..self.surfaces.len())
             .filter(|&i| {
                 let s = &self.surfaces[i];
@@ -2386,7 +2914,7 @@ impl Gles {
             return None;
         }
         static FROM_MEMORY: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        if *FROM_MEMORY.get_or_init(|| std::env::var_os("ZAKURO_NO_PAST_DRAWING").is_some()) {
+        if vulkan() || *FROM_MEMORY.get_or_init(|| std::env::var_os("ZAKURO_NO_PAST_DRAWING").is_some()) {
             return None;
         }
         let kind = Kind::Color(texture.format);
@@ -2491,6 +3019,9 @@ impl Gles {
         if *FROM_MEMORY.get_or_init(|| crate::switch("ZAKURO_NO_GPU_TEXTURES", "drawn textures read from memory")) {
             return false;
         }
+        if vulkan() {
+            return self.texture_source(texture).is_some_and(|(index, _)| self.surfaces[index].dirty.is_some());
+        }
         self.texture_source(texture).is_some_and(|(index, _)| self.surfaces[index].dirty.is_some()) || self.texture_over_drawing(texture).is_some() || crate::exact_with(crate::speedup::TILES) && self.retiled_sources(texture).is_some()
     }
 
@@ -2504,11 +3035,18 @@ impl Gles {
             }
             None => {
                 disturb();
-                let programs = [
-                    self.graphics(PACK_VERTEX_SOURCE, COPY_COLOR_SOURCE)?,
-                    self.graphics(PACK_VERTEX_SOURCE, COPY_DEPTH_SOURCE)?,
-                    self.graphics(PACK_VERTEX_SOURCE, COPY_STENCIL_SOURCE)?,
-                ];
+                let programs = match () {
+                    #[cfg(feature = "vulkan")]
+                    () if vulkan() => {
+                        let depth = vk(|vk| vk.compute(vk::COPY_DEPTH_COMPUTE_SOURCE))?;
+                        [vk(|vk| vk.compute(vk::COPY_COMPUTE_SOURCE))?, depth, depth]
+                    }
+                    () => [
+                        self.graphics(PACK_VERTEX_SOURCE, COPY_COLOR_SOURCE)?,
+                        self.graphics(PACK_VERTEX_SOURCE, COPY_DEPTH_SOURCE)?,
+                        self.graphics(PACK_VERTEX_SOURCE, COPY_STENCIL_SOURCE)?,
+                    ],
+                };
                 // SAFETY: on the GL thread
                 let empty = unsafe { self.gl.create_vertex_array()? };
                 self.copiers = Some((programs, empty));
@@ -2521,6 +3059,13 @@ impl Gles {
         let (copy, framebuffer) = (self.texture_name()?, self.framebuffer_name()?);
         let (gl, width, height) = (self.gl, self.up(texture.width) as i32, self.up(texture.height) as i32);
         self.worker.post_keeping(move || {
+            #[cfg(feature = "vulkan")]
+            if vulkan() {
+                if let Err(error) = vk(|vk| vk.storage(copy, glow::RGBA8, (width as u32, height as u32), 1, false, None).and_then(|_| vk.make_target(framebuffer, Some(copy), None, None))) {
+                    log::error!("Vulkan could not make a texture's copy, {error}");
+                }
+                return;
+            }
             disturb();
             // SAFETY: on the GL thread, the names are new and the copy is the
             // texture's size
@@ -2606,10 +3151,10 @@ impl Gles {
             // SAFETY: on the GL thread, after every draw that used them
             unsafe {
                 for framebuffer in framebuffers {
-                    gl.delete_framebuffer(framebuffer);
+                    delete_framebuffer(&gl, framebuffer);
                 }
                 for texture in textures {
-                    gl.delete_texture(texture);
+                    delete_texture(&gl, texture);
                 }
             }
         });
@@ -2648,6 +3193,23 @@ impl Gles {
         };
         let gl = self.gl;
         self.worker.post_keeping(move || {
+            #[cfg(feature = "vulkan")]
+            if vulkan() {
+                let _ = (stencil, empty, framebuffer);
+                let l = levels.map(|level| level as i32);
+                let groups = ((width as u32).div_ceil(8), (height as u32).div_ceil(8));
+                let copied = match kind {
+                    Kind::Color(_) => {
+                        let values: [(&str, &[i32]); 5] = [("size", &[width, height]), ("base", &[base]), ("opaque", &[opaque]), ("levels_rg", &l[..2]), ("levels_ba", &l[2..])];
+                        vk(|vk| vk.dispatch(color, [image, copy], &values, groups))
+                    }
+                    Kind::Depth(bytes) => vk(|vk| vk.dispatch(depth, [image, copy], &[("size", &[width, height]), ("base", &[base]), ("with_stencil", &[(bytes == 4) as i32])], groups)),
+                };
+                if let Err(error) = copied {
+                    log::error!("Vulkan could not copy a drawn texture, {error}");
+                }
+                return;
+            }
             flush_clears(Some(image));
             disturb();
             // SAFETY: on the GL thread, the copy is the texture's size and
@@ -2887,7 +3449,7 @@ impl Gles {
         // Drawn texture copies set to Memory in the menu leaves these to the
         // CPU too, the way out if one goes wrong
         let cpu = || std::env::var_os("ZAKURO_NO_GPU_TEXTURES").is_some() || crate::switch("ZAKURO_CPU_TEXTURE_COPIES", "texture copies on the CPU");
-        if *CPU.get_or_init(cpu) {
+        if vulkan() || *CPU.get_or_init(cpu) {
             return Ok(false);
         }
         // above the console's resolution these stay with the CPU for now
@@ -3056,6 +3618,26 @@ impl Gles {
         let quarters = self.quarters;
         let up = move |length: u32| length * quarters / 4;
         self.worker.post_keeping(move || unsafe {
+            #[cfg(feature = "vulkan")]
+            if vulkan() {
+                let values: [(&str, &[i32]); 11] = [
+                    ("size", &[up(t.copy.0) as i32, up(t.copy.1) as i32]),
+                    ("scale", &[t.scale.0 as i32, t.scale.1 as i32]),
+                    ("input_height", &[up(rows) as i32]),
+                    ("output_height", &[up(t.output_height) as i32]),
+                    ("flip", &[t.flip as i32]),
+                    ("input_format", &[format_index(t.input_format)]),
+                    ("output_format", &[format_index(t.output_format)]),
+                    ("source_row", &[up(row) as i32]),
+                    ("source_column", &[up(t.column) as i32]),
+                    ("target_row", &[0]),
+                    ("source_height", &[up(input_size.1) as i32]),
+                ];
+                if let Err(error) = vk(|vk| vk.dispatch(program, [source_texture, target_texture], &values, (up(t.copy.0).div_ceil(8), up(t.copy.1).div_ceil(8)))) {
+                    log::error!("Vulkan could not run a display transfer, {error}");
+                }
+                return;
+            }
             flush_clears(Some(source_texture));
             flush_clears(Some(target_texture));
             disturb();
@@ -3197,6 +3779,10 @@ impl Gles {
     }
 
     fn compute(&self, source: &str) -> Result<glow::Program, String> {
+        #[cfg(feature = "vulkan")]
+        if vulkan() {
+            return vk(|vk| vk.compute(source));
+        }
         let gl = &self.gl;
         let _compiling = compiler_lock();
         let _watched = Watched;
@@ -3270,6 +3856,21 @@ impl Gles {
         }
         // the screen's clear only, the others wait for their draws
         flush_clears(Some(self.surfaces[index].texture));
+        #[cfg(feature = "vulkan")]
+        if vulkan() {
+            let surface = &mut self.surfaces[index];
+            let data = vk(|vk| vk.read(surface.texture, 4))?;
+            let mut pixels = vec![0u8; (width * height * 4) as usize];
+            for (r, row) in pixels.chunks_exact_mut(height as usize * 4).enumerate() {
+                for (c, pixel) in row.chunks_exact_mut(4).enumerate() {
+                    let at = ((height as usize - 1 - c) * width as usize + width as usize - 1 - r) * 4;
+                    pixel.copy_from_slice(&data[at..at + 4]);
+                }
+            }
+            let image = Arc::new(pixels);
+            surface.picture = Some((screen.batch, image.clone()));
+            return Ok(Some((crop(image, screen), 1)));
+        }
         self.current()?;
         let program = match self.upright {
             Some(program) => program,
@@ -3394,11 +3995,11 @@ impl Gles {
             }
             return Err("the driver crashed on its program before".to_owned());
         }
-        let cached = program_cache_path(&self.name, &compiled, &fragment);
+        let cached = if vulkan() { None } else { program_cache_path(&self.name, &compiled, &fragment) };
         if let Some(inputs) = inputs {
             self.inputs.insert(key.clone(), inputs());
         }
-        if !wait {
+        if !wait && !self.spirv_ready.contains(&key) {
             if let Some(compiler) = self.compiler.as_mut() {
                 compiler.pending.insert(key.clone());
                 let load = !separable() && cached.as_deref().and_then(|path| std::fs::metadata(path).ok()).is_some_and(|meta| meta.len() > 4);
@@ -3421,15 +4022,16 @@ impl Gles {
                 return Ok(Some(program));
             }
             disturb();
-            let program = match build_program(&this.gl, &compiled, &fragment, cached.as_deref()) {
+            let program = match make_program(&this.gl, &compiled, &fragment, cached.as_deref()) {
                 Ok(program) => program,
                 Err(error) if error != REFUSED && this.retried.insert(key.clone()) => {
                     log::warn!("{error}");
                     this.make_room("the driver could not build a program");
-                    build_program(&this.gl, &compiled, &fragment, cached.as_deref())?
+                    make_program(&this.gl, &compiled, &fragment, cached.as_deref())?
                 }
                 Err(error) => return Err(error),
             };
+            this.spirv_ready.remove(&key);
             this.programs.insert(key.clone(), program);
             this.fingerprints.1.insert(program, fingerprint);
             this.note_program(&key);
@@ -3507,6 +4109,9 @@ impl Gles {
                     self.cap_programs(&key);
                 }
                 Err(error) if error == SAVED => {}
+                Err(error) if error == TRANSLATED => {
+                    self.spirv_ready.insert(key);
+                }
                 Err(error) if error == SKIPPED => {
                     self.inputs.remove(&key);
                     self.precached.remove(&key);
@@ -3582,6 +4187,13 @@ impl Gles {
         let framebuffer = self.framebuffer_name()?;
         let (gl, color_texture, depth_texture) = (self.gl, color.map(|color| self.surfaces[color].texture), depth.map(|depth| self.surfaces[depth].texture));
         self.worker.post_keeping(move || {
+            #[cfg(feature = "vulkan")]
+            if vulkan() {
+                if let Err(error) = vk(|vk| vk.make_target(framebuffer, color_texture, depth_texture, None)) {
+                    log::error!("Vulkan could not make a framebuffer, {error}");
+                }
+                return;
+            }
             disturb();
             // SAFETY: on the GL thread, the textures are the surfaces'
             unsafe {
@@ -3608,6 +4220,18 @@ impl Gles {
     /// surface for depth would be, so it goes when the surface does.
     fn bare_framebuffer(&mut self, color: usize) -> Result<glow::Framebuffer, String> {
         if let Some(&framebuffer) = self.framebuffers.get(&(None, Some(color))) {
+            return Ok(framebuffer);
+        }
+        #[cfg(feature = "vulkan")]
+        if vulkan() {
+            let framebuffer = self.framebuffer_name()?;
+            let size = (self.up(self.surfaces[color].width) as u32, self.up(self.surfaces[color].height) as u32);
+            self.worker.post_keeping(move || {
+                if let Err(error) = vk(|vk| vk.make_target(framebuffer, None, None, Some(size))) {
+                    log::error!("Vulkan could not make a framebuffer for a shadow map, {error}");
+                }
+            });
+            self.framebuffers.insert((None, Some(color)), framebuffer);
             return Ok(framebuffer);
         }
         let parameter = FRAMEBUFFER_PARAMETER.load(std::sync::atomic::Ordering::Relaxed);
@@ -3637,12 +4261,20 @@ impl Gles {
 
     fn texture_name(&mut self) -> Result<glow::Texture, String> {
         // SAFETY: on the GL thread, which makes the names
-        pooled(&self.worker, self.gl, (&mut self.texture_names, &mut self.names_coming), |gl| unsafe { gl.create_texture() }.ok(), "texture")
+        pooled(&self.worker, self.gl, (&mut self.texture_names, &mut self.names_coming), |gl| match vulkan() {
+            #[cfg(feature = "vulkan")]
+            true => Some(vk(|vk| vk.reserve_texture())),
+            _ => unsafe { gl.create_texture() }.ok(),
+        }, "texture")
     }
 
     fn framebuffer_name(&mut self) -> Result<glow::Framebuffer, String> {
         // SAFETY: on the GL thread, which makes the names
-        pooled(&self.worker, self.gl, (&mut self.framebuffer_names, &mut self.framebuffers_coming), |gl| unsafe { gl.create_framebuffer() }.ok(), "framebuffer")
+        pooled(&self.worker, self.gl, (&mut self.framebuffer_names, &mut self.framebuffers_coming), |gl| match vulkan() {
+            #[cfg(feature = "vulkan")]
+            true => Some(vk(|vk| vk.reserve_framebuffer())),
+            _ => unsafe { gl.create_framebuffer() }.ok(),
+        }, "framebuffer")
     }
 
     fn taller(&self, addr: u32, kind: Kind, width: u32, height: u32) -> u32 {
@@ -3724,7 +4356,14 @@ impl Gles {
                 let (drawn_width, drawn_height) = (self.up(width) as i32, self.up(height) as i32);
                 let gl = &self.gl;
                 // SAFETY: the context is current
-                let texture = unsafe {
+                let texture = match () {
+                    #[cfg(feature = "vulkan")]
+                    () if vulkan() => vk(|vk| {
+                        let texture = vk.reserve_texture();
+                        let format = if matches!(kind, Kind::Depth(_)) { glow::DEPTH24_STENCIL8 } else { glow::RGBA8 };
+                        vk.storage(texture, format, (drawn_width as u32, drawn_height as u32), 1, false, None).map(|_| texture)
+                    })?,
+                    () => unsafe {
                     let texture = gl.create_texture()?;
                     gl.bind_texture(glow::TEXTURE_2D, Some(texture));
                     let format = match kind {
@@ -3735,6 +4374,7 @@ impl Gles {
                     gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_MIN_FILTER, glow::NEAREST as i32);
                     gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_MAG_FILTER, glow::NEAREST as i32);
                     texture
+                    },
                 };
                 self.surfaces.push(Surface {
                     texture,
@@ -3871,14 +4511,39 @@ impl Gles {
             Some(_) => return Ok(false),
         };
         let (kind, other_height, height) = (s.kind, o.height as i64, s.height as i64);
-        let (source, target, mask) = match kind {
-            Kind::Color(_) => (self.framebuffer(Some(other), None)?, self.framebuffer(Some(index), None)?, glow::COLOR_BUFFER_BIT),
-            Kind::Depth(_) => (self.framebuffer(None, Some(other))?, self.framebuffer(None, Some(index))?, glow::DEPTH_BUFFER_BIT | glow::STENCIL_BUFFER_BIT),
+        let framebuffers = match kind {
+            _ if vulkan() => None,
+            Kind::Color(_) => Some((self.framebuffer(Some(other), None)?, self.framebuffer(Some(index), None)?, glow::COLOR_BUFFER_BIT)),
+            Kind::Depth(_) => Some((self.framebuffer(None, Some(other))?, self.framebuffer(None, Some(index))?, glow::DEPTH_BUFFER_BIT | glow::STENCIL_BUFFER_BIT)),
         };
-        let (quarters, gl) = (self.quarters as i64, self.gl);
+        // in the surfaces' pixels, whole for tiles at any scale: from x, y,
+        // to x, y, width and height
+        let quarters = self.quarters as i64;
+        let up = |length: i64| (length * quarters / 4) as i32;
+        let rect = |(x, y): (i64, i64), (to_x, to_y): (i64, i64), (wide, high): (i64, i64)| [up(x), up(other_height - y - high), up(to_x), up(height - to_y - high), up(wide), up(high)];
+        let rects: Vec<[i32; 6]> = if across == other_across {
+            vec![rect((0, start / across * 8), (0, (start - offset) / across * 8), (across * 8, (end - start) / across * 8))]
+        } else {
+            let segment = across.min(other_across);
+            (start..end)
+                .step_by(segment as usize)
+                .map(|at| {
+                    let target = at - offset;
+                    rect((at % other_across * 8, at / other_across * 8), (target % across * 8, target / across * 8), (segment * 8, 8))
+                })
+                .collect()
+        };
+        let gl = self.gl;
         let textures = (self.surfaces[other].texture, self.surfaces[index].texture);
         // from the GPU thread as well, the draws before it go first
         self.worker.post_keeping(move || {
+            let Some((source, target, mask)) = framebuffers else {
+                #[cfg(feature = "vulkan")]
+                if let Err(error) = vk(|vk| vk.copy_rects(textures.0, textures.1, &rects)) {
+                    log::error!("Vulkan could not take a drawing's tiles, {error}");
+                }
+                return;
+            };
             // what either was cleared to is in before tiles go over
             flush_clears(Some(textures.0));
             flush_clears(Some(textures.1));
@@ -3892,30 +4557,8 @@ impl Gles {
                 gl.color_mask(true, true, true, true);
                 gl.depth_mask(true);
                 gl.stencil_mask(0xFF);
-                // in the surfaces' pixels, whole for tiles at any scale
-                let up = |length: i64| (length * quarters / 4) as i32;
-                let blit = |(x, y): (i64, i64), (to_x, to_y): (i64, i64), (wide, high): (i64, i64)| {
-                    gl.blit_framebuffer(
-                        up(x),
-                        up(other_height - y - high),
-                        up(x + wide),
-                        up(other_height - y),
-                        up(to_x),
-                        up(height - to_y - high),
-                        up(to_x + wide),
-                        up(height - to_y),
-                        mask,
-                        glow::NEAREST,
-                    )
-                };
-                if across == other_across {
-                    blit((0, start / across * 8), (0, (start - offset) / across * 8), (across * 8, (end - start) / across * 8));
-                } else {
-                    let segment = across.min(other_across);
-                    for at in (start..end).step_by(segment as usize) {
-                        let target = at - offset;
-                        blit((at % other_across * 8, at / other_across * 8), (target % across * 8, target / across * 8), (segment * 8, 8));
-                    }
+                for [x, y, to_x, to_y, wide, high] in rects {
+                    gl.blit_framebuffer(x, y, x + wide, y + high, to_x, to_y, to_x + wide, to_y + high, mask, glow::NEAREST);
                 }
                 gl.bind_framebuffer(glow::FRAMEBUFFER, None);
             }
@@ -3987,6 +4630,14 @@ impl Gles {
         };
         let gl = self.gl;
         self.worker.post_keeping(move || {
+            #[cfg(feature = "vulkan")]
+            if vulkan() {
+                let values: [(&str, &[i32]); 5] = [("target_shape", &target_shape), ("source_shape", &source_shape), ("tiled", &[target_tiled, source_tiled]), ("rows", &[from as i32, (to - from) as i32]), ("delta", &[delta])];
+                if let Err(error) = vk(|vk| vk.dispatch(program, [source, target], &values, ((target_shape[0] as u32).div_ceil(8), (to - from).div_ceil(8)))) {
+                    log::error!("Vulkan could not reinterpret a drawing, {error}");
+                }
+                return;
+            }
             flush_clears(Some(source));
             flush_clears(Some(target));
             disturb();
@@ -4050,6 +4701,16 @@ impl Gles {
                         staging[out..out + 4].copy_from_slice(&format.decode(&bytes[at..at + bpp]));
                     }
                 }
+                #[cfg(feature = "vulkan")]
+                if vulkan() {
+                    for &range in &ranges {
+                        let (top, count, rows) = part(&staging, range);
+                        if let Err(error) = vk(|vk| vk.upload_to(texture, 0, 0, (0, top as u32, width, count as u32), &rows)) {
+                            log::error!("Vulkan could not upload a surface, {error}");
+                        }
+                    }
+                    return;
+                }
                 // SAFETY: the context is current and the staging covers the texture
                 unsafe {
                     gl.bind_texture(glow::TEXTURE_2D, Some(texture));
@@ -4078,6 +4739,16 @@ impl Gles {
                         let out = (((height - 1 - y) * width + x) * 4) as usize;
                         staging[out..out + 4].copy_from_slice(&(depth << 8 | stencil).to_ne_bytes());
                     }
+                }
+                #[cfg(feature = "vulkan")]
+                if vulkan() {
+                    for &range in &ranges {
+                        let (top, count, rows) = part(&staging, range);
+                        if let Err(error) = vk(|vk| vk.upload_depth(texture, top as u32, (width, count as u32), &rows)) {
+                            log::error!("Vulkan could not upload a depth surface, {error}");
+                        }
+                    }
+                    return;
                 }
                 // SAFETY: as above
                 unsafe {
@@ -4120,6 +4791,12 @@ impl Gles {
         let gl = self.gl;
         let deferred = !self.worker.here();
         self.worker.post_keeping(move || {
+            #[cfg(feature = "vulkan")]
+            if vulkan() {
+                let _ = (deferred, framebuffer);
+                vk(|vk| vk.clear(texture, kind, &pixel));
+                return;
+            }
             local(|local| {
                 local.clears.retain(|clear| clear.texture != texture);
                 if deferred {
@@ -4338,7 +5015,7 @@ impl Gles {
                 disturb();
                 for texture in gone {
                     // SAFETY: on the GL thread, after every draw that used it
-                    unsafe { gl.delete_texture(texture) };
+                    unsafe { delete_texture(&gl, texture) };
                 }
             });
         }
@@ -4399,7 +5076,7 @@ impl Gles {
             // SAFETY: on the GL thread, after every draw that used them, the
             // finish letting the driver take their memory back
             unsafe {
-                textures.into_iter().for_each(|texture| gl.delete_texture(texture));
+                textures.into_iter().for_each(|texture| delete_texture(&gl, texture));
                 programs.into_iter().for_each(|program| delete_program(&gl, program));
                 gl.finish();
             }
@@ -4470,11 +5147,21 @@ impl Gles {
         let presenting = self.presenting.clone();
         let gl = self.gl;
         self.worker.post_now(move || {
+            let mut parts = parts;
             // the shown screens' clears, those of pictures still being drawn
             // wait for their draws
-            for part in &parts {
+            for part in &mut parts {
                 if let Part::Surface { texture, .. } = part {
                     flush_clears(Some(*texture));
+                }
+                // read back into the panel's GL, which has no way into Vulkan's images yet
+                #[cfg(feature = "vulkan")]
+                if let (true, Part::Surface { texture, top, .. }) = (vulkan(), part) {
+                    // SAFETY: on the GL thread
+                    match unsafe { mirrored(&gl, *texture, !*top as usize) } {
+                        Ok(mirror) => *texture = mirror,
+                        Err(error) => log::error!("Vulkan could not show a screen, {error}"),
+                    }
                 }
             }
             sim_present(&gl);
@@ -4592,7 +5279,7 @@ impl Gles {
         self.current()?;
         for index in dirty {
             let s = &self.surfaces[index];
-            let (width, height, tiled, kind) = (s.width, s.height, s.tiled, s.kind);
+            let (width, height, tiled, kind, texture) = (s.width, s.height, s.tiled, s.kind, s.texture);
             let (first, last) = s.dirty.unwrap_or((0, height));
             // memory the CPU wrote since the GPU last looked is newer than the
             // drawing, as when a draw finds it changed, a title that freed the
@@ -4619,7 +5306,12 @@ impl Gles {
             // drawn bigger, it comes down to the console's size first
             // SAFETY: on the GL thread, as write backs are
             let native = if self.scaled() { Some(unsafe { self.through_native(index, false, &[(0, height)])? }) } else { None };
+            let _ = texture;
             match kind {
+                #[cfg(feature = "vulkan")]
+                Kind::Color(_) if vulkan() => data = vk(|vk| vk.read(texture, 4))?,
+                #[cfg(feature = "vulkan")]
+                Kind::Depth(_) if vulkan() => data = vk(|vk| vk.read_depth(texture))?,
                 Kind::Color(_) => {
                     let framebuffer = match native {
                         Some((_, framebuffer)) => framebuffer,
@@ -4702,6 +5394,38 @@ impl Gles {
         };
         let (gl, texels, packed, width, height, levels, cube) = (self.gl, bound.texels.clone(), bound.packed.clone(), bound.width as i32, bound.height as i32, bound.levels as i32, bound.cube);
         self.worker.post_keeping(move || {
+            #[cfg(feature = "vulkan")]
+            if vulkan() {
+                use glow::{GREEN, ONE, RED, ZERO};
+                let (internal, swizzle, bytes_each, bytes) = match &packed {
+                    Some((Packing::Rgb565, bytes)) => (glow::RGB565, None, 2, &bytes[..]),
+                    Some((Packing::Rgba5551, bytes)) => (glow::RGB5_A1, None, 2, &bytes[..]),
+                    Some((Packing::Rgba4, bytes)) => (glow::RGBA4, None, 2, &bytes[..]),
+                    Some((Packing::Luminance, bytes)) => (glow::R8, Some([RED, RED, RED, ONE]), 1, &bytes[..]),
+                    Some((Packing::Alpha, bytes)) => (glow::R8, Some([ZERO, ZERO, ZERO, RED]), 1, &bytes[..]),
+                    Some((Packing::LuminanceAlpha, bytes)) => (glow::RG8, Some([RED, RED, RED, GREEN]), 2, &bytes[..]),
+                    Some((Packing::Hilo, bytes)) => (glow::RG8, Some([ZERO, RED, GREEN, ONE]), 2, &bytes[..]),
+                    Some((Packing::Etc1 | Packing::Etc1A4, _)) => {
+                        log::error!("Vulkan has no ETC1 textures yet");
+                        return;
+                    }
+                    None => (glow::RGBA8, None, 4, texels.as_flattened()),
+                };
+                let (width, height, levels) = (width as u32, height as u32, levels as u32);
+                let mut parts = Vec::new();
+                let mut at = 0;
+                for layer in 0..if cube { 6 } else { 1 } {
+                    for level in 0..levels {
+                        let (width, height) = (width >> level, height >> level);
+                        parts.push((level, layer, width, height, at));
+                        at += (width * height) as usize * bytes_each;
+                    }
+                }
+                if let Err(error) = vk(|vk| vk.storage(texture, internal, (width, height), levels, cube, swizzle).and_then(|_| vk.upload_levels(texture, &bytes[..at], &parts))) {
+                    log::error!("Vulkan could not make a texture, {error}");
+                }
+                return;
+            }
             disturb();
             // SAFETY: on the GL thread, the name is new and the texels cover
             // the texture
@@ -4793,6 +5517,9 @@ impl Gles {
             return Ok(Some(texture));
         }
         // read in the background, asked for again by each draw until it is
+        if vulkan() {
+            return Ok(None);
+        }
         let Some(picture) = material.picture(4096) else { return Ok(None) };
         let texture = self.texture_name()?;
         let gl = self.gl;
@@ -4838,9 +5565,20 @@ impl Gles {
             (true, true, true) => glow::LINEAR_MIPMAP_LINEAR,
         } as i32;
         // SAFETY: on the GL thread, which makes the names
-        let sampler = pooled(&self.worker, self.gl, (&mut self.sampler_names, &mut self.samplers_coming), |gl| unsafe { gl.create_sampler() }.ok(), "sampler")?;
+        let sampler = pooled(&self.worker, self.gl, (&mut self.sampler_names, &mut self.samplers_coming), |gl| match vulkan() {
+            #[cfg(feature = "vulkan")]
+            true => Some(vk(|vk| vk.reserve_sampler())),
+            _ => unsafe { gl.create_sampler() }.ok(),
+        }, "sampler")?;
         let (gl, wrap_s, wrap_t) = (self.gl, mode(s), mode(t));
         self.worker.post_keeping(move || {
+            #[cfg(feature = "vulkan")]
+            if vulkan() {
+                if let Err(error) = vk(|vk| vk.make_sampler(sampler, minify as u32, filter as u32, (lod.min as f32, lod.max as f32), (wrap_s as u32, wrap_t as u32))) {
+                    log::error!("Vulkan could not make a sampler, {error}");
+                }
+                return;
+            }
             // SAFETY: on the GL thread, the name is new
             unsafe {
                 gl.sampler_parameter_i32(sampler, glow::TEXTURE_MIN_FILTER, minify);
@@ -4991,7 +5729,7 @@ impl Gles {
         // a shadow map is drawn into the color buffer as depths, with no
         // depth buffer. one the driver can't draw stays as it was, lit
         let shadow_write = r[REG_COLOR_OPERATION] & 3 == 3;
-        if shadow_write && (draw.format != ColorFormat::Rgba8 || !SHADOW_WRITES.load(std::sync::atomic::Ordering::Relaxed) || display::FRAMEBUFFER_PARAMETER.load(std::sync::atomic::Ordering::Relaxed) == 0) {
+        if shadow_write && (draw.format != ColorFormat::Rgba8 || !SHADOW_WRITES.load(std::sync::atomic::Ordering::Relaxed) || !vulkan() && display::FRAMEBUFFER_PARAMETER.load(std::sync::atomic::Ordering::Relaxed) == 0) {
             return Ok(());
         }
         let draw_depth = draw.depth.filter(|_| !shadow_write);
@@ -5315,6 +6053,12 @@ impl Gles {
             drop((jobs, done));
             let _ = thread.join();
         }
+        #[cfg(all(feature = "vulkan", target_os = "android"))]
+        {
+            let gl = self.gl;
+            // SAFETY: run on the GL thread
+            self.worker.run(move || unsafe { let_go_buffers(&gl) });
+        }
         self.worker.run(|| ());
     }
 
@@ -5469,6 +6213,167 @@ impl Gles {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(feature = "vulkan")]
+    #[test]
+    fn a_raster_program_draws_the_same_through_vulkan() {
+        use super::super::vulkan::{self, Baked, Device};
+        use ash::vk;
+        const SIZE: i32 = 64;
+        let gles = Gles::new().map_err(|error| eprintln!("no OpenGL ES here, Vulkan alone: {error}")).ok();
+        let device = match Device::new() {
+            Ok(device) => device,
+            Err(error) => return eprintln!("no Vulkan here, skipped: {error}"),
+        };
+        let mut constants = [0u32; FRAGMENT_CONSTANTS];
+        constants[0] = 0x00E0_00E0;
+        constants[1..6].fill(0x000F_000F);
+        constants[12] = 0x0001_0001;
+        let mut uniforms = vec![0u32; UNIFORM_WORDS];
+        let colors = UNIFORM_WORDS - FOG_WORDS - COLOR_WORDS;
+        for (i, c) in [0.75f32, 0.5, 1.0, 0.8].into_iter().enumerate() {
+            uniforms[colors + i] = c.to_bits();
+        }
+        let vertex = |x: f32, y: f32, w: f32, color: [f32; 4]| {
+            let mut v = [0f32; 24];
+            v[..4].copy_from_slice(&[x * w, y * w, 0.0, w]);
+            v[4..8].copy_from_slice(&color);
+            v[12..16].copy_from_slice(&[0.0, 0.0, 0.5, 0.0]);
+            v
+        };
+        let vertices: Vec<f32> = [vertex(-0.8, -0.9, 1.0, [1.0, 0.0, 0.0, 1.0]), vertex(0.9, -0.6, 2.0, [0.0, 1.0, 0.0, 0.5]), vertex(-0.3, 0.95, 0.5, [0.0, 0.0, 1.0, 1.0])].concat();
+        let vertex_bytes: Vec<u8> = vertices.iter().flat_map(|v| v.to_le_bytes()).collect();
+        let fragment = sources::fragment_source(&constants, false, &[]);
+        let (gl_fragment, gl_bytes, gl_uniforms) = (fragment.clone(), vertex_bytes.clone(), uniforms.clone());
+        let drawn_gl = gles.as_ref().map(|gles| gles.worker.run(move || {
+            let gl = GL_CONTEXT.with(|gl| gl.get()).expect("the GL thread's context");
+            unsafe {
+                let program = link(gl, VERTEX_SOURCE, &gl_fragment).unwrap();
+                let texture = gl.create_texture().unwrap();
+                gl.bind_texture(glow::TEXTURE_2D, Some(texture));
+                gl.tex_storage_2d(glow::TEXTURE_2D, 1, glow::RGBA8, SIZE, SIZE);
+                let framebuffer = gl.create_framebuffer().unwrap();
+                gl.bind_framebuffer(glow::FRAMEBUFFER, Some(framebuffer));
+                gl.framebuffer_texture_2d(glow::FRAMEBUFFER, glow::COLOR_ATTACHMENT0, glow::TEXTURE_2D, Some(texture), 0);
+                disturb();
+                gl.disable(glow::SCISSOR_TEST);
+                gl.disable(glow::BLEND);
+                gl.disable(glow::DEPTH_TEST);
+                gl.disable(glow::STENCIL_TEST);
+                gl.disable(glow::CULL_FACE);
+                gl.color_mask(true, true, true, true);
+                gl.clear_color(0.0, 0.0, 0.0, 0.0);
+                gl.clear(glow::COLOR_BUFFER_BIT);
+                gl.viewport(0, 0, SIZE, SIZE);
+                bind_program(gl, program);
+                let array = gl.create_vertex_array().unwrap();
+                gl.bind_vertex_array(Some(array));
+                let buffer = gl.create_buffer().unwrap();
+                gl.bind_buffer(glow::ARRAY_BUFFER, Some(buffer));
+                gl.buffer_data_u8_slice(glow::ARRAY_BUFFER, &gl_bytes, glow::STATIC_DRAW);
+                for location in 0..6 {
+                    gl.enable_vertex_attrib_array(location);
+                    gl.vertex_attrib_pointer_f32(location, 4, glow::FLOAT, false, VERTEX_SIZE as i32, (location * 16) as i32);
+                }
+                let ubo = gl.create_buffer().unwrap();
+                gl.bind_buffer(glow::UNIFORM_BUFFER, Some(ubo));
+                gl.buffer_data_u8_slice(glow::UNIFORM_BUFFER, word_bytes(&gl_uniforms), glow::STATIC_DRAW);
+                gl.bind_buffer_base(glow::UNIFORM_BUFFER, 3, Some(ubo));
+                let ssbo = gl.create_buffer().unwrap();
+                gl.bind_buffer(glow::SHADER_STORAGE_BUFFER, Some(ssbo));
+                gl.buffer_data_u8_slice(glow::SHADER_STORAGE_BUFFER, &vec![0u8; TABLES_SIZE], glow::STATIC_DRAW);
+                gl.bind_buffer_base(glow::SHADER_STORAGE_BUFFER, 4, Some(ssbo));
+                gl.draw_arrays(glow::TRIANGLES, 0, 3);
+                let mut pixels = vec![0u8; (SIZE * SIZE * 4) as usize];
+                gl.read_pixels(0, 0, SIZE, SIZE, glow::RGBA, glow::UNSIGNED_BYTE, glow::PixelPackData::Slice(Some(&mut pixels)));
+                gl.bind_vertex_array(None);
+                for name in [buffer, ubo, ssbo] {
+                    gl.delete_buffer(name);
+                }
+                gl.delete_vertex_array(array);
+                gl.delete_framebuffer(framebuffer);
+                gl.delete_texture(texture);
+                delete_program(gl, program);
+                disturb();
+                pixels
+            }
+        }));
+        let vertex_spirv = vulkan::spirv(naga::ShaderStage::Vertex, &sources::vulkan_glsl(VERTEX_SOURCE)).unwrap();
+        let fragment_spirv = vulkan::spirv(naga::ShaderStage::Fragment, &sources::vulkan_glsl(&fragment)).unwrap();
+        let size = SIZE as u32;
+        let mut image = device.image(vk::Format::R8G8B8A8_UNORM, (size, size), vk::ImageUsageFlags::TRANSFER_DST | vk::ImageUsageFlags::TRANSFER_SRC | vk::ImageUsageFlags::COLOR_ATTACHMENT).unwrap();
+        let layout = device.raster_layout().unwrap();
+        let pass = device.pass(Some(vk::Format::R8G8B8A8_UNORM), None).unwrap();
+        let framebuffer = device.framebuffer(pass, &[image.view], (size, size)).unwrap();
+        let (vertex_module, fragment_module) = (device.module(&vertex_spirv).unwrap(), device.module(&fragment_spirv).unwrap());
+        let (bindings, attributes) = vulkan::triangles_input();
+        let pipeline = device.pipeline(&layout, pass, vertex_module, fragment_module, Baked { blend: None, color_mask: 0xF, depth_only: false }, (&bindings, &attributes)).unwrap();
+        let fill = |bytes: &[u8], usage| {
+            let buffer = device.buffer(bytes.len() as u64, usage).unwrap();
+            unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), buffer.mapped, bytes.len()) };
+            buffer
+        };
+        let vertex_buffer = fill(&vertex_bytes, vk::BufferUsageFlags::VERTEX_BUFFER);
+        let draw_buffer = fill(word_bytes(&uniforms), vk::BufferUsageFlags::UNIFORM_BUFFER);
+        let tables_buffer = fill(&vec![0u8; TABLES_SIZE], vk::BufferUsageFlags::STORAGE_BUFFER);
+        device
+            .now(|command| unsafe {
+                device.transition(command, &mut image, vk::ImageLayout::TRANSFER_DST_OPTIMAL);
+                let range = vk::ImageSubresourceRange::default().aspect_mask(vk::ImageAspectFlags::COLOR).level_count(1).layer_count(1);
+                device.device.cmd_clear_color_image(command, image.image, vk::ImageLayout::TRANSFER_DST_OPTIMAL, &vk::ClearColorValue { float32: [0.0; 4] }, &[range]);
+                device.transition(command, &mut image, vk::ImageLayout::GENERAL);
+                let area = vk::Rect2D { offset: vk::Offset2D { x: 0, y: 0 }, extent: vk::Extent2D { width: size, height: size } };
+                device.device.cmd_begin_render_pass(command, &vk::RenderPassBeginInfo::default().render_pass(pass).framebuffer(framebuffer).render_area(area), vk::SubpassContents::INLINE);
+                device.device.cmd_bind_pipeline(command, vk::PipelineBindPoint::GRAPHICS, pipeline);
+                device.device.cmd_set_viewport(command, 0, &[vk::Viewport { x: 0.0, y: 0.0, width: SIZE as f32, height: SIZE as f32, min_depth: 0.0, max_depth: 1.0 }]);
+                device.device.cmd_set_scissor(command, 0, &[area]);
+                device.device.cmd_set_blend_constants(command, &[0.0; 4]);
+                device.device.cmd_set_stencil_compare_mask(command, vk::StencilFaceFlags::FRONT_AND_BACK, 0xFF);
+                device.device.cmd_set_stencil_write_mask(command, vk::StencilFaceFlags::FRONT_AND_BACK, 0);
+                device.device.cmd_set_stencil_reference(command, vk::StencilFaceFlags::FRONT_AND_BACK, 0);
+                let dynamic = device.dynamic.as_ref().unwrap();
+                dynamic.cmd_set_cull_mode(command, vk::CullModeFlags::NONE);
+                dynamic.cmd_set_front_face(command, vk::FrontFace::CLOCKWISE);
+                dynamic.cmd_set_depth_test_enable(command, false);
+                dynamic.cmd_set_depth_write_enable(command, false);
+                dynamic.cmd_set_depth_compare_op(command, vk::CompareOp::ALWAYS);
+                dynamic.cmd_set_stencil_test_enable(command, false);
+                dynamic.cmd_set_stencil_op(command, vk::StencilFaceFlags::FRONT_AND_BACK, vk::StencilOp::KEEP, vk::StencilOp::KEEP, vk::StencilOp::KEEP, vk::CompareOp::ALWAYS);
+                let draw_info = [vk::DescriptorBufferInfo::default().buffer(draw_buffer.buffer).range(vk::WHOLE_SIZE)];
+                let tables_info = [vk::DescriptorBufferInfo::default().buffer(tables_buffer.buffer).range(vk::WHOLE_SIZE)];
+                let writes = [
+                    vk::WriteDescriptorSet::default().dst_binding(vulkan::DRAW).descriptor_type(vk::DescriptorType::UNIFORM_BUFFER).buffer_info(&draw_info),
+                    vk::WriteDescriptorSet::default().dst_binding(vulkan::TABLES).descriptor_type(vk::DescriptorType::STORAGE_BUFFER).buffer_info(&tables_info),
+                ];
+                device.push.as_ref().unwrap().cmd_push_descriptor_set(command, vk::PipelineBindPoint::GRAPHICS, layout.pipeline, 0, &writes);
+                dynamic.cmd_bind_vertex_buffers2(command, 0, &[vertex_buffer.buffer], &[0], None, Some(&[vulkan::VERTEX_STRIDE as u64]));
+                device.device.cmd_draw(command, 3, 1, 0, 0);
+                device.device.cmd_end_render_pass(command);
+            })
+            .unwrap();
+        let drawn_vk = device.read(&mut image, 4).unwrap();
+        let gl_name = gles.as_ref().map_or("nothing", |gles| gles.name.as_str());
+        let drawn_gl = drawn_gl.unwrap_or_else(|| drawn_vk.clone());
+        let differ: Vec<usize> = (0..drawn_gl.len() / 4).filter(|&p| drawn_gl[p * 4..p * 4 + 4] != drawn_vk[p * 4..p * 4 + 4]).collect();
+        let worst = (0..drawn_gl.len()).map(|i| drawn_gl[i].abs_diff(drawn_vk[i])).max().unwrap_or(0);
+        let covered = drawn_gl.chunks(4).filter(|p| p != &[0, 0, 0, 0]).count();
+        eprintln!("vulkan {} vs {}: {covered} px covered, {} differ, worst by {worst}, first {:?}", device.name, gl_name, differ.len(), differ.iter().take(4).map(|&p| (p % SIZE as usize, p / SIZE as usize, &drawn_gl[p * 4..p * 4 + 4], &drawn_vk[p * 4..p * 4 + 4])).collect::<Vec<_>>());
+        unsafe {
+            device.device.destroy_pipeline(pipeline, None);
+            device.device.destroy_shader_module(vertex_module, None);
+            device.device.destroy_shader_module(fragment_module, None);
+            device.device.destroy_framebuffer(framebuffer, None);
+            device.device.destroy_render_pass(pass, None);
+            device.device.destroy_pipeline_layout(layout.pipeline, None);
+            device.device.destroy_descriptor_set_layout(layout.set, None);
+        }
+        for buffer in [vertex_buffer, draw_buffer, tables_buffer] {
+            device.destroy_buffer(&buffer);
+        }
+        device.destroy_image(image);
+        assert!(covered > 500, "the triangle covers {covered} px");
+        assert!(worst <= 1 && differ.len() < 64, "{} px differ, worst by {worst}", differ.len());
+    }
 
     #[test]
     fn scale_kept_to_the_gpu_and_memory() {

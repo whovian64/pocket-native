@@ -844,3 +844,47 @@ void main() {
     color = vec4(texture(canvas, uv).rgb, 1.0);
 }
 "#;
+
+#[cfg(feature = "vulkan")]
+use super::super::vulkan;
+
+#[cfg(feature = "vulkan")]
+pub(super) fn vulkan_glsl(gl: &str) -> String {
+    let mut out = String::with_capacity(gl.len() + 1024);
+    out += "#version 450\n";
+    // naga drops calls after a return in the same block and then fails them
+    let gl = gl.replace("shadow_write(uint(color.g));\n    return;", "shadow_write(uint(color.g));\n    if (gl_FragCoord.x >= 0.0) {\n        return;\n    }");
+    for line in gl.lines().skip(1) {
+        if line.starts_with("precision ") || line.starts_with("#extension") {
+            continue;
+        }
+        if !line.contains("layout(") {
+            // most lines: only the precisions and the shadow swap to change
+            if line.contains("p ") || line.contains("imageAtomicCompSwap(") {
+                out += &line.replace("imageAtomicCompSwap(shadow_map, ", "shadow_swap(").replace("highp ", "").replace("mediump ", "").replace("lowp ", "");
+            } else {
+                out += line;
+            }
+            out.push('\n');
+            continue;
+        }
+        let mut line = line.to_owned();
+        for (n, name) in ["texture0", "texture1", "texture2", "alpha0", "alpha1", "alpha2"].iter().enumerate() {
+            if line == format!("layout(binding = {n}) uniform sampler2D {name};") {
+                line = format!("layout(set = 0, binding = {n}) uniform texture2D {name}_t;\nlayout(set = 0, binding = {}) uniform sampler {name}_s;\n#define {name} sampler2D({name}_t, {name}_s)", n + 16);
+            }
+        }
+        if line == "layout(binding = 6) uniform samplerCube cube0;" {
+            line = "layout(set = 0, binding = 6) uniform textureCube cube0_t;\nlayout(set = 0, binding = 22) uniform sampler cube0_s;\n#define cube0 samplerCube(cube0_t, cube0_s)".into();
+        }
+        line = line
+            .replace("layout(std140, binding = 3) uniform Draw", "layout(std140, set = 0, binding = 8) uniform Draw")
+            .replace("layout(std430, binding = 4) readonly buffer Tables", "layout(std430, set = 0, binding = 9) readonly buffer Tables")
+            .replace("layout(std140, binding = 6) uniform Shading", "layout(std140, set = 0, binding = 10) uniform Shading")
+            .replace("layout(binding = 0, r32ui) uniform uimage2D shadow_map;", vulkan::SHADOW_MAP)
+            .replace("imageAtomicCompSwap(shadow_map, ", "shadow_swap(");
+        out += &line.replace("highp ", "").replace("mediump ", "").replace("lowp ", "");
+        out.push('\n');
+    }
+    out
+}

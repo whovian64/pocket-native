@@ -174,6 +174,16 @@ pub enum Rotation {
     Off,
 }
 
+/// what draws the games, from the next start: OpenGL ES, or Vulkan where
+/// the build has it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Renderer {
+    #[default]
+    Gles,
+    Vulkan,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
@@ -238,6 +248,10 @@ pub struct Settings {
     /// the play coins every game is told once set, each game's own until
     /// then.
     pub play_coins: Option<u16>,
+    pub renderer: Renderer,
+    /// the driver Vulkan draws with: "system", or a folder in the drivers
+    /// folder, as adrenotools packs them.
+    pub gpu_driver: String,
 }
 
 impl Default for Settings {
@@ -274,6 +288,36 @@ impl Default for Settings {
             touch_controls: cfg!(target_os = "android"),
             name: "Player".into(),
             play_coins: None,
+            renderer: Renderer::Gles,
+            gpu_driver: "system".into(),
+        }
+    }
+}
+
+impl Settings {
+    /// the folder of the Vulkan driver a game draws with, none for the
+    /// system's or OpenGL ES: ZAKURO_VULKAN_DRIVER, a folder or a name in the
+    /// drivers folder, over the setting.
+    pub fn vulkan_driver(&self) -> Option<PathBuf> {
+        let vulkan = self.renderer == Renderer::Vulkan || std::env::var_os("ZAKURO_VULKAN").is_some();
+        let driver = std::env::var("ZAKURO_VULKAN_DRIVER").unwrap_or_else(|_| self.gpu_driver.clone());
+        match driver.as_str() {
+            _ if !vulkan => None,
+            "" | "system" => None,
+            folder if folder.contains(['/', '\\']) => Some(folder.into()),
+            name => Some(drivers_dir().join(name)),
+        }
+    }
+
+    /// the renderer and driver as the engine reads them when the GPU starts,
+    /// ZAKURO_VULKAN set by hand over the setting.
+    pub fn export_renderer(&self) {
+        if self.renderer == Renderer::Vulkan && std::env::var_os("ZAKURO_VULKAN").is_none() {
+            std::env::set_var("ZAKURO_VULKAN", "1");
+        }
+        match self.vulkan_driver() {
+            Some(folder) => std::env::set_var("ZAKURO_VULKAN_DRIVER", folder),
+            None => std::env::remove_var("ZAKURO_VULKAN_DRIVER"),
         }
     }
 }
@@ -584,6 +628,12 @@ pub fn config_dir() -> PathBuf {
 /// a resolution from the file, kept to the menu's 1 to 10 times.
 fn resolution<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<f32, D::Error> {
     Ok(f32::deserialize(deserializer)?.max(1.0).min(10.0))
+}
+
+/// POCKET_NATIVE_DRIVERS, or drivers in the configuration directory: the
+/// Vulkan drivers, a folder each.
+pub fn drivers_dir() -> PathBuf {
+    std::env::var_os("POCKET_NATIVE_DRIVERS").map_or_else(|| config_dir().join("drivers"), PathBuf::from)
 }
 
 pub fn load<T: for<'de> Deserialize<'de> + Default>(path: &Path) -> T {

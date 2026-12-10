@@ -18,15 +18,17 @@ pub(super) fn manifest_path() -> Option<std::path::PathBuf> {
     if let Some(path) = std::env::var_os("ZAKURO_SHADER_MANIFEST").filter(|value| !value.is_empty()) {
         return Some(path.into());
     }
+    Some(cache_dir()?.join("gles").join("programs.txt"))
+}
+
+pub(super) fn cache_dir() -> Option<std::path::PathBuf> {
     let var = |name: &str| std::env::var_os(name).filter(|value| !value.is_empty()).map(std::path::PathBuf::from);
     let dir = var("XDG_CACHE_HOME").or_else(|| var("HOME").map(|home| home.join(".cache")))?;
-    Some(dir.join("zakuro").join("gles").join("programs.txt"))
+    Some(dir.join("zakuro"))
 }
 
 pub(super) fn program_cache_path(renderer: &str, vertex: &str, fragment: &str) -> Option<std::path::PathBuf> {
-    let var = |name: &str| std::env::var_os(name).filter(|value| !value.is_empty()).map(std::path::PathBuf::from);
-    let dir = var("XDG_CACHE_HOME").or_else(|| var("HOME").map(|home| home.join(".cache")))?;
-    Some(dir.join("zakuro").join("gles").join(format!("{:016x}.bin", fnv(&[renderer, vertex, fragment]))))
+    Some(cache_dir()?.join("gles").join(format!("{:016x}.bin", fnv(&[renderer, vertex, fragment]))))
 }
 
 /// what a draw gives back while the program it needs is still compiling, the
@@ -70,6 +72,8 @@ pub fn preparing() -> (usize, usize) {
 pub(super) const SKIPPED: &str = "skipped at the start";
 /// what they give back for a precache list's program, let go once saved.
 pub(super) const SAVED: &str = "saved for later";
+/// under Vulkan, its stages saved as SPIR-V for the GL thread to take up
+pub(super) const TRANSLATED: &str = "translated";
 /// one the driver turned down in an earlier start, which said why then.
 pub(super) const REFUSED: &str = "the driver turned this program down before";
 pub(super) static SKIP: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -516,6 +520,10 @@ pub(super) fn bind_program(gl: &glow::Context, program: glow::Program) {
 /// and its stages once no other program has them: kept, they held the
 /// driver's memory for good, as the linked programs let go of do not.
 pub(super) fn delete_program(gl: &glow::Context, program: glow::Program) {
+    #[cfg(feature = "vulkan")]
+    if super::vulkan() {
+        return super::vk(|vk| vk.delete_program(program));
+    }
     let group = SHARE_GROUP.get();
     let mut gone = Vec::new();
     let separate = {
@@ -1003,5 +1011,42 @@ impl Compiler {
         }
         let thread = (!threads.is_empty()).then(|| threads.remove(0))?;
         any.then(|| Compiler { jobs, thread, done, pending: Default::default(), bumped: Default::default(), failed: Default::default() })
+    }
+
+    /// under Vulkan: threads that translate programs to SPIR-V, which the GL
+    /// thread then only makes modules of
+    #[cfg(feature = "vulkan")]
+    pub(super) fn translator() -> Option<Compiler> {
+        if crate::switch("ZAKURO_SYNC_SHADERS", "shaders compiled when a draw needs them") {
+            return None;
+        }
+        let received = std::sync::Arc::new(Queue::new());
+        let jobs = Jobs(received.clone());
+        let (finished, done) = std::sync::mpsc::channel();
+        let mut threads = Vec::new();
+        for index in 0..compilers() {
+            let (received, finished) = (received.clone(), finished.clone());
+            let spawned = thread::Builder::new().name(format!("vk-compiler{index}")).spawn(move || {
+                // SAFETY: lowers the priority of this thread alone
+                unsafe { libc::setpriority(libc::PRIO_PROCESS, 0, 10) };
+                while let Some(job) = received.take() {
+                    let result = if job.preload && SKIP.load(std::sync::atomic::Ordering::Relaxed) {
+                        Err(SKIPPED.to_owned())
+                    } else {
+                        super::vk::translate(&job.vertex, &job.fragment).and_then(|()| Err(TRANSLATED.to_owned()))
+                    };
+                    BUILDING.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+                    if job.key.0[29] != 0 {
+                        BUILDING_STAND_INS.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+                    }
+                    if finished.send((job.key, result)).is_err() {
+                        break;
+                    }
+                }
+            });
+            threads.extend(spawned.ok());
+        }
+        let thread = (!threads.is_empty()).then(|| threads.remove(0))?;
+        Some(Compiler { jobs, thread, done, pending: Default::default(), bumped: Default::default(), failed: Default::default() })
     }
 }
