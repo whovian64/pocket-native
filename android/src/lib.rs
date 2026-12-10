@@ -228,9 +228,10 @@ fn set_up(own: &Path, folder: &Path, data: &Path) {
 
 /// the Turnip the app carries, and libadrenotools' hooks, out of the APK
 /// into the app's own storage, where a driver loads from, the first time a
-/// game draws with a driver of its own.
+/// game may draw with a driver of its own: by default on a Qualcomm GPU, as
+/// its kernel driver shows before GL names it.
 fn unpack_drivers(app: &AndroidApp, own: &Path) {
-    let (Some(folder), drivers) = pocket_native::vulkan_driver() else { return };
+    let (Some(folder), drivers) = pocket_native::vulkan_driver(Path::new("/dev/kgsl-3d0").exists()) else { return };
     let hooks = own.join("adrenotools");
     let mut notes = Vec::new();
     match unpack(app, "adrenotools", &["libhook_impl.so", "libmain_hook.so"], &hooks) {

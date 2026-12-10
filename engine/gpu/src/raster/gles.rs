@@ -68,6 +68,25 @@ pub fn adreno() -> bool {
     ADRENO.load(std::sync::atomic::Ordering::Relaxed)
 }
 
+type Choose = Box<dyn Fn(&str) -> Option<Option<std::path::PathBuf>> + Send + Sync>;
+
+static CHOOSE: std::sync::OnceLock<Choose> = std::sync::OnceLock::new();
+
+/// what draws, asked with GL's name for the GPU once it is up, before
+/// Vulkan would start: none for OpenGL ES, else Vulkan with a driver's
+/// folder, none for the system's. ZAKURO_VULKAN and ZAKURO_VULKAN_DRIVER
+/// say where nothing asks.
+pub fn choose_vulkan(choose: impl Fn(&str) -> Option<Option<std::path::PathBuf>> + Send + Sync + 'static) {
+    let _ = CHOOSE.set(Box::new(choose));
+}
+
+static SHOWN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// how many pictures went up on the panel so far.
+pub fn shown() -> u64 {
+    SHOWN.load(std::sync::atomic::Ordering::Acquire)
+}
+
 use display::*;
 use prepare::Precache;
 use programs::*;
@@ -2603,7 +2622,13 @@ impl Gles {
             // bound there: the ring's start stands in until a draw's go up
             gl.bind_buffer_range(glow::SHADER_STORAGE_BUFFER, 4, Some(tables.buffer), 0, TABLES_SIZE as i32);
             #[cfg(feature = "vulkan")]
-            if std::env::var_os("ZAKURO_VULKAN").is_some() {
+            let chosen = match CHOOSE.get() {
+                Some(choose) => choose(&name),
+                None => std::env::var_os("ZAKURO_VULKAN").map(|_| std::env::var_os("ZAKURO_VULKAN_DRIVER").map(Into::into)),
+            };
+            #[cfg(feature = "vulkan")]
+            if let Some(driver) = chosen {
+                let _ = crate::raster::vulkan::DRIVER.set(driver);
                 if let Err(error) = vk::start() {
                     log::error!("Vulkan did not start, drawing through OpenGL ES: {error}");
                     VULKAN_NOTE.set(Some("Vulkan failed to start, using OpenGL ES")).ok();
@@ -5266,8 +5291,11 @@ impl Gles {
             // once: held for even pacing, it would hold up the title, which
             // then skips frames and stays behind, Pokémon X at 16 fps
             let frames = if presenting.load(std::sync::atomic::Ordering::Acquire) >= 2 { 1 } else { frames };
-            if let Err(error) = show(gl, parts, frames) {
-                log::error!("could not show the screens, {error}");
+            match show(gl, parts, frames) {
+                Ok(()) => {
+                    SHOWN.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+                }
+                Err(error) => log::error!("could not show the screens, {error}"),
             }
             presenting.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
         });

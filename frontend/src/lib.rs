@@ -152,10 +152,25 @@ pub fn run(mut args: Vec<String>) {
     let profile = profile::find(&profile::titles_dir(), title_id_of(&path)).unwrap_or_default();
     let advanced = Advanced::of(&game, &profile);
     advanced.export();
-    let settings_path = settings::config_dir().join("settings.toml");
+    let config_dir = settings::config_dir();
+    let settings_path = config_dir.join("settings.toml");
     let mut settings: Settings = settings::load(&settings_path);
-    settings.export_renderer();
     settings.upgrade();
+    // what draws, once GL names the GPU, Vulkan by default marked as it
+    // starts so that a crash shows at the next start
+    if settings::crashed() == settings::Crashed::LastTime {
+        log::warn!("Vulkan crashed last time, OpenGL ES by default from now on");
+    }
+    let (chosen, marks, crashed) = (settings.clone(), config_dir.clone(), settings::crashed() != settings::Crashed::No);
+    zakuro_gpu::choose_vulkan(move |gpu| {
+        let defaults = settings::Defaults::of(cfg!(target_os = "android"), gpu, crashed);
+        settings::set_defaults(defaults);
+        let vulkan = chosen.vulkan(defaults);
+        if vulkan.is_some() && chosen.vulkan_by_default(defaults) {
+            settings::starting_in(&marks);
+        }
+        vulkan
+    });
     // the old default, which games put in every name field
     if settings.name == "Zakuro" {
         settings.name = "Player".into();
@@ -358,6 +373,8 @@ pub fn run(mut args: Vec<String>) {
     // ZAKURO_SLOW_FRAMES=ms logs every frame that took longer to run
     let slow: Option<f64> = std::env::var("ZAKURO_SLOW_FRAMES").ok().and_then(|ms| ms.parse().ok());
     prepare_shaders(&mut system, &font, &settings, &pad);
+    // Vulkan started by default, the pictures up before the game's first
+    let mut starting = settings.vulkan_by_default(settings::defaults()).then(zakuro_gpu::shown);
     let hint = if probe.is_none() { hint::Hint::new(frame) } else { None };
     // ZAKURO_PROBE_PACED keeps a probe to the panel's pace, for loads that take real time
     let paced = probe.is_none() || std::env::var_os("ZAKURO_PROBE_PACED").is_some();
@@ -843,7 +860,8 @@ pub fn run(mut args: Vec<String>) {
                 if second {
                     last_speed = (ran as f64 * 100.0 / 60.0 / fps_since.elapsed().as_secs_f64()).round() as u32;
                     (last_fps, fps, fps_since, ran) = (fps, 0, Instant::now(), 0);
-                    if let Some(said) = zakuro_gpu::vulkan_note().filter(|_| !vulkan_said) {
+                    let crashed = (settings::crashed() == settings::Crashed::LastTime && settings.renderer.is_none()).then_some(settings::CRASHED_NOTE);
+                    if let Some(said) = zakuro_gpu::vulkan_note().or(crashed).filter(|_| !vulkan_said) {
                         (note, vulkan_said) = (Some((said, Instant::now() + Duration::from_secs(4))), true);
                     }
                 }
@@ -877,6 +895,10 @@ pub fn run(mut args: Vec<String>) {
                 let pointer = areas[1].filter(|_| cursor_shown).map(|[x, y, width, height]| (x + (cursor.0 * width as f32 / 320.0) as i32, y + (cursor.1 * height as f32 / 240.0) as i32));
                 let timing = interpolating.then(|| zakuro_gpu::Timing { at: frame_number as f64 + at, step: if per_frame > 1.0 { 1.0 / per_frame } else { every as f64 } });
                 system.present_panel(areas, pointer, overlays(&overlay, &controls_overlay), settings.smooth, timing);
+                if starting.is_some_and(|before| zakuro_gpu::shown() > before) {
+                    settings::started_in(&config_dir);
+                    starting = None;
+                }
             }
         } else if !skip && !unshown {
             waiting = true;
@@ -926,6 +948,9 @@ pub fn run(mut args: Vec<String>) {
     // which left going holds up the exit, and writes what it sampled
     if profiler::running() {
         profiler::dump(&std::env::temp_dir().join("zakuro-host-profile.txt"));
+    }
+    if starting.is_some() {
+        settings::started_in(&config_dir);
     }
     if let Some(probe) = probe {
         let code = probe.report(&mut system, &path, title_id, !profile.name.is_empty(), frame_number, stopped);
@@ -1009,11 +1034,13 @@ fn overlays(overlay: &Option<Arc<Overlay>>, controls: &Option<Arc<Overlay>>) -> 
 /// ends, before the process does: an Android activity finishes with it.
 pub static BEFORE_EXIT: std::sync::OnceLock<fn(i32)> = std::sync::OnceLock::new();
 
-/// the folder of the Vulkan driver the next game draws with, as the
-/// settings and switches have it, none for the system's or OpenGL ES; and
-/// the drivers folder.
-pub fn vulkan_driver() -> (Option<PathBuf>, PathBuf) {
-    (settings::load::<Settings>(&settings::config_dir().join("settings.toml")).vulkan_driver(), settings::drivers_dir())
+/// the folder of the Vulkan driver the next game may draw with, as the
+/// settings and switches have it, the defaults those where Turnip may draw
+/// before GL names the GPU, none for the system's or OpenGL ES; and the
+/// drivers folder.
+pub fn vulkan_driver(turnip: bool) -> (Option<PathBuf>, PathBuf) {
+    let defaults = settings::Defaults::with_turnip(turnip, settings::crashed() != settings::Crashed::No);
+    (settings::load::<Settings>(&settings::config_dir().join("settings.toml")).vulkan(defaults).flatten(), settings::drivers_dir())
 }
 
 /// the clipboard's text, from a program around the frontend that has one,

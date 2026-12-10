@@ -257,10 +257,13 @@ pub struct Settings {
     /// the play coins every game is told once set, each game's own until
     /// then.
     pub play_coins: Option<u16>,
-    pub renderer: Renderer,
-    /// the driver Vulkan draws with: "system", or a folder in the drivers
-    /// folder, as adrenotools packs them.
-    pub gpu_driver: String,
+    /// what draws once chosen, Defaults' until then.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub renderer: Option<Renderer>,
+    /// the driver Vulkan draws with once chosen: "system", or a folder in
+    /// the drivers folder, as adrenotools packs them.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub gpu_driver: Option<String>,
 }
 
 impl Default for Settings {
@@ -299,8 +302,8 @@ impl Default for Settings {
             touch_controls: cfg!(target_os = "android"),
             name: "Player".into(),
             play_coins: None,
-            renderer: Renderer::Gles,
-            gpu_driver: "system".into(),
+            renderer: None,
+            gpu_driver: None,
         }
     }
 }
@@ -319,31 +322,131 @@ impl Settings {
         }
     }
 
-    /// the folder of the Vulkan driver a game draws with, none for the
-    /// system's or OpenGL ES: ZAKURO_VULKAN_DRIVER, a folder or a name in the
-    /// drivers folder, over the setting.
-    pub fn vulkan_driver(&self) -> Option<PathBuf> {
-        let vulkan = self.renderer == Renderer::Vulkan || std::env::var_os("ZAKURO_VULKAN").is_some();
-        let driver = std::env::var("ZAKURO_VULKAN_DRIVER").unwrap_or_else(|_| self.gpu_driver.clone());
-        match driver.as_str() {
-            _ if !vulkan => None,
+    /// the renderer chosen, else the device's.
+    pub fn renderer(&self, defaults: Defaults) -> Renderer {
+        self.renderer.unwrap_or(defaults.renderer)
+    }
+
+    /// the driver chosen, else the device's.
+    pub fn gpu_driver(&self, defaults: Defaults) -> &str {
+        self.gpu_driver.as_deref().unwrap_or(defaults.driver)
+    }
+
+    /// what a game draws with: none for OpenGL ES, else Vulkan with a
+    /// driver's folder, none for the system's. ZAKURO_VULKAN and
+    /// ZAKURO_VULKAN_DRIVER, a folder or a name in the drivers folder, set by
+    /// hand over the settings.
+    pub fn vulkan(&self, defaults: Defaults) -> Option<Option<PathBuf>> {
+        let vulkan = std::env::var_os("ZAKURO_VULKAN").is_some() || self.renderer(defaults) == Renderer::Vulkan;
+        let driver = std::env::var("ZAKURO_VULKAN_DRIVER").unwrap_or_else(|_| self.gpu_driver(defaults).to_owned());
+        vulkan.then(|| match driver.as_str() {
             "" | "system" => None,
             folder if folder.contains(['/', '\\']) => Some(folder.into()),
             name => Some(drivers_dir().join(name)),
-        }
+        })
     }
 
-    /// the renderer and driver as the engine reads them when the GPU starts,
-    /// ZAKURO_VULKAN set by hand over the setting.
-    pub fn export_renderer(&self) {
-        if self.renderer == Renderer::Vulkan && std::env::var_os("ZAKURO_VULKAN").is_none() {
-            std::env::set_var("ZAKURO_VULKAN", "1");
-        }
-        match self.vulkan_driver() {
-            Some(folder) => std::env::set_var("ZAKURO_VULKAN_DRIVER", folder),
-            None => std::env::remove_var("ZAKURO_VULKAN_DRIVER"),
+    /// whether Vulkan starts by default, neither chosen nor set by hand.
+    pub fn vulkan_by_default(&self, defaults: Defaults) -> bool {
+        self.renderer.is_none() && std::env::var_os("ZAKURO_VULKAN").is_none() && defaults.renderer == Renderer::Vulkan
+    }
+}
+
+/// what draws where nothing was chosen: in the Android app on an Adreno
+/// Turnip draws on, Vulkan with the built-in Turnip, unless Vulkan crashed
+/// there by default before; else OpenGL ES, and the system's driver.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Defaults {
+    pub renderer: Renderer,
+    pub driver: &'static str,
+}
+
+impl Default for Defaults {
+    fn default() -> Self {
+        Defaults { renderer: Renderer::Gles, driver: "system" }
+    }
+}
+
+impl Defaults {
+    /// on a device with the GPU GL names.
+    pub fn of(android: bool, gpu: &str, crashed: bool) -> Defaults {
+        Defaults::with_turnip(android && turnip_draws_on(gpu), crashed)
+    }
+
+    /// where Turnip draws, or not.
+    pub fn with_turnip(turnip: bool, crashed: bool) -> Defaults {
+        match turnip {
+            true => Defaults { renderer: if crashed { Renderer::Gles } else { Renderer::Vulkan }, driver: BUILT_IN },
+            false => Defaults::default(),
         }
     }
+}
+
+static DEFAULTS: std::sync::OnceLock<Defaults> = std::sync::OnceLock::new();
+
+/// this device's, once GL named the GPU, OpenGL ES's until then.
+pub fn defaults() -> Defaults {
+    DEFAULTS.get().copied().unwrap_or_default()
+}
+
+/// the device's, from the GPU GL names.
+pub fn set_defaults(defaults: Defaults) {
+    let _ = DEFAULTS.set(defaults);
+}
+
+/// whether GL's name for the GPU is an Adreno of a generation Turnip
+/// draws on, the 6xx, 7xx and 8xx in Mesa's freedreno_devices.py, as
+/// Drivers.java judges it too.
+pub fn turnip_draws_on(gpu: &str) -> bool {
+    let Some(at) = gpu.find("Adreno") else { return false };
+    let rest = gpu[at + "Adreno".len()..].trim_start();
+    let rest = rest.strip_prefix("(TM)").unwrap_or(rest).trim_start();
+    let digits = rest.bytes().take_while(u8::is_ascii_digit).count();
+    digits == 3 && matches!(rest.as_bytes()[0], b'6'..=b'8')
+}
+
+/// how Vulkan started by default went before: not crashed, crashed the
+/// last time, or crashed some time before that.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Crashed {
+    No,
+    LastTime,
+    Before,
+}
+
+/// what the player is told once, the start after the crash.
+pub const CRASHED_NOTE: &str = "Vulkan crashed last time, using OpenGL ES";
+
+/// what a crash with Vulkan by default left in the folder: vulkan.starting,
+/// written as it starts and gone once a picture is up, still there; kept as
+/// vulkan.crashed for every start after.
+pub fn crashed_in(dir: &Path) -> Crashed {
+    let crashed = dir.join("vulkan.crashed");
+    if std::fs::rename(dir.join("vulkan.starting"), &crashed).is_ok() {
+        Crashed::LastTime
+    } else if crashed.exists() {
+        Crashed::Before
+    } else {
+        Crashed::No
+    }
+}
+
+/// vulkan.starting, as Vulkan starts by default.
+pub fn starting_in(dir: &Path) {
+    if let Err(error) = std::fs::create_dir_all(dir).and_then(|()| std::fs::write(dir.join("vulkan.starting"), b"")) {
+        log::warn!("could not mark Vulkan starting, {error}");
+    }
+}
+
+/// vulkan.starting gone, a picture up or the game ended.
+pub fn started_in(dir: &Path) {
+    let _ = std::fs::remove_file(dir.join("vulkan.starting"));
+}
+
+/// crashed_in for the configuration directory, looked at once.
+pub fn crashed() -> Crashed {
+    static CRASHED: std::sync::OnceLock<Crashed> = std::sync::OnceLock::new();
+    *CRASHED.get_or_init(|| crashed_in(&config_dir()))
 }
 
 /// a game's options by name, on or off, and its advanced settings when the
@@ -767,18 +870,101 @@ mod tests {
     }
 
     /// the renderer and driver go into settings.toml and back, as the
-    /// launcher writes them.
+    /// launcher writes them, and stay out of it until chosen, as 0.6.6 left
+    /// them.
     #[test]
     fn the_renderer_and_driver_are_saved() {
         let path = std::env::temp_dir().join(format!("pn-settings-{}.toml", std::process::id()));
-        let settings = Settings { renderer: Renderer::Vulkan, gpu_driver: "mesa-25".into(), ..Settings::default() };
+        let settings = Settings { renderer: Some(Renderer::Vulkan), gpu_driver: Some("mesa-25".into()), ..Settings::default() };
         save(&path, &settings);
         let text = std::fs::read_to_string(&path).unwrap();
         assert!(text.contains("renderer = \"vulkan\"") && text.contains("gpu_driver = \"mesa-25\""), "{text}");
         assert_eq!(load::<Settings>(&path), settings);
+        save(&path, &Settings::default());
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(!text.contains("renderer") && !text.contains("gpu_driver"), "{text}");
+        assert_eq!(load::<Settings>(&path), Settings::default());
         std::fs::remove_file(&path).unwrap();
         let launcher: Settings = toml::from_str("renderer = \"gles\"\ngpu_driver = \"turnip\"\n").unwrap();
-        assert_eq!((launcher.renderer, launcher.gpu_driver.as_str()), (Renderer::Gles, "turnip"));
+        assert_eq!((launcher.renderer, launcher.gpu_driver.as_deref()), (Some(Renderer::Gles), Some("turnip")));
+        let old: Settings = toml::from_str("frame_cap = 30\nname = \"Red\"\n").unwrap();
+        assert_eq!((old.renderer, old.gpu_driver), (None, None));
+    }
+
+    /// Vulkan with the built-in Turnip by default in the Android app on an
+    /// Adreno 6xx to 8xx, OpenGL ES on any other GPU, older or unknown
+    /// Adrenos, off Android, and after Vulkan crashed there by default.
+    #[test]
+    fn the_defaults_go_by_platform_and_gpu() {
+        let (vulkan, gles, crashed) = (Defaults { renderer: Renderer::Vulkan, driver: BUILT_IN }, Defaults::default(), Defaults { renderer: Renderer::Gles, driver: BUILT_IN });
+        for (gpu, android) in [
+            ("Adreno (TM) 830 (OpenGL ES 3.2 V@0800.37)", vulkan),
+            ("Adreno (TM) 740", vulkan),
+            ("Adreno (TM) 642L", vulkan),
+            ("Adreno (TM) 610", vulkan),
+            ("Adreno (TM) 702", vulkan),
+            ("Adreno (TM) 540", gles),
+            ("Adreno (TM) 418", gles),
+            ("Adreno (TM) 950", gles),
+            ("Adreno (TM) 8300", gles),
+            ("Adreno X1-85", gles),
+            ("Adreno (TM) (OpenGL ES 3.2 V@0615.0)", gles),
+            ("Mali-G715-Immortalis MC11 (OpenGL ES 3.2 v1.r48p0)", gles),
+            ("PowerVR B-Series BXM-8-256", gles),
+            ("AMD Radeon RX 9070 XT (radeonsi, gfx1201, LLVM 20.1.2, DRM 3.64, 7.0.0-28-generic)", gles),
+            ("", gles),
+        ] {
+            assert_eq!(Defaults::of(true, gpu, false), android, "{gpu}");
+            assert_eq!(Defaults::of(false, gpu, false), gles, "{gpu}");
+            assert_eq!(Defaults::of(true, gpu, true), if android == vulkan { crashed } else { gles }, "{gpu}");
+        }
+        assert_eq!(Defaults::with_turnip(true, false), vulkan);
+    }
+
+    /// the renderer and driver as chosen, explicit ones from before kept,
+    /// else the device's; what starts by default and with which driver.
+    #[test]
+    fn chosen_values_go_over_the_defaults() {
+        let adreno = Defaults::of(true, "Adreno (TM) 830", false);
+        let crashed = Defaults::of(true, "Adreno (TM) 830", true);
+        let turnip = Some(Some(drivers_dir().join(BUILT_IN)));
+        let unchosen = Settings::default();
+        assert_eq!((unchosen.renderer(adreno), unchosen.gpu_driver(adreno)), (Renderer::Vulkan, BUILT_IN));
+        assert_eq!((unchosen.vulkan(adreno), unchosen.vulkan_by_default(adreno)), (turnip.clone(), true));
+        assert_eq!((unchosen.vulkan(crashed), unchosen.vulkan_by_default(crashed)), (None, false));
+        assert_eq!((unchosen.vulkan(Defaults::default()), unchosen.vulkan_by_default(Defaults::default())), (None, false));
+        let saved: Settings = toml::from_str("renderer = \"gles\"\ngpu_driver = \"system\"\n").unwrap();
+        assert_eq!((saved.renderer(adreno), saved.gpu_driver(adreno), saved.vulkan(adreno)), (Renderer::Gles, "system", None));
+        let vulkan: Settings = toml::from_str("renderer = \"vulkan\"\n").unwrap();
+        assert_eq!((vulkan.vulkan(adreno), vulkan.vulkan(crashed), vulkan.vulkan(Defaults::default())), (turnip.clone(), turnip, Some(None)));
+        assert!(!vulkan.vulkan_by_default(adreno));
+        let system: Settings = toml::from_str("renderer = \"vulkan\"\ngpu_driver = \"system\"\n").unwrap();
+        assert_eq!(system.vulkan(adreno), Some(None));
+        let added = Settings { gpu_driver: Some("mesa-25".into()), ..Settings::default() };
+        assert_eq!((added.vulkan(adreno), added.vulkan(Defaults::default())), (Some(Some(drivers_dir().join("mesa-25"))), None));
+    }
+
+    /// vulkan.starting left by a crash before a picture went up is OpenGL ES
+    /// by default from then on, said the start after only; one cleared by a
+    /// picture is nothing.
+    #[test]
+    fn a_crash_with_vulkan_by_default_is_kept() {
+        let dir = std::env::temp_dir().join(format!("pn-crashed-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(crashed_in(&dir), Crashed::No);
+        starting_in(&dir);
+        started_in(&dir);
+        assert_eq!(crashed_in(&dir), Crashed::No);
+        starting_in(&dir);
+        // the process ends here, a picture never up
+        assert_eq!(crashed_in(&dir), Crashed::LastTime);
+        assert_eq!(Defaults::of(true, "Adreno (TM) 830", crashed_in(&dir) != Crashed::No).renderer, Renderer::Gles);
+        for _ in 0..2 {
+            assert_eq!(crashed_in(&dir), Crashed::Before);
+        }
+        let chosen = Settings { renderer: Some(Renderer::Vulkan), ..Settings::default() };
+        assert!(chosen.vulkan(Defaults::of(true, "Adreno (TM) 830", true)).is_some());
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     /// a mapping and controls saved before still load as they were, a key

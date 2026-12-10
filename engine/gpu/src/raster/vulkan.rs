@@ -941,12 +941,20 @@ pub(crate) static SHORT: std::sync::atomic::AtomicBool = std::sync::atomic::Atom
 /// whether a driver chosen did not load or another drew in its place.
 pub(crate) static FELL_BACK: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
-/// the system's Vulkan loader, or the driver in the folder
+/// the driver's folder chosen as the draws went to Vulkan, none for the
+/// system's, over ZAKURO_VULKAN_DRIVER.
+pub(crate) static DRIVER: std::sync::OnceLock<Option<std::path::PathBuf>> = std::sync::OnceLock::new();
+
+/// the system's Vulkan loader, or the driver in the folder chosen or
 /// ZAKURO_VULKAN_DRIVER names, as adrenotools packs them: meta.json naming
 /// the library beside it; and that library.
 fn entry() -> Result<(ash::Entry, Option<std::path::PathBuf>), String> {
-    if let Some(folder) = std::env::var_os("ZAKURO_VULKAN_DRIVER") {
-        let folder = std::path::Path::new(&folder);
+    let chosen = match DRIVER.get() {
+        Some(driver) => driver.clone(),
+        None => std::env::var_os("ZAKURO_VULKAN_DRIVER").map(Into::into),
+    };
+    if let Some(folder) = chosen {
+        let folder = folder.as_path();
         match driver(folder) {
             Ok(loaded) => return Ok(loaded),
             Err(error) => {

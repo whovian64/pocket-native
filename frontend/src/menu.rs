@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 use crate::font::{rgba, Canvas};
 use crate::input::{self, Shortcut, A, B, DOWN, FN, LEFT, MAPPED, RIGHT, UP, X};
 use crate::profile::Profile;
-use crate::settings::{Advanced, Aspect, Buttons, Cursor, Dpad, GameSettings, Invert, Key, Layout, Power, Renderer, RightStick, Rotation, Settings, Speed, Stick, Stretch};
+use crate::settings::{defaults, Advanced, Aspect, Buttons, Crashed, Cursor, Dpad, GameSettings, Invert, Key, Layout, Power, Renderer, RightStick, Rotation, Settings, Speed, Stick, Stretch, CRASHED_NOTE};
 
 const PANEL: [u8; 3] = [13, 20, 32];
 const EDGE: [u8; 3] = [40, 110, 210];
@@ -280,8 +280,8 @@ fn useful(field: Field, settings: &Settings) -> bool {
         Field::Stretch => zakuro_gpu::second_window() || zakuro_gpu::stacked(),
         Field::Rotation => crate::input::shared().is_none(),
         Field::Power => std::env::var_os("POCKET_NATIVE_POWER").is_some(),
-        Field::Renderer => zakuro_gpu::vulkan_usable() || (zakuro_gpu::VULKAN_BUILT && settings.renderer == Renderer::Vulkan),
-        Field::GpuDriver => useful(Field::Renderer, settings) && settings.renderer == Renderer::Vulkan && drivers().len() > 1 && (!cfg!(target_os = "android") || zakuro_gpu::adreno()),
+        Field::Renderer => zakuro_gpu::vulkan_usable() || (zakuro_gpu::VULKAN_BUILT && settings.renderer(defaults()) == Renderer::Vulkan),
+        Field::GpuDriver => useful(Field::Renderer, settings) && settings.renderer(defaults()) == Renderer::Vulkan && drivers().len() > 1 && (!cfg!(target_os = "android") || zakuro_gpu::adreno()),
         Field::ImportDriver => adds_drivers(cfg!(target_os = "android"), zakuro_gpu::adreno(), settings),
         _ => true,
     }
@@ -564,8 +564,11 @@ fn label(field: Field, settings: &Settings, game: &GameSettings, profile: &Profi
         Field::Region => ("Region", REGIONS.get(game.region as usize).copied().unwrap_or("?").into()),
         Field::Name => ("Your name", settings.name.clone()),
         Field::PlayCoins => ("Play Coins", play_coins(settings).to_string()),
-        Field::Renderer => ("Graphics API", if settings.renderer == Renderer::Vulkan { "Vulkan" } else { "OpenGL ES" }.into()),
-        Field::GpuDriver => ("GPU driver", drivers().iter().find(|(name, _)| *name == settings.gpu_driver).map_or_else(|| settings.gpu_driver.clone(), |(_, label)| label.clone())),
+        Field::Renderer => ("Graphics API", if settings.renderer(defaults()) == Renderer::Vulkan { "Vulkan" } else { "OpenGL ES" }.into()),
+        Field::GpuDriver => {
+            let driver = settings.gpu_driver(defaults());
+            ("GPU driver", drivers().iter().find(|(name, _)| name == driver).map_or_else(|| driver.to_owned(), |(_, label)| label.clone()))
+        }
         Field::ImportDriver => {
             let value = match picked().0 {
                 Picked::Nothing | Picked::Picking => "",
@@ -715,8 +718,8 @@ fn change(field: Field, by: isize, settings: &mut Settings, game: &mut GameSetti
             let coins = if by > 0 { coins / 10 * 10 + 10 } else { (coins + 9) / 10 * 10 - 10 };
             settings.play_coins = Some(coins.clamp(0, 300) as u16);
         }
-        Field::Renderer => settings.renderer = step(&[Renderer::Gles, Renderer::Vulkan], settings.renderer, by),
-        Field::GpuDriver => settings.gpu_driver = step(&drivers().iter().map(|(name, _)| name.as_str()).collect::<Vec<_>>(), settings.gpu_driver.as_str(), by).to_owned(),
+        Field::Renderer => settings.renderer = Some(step(&[Renderer::Gles, Renderer::Vulkan], settings.renderer(defaults()), by)),
+        Field::GpuDriver => settings.gpu_driver = Some(step(&drivers().iter().map(|(name, _)| name.as_str()).collect::<Vec<_>>(), settings.gpu_driver(defaults()), by).to_owned()),
         Field::Compatible => game.advanced = Some(Advanced::compatible(Advanced::of(game, profile))),
         Field::Defaults => game.advanced = None,
         Field::Map(index) => map_step(&mut game.buttons, MAPPED[index].0, by),
@@ -957,7 +960,7 @@ impl Menu {
         match picked_news() {
             Some(Picked::Installed(name)) => {
                 *DRIVERS.lock().unwrap_or_else(PoisonError::into_inner) = None;
-                settings.gpu_driver = name;
+                settings.gpu_driver = Some(name);
                 return Action::Changed;
             }
             Some(_) => return Action::Redraw,
@@ -1163,6 +1166,7 @@ impl Menu {
                 let index = Shortcut::ALL.iter().position(|&shortcut| input::combos(settings, shortcut, input::osh_pb()).iter().any(|combo| combo[..combo.len() - 1].contains(&key) || combo == &[key]))?;
                 Some(format!("{} is also used by {} in Shortcuts.", input::name(key)?, SHORTCUTS[index].0))
             }
+            Field::Renderer if settings.renderer.is_none() && crate::settings::crashed() == Crashed::LastTime => Some(format!("{CRASHED_NOTE}.")),
             Field::Shortcut(index) if Shortcut::ALL[index] != Shortcut::Menu => {
                 let combos = input::combos(settings, Shortcut::ALL[index], input::osh_pb());
                 let key = combos.iter().find_map(|combo| match combo.as_slice() {
@@ -1664,7 +1668,7 @@ mod tests {
     #[test]
     fn the_graphics_rows_need_vulkan() {
         let profile = Profile::default();
-        let (gles, vulkan) = (Settings::default(), Settings { renderer: Renderer::Vulkan, ..Settings::default() });
+        let (gles, vulkan) = (Settings::default(), Settings { renderer: Some(Renderer::Vulkan), ..Settings::default() });
         assert_eq!((useful(Field::Renderer, &gles), useful(Field::Renderer, &vulkan)), (zakuro_gpu::VULKAN_BUILT, zakuro_gpu::VULKAN_BUILT));
         assert!(!useful(Field::GpuDriver, &gles));
         let graphics = sections(Page::Device, &profile, &gles).into_iter().find(|(section, _)| *section == "Graphics").map(|(_, fields)| fields);
@@ -1682,13 +1686,14 @@ mod tests {
     fn the_renderer_and_driver_cycle() {
         let _one = PICKER.lock().unwrap_or_else(PoisonError::into_inner);
         let (mut settings, mut game, profile) = (Settings::default(), GameSettings::default(), Profile::default());
+        assert_eq!((settings.renderer, label(Field::Renderer, &settings, &game, &profile).1.as_str()), (None, "OpenGL ES"));
         let mut renderers = Vec::new();
         for by in [1, 1, -1] {
             change(Field::Renderer, by, &mut settings, &mut game, &profile);
             renderers.push(label(Field::Renderer, &settings, &game, &profile).1);
         }
         assert_eq!(renderers, ["Vulkan", "OpenGL ES", "Vulkan"]);
-        assert_eq!(settings.renderer, Renderer::Vulkan);
+        assert_eq!(settings.renderer, Some(Renderer::Vulkan));
         let dir = std::env::temp_dir().join(format!("pn-menu-drivers-{}", std::process::id()));
         std::fs::create_dir_all(dir.join("mesa-25")).unwrap();
         std::fs::write(dir.join("mesa-25").join("meta.json"), r#"{"name": "Mesa Turnip", "driverVersion": "25.1.0", "libraryName": "libvulkan_freedreno.so"}"#).unwrap();
@@ -1698,14 +1703,14 @@ mod tests {
         let mut picked = Vec::new();
         for by in [1, 1, 1, -1] {
             change(Field::GpuDriver, by, &mut settings, &mut game, &profile);
-            picked.push((settings.gpu_driver.clone(), label(Field::GpuDriver, &settings, &game, &profile).1));
+            picked.push((settings.gpu_driver.clone().unwrap_or_default(), label(Field::GpuDriver, &settings, &game, &profile).1));
         }
         let names = picked.iter().map(|(name, label)| (name.as_str(), label.as_str())).collect::<Vec<_>>();
         assert_eq!(names, [("turnip", "Turnip 26.3.2 (built in)"), ("mesa-25", "Mesa Turnip 25.1.0 (added)"), ("system", "System"), ("mesa-25", "Mesa Turnip 25.1.0 (added)")]);
-        settings.gpu_driver = "gone".into();
+        settings.gpu_driver = Some("gone".into());
         assert_eq!(label(Field::GpuDriver, &settings, &game, &profile).1, "gone");
         change(Field::GpuDriver, 1, &mut settings, &mut game, &profile);
-        assert_eq!(settings.gpu_driver, "turnip");
+        assert_eq!(settings.gpu_driver.as_deref(), Some("turnip"));
         assert_eq!(game, GameSettings::default());
     }
 
@@ -1715,7 +1720,7 @@ mod tests {
     #[test]
     fn import_driver_shows_in_the_app_on_an_adreno() {
         let profile = Profile::default();
-        let (gles, vulkan) = (Settings::default(), Settings { renderer: Renderer::Vulkan, ..Settings::default() });
+        let (gles, vulkan) = (Settings::default(), Settings { renderer: Some(Renderer::Vulkan), ..Settings::default() });
         for settings in [&gles, &vulkan] {
             let shown = [(true, true), (true, false), (false, true), (false, false)].map(|(android, adreno)| adds_drivers(android, adreno, settings));
             assert_eq!(shown, [zakuro_gpu::VULKAN_BUILT, false, false, false]);
@@ -1733,7 +1738,7 @@ mod tests {
     fn an_imported_driver_is_chosen_and_the_row_says_how_it_went() {
         let _one = PICKER.lock().unwrap_or_else(PoisonError::into_inner);
         static ASKED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-        let (mut settings, mut game, profile) = (Settings { renderer: Renderer::Vulkan, ..Settings::default() }, GameSettings::default(), Profile::default());
+        let (mut settings, mut game, profile) = (Settings { renderer: Some(Renderer::Vulkan), ..Settings::default() }, GameSettings::default(), Profile::default());
         let mut menu = Menu { open: true, page: Page::Device, ..Menu::default() };
         let mut frame = |settings: &mut Settings| menu.input(&HashSet::new(), settings, &mut game, &profile);
         let row = |settings: &Settings| label(Field::ImportDriver, settings, &GameSettings::default(), &Profile::default()).1;
@@ -1753,7 +1758,7 @@ mod tests {
         let listed = drivers();
         driver_picked(Picked::Installed("mesa-25".into()));
         assert!(matches!(frame(&mut settings), Action::Changed));
-        assert_eq!((settings.gpu_driver.as_str(), row(&settings).as_str()), ("mesa-25", "Installed"));
+        assert_eq!((settings.gpu_driver.as_deref(), row(&settings).as_str()), (Some("mesa-25"), "Installed"));
         assert!(DRIVERS.lock().unwrap().as_ref().is_none_or(|now| !Arc::ptr_eq(now, &listed)));
         let dir = std::env::temp_dir().join(format!("pn-menu-imported-{}", std::process::id()));
         std::fs::create_dir_all(dir.join("mesa-25")).unwrap();
@@ -1770,7 +1775,7 @@ mod tests {
         assert_eq!((row(&settings), ASKED.load(std::sync::atomic::Ordering::Relaxed)), (String::new(), 2));
         pick_driver();
         assert_eq!(row(&settings), "Failed");
-        assert_eq!(settings.gpu_driver, "mesa-25");
+        assert_eq!(settings.gpu_driver.as_deref(), Some("mesa-25"));
     }
 
     /// a 3DS button steps through the handheld's, back to default, and back
