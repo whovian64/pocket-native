@@ -39,6 +39,8 @@ final class Drivers {
     private static final long MOST = 256L << 20;
     /** EM_AARCH64 */
     private static final int ARM64 = 183;
+    /** what a driver's folder may be called, which settings.toml takes as it is */
+    private static final String NAME = "[A-Za-z0-9_][A-Za-z0-9._-]*";
 
     private Drivers() {
     }
@@ -54,7 +56,7 @@ final class Drivers {
         if (folders != null) {
             for (File folder : folders) {
                 String name = folder.getName();
-                if (!name.startsWith(".") && !name.equals(BUILT_IN) && new File(folder, "meta.json").isFile()) {
+                if (name.matches(NAME) && !name.equals(BUILT_IN) && new File(folder, "meta.json").isFile()) {
                     added.add(name);
                 }
             }
@@ -65,21 +67,25 @@ final class Drivers {
         return added;
     }
 
-    /** a driver's name and version as its meta.json gives them, else its folder's name. */
+    /**
+     * a driver's name and version as its meta.json gives them, else its
+     * folder's name; an added one says so, which no meta.json can make look
+     * like the built-in one.
+     */
     static String label(Context context, String name) {
         if (name.equals("system")) {
             return "System";
         }
         if (name.equals(BUILT_IN)) {
-            return "Turnip " + TURNIP;
+            return "Turnip " + TURNIP + " (built in)";
         }
+        String label = name;
         try {
             JSONObject meta = new JSONObject(new String(read(new File(new File(dir(context), name), "meta.json"), 1 << 16), StandardCharsets.UTF_8));
-            String version = meta.optString("driverVersion", "");
-            return (meta.optString("name", name) + " " + version).trim();
-        } catch (IOException | JSONException error) {
-            return name;
+            label = (meta.optString("name", name) + " " + meta.optString("driverVersion", "")).replaceAll("\\p{Cntrl}", " ").trim();
+        } catch (IOException | JSONException ignored) {
         }
+        return (label.length() > 60 ? label.substring(0, 60) : label) + " (added)";
     }
 
     /** the driver the next game starts with, by folder name. */
@@ -89,6 +95,9 @@ final class Drivers {
 
     /** the driver the next game starts with: "system" or a name list gives. */
     static void choose(Context context, String name) throws IOException {
+        if (!name.matches(NAME)) {
+            throw new IOException("no driver " + name);
+        }
         putSetting(context, "gpu_driver", "\"" + name + "\"");
     }
 
@@ -99,7 +108,7 @@ final class Drivers {
 
     /** an added driver's folder gone, the system's chosen again if it was. */
     static void delete(Context context, String name) throws IOException {
-        if (name.equals("system") || name.isEmpty() || name.startsWith(".") || name.contains("/")) {
+        if (name.equals("system") || !name.matches(NAME)) {
             throw new IOException("no driver " + name);
         }
         // the built-in one comes back out of the app when next chosen
@@ -142,19 +151,22 @@ final class Drivers {
             } else {
                 throw new IOException("it is neither a driver zip nor a .so");
             }
-            String name = meta.optString("name", "").replaceAll("[^A-Za-z0-9._-]+", "-").replaceAll("^[-.]+|-+$", "");
+            String name = folderName(meta.optString("name", ""));
             if (name.isEmpty()) {
-                name = meta.getString("libraryName").replaceAll("\\.so$", "");
+                name = folderName(meta.getString("libraryName").replaceAll("\\.so$", ""));
             }
-            if (name.equals("system") || name.equals(BUILT_IN)) {
-                name = name + "-added";
+            if (name.isEmpty()) {
+                name = "driver";
             }
-            File folder = new File(drivers, name);
-            Launcher.deleteAll(folder);
-            if (!incoming.renameTo(folder)) {
-                throw new IOException("could not keep it in " + folder);
+            // beside the drivers already there, none replaced
+            String free = name;
+            for (int n = 2; free.equals("system") || free.equals(BUILT_IN) || new File(drivers, free).exists(); n++) {
+                free = name + "-" + n;
             }
-            return name;
+            if (!incoming.renameTo(new File(drivers, free))) {
+                throw new IOException("could not keep it in " + free);
+            }
+            return free;
         } catch (JSONException error) {
             throw new IOException("its meta.json is not one adrenotools reads, " + error.getMessage());
         } finally {
@@ -163,8 +175,17 @@ final class Drivers {
         }
     }
 
+    /** a name as a folder's, nothing but letters, digits, . _ and -, starting with neither . nor -. */
+    private static String folderName(String name) {
+        String folder = name.replaceAll("[^A-Za-z0-9._-]+", "-").replaceAll("^[-.]+|-+$", "");
+        return folder.length() > 64 ? folder.substring(0, 64) : folder;
+    }
+
     private static JSONObject fromZip(File zipped, File to) throws IOException, JSONException {
         try (ZipFile zip = new ZipFile(zipped)) {
+            if (zip.size() > 1024) {
+                throw new IOException("the zip has more files than a driver");
+            }
             String folder = null;
             List<ZipEntry> entries = new ArrayList<>();
             for (Enumeration<? extends ZipEntry> all = zip.entries(); all.hasMoreElements(); ) {
@@ -232,14 +253,14 @@ final class Drivers {
         }
     }
 
-    /** the libraries a 64-bit library names as needed, from its dynamic section. */
+    /** the libraries a 64-bit library names as needed, from its dynamic section, the first 64. */
     private static List<String> needed(File library) throws IOException {
         List<String> names = new ArrayList<>();
         try (RandomAccessFile file = new RandomAccessFile(library, "r")) {
             ByteBuffer header = at(file, 0, 64);
             long sections = header.getLong(0x28);
             int size = header.getShort(0x3a) & 0xffff;
-            int count = header.getShort(0x3c) & 0xffff;
+            int count = Math.min(header.getShort(0x3c) & 0xffff, 256);
             for (int i = 0; i < count; i++) {
                 ByteBuffer section = at(file, sections + (long) i * size, 64);
                 if (section.getInt(4) != 6) {
@@ -248,7 +269,7 @@ final class Drivers {
                 ByteBuffer dynamic = at(file, section.getLong(0x18), (int) Math.min(section.getLong(0x20), 1 << 16));
                 ByteBuffer strings = at(file, sections + (long) section.getInt(0x28) * size, 64);
                 long text = strings.getLong(0x18);
-                for (int entry = 0; entry + 16 <= dynamic.limit() && dynamic.getLong(entry) != 0; entry += 16) {
+                for (int entry = 0; entry + 16 <= dynamic.limit() && dynamic.getLong(entry) != 0 && names.size() < 64; entry += 16) {
                     if (dynamic.getLong(entry) == 1) {
                         ByteBuffer name = at(file, text + dynamic.getLong(entry + 8), 256);
                         StringBuilder built = new StringBuilder();
@@ -258,6 +279,7 @@ final class Drivers {
                         names.add(built.toString());
                     }
                 }
+                break;
             }
         } catch (RuntimeException error) {
             throw new IOException(library.getName() + " is not a library that loads");
@@ -375,7 +397,11 @@ final class Drivers {
         return fallback;
     }
 
-    /** a setting into settings.toml, at the top, where no table holds it. */
+    /**
+     * a setting into settings.toml, at the top, where no table holds it: the
+     * new file beside the old, which it then replaces. A game running saves
+     * the settings it started with over it as it ends.
+     */
     private static void putSetting(Context context, String key, String value) throws IOException {
         File file = settingsFile(context);
         List<String> lines = new ArrayList<>();
@@ -389,8 +415,14 @@ final class Drivers {
         }
         lines.add(0, key + " = " + value);
         file.getParentFile().mkdirs();
-        try (FileOutputStream out = new FileOutputStream(file)) {
+        File part = new File(file.getPath() + ".part");
+        try (FileOutputStream out = new FileOutputStream(part)) {
             out.write((String.join("\n", lines) + "\n").getBytes(StandardCharsets.UTF_8));
+            out.getFD().sync();
+        }
+        if (!part.renameTo(file)) {
+            part.delete();
+            throw new IOException("could not save " + file);
         }
     }
 }
