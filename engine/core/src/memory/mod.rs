@@ -368,6 +368,15 @@ impl Memory {
 
     /// write_bytes without noting faults, false when a page was unmapped.
     pub fn write_bytes_quiet(&mut self, vaddr: VAddr, data: &[u8]) -> bool {
+        self.write_bytes_to(vaddr, data, false)
+    }
+
+    /// write_bytes_quiet into read-only pages too, as cheats write.
+    pub fn poke_bytes(&mut self, vaddr: VAddr, data: &[u8]) -> bool {
+        self.write_bytes_to(vaddr, data, true)
+    }
+
+    fn write_bytes_to(&mut self, vaddr: VAddr, data: &[u8], read_only: bool) -> bool {
         if self.gpu_reads(vaddr) {
             zakuro_gpu::journal::note(vaddr, data.len() as u32);
         }
@@ -377,7 +386,11 @@ impl Memory {
             let addr = vaddr.wrapping_add(done as u32);
             let offset = (addr & PAGE_MASK) as usize;
             let chunk = (PAGE_SIZE as usize - offset).min(data.len() - done);
-            match self.page_write(addr) {
+            let page = match self.page_write(addr) {
+                None if read_only => self.page_poke(addr),
+                page => page,
+            };
+            match page {
                 Some(page) => page[offset..offset + chunk]
                     .copy_from_slice(&data[done..done + chunk]),
                 None => mapped = false,
@@ -462,6 +475,16 @@ impl Memory {
             return None;
         }
         // SAFETY: as above, and &mut self means no other borrow is live.
+        Some(unsafe { std::slice::from_raw_parts_mut(ptr, PAGE_SIZE as usize) })
+    }
+
+    fn page_poke(&mut self, addr: VAddr) -> Option<&mut [u8]> {
+        let ptr = self.read_table[(addr >> PAGE_BITS) as usize];
+        if ptr.is_null() {
+            return None;
+        }
+        // SAFETY: the same slice of phys as a writable page's, &mut self as
+        // in page_write.
         Some(unsafe { std::slice::from_raw_parts_mut(ptr, PAGE_SIZE as usize) })
     }
 

@@ -137,7 +137,7 @@ pub fn writes_into(lines: &[(u32, u32)], code: &std::ops::Range<u32>) -> bool {
 }
 
 /// the game's memory as cheats see it: unmapped reads as zero, writes there
-/// go nowhere.
+/// go nowhere, read-only pages are written.
 pub trait Space {
     fn read(&mut self, addr: u32, out: &mut [u8]);
     fn write(&mut self, addr: u32, data: &[u8]);
@@ -149,7 +149,7 @@ impl Space for crate::memory::Memory {
     }
 
     fn write(&mut self, addr: u32, data: &[u8]) {
-        self.write_bytes_quiet(addr, data);
+        self.poke_bytes(addr, data);
     }
 }
 
@@ -294,6 +294,18 @@ mod tests {
 
     fn word(space: &mut Flat, addr: u32) -> u32 {
         read::<4>(space, addr)
+    }
+
+    #[test]
+    fn read_only_pages_take_cheat_writes() {
+        use crate::memory::{Memory, MemoryState, Permission};
+        let mut memory = Memory::new(false, 64 * 1024 * 1024);
+        memory.map(0x0010_0000, zakuro_common::memory_map::FCRAM_PADDR, 0x1000, Permission::READ, MemoryState::Code);
+        assert!(!memory.write_bytes_quiet(0x0010_0010, &[1, 2, 3, 4]));
+        run(&[(0x0010_0010, 0x1234_5678)], &mut memory, 0);
+        let mut out = [0; 4];
+        memory.read_bytes_quiet(0x0010_0010, &mut out);
+        assert_eq!(u32::from_le_bytes(out), 0x1234_5678);
     }
 
     #[test]
