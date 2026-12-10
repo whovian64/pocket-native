@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 use crate::font::{rgba, Canvas};
 use crate::input::{self, Shortcut, A, B, DOWN, FN, LEFT, MAPPED, RIGHT, UP, X};
 use crate::profile::Profile;
-use crate::settings::{Advanced, Aspect, Buttons, Cursor, Dpad, GameSettings, Invert, Key, Layout, Power, RightStick, Rotation, Settings, Speed, Stick, Stretch};
+use crate::settings::{Advanced, Aspect, Buttons, Cursor, Dpad, GameSettings, Invert, Key, Layout, Power, Renderer, RightStick, Rotation, Settings, Speed, Stick, Stretch};
 
 const PANEL: [u8; 3] = [13, 20, 32];
 const EDGE: [u8; 3] = [40, 110, 210];
@@ -57,6 +57,8 @@ enum Field {
     Region,
     Name,
     PlayCoins,
+    Renderer,
+    GpuDriver,
     Restart,
     Compatible,
     Defaults,
@@ -267,15 +269,26 @@ const BIND_COMBO: &str = "Hold the combo, then release. B to cancel.";
 /// program around the frontend gives touches, an Android app's; filling the
 /// displays with a screen on each; turning a panel the frontend drives
 /// itself, which an Android window does on its own; and power where the
-/// launcher gives a program for it.
-fn useful(field: Field) -> bool {
+/// launcher gives a program for it; the renderer where the build has Vulkan
+/// and it did not fail to start, or is chosen, and the driver with Vulkan
+/// chosen and one to pick, on Android on an Adreno.
+fn useful(field: Field, settings: &Settings) -> bool {
     match field {
         Field::TouchControls | Field::EditControls => crate::input::shared().is_some(),
         Field::Stretch => zakuro_gpu::second_window() || zakuro_gpu::stacked(),
         Field::Rotation => crate::input::shared().is_none(),
         Field::Power => std::env::var_os("POCKET_NATIVE_POWER").is_some(),
+        Field::Renderer => zakuro_gpu::vulkan_usable() || (zakuro_gpu::VULKAN_BUILT && settings.renderer == Renderer::Vulkan),
+        Field::GpuDriver => useful(Field::Renderer, settings) && settings.renderer == Renderer::Vulkan && drivers().len() > 1 && (!cfg!(target_os = "android") || zakuro_gpu::adreno()),
         _ => true,
     }
+}
+
+/// the Vulkan drivers to pick from, read once.
+static DRIVERS: std::sync::OnceLock<Vec<(String, String)>> = std::sync::OnceLock::new();
+
+fn drivers() -> &'static [(String, String)] {
+    DRIVERS.get_or_init(|| crate::settings::drivers(&crate::settings::drivers_dir(), cfg!(target_os = "android")))
 }
 
 /// a page's sections, titled, with every field it has on any handheld.
@@ -294,7 +307,12 @@ fn every(page: Page, profile: &Profile) -> Vec<(&'static str, Vec<Field>)> {
             ("Speed", vec![Field::FrameCap, Field::Power, Field::Toggle(0), Field::Toggle(29), Field::Toggle(30), Field::FrameSkip]),
             back,
         ],
-        Page::Device => vec![("Touch", vec![Field::TouchControls, Field::EditControls, Field::TouchSpeed, Field::Cursor]), ("Console", vec![Field::PlayCoins]), back],
+        Page::Device => vec![
+            ("Touch", vec![Field::TouchControls, Field::EditControls, Field::TouchSpeed, Field::Cursor]),
+            ("Console", vec![Field::PlayCoins]),
+            ("Graphics", vec![Field::Renderer, Field::GpuDriver]),
+            back,
+        ],
         Page::Controls => vec![
             ("", vec![Field::Open(Page::Buttons), Field::Open(Page::Sticks), Field::Open(Page::Shortcuts), Field::Buttons]),
             ("Tilt", vec![Field::ReverseTiltX, Field::ReverseTiltY]),
@@ -343,13 +361,20 @@ fn every(page: Page, profile: &Profile) -> Vec<(&'static str, Vec<Field>)> {
     }
 }
 
-/// the same with the fields that do something on this handheld.
-fn sections(page: Page, profile: &Profile) -> Vec<(&'static str, Vec<Field>)> {
-    every(page, profile).into_iter().map(|(section, fields)| (section, fields.into_iter().filter(|&field| useful(field)).collect())).collect()
+/// the same with the fields that do something on this handheld, a section
+/// left with none gone.
+fn sections(page: Page, profile: &Profile, settings: &Settings) -> Vec<(&'static str, Vec<Field>)> {
+    every(page, profile)
+        .into_iter()
+        .filter_map(|(section, fields)| {
+            let useful: Vec<Field> = fields.iter().copied().filter(|&field| useful(field, settings)).collect();
+            (!useful.is_empty() || fields.is_empty()).then_some((section, useful))
+        })
+        .collect()
 }
 
-fn fields(page: Page, profile: &Profile) -> Vec<Field> {
-    sections(page, profile).into_iter().flat_map(|(_, fields)| fields).collect()
+fn fields(page: Page, profile: &Profile, settings: &Settings) -> Vec<Field> {
+    sections(page, profile, settings).into_iter().flat_map(|(_, fields)| fields).collect()
 }
 
 fn step<T: Copy + PartialEq>(values: &[T], current: T, by: isize) -> T {
@@ -478,6 +503,8 @@ fn label(field: Field, settings: &Settings, game: &GameSettings, profile: &Profi
         Field::Region => ("Region", REGIONS.get(game.region as usize).copied().unwrap_or("?").into()),
         Field::Name => ("Your name", settings.name.clone()),
         Field::PlayCoins => ("Play Coins", play_coins(settings).to_string()),
+        Field::Renderer => ("Graphics API", if settings.renderer == Renderer::Vulkan { "Vulkan" } else { "OpenGL ES" }.into()),
+        Field::GpuDriver => ("GPU driver", drivers().iter().find(|(name, _)| *name == settings.gpu_driver).map_or_else(|| settings.gpu_driver.clone(), |(_, label)| label.clone())),
         Field::Restart => ("Restart game", String::new()),
         Field::Compatible => ("Most compatible", String::new()),
         Field::Defaults => ("Reset to defaults", String::new()),
@@ -616,6 +643,8 @@ fn change(field: Field, by: isize, settings: &mut Settings, game: &mut GameSetti
             let coins = if by > 0 { coins / 10 * 10 + 10 } else { (coins + 9) / 10 * 10 - 10 };
             settings.play_coins = Some(coins.clamp(0, 300) as u16);
         }
+        Field::Renderer => settings.renderer = step(&[Renderer::Gles, Renderer::Vulkan], settings.renderer, by),
+        Field::GpuDriver => settings.gpu_driver = step(&drivers().iter().map(|(name, _)| name.as_str()).collect::<Vec<_>>(), settings.gpu_driver.as_str(), by).to_owned(),
         Field::Compatible => game.advanced = Some(Advanced::compatible(Advanced::of(game, profile))),
         Field::Defaults => game.advanced = None,
         Field::Map(index) => map_step(&mut game.buttons, MAPPED[index].0, by),
@@ -668,6 +697,8 @@ fn help(field: Field, profile: &Profile) -> &str {
         Field::Region => "System region reported to the game.",
         Field::Name => "Console and Mii name for all games. Existing saves keep theirs.",
         Field::PlayCoins => "Play Coins for all games, 0 to 300. Some games need a restart.",
+        Field::Renderer => "Vulkan may be faster on some devices. Needs a restart.",
+        Field::GpuDriver => "Vulkan driver to use. Needs a restart.",
         Field::Restart => "Restart the game to apply settings that need it.",
         Field::Compatible => "Turns off all speed hacks, then restart. If it helps, turn them back on one by one.",
         Field::Defaults => "Resets this game's advanced settings and frame skipping. Frame cap and power stay.",
@@ -675,6 +706,7 @@ fn help(field: Field, profile: &Profile) -> &str {
         Field::Open(page) => match page {
             Page::Main => "",
             Page::Settings => "Display, overlay and speed.",
+            Page::Device if zakuro_gpu::VULKAN_BUILT => "Touch controls, touch cursor, Play Coins and graphics.",
             Page::Device => "Touch controls, touch cursor and Play Coins.",
             Page::Controls => "Buttons, sticks, shortcuts and tilt.",
             Page::Game => "Game options and cheats.",
@@ -821,17 +853,17 @@ impl Menu {
     }
 
     /// back up a page, onto the entry that opened this one.
-    fn back(&mut self, profile: &Profile) -> Action {
+    fn back(&mut self, profile: &Profile, settings: &Settings) -> Action {
         let from = self.page;
         (self.page, self.confirm) = (from.parent(), None);
-        self.cursor = fields(self.page, profile).iter().position(|&field| field == Field::Open(from) || (from, field) == (Page::Adding, Field::Add)).unwrap_or(0);
+        self.cursor = fields(self.page, profile, settings).iter().position(|&field| field == Field::Open(from) || (from, field) == (Page::Adding, Field::Add)).unwrap_or(0);
         Action::Redraw
     }
 
     /// the page of the cheats typed in, on Add.
-    pub fn adding(&mut self, profile: &Profile) {
+    pub fn adding(&mut self, profile: &Profile, settings: &Settings) {
         (self.page, self.confirm) = (Page::Adding, None);
-        self.cursor = fields(self.page, profile).iter().position(|&field| field == Field::Save).unwrap_or(0);
+        self.cursor = fields(self.page, profile, settings).iter().position(|&field| field == Field::Save).unwrap_or(0);
     }
 
     /// the keys held this frame, d-pad presses repeating while held.
@@ -846,7 +878,7 @@ impl Menu {
         let (a, b, x) = (pressed(A), pressed(B), pressed(X));
         let said = if keys.iter().any(|key| !self.last.contains(key)) { self.said.take() } else { None };
         self.last = keys.clone();
-        let fields = fields(self.page, profile);
+        let fields = fields(self.page, profile, settings);
         self.cursor = self.cursor.min(fields.len() - 1);
         let field = fields[self.cursor];
         match direction.filter(|_| repeat) {
@@ -874,7 +906,7 @@ impl Menu {
                 return Action::Redraw;
             }
             if self.page != Page::Main {
-                return self.back(profile);
+                return self.back(profile, settings);
             }
             self.open = false;
             return Action::Resume;
@@ -891,7 +923,7 @@ impl Menu {
                 (self.page, self.cursor, self.confirm) = (page, 0, None);
                 Action::Redraw
             }
-            Field::Back => self.back(profile),
+            Field::Back => self.back(profile, settings),
             Field::EditControls => {
                 self.open = false;
                 Action::EditControls
@@ -906,7 +938,7 @@ impl Menu {
             // the cheats added go above, the cursor stays on the import
             Field::Import => {
                 change(field, 1, settings, game, profile);
-                self.cursor = crate::menu::fields(self.page, profile).iter().position(|&field| field == Field::Import).unwrap_or(0);
+                self.cursor = crate::menu::fields(self.page, profile, settings).iter().position(|&field| field == Field::Import).unwrap_or(0);
                 Action::Changed
             }
             Field::Map(_) | Field::Shortcut(_) => {
@@ -918,7 +950,7 @@ impl Menu {
             Field::Save => {
                 let first = crate::cheats::lock().add();
                 self.page = Page::Cheats;
-                self.cursor = crate::menu::fields(self.page, profile).iter().position(|&field| first.map_or(field == Field::Add, |first| field == Field::Cheat(first))).unwrap_or(0);
+                self.cursor = crate::menu::fields(self.page, profile, settings).iter().position(|&field| first.map_or(field == Field::Add, |first| field == Field::Cheat(first))).unwrap_or(0);
                 Action::Redraw
             }
             field => {
@@ -1068,7 +1100,7 @@ impl Menu {
         // the selected field in view
         let mut rows = Vec::new();
         let (mut y, mut index, mut selected) = (0.0, 0, 0.0);
-        for (section, fields) in sections(self.page, profile) {
+        for (section, fields) in sections(self.page, profile, settings) {
             y += 3.0;
             if !section.is_empty() {
                 rows.push((y, None, section));
@@ -1146,7 +1178,7 @@ impl Menu {
             }
         }
         canvas.fill([x0 + 10.0, help_top, x1 - 10.0, help_top + 1.0], rgba([32, 48, 72], 255));
-        if let Some(&field) = fields(self.page, profile).get(self.cursor) {
+        if let Some(&field) = fields(self.page, profile, settings).get(self.cursor) {
             let (text, color) = match (&self.binding, self.said) {
                 (Some(Binding { field: Field::Shortcut(_), .. }), _) => (BIND_COMBO.into(), WARNING),
                 (Some(_), _) => (BIND_KEY.into(), WARNING),
@@ -1326,7 +1358,7 @@ mod tests {
     }
 
     fn select(menu: &mut Menu, field: Field, profile: &Profile) {
-        menu.cursor = fields(menu.page, profile).iter().position(|&at| at == field).unwrap();
+        menu.cursor = fields(menu.page, profile, &Settings::default()).iter().position(|&at| at == field).unwrap();
     }
 
     /// every field's help fits the two lines under the list.
@@ -1363,7 +1395,7 @@ mod tests {
         let settings = [
             Field::Layout, Field::Aspect, Field::Resolution, Field::Smooth, Field::Stretch, Field::Interpolate, Field::ShowFps, Field::ShowClock, Field::ShowBuilding, Field::ShowSaving, Field::Rotation,
             Field::FrameCap, Field::Power, Field::FrameSkip, Field::TouchSpeed, Field::Cursor, Field::Buttons, Field::LeftStick, Field::Dpad, Field::RightStick, Field::ReverseTiltX, Field::ReverseTiltY,
-            Field::TouchControls, Field::EditControls, Field::Language, Field::Region, Field::Name, Field::PlayCoins, Field::Resume, Field::Reset, Field::Quit, Field::Restart, Field::Compatible, Field::Defaults, Field::Unmap,
+            Field::TouchControls, Field::EditControls, Field::Language, Field::Region, Field::Name, Field::PlayCoins, Field::Renderer, Field::GpuDriver, Field::Resume, Field::Reset, Field::Quit, Field::Restart, Field::Compatible, Field::Defaults, Field::Unmap,
         ];
         for setting in settings {
             assert_eq!(fields.iter().filter(|&&field| field == setting).count(), 1, "{setting:?}");
@@ -1375,7 +1407,7 @@ mod tests {
     /// from the keyboard.
     #[test]
     fn every_page_opens_from_its_parent_and_goes_back() {
-        let profile = Profile::default();
+        let (settings, profile) = (Settings::default(), Profile::default());
         for page in PAGES.into_iter().skip(1).filter(|&page| page != Page::Adding) {
             let opened = every(page.parent(), &profile).into_iter().flat_map(|(_, fields)| fields).filter(|&field| field == Field::Open(page)).count();
             assert_eq!(opened, 1, "{page:?}");
@@ -1383,8 +1415,8 @@ mod tests {
                 assert_eq!(page.parent().parent(), Page::Main, "{page:?}");
             }
             let mut menu = Menu { page, cursor: 3, ..Menu::default() };
-            menu.back(&profile);
-            assert_eq!((menu.page, fields(menu.page, &profile)[menu.cursor]), (page.parent(), Field::Open(page)));
+            menu.back(&profile, &settings);
+            assert_eq!((menu.page, fields(menu.page, &profile, &settings)[menu.cursor]), (page.parent(), Field::Open(page)));
         }
     }
 
@@ -1402,16 +1434,16 @@ mod tests {
         press(&mut menu, A, &mut settings, &mut game, &profile);
         assert_eq!(menu.page, Page::Buttons);
         press(&mut menu, B, &mut settings, &mut game, &profile);
-        assert_eq!((menu.page, fields(menu.page, &profile)[menu.cursor]), (Page::Controls, Field::Open(Page::Buttons)));
+        assert_eq!((menu.page, fields(menu.page, &profile, &settings)[menu.cursor]), (Page::Controls, Field::Open(Page::Buttons)));
         press(&mut menu, B, &mut settings, &mut game, &profile);
-        assert_eq!((menu.page, fields(menu.page, &profile)[menu.cursor]), (Page::Main, Field::Open(Page::Controls)));
+        assert_eq!((menu.page, fields(menu.page, &profile, &settings)[menu.cursor]), (Page::Main, Field::Open(Page::Controls)));
         select(&mut menu, Field::Open(Page::Advanced), &profile);
         press(&mut menu, A, &mut settings, &mut game, &profile);
         select(&mut menu, Field::Open(Page::Graphics), &profile);
         press(&mut menu, A, &mut settings, &mut game, &profile);
         select(&mut menu, Field::Back, &profile);
         press(&mut menu, A, &mut settings, &mut game, &profile);
-        assert_eq!((menu.page, fields(menu.page, &profile)[menu.cursor]), (Page::Advanced, Field::Open(Page::Graphics)));
+        assert_eq!((menu.page, fields(menu.page, &profile, &settings)[menu.cursor]), (Page::Advanced, Field::Open(Page::Graphics)));
         menu.open = false;
         menu.show();
         assert_eq!((menu.page, menu.cursor), (Page::Main, 0));
@@ -1479,6 +1511,56 @@ mod tests {
         }
     }
 
+    /// the renderer row shows where the build has Vulkan, the driver row
+    /// only once Vulkan is chosen, and without Vulkan neither, nor their
+    /// section.
+    #[test]
+    fn the_graphics_rows_need_vulkan() {
+        let profile = Profile::default();
+        let (gles, vulkan) = (Settings::default(), Settings { renderer: Renderer::Vulkan, ..Settings::default() });
+        assert_eq!((useful(Field::Renderer, &gles), useful(Field::Renderer, &vulkan)), (zakuro_gpu::VULKAN_BUILT, zakuro_gpu::VULKAN_BUILT));
+        assert!(!useful(Field::GpuDriver, &gles));
+        let graphics = sections(Page::Device, &profile, &gles).into_iter().find(|(section, _)| *section == "Graphics").map(|(_, fields)| fields);
+        if zakuro_gpu::VULKAN_BUILT {
+            assert_eq!(graphics, Some(vec![Field::Renderer]));
+        } else {
+            assert_eq!(graphics, None);
+            assert!(!useful(Field::GpuDriver, &vulkan));
+        }
+    }
+
+    /// the renderer and the driver step through theirs for every game, a
+    /// driver gone since showing its folder's name.
+    #[test]
+    fn the_renderer_and_driver_cycle() {
+        let (mut settings, mut game, profile) = (Settings::default(), GameSettings::default(), Profile::default());
+        let mut renderers = Vec::new();
+        for by in [1, 1, -1] {
+            change(Field::Renderer, by, &mut settings, &mut game, &profile);
+            renderers.push(label(Field::Renderer, &settings, &game, &profile).1);
+        }
+        assert_eq!(renderers, ["Vulkan", "OpenGL ES", "Vulkan"]);
+        assert_eq!(settings.renderer, Renderer::Vulkan);
+        let dir = std::env::temp_dir().join(format!("pn-menu-drivers-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("mesa-25")).unwrap();
+        std::fs::write(dir.join("mesa-25").join("meta.json"), r#"{"name": "Mesa Turnip", "driverVersion": "25.1.0", "libraryName": "libvulkan_freedreno.so"}"#).unwrap();
+        DRIVERS.set(crate::settings::drivers(&dir, true)).unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(useful(Field::GpuDriver, &settings), zakuro_gpu::VULKAN_BUILT);
+        let mut picked = Vec::new();
+        for by in [1, 1, 1, -1] {
+            change(Field::GpuDriver, by, &mut settings, &mut game, &profile);
+            picked.push((settings.gpu_driver.clone(), label(Field::GpuDriver, &settings, &game, &profile).1));
+        }
+        let names = picked.iter().map(|(name, label)| (name.as_str(), label.as_str())).collect::<Vec<_>>();
+        assert_eq!(names, [("turnip", "Turnip 26.3.2 (built in)"), ("mesa-25", "Mesa Turnip 25.1.0 (added)"), ("system", "System"), ("mesa-25", "Mesa Turnip 25.1.0 (added)")]);
+        settings.gpu_driver = "gone".into();
+        assert_eq!(label(Field::GpuDriver, &settings, &game, &profile).1, "gone");
+        change(Field::GpuDriver, 1, &mut settings, &mut game, &profile);
+        assert_eq!(settings.gpu_driver, "turnip");
+        assert_eq!(game, GameSettings::default());
+    }
+
     /// a 3DS button steps through the handheld's, back to default, and back
     /// on the page lands on the row that opened it.
     #[test]
@@ -1492,8 +1574,8 @@ mod tests {
         change(Field::Unmap, 1, &mut settings, &mut game, &profile);
         assert!(game.buttons.is_empty());
         let mut menu = Menu { page: Page::Buttons, ..Menu::default() };
-        menu.back(&profile);
-        assert_eq!((menu.page, fields(menu.page, &profile)[menu.cursor]), (Page::Controls, Field::Open(Page::Buttons)));
+        menu.back(&profile, &settings);
+        assert_eq!((menu.page, fields(menu.page, &profile, &settings)[menu.cursor]), (Page::Controls, Field::Open(Page::Buttons)));
     }
 
     /// the page says where cheat files go while there are none, an import
@@ -1512,12 +1594,12 @@ mod tests {
         crate::cheats::set(cheats);
         let (mut settings, mut game, profile) = (Settings::default(), GameSettings::default(), Profile::default());
         let mut menu = Menu { page: Page::Cheats, ..Menu::default() };
-        assert_eq!(fields(Page::Cheats, &profile), [Field::NoCheats, Field::Import, Field::Add, Field::Back]);
+        assert_eq!(fields(Page::Cheats, &profile, &settings), [Field::NoCheats, Field::Import, Field::Add, Field::Back]);
         assert_eq!(label(Field::NoCheats, &settings, &game, &profile).1, "pocket-native/cheats");
         assert_eq!(label(Field::Import, &settings, &game, &profile).1, "0004000000055D00.txt");
         select(&mut menu, Field::Import, &profile);
         press(&mut menu, A, &mut settings, &mut game, &profile);
-        assert_eq!(fields(Page::Cheats, &profile)[menu.cursor], Field::Import);
+        assert_eq!(fields(Page::Cheats, &profile, &settings)[menu.cursor], Field::Import);
         assert_eq!(label(Field::Import, &settings, &game, &profile).1, "2 added");
         select(&mut menu, Field::Cheat(0), &profile);
         press(&mut menu, RIGHT, &mut settings, &mut game, &profile);
@@ -1529,8 +1611,8 @@ mod tests {
         for field in [Field::Open(Page::Cheats), Field::Cheat(0), Field::Cheat(1), Field::Import, Field::NoCheats] {
             assert!(wrap(&canvas, SMALL, help(field, &profile), 400.0 - 28.0).len() <= 2, "{field:?}");
         }
-        menu.back(&profile);
-        assert_eq!((menu.page, fields(menu.page, &profile)[menu.cursor]), (Page::Game, Field::Open(Page::Cheats)));
+        menu.back(&profile, &settings);
+        assert_eq!((menu.page, fields(menu.page, &profile, &settings)[menu.cursor]), (Page::Game, Field::Open(Page::Cheats)));
         std::fs::remove_dir_all(root).unwrap();
     }
 
@@ -1644,13 +1726,13 @@ mod tests {
         crate::cheats::set(cheats);
         let (mut settings, mut game, profile) = (Settings::default(), GameSettings::default(), Profile::default());
         let mut menu = Menu { page: Page::Cheats, ..Menu::default() };
-        assert_eq!(fields(Page::Cheats, &profile), [Field::Cheat(0), Field::Import, Field::Add, Field::Back]);
+        assert_eq!(fields(Page::Cheats, &profile, &settings), [Field::Cheat(0), Field::Import, Field::Add, Field::Back]);
         select(&mut menu, Field::Add, &profile);
         assert!(matches!(press(&mut menu, A, &mut settings, &mut game, &profile), Action::TypeCheats));
         assert!(!crate::cheats::lock().type_in("[Max money]\n00000000 00000001\n[Moon jump]\n*citra_enabled\ndd000000 00000002\n10001000 0000ffff\nnot a code\n".into()));
-        menu.adding(&profile);
-        assert_eq!(fields(Page::Adding, &profile), [Field::Adding(0), Field::Adding(1), Field::NotCode(0), Field::Save, Field::Edit, Field::Back]);
-        assert_eq!(fields(Page::Adding, &profile)[menu.cursor], Field::Save);
+        menu.adding(&profile, &settings);
+        assert_eq!(fields(Page::Adding, &profile, &settings), [Field::Adding(0), Field::Adding(1), Field::NotCode(0), Field::Save, Field::Edit, Field::Back]);
+        assert_eq!(fields(Page::Adding, &profile, &settings)[menu.cursor], Field::Save);
         let labels = [Field::Adding(0), Field::Adding(1), Field::NotCode(0), Field::Save].map(|field| label(field, &settings, &game, &profile));
         let said = [("Max money", "Duplicate"), ("Moon jump", "2 lines"), ("not a code", ""), ("Add", "1 cheat, 2 lines")];
         assert_eq!(labels, said.map(|(name, value)| (name.to_owned(), value.to_owned())));
@@ -1663,10 +1745,10 @@ mod tests {
         select(&mut menu, Field::Edit, &profile);
         assert!(matches!(press(&mut menu, A, &mut settings, &mut game, &profile), Action::TypeCheats));
         press(&mut menu, B, &mut settings, &mut game, &profile);
-        assert_eq!((menu.page, fields(menu.page, &profile)[menu.cursor]), (Page::Cheats, Field::Add));
-        menu.adding(&profile);
+        assert_eq!((menu.page, fields(menu.page, &profile, &settings)[menu.cursor]), (Page::Cheats, Field::Add));
+        menu.adding(&profile, &settings);
         press(&mut menu, A, &mut settings, &mut game, &profile);
-        assert_eq!((menu.page, fields(menu.page, &profile)[menu.cursor]), (Page::Cheats, Field::Cheat(1)));
+        assert_eq!((menu.page, fields(menu.page, &profile, &settings)[menu.cursor]), (Page::Cheats, Field::Cheat(1)));
         let labels = [Field::Cheat(0), Field::Cheat(1), Field::Add].map(|field| label(field, &settings, &game, &profile));
         assert_eq!(labels, [("Max money", "On"), ("Moon jump", "Off"), ("Add cheats", "1 added")].map(|(name, value)| (name.to_owned(), value.to_owned())));
         assert_eq!(std::fs::read_to_string(folder.join("cheats").join("0004000000055D00.txt")).unwrap(), "[Max money]\n*citra_enabled\n08123456 0098967F\n\n[Moon jump]\nDD000000 00000002\n10001000 0000FFFF\n\n");

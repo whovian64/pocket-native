@@ -636,6 +636,48 @@ pub fn drivers_dir() -> PathBuf {
     std::env::var_os("POCKET_NATIVE_DRIVERS").map_or_else(|| config_dir().join("drivers"), PathBuf::from)
 }
 
+/// the Turnip the Android app carries, its folder once unpacked and its
+/// version, as Drivers.java has them.
+pub const BUILT_IN: &str = "turnip";
+pub const TURNIP: &str = "26.3.2";
+
+/// the Vulkan drivers to pick from, by folder name and as shown, as
+/// Drivers.java lists them: the system's, the Turnip the app carries, then
+/// the folders in the drivers folder with a meta.json.
+pub fn drivers(dir: &Path, built_in: bool) -> Vec<(String, String)> {
+    let mut added: Vec<String> = std::fs::read_dir(dir)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(|entry| entry.file_name().into_string().ok())
+        .filter(|name| driver_name(name) && !(built_in && name == BUILT_IN) && dir.join(name).join("meta.json").is_file())
+        .collect();
+    added.sort();
+    let mut drivers = vec![("system".to_owned(), "System".to_owned())];
+    if built_in {
+        drivers.push((BUILT_IN.to_owned(), format!("Turnip {TURNIP} (built in)")));
+    }
+    drivers.extend(added.into_iter().map(|name| (name.clone(), driver_label(&dir.join(&name), &name))));
+    drivers
+}
+
+/// what a driver's folder may be called.
+fn driver_name(name: &str) -> bool {
+    !name.is_empty() && name.bytes().enumerate().all(|(at, byte)| byte.is_ascii_alphanumeric() || byte == b'_' || (at > 0 && matches!(byte, b'.' | b'-')))
+}
+
+/// an added driver's name and version from its meta.json, else its folder's
+/// name, marked as added.
+fn driver_label(folder: &Path, name: &str) -> String {
+    let meta = std::fs::read(folder.join("meta.json")).ok().filter(|bytes| bytes.len() <= 1 << 16).and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok());
+    let label = match meta.filter(serde_json::Value::is_object) {
+        Some(meta) => format!("{} {}", meta["name"].as_str().unwrap_or(name), meta["driverVersion"].as_str().unwrap_or("")),
+        None => name.to_owned(),
+    };
+    let label: String = label.chars().map(|c| if c.is_control() { ' ' } else { c }).collect();
+    format!("{} (added)", label.trim().chars().take(60).collect::<String>())
+}
+
 pub fn load<T: for<'de> Deserialize<'de> + Default>(path: &Path) -> T {
     match std::fs::read_to_string(path) {
         Ok(text) => toml::from_str(&text).unwrap_or_else(|error| {
@@ -669,6 +711,51 @@ pub fn write_safely(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// the drivers as Drivers.java lists them: the system's, the built-in
+    /// Turnip once, then folders with a meta.json by name, named by it or,
+    /// when it does not read, by the folder.
+    #[test]
+    fn drivers_are_listed_as_the_app_lists_them() {
+        let dir = std::env::temp_dir().join(format!("pn-drivers-{}", std::process::id()));
+        let meta = |folder: &str, text: &str| {
+            std::fs::create_dir_all(dir.join(folder)).unwrap();
+            std::fs::write(dir.join(folder).join("meta.json"), text).unwrap();
+        };
+        meta("turnip", r#"{"name": "Turnip (Pocket Native)", "driverVersion": "26.3.2"}"#);
+        meta("mesa-25", r#"{"name": "Mesa\nTurnip", "driverVersion": "25.1.0", "libraryName": "libvulkan_freedreno.so"}"#);
+        meta("broken", "{ not json");
+        meta("no-version", r#"{"libraryName": "vulkan.adreno.so"}"#);
+        meta(".incoming", r#"{"name": "half"}"#);
+        std::fs::create_dir_all(dir.join("empty")).unwrap();
+        let listed = |built_in| drivers(&dir, built_in).into_iter().map(|(name, label)| format!("{name}: {label}")).collect::<Vec<_>>();
+        assert_eq!(listed(true), ["system: System", "turnip: Turnip 26.3.2 (built in)", "broken: broken (added)", "mesa-25: Mesa Turnip 25.1.0 (added)", "no-version: no-version (added)"]);
+        assert_eq!(listed(false)[4], "turnip: Turnip (Pocket Native) 26.3.2 (added)");
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(listed(false), ["system: System"]);
+    }
+
+    /// the built-in Turnip as Drivers.java has it, which build.sh packs.
+    #[test]
+    fn the_built_in_turnip_is_the_apps() {
+        let java = std::fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("../scripts/android/java/io/github/pocketnative/Drivers.java")).unwrap();
+        assert!(java.contains(&format!("String BUILT_IN = \"{BUILT_IN}\";")) && java.contains(&format!("String TURNIP = \"{TURNIP}\";")));
+    }
+
+    /// the renderer and driver go into settings.toml and back, as the
+    /// launcher writes them.
+    #[test]
+    fn the_renderer_and_driver_are_saved() {
+        let path = std::env::temp_dir().join(format!("pn-settings-{}.toml", std::process::id()));
+        let settings = Settings { renderer: Renderer::Vulkan, gpu_driver: "mesa-25".into(), ..Settings::default() };
+        save(&path, &settings);
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(text.contains("renderer = \"vulkan\"") && text.contains("gpu_driver = \"mesa-25\""), "{text}");
+        assert_eq!(load::<Settings>(&path), settings);
+        std::fs::remove_file(&path).unwrap();
+        let launcher: Settings = toml::from_str("renderer = \"gles\"\ngpu_driver = \"turnip\"\n").unwrap();
+        assert_eq!((launcher.renderer, launcher.gpu_driver.as_str()), (Renderer::Gles, "turnip"));
+    }
 
     /// a mapping and controls saved before still load as they were, a key
     /// from a later version left out rather than the whole file.

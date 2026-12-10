@@ -479,13 +479,13 @@ pub fn run(mut args: Vec<String>) {
                             if unnamed {
                                 (typing, typing_drawn, purpose) = (Some(cheat_name_keyboard(&keys, touching)), false, Typing::CheatName);
                             } else {
-                                menu.adding(&profile);
+                                menu.adding(&profile, &settings);
                             }
                         }
                         (Typing::Cheats, _) => cheats::lock().adding = None,
                         (Typing::CheatName, 1) => {
                             cheats::lock().name(&text);
-                            menu.adding(&profile);
+                            menu.adding(&profile, &settings);
                         }
                         (Typing::CheatName, _) => (typing, typing_drawn, purpose) = (Some(cheats_keyboard(cheats::lock().draft(), &keys, touching)), false, Typing::Cheats),
                         _ => {}

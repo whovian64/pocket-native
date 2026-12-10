@@ -54,6 +54,20 @@ pub fn vulkan_note() -> Option<&'static str> {
     VULKAN_NOTE.get().copied().flatten()
 }
 
+/// whether the build has Vulkan.
+pub const VULKAN_BUILT: bool = cfg!(feature = "vulkan");
+
+/// whether Vulkan can draw here, as far as known: built in, and not failed
+/// to start.
+pub fn vulkan_usable() -> bool {
+    VULKAN_BUILT && VULKAN_NOTE.get().is_none()
+}
+
+/// whether the GPU is an Adreno, as GL names it.
+pub fn adreno() -> bool {
+    ADRENO.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 use display::*;
 use prepare::Precache;
 use programs::*;
