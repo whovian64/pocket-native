@@ -1575,7 +1575,8 @@ public final class Launcher extends Activity {
         try {
             verdict = Builder.judge().split("\n", 3);
         } catch (LinkageError error) {
-            Toast.makeText(this, "Building isn't in this version of the app", Toast.LENGTH_LONG).show();
+            android.util.Log.w("PocketNative", "no building", error);
+            new AlertDialog.Builder(this).setTitle("Building isn't in this version of the app").setMessage(String.valueOf(error)).setPositiveButton("OK", null).show();
             return;
         }
         buildJobs = Integer.parseInt(verdict[1]);
