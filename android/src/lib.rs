@@ -181,7 +181,7 @@ fn set_up(own: &Path, folder: &Path, data: &Path) {
     if let Some(id) = folder.file_name() {
         // what a game wrote beside its code before, copied over once
         let before = own.join("code").join(id).with_extension("hints");
-        if !hints.exists() && std::fs::copy(&before, &hints).is_ok() {
+        if !hints.exists() && std::fs::read(&before).and_then(|bytes| std::fs::write(&hints, bytes)).is_ok() {
             let _ = std::fs::remove_file(&before);
         }
     }

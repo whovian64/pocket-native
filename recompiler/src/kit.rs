@@ -796,7 +796,14 @@ fn copy(from: &Path, to: &Path) -> Result<(), String> {
     if let Some(parent) = to.parent() {
         std::fs::create_dir_all(parent).map_err(|e| format!("{}, {e}", parent.display()))?;
     }
-    std::fs::copy(from, to).map(|_| ()).map_err(|e| format!("copying {} to {}, {e}", from.display(), to.display()))
+    // the bytes, then the permissions where the file system takes them: an
+    // SD card under Android refuses them, which fails std's copy whole
+    let failed = |e: std::io::Error| format!("copying {} to {}, {e}", from.display(), to.display());
+    std::io::copy(&mut std::fs::File::open(from).map_err(failed)?, &mut std::fs::File::create(to).map_err(failed)?).map_err(failed)?;
+    if let Ok(metadata) = std::fs::metadata(from) {
+        let _ = std::fs::set_permissions(to, metadata.permissions());
+    }
+    Ok(())
 }
 
 fn copy_tree(from: &Path, to: &Path) -> Result<(), String> {
