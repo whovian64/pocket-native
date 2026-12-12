@@ -222,17 +222,30 @@ pub fn finish(kit: &Kit, prepared: &Prepared, events: &(dyn Fn(Event) + Sync)) -
     copy(&font, &sysdata.join("shared_font.bin"))?;
     mii_parts_everywhere(kit, keys.as_ref(), &prepared.dir, &pn, &say)?;
 
+    if home_menu(game, &games).is_err() {
+        say("== no icon or banner taken from the game".to_owned());
+    }
+
     // the handheld's ports list shows the game by its launcher beside
-    // Pocket Native, named as the game, which FAT cards and Windows take,
-    // and with nothing a frontend's quoting trips on: Adventure Time's
-    // "DON'T KNOW!" opened and closed on ROCKNIX with no log
+    // Pocket Native, named as its profile, else its HOME Menu name, which
+    // FAT cards and Windows take, and with nothing a frontend's quoting
+    // trips on: Adventure Time's "DON'T KNOW!" opened and closed on ROCKNIX
+    // with no log
     let name = std::fs::read_to_string(kit.kit.join("titles").join(id).join("profile.toml"))
         .ok()
         .and_then(|profile| profile.lines().find_map(|line| line.strip_prefix("name = \"")?.strip_suffix('"').map(str::to_owned)))
-        .unwrap_or_else(|| id.clone());
+        .or_else(|| std::fs::read_to_string(games.join("name.txt")).ok())
+        .unwrap_or_default();
     let named: String = name.replace(": ", " - ").chars().filter(|c| !"\\/:*?\"<>|'!$`".contains(*c)).collect();
+    let named = if named.trim().is_empty() { id.clone() } else { named.trim().to_owned() };
     let launcher = top.join(format!("{named}.sh"));
-    std::fs::write(&launcher, format!("#!/bin/bash\nexec \"$(dirname \"$0\")/pocket-native/run.sh\" {id}\n")).map_err(|e| at(&launcher, e))?;
+    let script = format!("#!/bin/bash\nexec \"$(dirname \"$0\")/pocket-native/run.sh\" {id}\n");
+    std::fs::write(&launcher, &script).map_err(|e| at(&launcher, e))?;
+    // the one an earlier build named by the title id
+    let by_id = top.join(format!("{id}.sh"));
+    if by_id != launcher && std::fs::read(&by_id).is_ok_and(|old| old == script.as_bytes()) {
+        let _ = std::fs::remove_file(&by_id);
+    }
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -271,6 +284,193 @@ pub fn finish(kit: &Kit, prepared: &Prepared, events: &(dyn Fn(Event) + Sync)) -
     // 2.2 GB of them for smash
     let _ = std::fs::remove_dir_all(kit.work.join("recomp").join(id));
     Ok(())
+}
+
+/// the game's HOME Menu look beside its build for frontends, as
+/// tools/banner.py puts it: icon.png and name.txt from its SMDH, and from
+/// its banner banner.bin as it is, the 3D models as .cgfx and the jingle as
+/// banner.bcwav and banner.wav.
+fn home_menu(game: &Path, folder: &Path) -> std::io::Result<()> {
+    use std::io::{Read, Seek, SeekFrom};
+    let mut file = std::fs::File::open(game)?;
+    let mut read = |at: u64, size: usize| -> std::io::Result<Vec<u8>> {
+        let mut bytes = vec![0; size];
+        file.seek(SeekFrom::Start(at))?;
+        file.read_exact(&mut bytes)?;
+        Ok(bytes)
+    };
+    let word = |bytes: &[u8], at: usize| u32::from_le_bytes(bytes[at..at + 4].try_into().unwrap());
+    let invalid = || std::io::Error::from(std::io::ErrorKind::InvalidData);
+    let header = read(0, 0x200)?;
+    if &header[0x100..0x104] != b"NCSD" {
+        return Err(invalid());
+    }
+    let first = word(&header, 0x120) as u64 * 0x200;
+    let ncch = read(first, 0x200)?;
+    if &ncch[0x100..0x104] != b"NCCH" {
+        return Err(invalid());
+    }
+    let exefs = first + word(&ncch, 0x1A0) as u64 * 0x200;
+    let table = read(exefs, 0x200)?;
+    for entry in table[..160].chunks_exact(16) {
+        let (offset, size) = (word(entry, 8) as u64, word(entry, 12) as usize);
+        match &entry[..8] {
+            b"icon\0\0\0\0" if size > 0 => icon(&read(exefs + 0x200 + offset, size)?, folder)?,
+            b"banner\0\0" if size > 0 => banner(&read(exefs + 0x200 + offset, size)?, folder)?,
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+/// name.txt, the English name, else the Japanese one, the long name where
+/// the short one is cut off, and the large icon as icon.png.
+fn icon(smdh: &[u8], folder: &Path) -> std::io::Result<()> {
+    if smdh.len() < 0x36C0 || &smdh[..4] != b"SMDH" {
+        return Ok(());
+    }
+    let text = |at: usize, len: usize| {
+        let units: Vec<u16> = smdh[at..at + len].chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).take_while(|&u| u != 0).collect();
+        String::from_utf16_lossy(&units).split_whitespace().collect::<Vec<_>>().join(" ")
+    };
+    for language in [1, 0] {
+        let at = 0x8 + language * 0x200;
+        let (short, long) = (text(at, 0x80), text(at + 0x80, 0x100));
+        let name = if long.len() > short.len() && long.starts_with(short.trim_end_matches('…')) { long } else { short };
+        if !name.is_empty() {
+            std::fs::write(folder.join("name.txt"), name)?;
+            break;
+        }
+    }
+    // 48x48 RGB565, in 8x8 tiles, each in Morton order
+    let mut rgb = vec![0u8; 48 * 48 * 3];
+    for (index, color) in smdh[0x24C0..0x24C0 + 48 * 48 * 2].chunks_exact(2).enumerate() {
+        let (tile, inside) = (index / 64, index % 64);
+        let (mut x, mut y) = (tile % 6 * 8, tile / 6 * 8);
+        for bit in 0..3 {
+            x += (inside >> (2 * bit) & 1) << bit;
+            y += (inside >> (2 * bit + 1) & 1) << bit;
+        }
+        let value = u16::from_le_bytes([color[0], color[1]]);
+        let (r, g, b) = ((value >> 11 & 31) as u8, (value >> 5 & 63) as u8, (value & 31) as u8);
+        rgb[(y * 48 + x) * 3..][..3].copy_from_slice(&[r << 3 | r >> 2, g << 2 | g >> 4, b << 3 | b >> 2]);
+    }
+    std::fs::write(folder.join("icon.png"), png(48, &rgb))
+}
+
+/// an RGB picture as a PNG, width pixels a line.
+fn png(width: usize, rgb: &[u8]) -> Vec<u8> {
+    let crc32 = |bytes: &[u8]| !bytes.iter().fold(!0u32, |crc, &byte| (0..8).fold(crc ^ byte as u32, |crc, _| crc >> 1 ^ (crc & 1) * 0xEDB8_8320));
+    let mut out = b"\x89PNG\r\n\x1a\n".to_vec();
+    let mut chunk = |kind: &[u8], data: &[u8]| {
+        out.extend((data.len() as u32).to_be_bytes());
+        let start = out.len();
+        out.extend(kind.iter().chain(data));
+        let crc = crc32(&out[start..]);
+        out.extend(crc.to_be_bytes());
+    };
+    let height = rgb.len() / (width * 3);
+    let header: Vec<u8> = [(width as u32).to_be_bytes(), (height as u32).to_be_bytes()].concat().into_iter().chain([8, 2, 0, 0, 0]).collect();
+    let lines: Vec<u8> = rgb.chunks(width * 3).flat_map(|line| std::iter::once(0).chain(line.iter().copied())).collect();
+    chunk(b"IHDR", &header);
+    chunk(b"IDAT", &miniz_oxide::deflate::compress_to_vec_zlib(&lines, 9));
+    chunk(b"IEND", &[]);
+    out
+}
+
+const REGIONS: [&str; 13] = ["eur-english", "eur-french", "eur-german", "eur-italian", "eur-spanish", "eur-dutch", "eur-portuguese",
+    "eur-russian", "jpn-japanese", "usa-english", "usa-french", "usa-spanish", "usa-portuguese"];
+
+/// banner.bin, the 3D models in it, the common one and each region's, and
+/// its jingle.
+fn banner(cbmd: &[u8], folder: &Path) -> std::io::Result<()> {
+    std::fs::write(folder.join("banner.bin"), cbmd)?;
+    if cbmd.get(..4) != Some(b"CBMD") {
+        return Ok(());
+    }
+    let word = |at: usize| cbmd.get(at..at + 4).map_or(0, |b| u32::from_le_bytes(b.try_into().unwrap()) as usize);
+    let models = std::iter::once(("banner.cgfx".to_owned(), word(0x8)))
+        .chain(REGIONS.iter().enumerate().map(|(index, region)| (format!("banner.{region}.cgfx"), word(0xC + index * 4))));
+    for (name, offset) in models {
+        if let Some(model) = cbmd.get(offset..).filter(|_| offset != 0).and_then(lz11).filter(|model| !model.is_empty()) {
+            std::fs::write(folder.join(name), model)?;
+        }
+    }
+    let at = word(0x84);
+    if at != 0 && cbmd.get(at..at + 4) == Some(b"CWAV") {
+        let cwav = &cbmd[at..(at + word(at + 0xC)).min(cbmd.len())];
+        std::fs::write(folder.join("banner.bcwav"), cwav)?;
+        if let Some(wav) = wav(cwav) {
+            std::fs::write(folder.join("banner.wav"), wav)?;
+        }
+    }
+    Ok(())
+}
+
+/// the jingle as 16-bit PCM: DSP-ADPCM, PCM16 or PCM8.
+fn wav(cwav: &[u8]) -> Option<Vec<u8>> {
+    let half = |at: usize| cwav.get(at..at + 2).map(|b| u16::from_le_bytes([b[0], b[1]]));
+    let word = |at: usize| cwav.get(at..at + 4).map(|b| u32::from_le_bytes(b.try_into().unwrap()) as usize);
+    let (mut info, mut data) = (None, None);
+    for entry in 0..half(0x10)?.min(4) as usize {
+        let (kind, offset, size) = (half(0x14 + entry * 12)?, word(0x18 + entry * 12)?, word(0x1C + entry * 12)?);
+        match kind {
+            0x7000 => info = Some(offset + 8),
+            0x7001 => data = Some((offset + 8, offset + size)),
+            _ => {}
+        }
+    }
+    let (info, (first, end)) = (info?, data?);
+    let (encoding, rate, count, table) = (*cwav.get(info)?, word(info + 4)?, word(info + 12)?, info + 0x14);
+    let channels = word(table)?;
+    if encoding > 2 || !(1..=2).contains(&channels) || rate == 0 || count == 0 {
+        return None;
+    }
+    let mut decoded = Vec::new();
+    for channel in 0..channels {
+        let about = table + word(table + 8 + channel * 8)?;
+        let samples = cwav.get(first + word(about + 4)?..end.min(cwav.len())).unwrap_or_default();
+        decoded.push(match encoding {
+            2 => {
+                let at = about + word(about + 0xC)?;
+                let coefficients = (0..16).map(|i| half(at + i * 2).map(|c| c as i16 as i64)).collect::<Option<Vec<_>>>()?;
+                adpcm(samples, &coefficients, count)
+            }
+            1 => samples.chunks_exact(2).take(count).map(|b| i16::from_le_bytes([b[0], b[1]])).collect(),
+            _ => samples.iter().take(count).map(|&b| b as i8 as i16 * 256).collect(),
+        });
+    }
+    let frames = decoded.iter().map(Vec::len).min()?;
+    let pcm: Vec<u8> = (0..frames).flat_map(|i| decoded.iter().map(move |samples| samples[i])).flat_map(i16::to_le_bytes).collect();
+    let (channels, rate) = (channels as u32, rate as u32);
+    let mut out = Vec::with_capacity(44 + pcm.len());
+    out.extend(b"RIFF".iter().copied().chain((36 + pcm.len() as u32).to_le_bytes()).chain(*b"WAVEfmt ").chain(16u32.to_le_bytes()));
+    out.extend(1u16.to_le_bytes().into_iter().chain((channels as u16).to_le_bytes()).chain(rate.to_le_bytes()).chain((rate * channels * 2).to_le_bytes()));
+    out.extend(((channels * 2) as u16).to_le_bytes().into_iter().chain(16u16.to_le_bytes()).chain(*b"data").chain((pcm.len() as u32).to_le_bytes()));
+    out.extend(pcm);
+    Some(out)
+}
+
+fn adpcm(data: &[u8], coefficients: &[i64], count: usize) -> Vec<i16> {
+    let mut samples = Vec::with_capacity(count);
+    let (mut old, mut older) = (0i64, 0i64);
+    for frame in data.chunks(8) {
+        let scale = 1i64 << (frame[0] & 0xF);
+        let index = (frame[0] >> 4 & 7) as usize;
+        let (first, second) = (coefficients[index * 2], coefficients[index * 2 + 1]);
+        for &byte in &frame[1..] {
+            for nibble in [byte >> 4, byte & 0xF] {
+                if samples.len() == count {
+                    return samples;
+                }
+                let nibble = nibble as i64 - if nibble >= 8 { 16 } else { 0 };
+                let sample = ((nibble * scale * 2048 + first * old + second * older) >> 11).clamp(-32768, 32767);
+                (older, old) = (old, sample);
+                samples.push(sample as i16);
+            }
+        }
+    }
+    samples
 }
 
 /// the library without its symbol table, through zig's objcopy or the

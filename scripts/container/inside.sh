@@ -165,8 +165,12 @@ rm -rf "${pn:?}/games/${id:?}/vertex"
 [ -f /work/vertex/vertex.txt ] && mkdir -p "$pn/games/$id/vertex" && cp /work/vertex/vertex.txt /work/vertex/*.pica "$pn/games/$id/vertex/"
 [ -f /work/vertex/precache.txt ] && [ -d "$pn/games/$id/vertex" ] && cp /work/vertex/precache.txt "$pn/games/$id/vertex/"
 rm -rf /work/game.* "/work/recomp/${id:?}"
-# FAT cards and Windows take no colons and a few other characters in a name
+# named as its profile, else its HOME Menu name; FAT cards and Windows take
+# no colons and a few other characters in a name
+[ -n "$name" ] || name=$(head -n1 "$pn/games/$id/name.txt" 2>/dev/null || true)
 launcher="$top/$(printf %s "${name:-$id}" | sed 's/: / - /g; s/[\\/:*?"<>|]//g').sh"
 printf '#!/bin/bash\nexec "$(dirname "$0")/pocket-native/run.sh" %s\n' "$id" > "$launcher"
 chmod +x "$launcher"
+# the one an earlier build named by the title id
+[ "$launcher" = "$top/$id.sh" ] || ! cmp -s "$launcher" "$top/$id.sh" || rm -f "$top/$id.sh"
 echo "== done: copy \"Pocket Native\" into roms/ports on the handheld's card"
