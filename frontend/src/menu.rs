@@ -481,7 +481,7 @@ fn label(field: Field, settings: &Settings, game: &GameSettings, profile: &Profi
                 Rotation::Auto => "Auto",
                 Rotation::Clockwise => "Clockwise",
                 Rotation::CounterClockwise => "Counter clockwise",
-                Rotation::UpsideDown => "Upside down",
+                Rotation::UpsideDown => "180",
                 Rotation::Off => "Off",
             };
             ("Rotation", rotation.into())
