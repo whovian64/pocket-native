@@ -23,6 +23,10 @@ pub const ARCHIVE_SDMC: u32 = 0x0000_0009;
 /// "Title access", reaches an NCCH by program ID rather than the implicit self
 /// that ARCHIVE_SELF_NCCH gives.
 pub const ARCHIVE_NCCH: u32 = 0x2345_678A;
+/// another title's save data, by media type and program id, or by media type
+/// and unique id.
+pub const ARCHIVE_OTHER_SAVEDATA: u32 = 0x5678_90B2;
+pub const ARCHIVE_OTHER_SAVEDATA_PERMITTED: u32 = 0x5678_90B4;
 
 /// media the NCCH archive's path can select.
 const MEDIA_NAND: u8 = 0;
@@ -250,6 +254,10 @@ fn host_archive_for(system: &System, archive_id: u32, path: &[u8]) -> Option<Hos
             Some(HostArchive::system_save_data(base, id))
         }
         ARCHIVE_SDMC => Some(HostArchive::sdmc(base)),
+        ARCHIVE_OTHER_SAVEDATA => Some(HostArchive::save_data(base, word(4) as u64 | ((word(8) as u64) << 32))),
+        ARCHIVE_OTHER_SAVEDATA_PERMITTED => {
+            Some(HostArchive::save_data(base, 0x0004_0000_0000_0000 | (word(4) as u64) << 8))
+        }
         _ => None,
     }
 }
@@ -1284,6 +1292,31 @@ mod tests {
         assert_eq!(call(&mut system, &[Header::new(0x0835, 2, 0).0, 1, 0xAE4]), 0);
         assert!(!archive.exists());
         assert!(system.services.unimplemented.is_empty());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// Fantasy Life reads another title's save by its unique id: not
+    /// formatted while that title never saved, there once it did.
+    #[test]
+    fn another_titles_save_opens_by_unique_id() {
+        use zakuro_cpu::Bus;
+        let (mut system, buffer) = system_with_thread();
+        let dir = std::env::temp_dir().join(format!("pn-othersave-{}", std::process::id()));
+        system.services.fs.user_dir = dir.clone();
+        let path = system.kernel.thread(system.kernel.current_thread.unwrap()).tls + 0x400;
+        system.memory.write32(path, 1);
+        system.memory.write32(path + 4, 0x1132);
+        let open = |system: &mut System| {
+            let words = [Header::new(0x080C, 3, 2).0, ARCHIVE_OTHER_SAVEDATA_PERMITTED, PATH_BINARY, 8, 8 << 14 | 2, path];
+            for (index, word) in (0..).zip(words) {
+                buffer.set(&mut system.memory, index, word);
+            }
+            handle_request(system, Target::service("fs:USER".into(), 0));
+            buffer.get(&mut system.memory, 1)
+        };
+        assert_eq!(open(&mut system), errors::FS_NOT_FORMATTED.0);
+        HostArchive::save_data(&dir, 0x0004_0000_0011_3200).format(FormatInfo::default()).unwrap();
+        assert_eq!(open(&mut system), 0);
         let _ = std::fs::remove_dir_all(dir);
     }
 
