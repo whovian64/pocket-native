@@ -375,6 +375,14 @@ impl Device for AAudio {
             // SAFETY: the frames left, interleaved stereo 16-bit as the stream
             // was opened, waiting at most a tenth of a second for room
             match unsafe { self.stream.write(self.out[done..].as_ptr().cast(), (self.out.len() - done) as i32, 100_000_000) } {
+                // a Bluetooth headset gone or back ends the stream for good,
+                // a new one plays on whatever is there now
+                Err(ndk::audio::AudioError::Disconnected) => {
+                    if let Some(fresh) = AAudio::open() {
+                        *self = fresh;
+                    }
+                    break;
+                }
                 Ok(0) | Err(_) => break,
                 Ok(written) => done += written as usize,
             }
