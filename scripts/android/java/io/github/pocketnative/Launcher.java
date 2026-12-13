@@ -97,6 +97,7 @@ public final class Launcher extends Activity {
     private static final int IMPORT_TEXTURES = 8;
     private static final int IMPORT_SAVE = 9;
     private static final int IMPORT_MOD = 10;
+    private static final int IMPORT_AMIIBO = 11;
     /** a shortcut's intent: the game in the "game" extra, played at once. */
     private static final String PLAY_GAME = "io.github.pocketnative.PLAY";
     private static final String RELEASES = "https://api.github.com/repos/whovian64/pocket-native/releases/latest";
@@ -776,6 +777,11 @@ public final class Launcher extends Activity {
         page.addView(help("A Citra or Azahar cheat file."));
         page.addView(button("Add cheats", v -> addCheats(game)), across());
         page.addView(help("Type or paste Gateway codes."));
+        page.addView(button("Import amiibo", v -> {
+            prefs().edit().putString("amiibo_for", game.getPath()).apply();
+            startActivityForResult(openable().putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true), IMPORT_AMIIBO);
+        }), across());
+        page.addView(help("amiibo .bin dumps, for all games. Pick one in the game's menu."));
         page.addView(button("Import texture pack", v -> {
             if (gameProcess() != 0) {
                 Toast.makeText(this, "Close the game first", Toast.LENGTH_LONG).show();
@@ -1339,6 +1345,41 @@ public final class Launcher extends Activity {
             cheats.changed |= added > 0;
             return added == 0 ? "No new cheats" : added + " added";
         });
+    }
+
+    /** where every game finds amiibo dumps, beside the games folder. */
+    private static File amiibo(File game) {
+        return new File(game.getParentFile().getParentFile(), "amiibo");
+    }
+
+    /** picked amiibo dumps into the amiibo folder, the files the size of one. */
+    private String importAmiibo(List<Uri> picked, File game) throws IOException {
+        if (!new File(game, "game.3ds").isFile()) {
+            throw new IOException("that game is not here any more");
+        }
+        int added = 0;
+        for (Uri uri : picked) {
+            java.io.ByteArrayOutputStream bytes = new java.io.ByteArrayOutputStream();
+            try (InputStream in = getContentResolver().openInputStream(uri)) {
+                if (in == null) {
+                    continue;
+                }
+                byte[] buffer = new byte[1 << 10];
+                int read;
+                while ((read = in.read(buffer)) > 0 && bytes.size() <= 1024) {
+                    bytes.write(buffer, 0, read);
+                }
+            }
+            int size = bytes.size();
+            if (size != 532 && size != 540 && size != 572) {
+                continue;
+            }
+            String name = Drivers.displayName(this, uri);
+            name = name == null ? "amiibo " + (added + 1) : name.replaceFirst("\\.[^.]*$", "");
+            copy(new java.io.ByteArrayInputStream(bytes.toByteArray()), new File(amiibo(game), name + ".bin"), "", -1, null);
+            added++;
+        }
+        return added == 0 ? "Not an amiibo dump" : added + " added";
     }
 
     /** where the engine looks for the game's texture pack. */
@@ -2069,6 +2110,20 @@ public final class Launcher extends Activity {
     @Override
     protected void onActivityResult(int request, int result, Intent data) {
         super.onActivityResult(request, result, data);
+        // several files picked come as clip data, not as the data
+        if (request == IMPORT_AMIIBO && result == RESULT_OK && data != null) {
+            List<Uri> picked = new ArrayList<>();
+            if (data.getClipData() != null) {
+                for (int i = 0; i < data.getClipData().getItemCount(); i++) {
+                    picked.add(data.getClipData().getItemAt(i).getUri());
+                }
+            } else if (data.getData() != null) {
+                picked.add(data.getData());
+            }
+            File game = new File(prefs().getString("amiibo_for", ""));
+            inBackground("Adding", progress -> importAmiibo(picked, game));
+            return;
+        }
         if (result != RESULT_OK || data == null || data.getData() == null) {
             return;
         }

@@ -59,6 +59,8 @@ enum Field {
     Region,
     Name,
     PlayCoins,
+    /// the amiibo on the reader.
+    Amiibo,
     Renderer,
     GpuDriver,
     ImportDriver,
@@ -378,7 +380,7 @@ fn every(page: Page, profile: &Profile) -> Vec<(&'static str, Vec<Field>)> {
             ("Tilt", vec![Field::ReverseTiltX, Field::ReverseTiltY]),
             back,
         ],
-        Page::Game => vec![("Options", (0..profile.options.len()).map(Field::Option).collect()), ("", vec![Field::Open(Page::Cheats), Field::Open(Page::Mods), Field::Back])],
+        Page::Game => vec![("Options", (0..profile.options.len()).map(Field::Option).collect()), ("", vec![Field::Amiibo, Field::Open(Page::Cheats), Field::Open(Page::Mods), Field::Back])],
         Page::Advanced => vec![
             ("", [Page::Hacks, Page::Graphics, Page::Cpu, Page::Loading, Page::System].map(Field::Open).to_vec()),
             ("", vec![Field::Restart, Field::Compatible, Field::Defaults, Field::Back]),
@@ -574,6 +576,7 @@ fn label(field: Field, settings: &Settings, game: &GameSettings, profile: &Profi
         Field::Region => ("Region", REGIONS.get(game.region as usize).copied().unwrap_or("?").into()),
         Field::Name => ("Your name", settings.name.clone()),
         Field::PlayCoins => ("Play Coins", play_coins(settings).to_string()),
+        Field::Amiibo => ("amiibo", crate::amiibo::label()),
         Field::Renderer => ("Graphics API", if settings.renderer(defaults()) == Renderer::Vulkan { "Vulkan" } else { "OpenGL ES" }.into()),
         Field::GpuDriver => {
             let driver = settings.gpu_driver(defaults());
@@ -738,6 +741,7 @@ fn change(field: Field, by: isize, settings: &mut Settings, game: &mut GameSetti
             let coins = if by > 0 { coins / 10 * 10 + 10 } else { (coins + 9) / 10 * 10 - 10 };
             settings.play_coins = Some(coins.clamp(0, 300) as u16);
         }
+        Field::Amiibo => crate::amiibo::step(by),
         Field::Renderer => settings.renderer = Some(step(&[Renderer::Gles, Renderer::Vulkan], settings.renderer(defaults()), by)),
         Field::GpuDriver => settings.gpu_driver = Some(step(&drivers().iter().map(|(name, _)| name.as_str()).collect::<Vec<_>>(), settings.gpu_driver(defaults()), by).to_owned()),
         Field::Compatible => game.advanced = Some(Advanced::compatible(Advanced::of(game, profile))),
@@ -794,6 +798,7 @@ fn help(field: Field, profile: &Profile) -> &str {
         Field::Region => "System region reported to the game.",
         Field::Name => "Console and Mii name for all games. Existing saves keep theirs.",
         Field::PlayCoins => "Play Coins for all games, 0 to 300. Some games need a restart.",
+        Field::Amiibo => "Puts an amiibo on the reader. Add .bin dumps to the amiibo folder.",
         Field::Renderer => "Vulkan may be faster on some devices. Needs a restart.",
         Field::GpuDriver => "Vulkan driver to use. Needs a restart.",
         Field::ImportDriver => "Pick a driver .zip or .so file.",
@@ -807,7 +812,7 @@ fn help(field: Field, profile: &Profile) -> &str {
             Page::Device if zakuro_gpu::VULKAN_BUILT => "Touch controls, touch cursor, Play Coins and graphics.",
             Page::Device => "Touch controls, touch cursor and Play Coins.",
             Page::Controls => "Buttons, sticks, shortcuts and tilt.",
-            Page::Game => "Game options and cheats.",
+            Page::Game => "Game options, amiibo, cheats and mods.",
             Page::Advanced => "Per-game tweaks for speed and compatibility.",
             Page::Hacks => "Speed hacks. Turn them off first if a game looks wrong.",
             Page::Graphics => "GPU and shader options for glitches and stutter.",
@@ -1532,7 +1537,7 @@ mod tests {
         let settings = [
             Field::Layout, Field::Aspect, Field::Resolution, Field::Smooth, Field::Stretch, Field::Interpolate, Field::ShowFps, Field::ShowClock, Field::ShowBuilding, Field::ShowSaving, Field::Rotation,
             Field::FrameCap, Field::FastForward, Field::Power, Field::FrameSkip, Field::TouchSpeed, Field::Cursor, Field::Buttons, Field::LeftStick, Field::Dpad, Field::RightStick, Field::ReverseTiltX, Field::ReverseTiltY,
-            Field::TouchControls, Field::EditControls, Field::Language, Field::Region, Field::Name, Field::PlayCoins, Field::Renderer, Field::GpuDriver, Field::ImportDriver, Field::Resume, Field::Reset, Field::Quit, Field::Restart, Field::Compatible, Field::Defaults, Field::Unmap,
+            Field::TouchControls, Field::EditControls, Field::Language, Field::Region, Field::Name, Field::PlayCoins, Field::Amiibo, Field::Renderer, Field::GpuDriver, Field::ImportDriver, Field::Resume, Field::Reset, Field::Quit, Field::Restart, Field::Compatible, Field::Defaults, Field::Unmap,
         ];
         for setting in settings {
             assert_eq!(fields.iter().filter(|&&field| field == setting).count(), 1, "{setting:?}");
