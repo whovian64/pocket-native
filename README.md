@@ -190,9 +190,12 @@ defaults, and the menu can change all of them:
 
 On Android, the touch controls cover all of this, with a Menu button in
 place of FN, and a C-stick with ZL and ZR for New 3DS games. They hide
-while you use a gamepad. **Device > Edit touch controls** in the menu
-moves and resizes them, separately for holding the device upright and
-sideways.
+while you use a gamepad. With **Device > Edit touch controls** in the menu
+you can add, remove, move and resize every button and stick, separately
+for holding the device upright and sideways. Tap one, then drag it to
+move it or its corner to resize it. **Split** turns ABXY into four
+buttons of their own, and **Add** has a tilt stick as well for games with
+motion controls.
 
 ## The menu
 

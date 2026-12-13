@@ -248,10 +248,10 @@ works too: the touch controls hide while you use one and come back when
 you touch the screen.
 
 - The on-screen **Menu** button, or **Back**, opens the menu.
-- **Device > Edit touch controls** in the menu lets you drag the
-  buttons and sticks where you want them and make them bigger or
-  smaller, separately for holding the device upright and sideways. New
-  3DS games get a C-stick and ZL/ZR.
+- **Device > Edit touch controls** in the menu lets you add, remove,
+  move and resize every button and stick, separately for holding the
+  device upright and sideways: tap one, then drag it, or its corner to
+  resize it. New 3DS games get a C-stick and ZL/ZR.
 - **Device**, at the top right of the app, sets the orientation, touch
   controls, aspect ratio, resolution and smooth scaling for every game,
   and on a handheld with two screens (AYN Thor, RG DS) whether the

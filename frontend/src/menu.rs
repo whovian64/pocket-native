@@ -789,7 +789,7 @@ fn help(field: Field, profile: &Profile) -> &str {
         Field::ReverseTiltX => "Inverts left-right tilt (L2 + right stick, or the Tilt pad).",
         Field::ReverseTiltY => "Inverts up-down tilt (L2 + right stick, or the Tilt pad).",
         Field::TouchControls => "On-screen buttons. Hidden while a gamepad is in use.",
-        Field::EditControls => "Move and resize the on-screen buttons for this orientation.",
+        Field::EditControls => "Add, remove, move and resize controls for this orientation.",
         Field::Resume => "Return to the game.",
         Field::Reset => "Restart the game from the beginning.",
         Field::Quit => if cfg!(target_os = "android") { "Return to the game list." } else { "Return to EmulationStation." },
