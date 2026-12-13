@@ -81,7 +81,12 @@ pub fn handle(system: &mut System, buffer: &CommandBuffer, header: Header) -> bo
                     copy_back(system, base, size);
                     shrink(system, base, if fix_size == 0 { size } else { fix_size });
                     if let (Some(library), Some(module)) = (&system.recompiled, system.cro.modules.last()) {
-                        library.place(&module.name, module.base);
+                        // a module a mod changed runs in the interpreter, the library's is the game's own
+                        if system.services.fs.mods.as_ref().is_some_and(|mods| mods.changes_module(&module.name)) {
+                            log::warn!("mods: {} is the mod's, it runs slower until the game is rebuilt", module.name);
+                        } else {
+                            library.place(&module.name, module.base);
+                        }
                     }
                     buffer.reply(&mut system.memory, id, &[fix_size])
                 }

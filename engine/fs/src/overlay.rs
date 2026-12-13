@@ -23,6 +23,9 @@ pub struct Overlay {
     open: Mutex<Option<(usize, std::fs::File)>>,
     pub replaced: usize,
     pub added: usize,
+    /// the modules a mod brings its own of, by name, which the game's
+    /// recompiled code isn't for.
+    modules: Vec<String>,
 }
 
 fn align16(value: u64) -> u64 {
@@ -127,6 +130,7 @@ impl Overlay {
             return None;
         }
 
+        let modules = files.iter().zip(&from).filter(|(_, path)| path.is_some()).filter_map(|(file, _)| file.name.to_ascii_lowercase().strip_suffix(".cro").map(str::to_owned)).collect();
         let mut placed = Vec::new();
         let mut cursor = align16(rom_len);
         for (file, path) in files.iter_mut().zip(&from) {
@@ -146,7 +150,13 @@ impl Overlay {
             open: Mutex::new(None),
             replaced,
             added,
+            modules,
         })
+    }
+
+    /// whether a mod brings its own module called name.
+    pub fn changes_module(&self, name: &str) -> bool {
+        self.modules.iter().any(|module| module.eq_ignore_ascii_case(name))
     }
 
     pub fn size(&self) -> u64 {
@@ -265,6 +275,7 @@ mod tests {
 
         let overlay = Overlay::new(&romfs, &[first.clone(), second.clone()]).unwrap();
         assert_eq!((overlay.replaced, overlay.added), (1, 1));
+        assert!(!overlay.changes_module("One"));
         let laid = read_all(&overlay, &image, romfs.base);
         let back = RomFs::parse_level3(&laid, 0).unwrap();
         assert_eq!(content(&back, &laid, "Stage/One.szs"), vec![9; 5]);
