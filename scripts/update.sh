@@ -14,7 +14,7 @@ check="" out="$repo/build" wait=""
 while [ $# -gt 0 ]; do
     case "$1" in
         --check) check=1; shift ;;
-        --out) out="$(realpath -m "$2")"; shift 2 ;;
+        --out) out="$(mkdir -p "$2" && cd "$2" && pwd)"; shift 2 ;;
         --wait) wait=1; shift ;;
         -h|--help) sed -n '2,5p' "$0"; exit 0 ;;
         *) echo "usage: scripts/update.sh [--out dir]"; exit 2 ;;

@@ -316,6 +316,30 @@ desktop's window a real keyboard should type too, with Ctrl+V to paste,
 and on Android the keyboard has a Paste key; the app's game page has its
 own **Add cheats** as well.
 
+## Building games on a Mac
+
+There's no kit window for macOS yet, but `scripts/build.sh` should work
+from Terminal. I haven't been able to test it on a real Mac, so if it
+doesn't work for you, please
+[open an issue](https://github.com/whovian64/pocket-native/issues) with
+what it printed. You need:
+
+- Rust, from [rustup.rs](https://rustup.rs). The script builds the
+  recompiler with it the first time, which takes a few minutes.
+- This repository: `git clone https://github.com/whovian64/pocket-native`,
+  or the source code zip from the latest release.
+
+Then, in Terminal, from that folder:
+
+```bash
+bash scripts/build.sh path/to/game.3ds --keys path/to/aes_keys.txt
+```
+
+The first time it also downloads the handhelds' engine from the release
+and its C compiler (zig). It leaves `build/Pocket Native` to copy into
+`roms/ports` on the card, the same as the kit. A game that fails this way
+is tried again in Docker Desktop, if it's running.
+
 ## For developers
 
 | Path | What's in it |
