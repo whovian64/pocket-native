@@ -159,7 +159,9 @@ if [ "$(dd if="$game" bs=4 skip=64 count=1 2>/dev/null)" = NCSD ]; then
     done
     (( end > 0 && end * unit < size )) && size=$(( end * unit ))
 fi
-head -c "$size" "$game" > "$pn/games/$id/game.3ds"
+# beside it first, a build from a built folder's own copy reading it whole
+head -c "$size" "$game" > "$pn/games/$id/game.3ds.part"
+mv "$pn/games/$id/game.3ds.part" "$pn/games/$id/game.3ds"
 # its HOME Menu icon, name, 3D banner and jingle, for frontends
 python3 tools/banner.py "$game" "$pn/games/$id" || echo "== no icon or banner taken from the game"
 rm -rf "${pn:?}/games/${id:?}/vertex"
