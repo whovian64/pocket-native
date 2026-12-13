@@ -166,10 +166,14 @@ rm -rf "${pn:?}/games/${id:?}/vertex"
 [ -f /work/vertex/vertex.txt ] && mkdir -p "$pn/games/$id/vertex" && cp /work/vertex/vertex.txt /work/vertex/*.pica "$pn/games/$id/vertex/"
 [ -f /work/vertex/precache.txt ] && [ -d "$pn/games/$id/vertex" ] && cp /work/vertex/precache.txt "$pn/games/$id/vertex/"
 rm -rf /work/game.* "/work/recomp/${id:?}"
-# named as its profile, else its HOME Menu name; FAT cards and Windows take
-# no colons and a few other characters in a name
+# named as its profile, else its HOME Menu name, as kit.rs names it: FAT
+# cards and Windows take no colons and a few other characters in a name, and
+# a frontend's quoting trips on others
 [ -n "$name" ] || name=$(head -n1 "$pn/games/$id/name.txt" 2>/dev/null || true)
-launcher="$top/$(printf %s "${name:-$id}" | sed 's/: / - /g; s/[\\/:*?"<>|]//g').sh"
+named=$(printf %s "$name" | sed 's/: / - /g' | tr -d '\\/:*?"<>|'"'"'!$`' | sed 's/^ *//; s/ *$//')
+launcher="$top/${named:-$id}.sh"
+# two games of one name, a USA and a European copy, each keep their own
+[ -f "$launcher" ] && ! grep -q "run.sh\" $id\$" "$launcher" && launcher="$top/${named:-$id} ($id).sh"
 printf '#!/bin/bash\nexec "$(dirname "$0")/pocket-native/run.sh" %s\n' "$id" > "$launcher"
 chmod +x "$launcher"
 # the one an earlier build named by the title id

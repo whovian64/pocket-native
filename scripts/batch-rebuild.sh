@@ -5,11 +5,12 @@
 # the end.
 set -euo pipefail
 
+unset CDPATH
 repo="$(cd "$(dirname "$0")/.." && pwd)"
 out="$repo/build" wait=""
 while [ $# -gt 0 ]; do
     case "$1" in
-        --out) out="$(mkdir -p "$2" && cd "$2" && pwd)"; shift 2 ;;
+        --out) out="$(mkdir -p "$2" && cd "$2" && pwd -P)"; shift 2 ;;
         --wait) wait=1; shift ;;
         -h|--help) sed -n '2,5p' "$0"; exit 0 ;;
         *) echo "usage: scripts/batch-rebuild.sh [--out dir] [--wait]"; exit 2 ;;

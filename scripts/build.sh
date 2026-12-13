@@ -13,14 +13,16 @@
 # into roms/ports on the card.
 set -euo pipefail
 
+unset CDPATH
 repo="$(cd "$(dirname "$0")/.." && pwd)"
-# a full path, as a Mac has no realpath -m
-absolute() { echo "$(cd "$(dirname "$1")" 2>/dev/null && pwd || dirname "$1")/$(basename "$1")"; }
+# a full path with links followed, as the container mounts its folder; older
+# Macs have no realpath
+absolute() { realpath "$1" 2>/dev/null || echo "$(cd "$(dirname "$1")" 2>/dev/null && pwd -P || dirname "$1")/$(basename "$1")"; }
 roms=() keys="" out="$repo/build"
 while [ $# -gt 0 ]; do
     case "$1" in
         --keys) keys="$(absolute "$2")"; shift 2 ;;
-        --out) out="$(mkdir -p "$2" && cd "$2" && pwd)"; shift 2 ;;
+        --out) out="$(mkdir -p "$2" && cd "$2" && pwd -P)"; shift 2 ;;
         --precache) export PN_PRECACHE=1; shift ;;
         --game-only) export PN_GAME_ONLY=1; shift ;;
         --wait) trap 'code=$?; read -rp "press Enter to close " _ || true; exit $code' EXIT; shift ;;
@@ -60,16 +62,19 @@ sha256() { { sha256sum "$1" 2>/dev/null || shasum -a 256 "$1"; } | cut -c1-64; }
 if [ "$(uname -s)" = Darwin ]; then
     # a Mac builds the recompiler from this source, with Rust's cargo, and
     # takes the handhelds' engine from the release
-    system=macos recomp="$repo/target/release/3dsrecomp"
+    system=macos recomp=""
     if command -v cargo >/dev/null && echo "== building the recompiler, the first time takes a few minutes" &&
-        (cd "$repo" && cargo build -q --release --locked -p recomp3ds --bin 3dsrecomp) && [ ! -f "$repo/bin/aarch64/pocket-native" ]; then
+        (cd "$repo" && cargo build -q --release --locked -p recomp3ds --bin 3dsrecomp); then
+        recomp="$repo/target/release/3dsrecomp"
+    fi
+    if [ -n "$recomp" ] && [ ! -f "$repo/bin/aarch64/pocket-native" ]; then
         version=$(sed -n 's/^version = "\(.*\)"$/\1/p' "$repo/Cargo.toml" | head -1)
         echo "== downloading the handhelds' engine, Pocket Native $version, once"
         mkdir -p "$repo/bin" && curl -fsSL "https://github.com/whovian64/pocket-native/releases/download/v$version/pocket-native-bin-$version-linux.tar.gz" | tar xz -C "$repo/bin" ||
             echo "could not get it"
     fi
 fi
-if [ -x "$recomp" ] && [ -f "$repo/bin/aarch64/pocket-native" ]; then
+if [ -n "$recomp" ] && [ -x "$recomp" ] && [ -f "$repo/bin/aarch64/pocket-native" ]; then
     case "$system-$(uname -m)" in
         linux-x86_64) native=x86_64 zig_sum=d45312e61ebcc48032b77bc4cf7fd6915c11fa16e4aad116b66c9468211230ea ;;
         linux-aarch64) native=aarch64 zig_sum=041ac42323837eb5624068acd8b00cd5777dac4cf91179e8dad7a7e90dd0c556 ;;

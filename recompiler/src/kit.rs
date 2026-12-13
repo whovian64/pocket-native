@@ -239,8 +239,12 @@ pub fn finish(kit: &Kit, prepared: &Prepared, events: &(dyn Fn(Event) + Sync)) -
         .unwrap_or_default();
     let named: String = name.replace(": ", " - ").chars().filter(|c| !"\\/:*?\"<>|'!$`".contains(*c)).collect();
     let named = if named.trim().is_empty() { id.clone() } else { named.trim().to_owned() };
-    let launcher = top.join(format!("{named}.sh"));
     let script = format!("#!/bin/bash\nexec \"$(dirname \"$0\")/pocket-native/run.sh\" {id}\n");
+    // two games of one name, a USA and a European copy, each keep their own
+    let mut launcher = top.join(format!("{named}.sh"));
+    if std::fs::read(&launcher).is_ok_and(|other| !String::from_utf8_lossy(&other).contains(&format!("run.sh\" {id}\n"))) {
+        launcher = top.join(format!("{named} ({id}).sh"));
+    }
     std::fs::write(&launcher, &script).map_err(|e| at(&launcher, e))?;
     // the one an earlier build named by the title id
     let by_id = top.join(format!("{id}.sh"));
