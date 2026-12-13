@@ -15,6 +15,7 @@
 //! pocket-native --probe <rom> [frames] tries a game as fast as it runs and
 //! writes a report of how it went, see probe.rs.
 
+mod amiibo;
 mod busy;
 mod cheats;
 mod crash;
@@ -273,6 +274,7 @@ pub fn run(mut args: Vec<String>) {
         log::info!("{} cheats in {}, {on} on, {code} writing into the game's code", cheats.list.len(), cheats.file_name());
     }
     cheats::set(cheats);
+    amiibo::load(&data);
 
     let font = Font::load();
     let mut menu = Menu::default();
@@ -563,6 +565,7 @@ pub fn run(mut args: Vec<String>) {
                         zakuro_core::services::fs::set_play_coins(&data, coins);
                     }
                     combos = input::Combos::of(&settings, input::osh_pb());
+                    amiibo::apply(&mut system);
                     menu_drawn = false;
                 }
                 Action::Resume => {
