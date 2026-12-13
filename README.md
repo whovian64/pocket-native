@@ -276,6 +276,13 @@ other in name order, a later one's files over an earlier one's. **This
 game > Mods** turns each one on or off, from the next start of the game.
 On Android, Import mod on the game's page picks the mod's folder.
 
+**amiibo.** Dumps of your own amiibo, the `.bin` files, go in an `amiibo`
+folder beside `games` (`pocket-native/amiibo/`), or Import amiibo on the
+Android app's game page. **This game > amiibo** puts one on the reader
+while the game runs. The dump is read without keys, so it shows up as
+registered to your name, and what a game saves on it is kept in
+`amiibo/data/` rather than written into your dump.
+
 **Cheats.** Cheats are kept the way Citra and Azahar keep them: one file
 per game named after its title id, `cheats/<title id>.txt` in the game's
 folder, with Gateway (Action Replay) codes and a `*citra_enabled` line on
