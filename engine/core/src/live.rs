@@ -48,20 +48,27 @@ impl Taken {
                 WayIn::Inner { out: 0, .. } => return Err("the library has no way out of its translated functions".into()),
                 WayIn::Inner { at, address, out } => (at, jump_inner(out, address)?),
             };
-            let old = self.was.get(&at).cloned().unwrap_or_else(|| {
-                // SAFETY: a function of the library's, longer than the jump
-                let old = unsafe { std::slice::from_raw_parts(at as *const u8, jump.len()) }.to_vec();
+            // SAFETY: a function of the library's, longer than the jump
+            let now = unsafe { std::slice::from_raw_parts(at as *const u8, jump.len()) };
+            let old = self.was.get(&at).cloned().unwrap_or_else(|| now.to_vec());
+            if now != jump {
                 writes.insert(at, jump);
-                old
-            });
+            }
             was.insert(at, old);
         }
         // the ones that were out and aren't now
         writes.extend(self.was.iter().filter(|(at, _)| !was.contains_key(at)).map(|(&at, old)| (at, old.clone())));
         // SAFETY: the bytes are the library's own functions', none running
-        unsafe { write_code(&writes) }?;
-        *self = Taken { homes, codes, was };
-        Ok(())
+        let written = unsafe { write_code(&writes) };
+        let before = std::mem::replace(self, Taken { homes, codes, was });
+        if written.is_err() {
+            // some of it may be in place: what was out or should be is run
+            // by the interpreter, with or without a jump over its code
+            self.homes.extend(before.homes);
+            self.codes.extend(before.codes);
+            self.was.extend(before.was);
+        }
+        written
     }
 
     pub(crate) fn homes(&self) -> &BTreeSet<u32> {
@@ -98,7 +105,7 @@ fn jump_inner(to: usize, address: u32) -> Result<Vec<u8>, String> {
 
 /// writes into code that is mapped to run. each page gets a copy with the
 /// writes in it put in its place, as systems that let no program write to
-/// its code, Android's, allow. all of them or, failing, none.
+/// its code, Android's, allow. failing, some of them may be written.
 #[cfg(unix)]
 unsafe fn write_code(writes: &BTreeMap<usize, Vec<u8>>) -> Result<(), String> {
     use std::io::Error;

@@ -2075,6 +2075,9 @@ public final class Launcher extends Activity {
                 for (File volume : volumes()) {
                     File[] found = new File(volume, "games").listFiles((dir, name) -> name.startsWith(".built-"));
                     for (File folder : found == null ? new File[0] : found) {
+                        if (waits(folder)) {
+                            continue;
+                        }
                         File incoming = new File(folder.getParentFile(), ".incoming");
                         deleteAll(incoming);
                         try {
@@ -2100,6 +2103,7 @@ public final class Launcher extends Activity {
                 Collections.addAll(built, found);
             }
         }
+        built.removeIf(this::waits);
         if (built.isEmpty()) {
             return;
         }
@@ -2579,8 +2583,44 @@ public final class Launcher extends Activity {
         return folder;
     }
 
+    /** the folder on another storage of the game in folder, null without one. */
+    private File elsewhere(File folder) throws IOException {
+        String id = titleId(new File(folder, "game.3ds"));
+        for (File volume : volumes()) {
+            File games = new File(volume, "games"), there = new File(games, id);
+            if (!games.equals(folder.getParentFile()) && new File(there, "game.3ds").isFile()) {
+                return there;
+            }
+        }
+        return null;
+    }
+
+    /** whether a game built here waits to be taken in: it runs from another storage, where its saves go. */
+    private boolean waits(File folder) {
+        try {
+            File old = elsewhere(folder);
+            return old != null && playing(old);
+        } catch (IOException error) {
+            // settle says what is wrong with it
+            return false;
+        }
+    }
+
     /** an incoming game in its place: its folder named by its title id, its code read only in the app's own storage. */
     private void settle(File incoming) throws IOException {
+        moving = true;
+        try {
+            if (waits(incoming)) {
+                throw new IOException("close the game first, its saves move with it");
+            }
+            settleStill(incoming);
+        } finally {
+            moving = false;
+        }
+    }
+
+    /** settle, once the game doesn't run and can't start. */
+    private void settleStill(File incoming) throws IOException {
         String id = titleId(new File(incoming, "game.3ds"));
         File code = codeFor(id);
         code.getParentFile().mkdirs();
@@ -2614,13 +2654,7 @@ public final class Launcher extends Activity {
         }
         // one on another storage moves here, its saves and settings copied
         // whole before it goes: two of them would each have their own saves
-        File old = null;
-        for (File volume : volumes()) {
-            File there = new File(volume, "games/" + id);
-            if (old == null && new File(there, "game.3ds").isFile()) {
-                old = there;
-            }
-        }
+        File old = elsewhere(incoming);
         if (old != null) {
             File[] inside = old.listFiles();
             if (inside == null) {
