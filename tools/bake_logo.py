@@ -9,7 +9,7 @@ The colour logo is the first, the monochrome one the second. Writes:
                                 monochrome logo for the handheld's screens
     assets/logo/colour.rgba     u16 width, u16 height, then RGBA, for the kit
     assets/logo/pocket-native.png
-    assets/logo/pocket-native.ico and pocket-native-icon.png, for desktop releases
+    assets/logo/pocket-native.ico, for the Windows kit
     scripts/android/res/mipmap-*/ic_launcher.png and ic_launcher_foreground.png,
                                 the adaptive icon's logo
 """
