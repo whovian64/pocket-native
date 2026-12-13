@@ -371,7 +371,7 @@ public final class Launcher extends Activity {
     /** what a game's build puts in its folder, replaced when it is added again: the rest, its saves and settings, stay. */
     private static final String[] REGIONS = {"eur-english", "eur-french", "eur-german", "eur-italian", "eur-spanish", "eur-dutch", "eur-portuguese",
         "eur-russian", "jpn-japanese", "usa-english", "usa-french", "usa-spanish", "usa-portuguese"};
-    private static final List<String> GAME_FILES = new ArrayList<>(java.util.Arrays.asList("game.3ds", "sysdata", "name.txt", "icon.png", "built.txt",
+    private static final List<String> GAME_FILES = new ArrayList<>(java.util.Arrays.asList("game.3ds", "sysdata", "vertex", "name.txt", "icon.png", "built.txt",
         "banner.bin", "banner.cgfx", "banner.bcwav", "banner.wav"));
     static {
         for (String region : REGIONS) {
@@ -2610,8 +2610,33 @@ public final class Launcher extends Activity {
                 }
             }
             deleteAll(incoming);
-        } else if (!incoming.renameTo(folder)) {
+            return;
+        }
+        // one on another storage moves here, its saves and settings copied
+        // whole before it goes: two of them would each have their own saves
+        File old = null;
+        for (File volume : volumes()) {
+            File there = new File(volume, "games/" + id);
+            if (old == null && new File(there, "game.3ds").isFile()) {
+                old = there;
+            }
+        }
+        if (old != null) {
+            File[] inside = old.listFiles();
+            if (inside == null) {
+                throw new IOException("could not read " + old);
+            }
+            for (File child : inside) {
+                if (!GAME_FILES.contains(child.getName())) {
+                    place(child, new File(incoming, child.getName()), null);
+                }
+            }
+        }
+        if (!incoming.renameTo(folder)) {
             throw new IOException("could not move it into place");
+        }
+        if (old != null) {
+            deleteAll(old);
         }
     }
 

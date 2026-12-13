@@ -118,7 +118,11 @@ public final class Builder extends Service {
                 name = names.get(index);
                 shown.setContentTitle("Building " + name + (count > 1 ? " (" + (index + 1) + " of " + count + ")" : ""));
                 note("== " + name);
-                String error = run(Uri.parse(roms.get(index)), name, tools, keys, jobs, games);
+                Uri rom = Uri.parse(roms.get(index));
+                // a game built again stays on its storage, with room for it
+                File own = "file".equals(rom.getScheme()) ? new File(rom.getPath()) : null;
+                File there = own == null ? null : own.getParentFile().getParentFile();
+                String error = run(rom, name, tools, keys, jobs, there != null && there.getUsableSpace() > own.length() + (512L << 20) ? there : games);
                 if (error == null) {
                     built++;
                 } else {
