@@ -295,6 +295,9 @@ struct AAudio {
     at: f64,
     last: [f32; 2],
     out: Vec<[i16; 2]>,
+    /// when a stream last ended for good, a new one tried at most once a
+    /// second after.
+    lost: Option<std::time::Instant>,
 }
 
 #[cfg(target_os = "android")]
@@ -334,7 +337,7 @@ impl AAudio {
             return None;
         }
         log::info!("sound through AAudio at {rate} Hz, {burst} frames a burst, a buffer of {size} of {} frames, {:?}", stream.buffer_capacity_in_frames(), stream.performance_mode());
-        Some(AAudio { step: AUDIO_SAMPLE_RATE / rate as f64, stream, at: 0.0, last: [0.0; 2], out: Vec::new() })
+        Some(AAudio { step: AUDIO_SAMPLE_RATE / rate as f64, stream, at: 0.0, last: [0.0; 2], out: Vec::new(), lost: None })
     }
 }
 
@@ -378,8 +381,11 @@ impl Device for AAudio {
                 // a Bluetooth headset gone or back ends the stream for good,
                 // a new one plays on whatever is there now
                 Err(ndk::audio::AudioError::Disconnected) => {
-                    if let Some(fresh) = AAudio::open() {
-                        *self = fresh;
+                    if self.lost.is_none_or(|lost| lost.elapsed().as_secs() >= 1) {
+                        match AAudio::open() {
+                            Some(fresh) => *self = fresh,
+                            None => self.lost = Some(std::time::Instant::now()),
+                        }
                     }
                     break;
                 }

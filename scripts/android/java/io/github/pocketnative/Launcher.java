@@ -1430,8 +1430,9 @@ public final class Launcher extends Activity {
             String path = file.name.toLowerCase(java.util.Locale.ROOT);
             String last = path.substring(path.lastIndexOf('/') + 1);
             pack |= last.matches("tex1_[0-9]+x[0-9]+_.*\\.png");
-            mod |= path.startsWith("romfs/") || path.contains("/romfs/") || last.equals("code.ips");
-            if (last.matches(".*\\.(exe|dll|bat|cmd|ps1|vbs|com|scr|msi|jar|sh)")) {
+            boolean romfs = path.startsWith("romfs/") || path.contains("/romfs/");
+            mod |= romfs || last.equals("code.ips");
+            if (!romfs && last.matches(".*\\.(exe|dll|bat|cmd|ps1|vbs|com|scr|msi|jar|sh)")) {
                 continue;
             }
             kept.add(file);
@@ -1444,6 +1445,11 @@ public final class Launcher extends Activity {
         String name = id.substring(Math.max(id.lastIndexOf('/'), id.lastIndexOf(':')) + 1);
         if (name.isEmpty() || name.startsWith(".")) {
             name = "Mod";
+        }
+        // a mod of the same name stays, the new one beside it
+        String base = name;
+        for (int n = 2; new File(mods(game), name).exists(); n++) {
+            name = base + " " + n;
         }
         File target = new File(mods(game), name), part = new File(mods(game), "." + name + ".part");
         deleteAll(part);
@@ -1533,8 +1539,11 @@ public final class Launcher extends Activity {
             for (Document file : files) {
                 copy(open(tree, file.id), new File(part, file.name), "the save", -1, null);
             }
+            // every save an import replaced is kept, a wrong folder picked twice loses none
             File save = new File(saves, id), kept = new File(game, "data/save-before-import");
-            deleteAll(kept);
+            for (int n = 2; kept.exists(); n++) {
+                kept = new File(game, "data/save-before-import-" + n);
+            }
             if (save.exists() && !save.renameTo(kept)) {
                 throw new IOException("could not move the old save aside");
             }
@@ -1556,7 +1565,7 @@ public final class Launcher extends Activity {
                 continue;
             }
             if (document.folder) {
-                if (depth < 8) {
+                if (depth < 16) {
                     packFiles(tree, document.id, path + document.name + "/", depth + 1, found);
                 }
             } else {
