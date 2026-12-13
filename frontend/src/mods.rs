@@ -5,34 +5,20 @@
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
+use zakuro_core::mods::{child, code_ips, root};
+
 pub struct Mod {
     pub name: String,
     pub path: PathBuf,
     pub on: bool,
+    /// it has a code.ips, which a build puts in the code.
+    pub code: bool,
 }
 
 pub struct Mods {
     /// where the game's mods go, as the menu shows it.
     pub folder: String,
     pub list: Vec<Mod>,
-}
-
-/// dir's entry of that name whatever its case.
-fn child(dir: &Path, name: &str) -> Option<PathBuf> {
-    std::fs::read_dir(dir).ok()?.flatten().map(|entry| entry.path()).find(|path| path.file_name().is_some_and(|n| n.to_string_lossy().eq_ignore_ascii_case(name)))
-}
-
-/// where a mod's romfs folder and code.ips are: the mod's folder, or the
-/// folder inside it a Luma or Citra mod keeps them in, luma/titles/<title id>.
-pub fn root(dir: &Path) -> Option<PathBuf> {
-    let mut level = vec![dir.to_path_buf()];
-    for _ in 0..5 {
-        if let Some(found) = level.iter().find(|dir| child(dir, "romfs").is_some_and(|path| path.is_dir()) || child(dir, "code.ips").is_some() || child(dir, "exefs").and_then(|exefs| child(&exefs, "code.ips")).is_some()) {
-            return Some(found.clone());
-        }
-        level = level.iter().filter_map(|dir| std::fs::read_dir(dir).ok()).flat_map(|read| read.flatten().map(|entry| entry.path())).filter(|path| path.is_dir()).collect();
-    }
-    None
 }
 
 impl Mods {
@@ -44,7 +30,7 @@ impl Mods {
             .flatten()
             .map(|entry| entry.path())
             .filter(|path| path.is_dir() && !path.file_name().is_some_and(|name| name.to_string_lossy().starts_with('.')) && root(path).is_some())
-            .map(|path| Mod { name: path.file_name().unwrap_or_default().to_string_lossy().into_owned(), on: !path.join("off").exists(), path })
+            .map(|path| Mod { name: path.file_name().unwrap_or_default().to_string_lossy().into_owned(), on: !path.join("off").exists(), code: root(&path).and_then(|root| code_ips(&root)).is_some(), path })
             .collect();
         list.sort_by(|a, b| a.name.cmp(&b.name));
         Mods { folder: folder.to_string_lossy().into_owned(), list }
@@ -97,6 +83,7 @@ mod tests {
 
         let mut mods = Mods::load(&folder);
         assert_eq!(mods.list.iter().map(|m| m.name.as_str()).collect::<Vec<_>>(), ["a luma", "b translation", "c code only"]);
+        assert_eq!(mods.list.iter().map(|m| m.code).collect::<Vec<_>>(), [false, false, true]);
         let romfs = mods.romfs();
         assert_eq!(romfs.len(), 2);
         assert!(romfs[0].ends_with("luma/titles/0004000000055D00/romfs") && romfs[1].ends_with("b translation/RomFS"));

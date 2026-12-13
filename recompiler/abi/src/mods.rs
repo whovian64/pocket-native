@@ -107,7 +107,7 @@ pub fn source(stamp: u64, patch: &[u8]) -> String {
 }
 
 /// the entry of dir called name, in any case, the one in its own first.
-fn child(dir: &Path, name: &str) -> Option<PathBuf> {
+pub fn child(dir: &Path, name: &str) -> Option<PathBuf> {
     let exact = dir.join(name);
     if exact.exists() {
         return Some(exact);
@@ -116,22 +116,46 @@ fn child(dir: &Path, name: &str) -> Option<PathBuf> {
     entries.map(|entry| entry.path()).find(|path| path.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.eq_ignore_ascii_case(name)))
 }
 
+/// where a mod keeps its romfs folder and code.ips: the mod's folder, or
+/// one inside it up to 5 deep, as a Luma mod's luma/titles/<title id>.
+pub fn root(dir: &Path) -> Option<PathBuf> {
+    let mut level = vec![dir.to_path_buf()];
+    for _ in 0..5 {
+        if let Some(found) = level.iter().find(|dir| child(dir, "romfs").is_some_and(|path| path.is_dir()) || code_ips(dir).is_some()) {
+            return Some(found.clone());
+        }
+        level = level.iter().filter_map(|dir| std::fs::read_dir(dir).ok()).flat_map(|read| read.flatten().map(|entry| entry.path())).filter(|path| path.is_dir()).collect();
+    }
+    None
+}
+
+/// a mod's code.ips, at the top of its root or in its exefs folder (Luma's
+/// and Citra's ways), named in any case.
+pub fn code_ips(root: &Path) -> Option<PathBuf> {
+    child(root, "code.ips").filter(|file| file.is_file()).or_else(|| child(&child(root, "exefs")?, "code.ips"))
+}
+
 /// the code.ips of each mod a game's folder has on, mods/<name>/ in the
-/// order of their names, at the mod's top or in its exefs folder (Luma's
-/// and Citra's ways), named in any case. a mod with a file named off in it
-/// is off.
+/// order of their names. a mod with a file named off in it is off.
 pub fn patches(folder: &Path) -> Result<Vec<(String, Vec<u8>)>, String> {
-    let Some(mods) = child(folder, "mods") else { return Ok(Vec::new()) };
+    let mods = folder.join("mods");
+    if !mods.is_dir() {
+        return Ok(Vec::new());
+    }
     let at = |path: &Path, error: std::io::Error| format!("{}, {error}", path.display());
-    let mut dirs: Vec<PathBuf> = std::fs::read_dir(&mods).map_err(|e| at(&mods, e))?.flatten().map(|entry| entry.path()).filter(|path| path.is_dir()).collect();
+    let mut dirs: Vec<(String, PathBuf)> = std::fs::read_dir(&mods)
+        .map_err(|e| at(&mods, e))?
+        .flatten()
+        .map(|entry| (entry.file_name().to_string_lossy().into_owned(), entry.path()))
+        .filter(|(name, path)| path.is_dir() && !name.starts_with('.'))
+        .collect();
     dirs.sort();
     let mut found = Vec::new();
-    for dir in dirs {
+    for (name, dir) in dirs {
         if dir.join("off").exists() {
             continue;
         }
-        let Some(file) = child(&dir, "code.ips").filter(|file| file.is_file()).or_else(|| child(&child(&dir, "exefs")?, "code.ips")) else { continue };
-        let name = dir.file_name().unwrap_or_default().to_string_lossy().into_owned();
+        let Some(file) = root(&dir).and_then(|root| code_ips(&root)) else { continue };
         found.push((name, std::fs::read(&file).map_err(|e| at(&file, e))?));
     }
     Ok(found)
@@ -314,8 +338,11 @@ mod tests {
         put("mods/c off/code.ips", b"c");
         put("mods/c off/off", b"");
         put("mods/d romfs only/romfs/file.bin", b"d");
+        put("mods/e as dropped in/luma/titles/0004000000055D00/exefs/code.ips", b"e");
+        put("mods/.hidden/code.ips", b".");
         let names: Vec<(String, Vec<u8>)> = patches(&game).unwrap();
-        assert_eq!(names, [("a luma".to_owned(), b"a".to_vec()), ("b citra".to_owned(), b"b".to_vec())]);
+        let said = [("a luma", b"a"), ("b citra", b"b"), ("e as dropped in", b"e")].map(|(name, bytes)| (name.to_owned(), bytes.to_vec()));
+        assert_eq!(names, said);
         assert!(patches(&folder("none")).unwrap().is_empty());
         std::fs::remove_dir_all(game).unwrap();
     }

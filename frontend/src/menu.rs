@@ -274,7 +274,7 @@ const WAIT: Duration = Duration::from_secs(5);
 /// what the help line says while it waits.
 const BIND_KEY: &str = "Press a button or move a stick. B to cancel.";
 const BIND_COMBO: &str = "Hold the combo, then release. B to cancel.";
-const CODE_CHEAT_HELP: &str = if cfg!(target_os = "android") { "Patches game code. Rebuild the game to apply." } else { "Patches game code. Rebuild on the PC to apply." };
+const CODE_HELP: &str = if cfg!(target_os = "android") { "Patches game code. Rebuild the game to apply." } else { "Patches game code. Rebuild on the PC to apply." };
 
 /// whether a field does anything on this handheld: touch controls where a
 /// program around the frontend gives touches, an Android app's; filling the
@@ -833,10 +833,11 @@ fn help(field: Field, profile: &Profile) -> &str {
         Field::Shortcut(index) => SHORTCUTS[index].1,
         Field::Unbind => "Restores the default shortcuts.",
         Field::Cheat(index) if crate::cheats::lock().writes_code(index) => "Patches game code, which Pocket Native can't apply.",
-        Field::Cheat(index) if crate::cheats::lock().builds_code(index) => CODE_CHEAT_HELP,
+        Field::Cheat(index) if crate::cheats::lock().builds_code(index) => CODE_HELP,
         Field::Cheat(_) => "Some cheats only work while a button is held.",
         Field::Import => "Adds new cheats from this file in the cheats folder.",
         Field::NoCheats => "Put Citra or Azahar cheat files here, named by title ID, then import.",
+        Field::Mod(index) if crate::mods::lock().list.get(index).is_some_and(|found| found.code) => CODE_HELP,
         Field::Mod(_) => "Applies when the game restarts.",
         Field::NoMods => "Put each mod in its own folder here, with its romfs folder inside.",
         Field::Add => "Type or paste Gateway codes.",
@@ -1854,7 +1855,7 @@ mod tests {
         press(&mut menu, RIGHT, &mut settings, &mut game, &profile);
         let labels = [Field::Cheat(0), Field::Cheat(1), Field::Cheat(2)].map(|field| label(field, &settings, &game, &profile));
         assert_eq!(labels, [("Max money", "Off"), ("Code patch", "Off"), ("Code jump", "Off, no effect")].map(|(name, value)| (name.to_owned(), value.to_owned())));
-        assert_eq!(help(Field::Cheat(1), &profile), CODE_CHEAT_HELP);
+        assert_eq!(help(Field::Cheat(1), &profile), CODE_HELP);
         assert_eq!(help(Field::Cheat(2), &profile), "Patches game code, which Pocket Native can't apply.");
         assert_eq!(label(Field::Open(Page::Cheats), &settings, &game, &profile).1, "→");
         let font = Font::load();
