@@ -97,7 +97,9 @@ unsafe fn abort_message() -> Option<*const libc::c_char> {
     if maps < 0 {
         return None;
     }
-    let (mut chunk, mut line, mut found) = ([0u8; 4096], Line { bytes: [0; 512], len: 0 }, None);
+    // a little at a time: a thread's stack for signals can be 8 KiB, half of
+    // it taken by the registers the kernel keeps there
+    let (mut chunk, mut line, mut found) = ([0u8; 256], Line { bytes: [0; 512], len: 0 }, None);
     'read: loop {
         let read = libc::read(maps, chunk.as_mut_ptr() as *mut libc::c_void, chunk.len());
         if read <= 0 {
