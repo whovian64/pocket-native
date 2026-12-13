@@ -27,6 +27,8 @@ enum Kind {
     Stick,
     /// the New 3DS's C-stick, for its games.
     CStick,
+    /// tilts the console the way it's pushed, for phones without a gyroscope.
+    Tilt,
 }
 
 #[derive(Clone, Copy)]
@@ -57,7 +59,18 @@ pub struct Held {
     pub keys: HashSet<u16>,
     pub stick: Option<(f32, f32)>,
     pub c_stick: Option<(f32, f32)>,
+    pub tilt: Option<(f32, f32)>,
     pub free: Vec<(f32, f32)>,
+}
+
+impl Held {
+    fn of(&mut self, kind: Kind) -> &mut Option<(f32, f32)> {
+        match kind {
+            Kind::Stick => &mut self.stick,
+            Kind::CStick => &mut self.c_stick,
+            _ => &mut self.tilt,
+        }
+    }
 }
 
 /// where the player put each group, its middle across and down the layout
@@ -85,7 +98,7 @@ pub struct Controls {
     /// the layout's size and the screens' areas they were placed around.
     around: Option<((u32, u32), [Option<[i32; 4]>; 2])>,
     /// the keys, circle pad and C-stick the overlay last drawn shows held.
-    drawn: Option<(Vec<u16>, [Option<(i8, i8)>; 2], Arc<Overlay>)>,
+    drawn: Option<(Vec<u16>, [Option<(i8, i8)>; 3], Arc<Overlay>)>,
     grips: HashMap<i32, Grip>,
     custom: Custom,
     editing: Option<Editing>,
@@ -97,7 +110,7 @@ fn path() -> std::path::PathBuf {
 
 /// the control nearest a point, within its reach, of those which takes.
 fn nearest(placed: &[Control], (x, y): (f32, f32), which: impl Fn(&Control) -> bool) -> Option<usize> {
-    let reach = |control: &Control| control.radius * if matches!(control.kind, Kind::Stick | Kind::CStick) { 1.6 } else { 1.3 };
+    let reach = |control: &Control| control.radius * if matches!(control.kind, Kind::Stick | Kind::CStick | Kind::Tilt) { 1.6 } else { 1.3 };
     (0..placed.len())
         .filter(|&index| which(&placed[index]))
         .map(|index| ((x - placed[index].at[0]).hypot(y - placed[index].at[1]) / reach(&placed[index]), index))
@@ -144,6 +157,7 @@ impl Controls {
                 other(Kind::Stick, "Stick", 2.6 * u, row(0.42), 1.7),
                 other(Kind::Dpad, "Dpad", 2.6 * u, row(0.78), 1.45),
                 other(Kind::CStick, "C-stick", w - 2.7 * u, row(0.88), 1.1),
+                other(Kind::Tilt, "Tilt", w / 2.0, row(0.62), 1.0),
                 flat(SELECT, "Select", w / 2.0 - 1.3 * u, h - 0.9 * u),
                 flat(START, "Start", w / 2.0 + 1.3 * u, h - 0.9 * u),
             ]
@@ -164,6 +178,7 @@ impl Controls {
                 other(Kind::Stick, "Stick", left, 0.40 * h, 1.6),
                 other(Kind::Dpad, "Dpad", left, 0.74 * h, 1.4),
                 other(Kind::CStick, "C-stick", right, 0.78 * h, 0.95),
+                other(Kind::Tilt, "Tilt", right, 0.2 * h, 0.85),
                 flat(FN, "Menu", left, h - 0.75 * u),
                 flat(SELECT, "Select", right - 1.2 * u, h - 0.75 * u),
                 flat(START, "Start", right + 1.2 * u, h - 0.75 * u),
@@ -190,7 +205,7 @@ impl Controls {
     pub fn hold(&mut self, font: &Font, size: (u32, u32), screens: [Option<[i32; 4]>; 2], fingers: &[(i32, f32, f32)]) -> Held {
         self.place(font, size, screens);
         self.grips.retain(|id, _| fingers.iter().any(|finger| finger.0 == *id));
-        let mut held = Held { keys: HashSet::new(), stick: None, c_stick: None, free: Vec::new() };
+        let mut held = Held { keys: HashSet::new(), stick: None, c_stick: None, tilt: None, free: Vec::new() };
         let button = |control: &Control| matches!(control.kind, Kind::Round(..) | Kind::Flat(..));
         for &(id, x, y) in fingers {
             let grip = *self.grips.entry(id).or_insert_with(|| match nearest(&self.placed, (x, y), |_| true) {
@@ -227,15 +242,10 @@ impl Controls {
                         }
                     }
                 }
-                Kind::Stick | Kind::CStick => {
+                Kind::Stick | Kind::CStick | Kind::Tilt => {
                     let (across, down) = (dx / control.radius, dy / control.radius);
                     let length = across.hypot(down).max(1.0);
-                    let at = Some((across / length, down / length));
-                    if control.kind == Kind::Stick {
-                        held.stick = at;
-                    } else {
-                        held.c_stick = at;
-                    }
+                    *held.of(control.kind) = Some((across / length, down / length));
                 }
             }
         }
@@ -247,7 +257,7 @@ impl Controls {
     pub fn overlay(&mut self, font: &Font, held: &Held) -> Arc<Overlay> {
         let mut keys: Vec<u16> = held.keys.iter().copied().collect();
         keys.sort_unstable();
-        let stick = [held.stick, held.c_stick].map(|at| at.map(|(x, y)| ((x * 8.0) as i8, (y * 8.0) as i8)));
+        let stick = [held.stick, held.c_stick, held.tilt].map(|at| at.map(|(x, y)| ((x * 8.0) as i8, (y * 8.0) as i8)));
         if let Some((drawn_keys, drawn_stick, overlay)) = &self.drawn {
             if *drawn_keys == keys && *drawn_stick == stick {
                 return overlay.clone();
@@ -259,6 +269,7 @@ impl Controls {
             Kind::Dpad => false,
             Kind::Stick => held.stick.is_some(),
             Kind::CStick => held.c_stick.is_some(),
+            Kind::Tilt => held.tilt.is_some(),
         }, held);
         let overlay = finish(canvas);
         self.drawn = Some((keys, stick, overlay.clone()));
@@ -294,12 +305,20 @@ impl Controls {
                     }
                     canvas.fill([x - arm, y - arm, x + arm, y + arm], shade(on));
                 }
-                Kind::Stick | Kind::CStick => {
+                Kind::Stick | Kind::CStick | Kind::Tilt => {
                     canvas.disc([x, y], r, rgba([255, 255, 255], 35));
-                    let (across, down) = if control.kind == Kind::Stick { held.stick } else { held.c_stick }.unwrap_or_default();
-                    canvas.disc([x + across * r * 0.55, y + down * r * 0.55], r * 0.5, shade(on));
-                    if control.kind == Kind::CStick {
-                        label(canvas, SMALL, "C", [x + across * r * 0.55, y + down * r * 0.55]);
+                    let (across, down) = match control.kind {
+                        Kind::Stick => held.stick,
+                        Kind::CStick => held.c_stick,
+                        _ => held.tilt,
+                    }
+                    .unwrap_or_default();
+                    let knob = [x + across * r * 0.55, y + down * r * 0.55];
+                    canvas.disc(knob, r * 0.5, shade(on));
+                    match control.kind {
+                        Kind::CStick => label(canvas, SMALL, "C", knob),
+                        Kind::Tilt => label(canvas, SMALL, "Tilt", knob),
+                        _ => {}
                     }
                 }
             }
@@ -404,7 +423,7 @@ impl Controls {
         let mut canvas = Canvas::new(font, (w, h));
         canvas.fill([0.0, 0.0, w as f32, h as f32], rgba([0, 0, 0], 120));
         let group = self.editing.as_ref().and_then(|editing| editing.group);
-        let held = Held { keys: HashSet::new(), stick: None, c_stick: None, free: Vec::new() };
+        let held = Held { keys: HashSet::new(), stick: None, c_stick: None, tilt: None, free: Vec::new() };
         self.draw(&mut canvas, |control| Some(control.group) == group, &held);
         let tools = self.tools(font);
         for (([x, y], half), name) in tools.iter().zip(TOOLS) {
@@ -456,7 +475,7 @@ mod tests {
         let (size, screens) = ((1080, 2340), [Some([0, 0, 1080, 648]), Some([135, 648, 810, 607])]);
         controls.place(&font, size, screens);
         let where_is = |kind: Kind| controls.placed.iter().find(|control| control.kind == kind).unwrap().at;
-        let (stick, c_stick, a) = (where_is(Kind::Stick), where_is(Kind::CStick), where_is(Kind::Round(A, "A")));
+        let (stick, c_stick, a, tilt) = (where_is(Kind::Stick), where_is(Kind::CStick), where_is(Kind::Round(A, "A")), where_is(Kind::Tilt));
         let held = controls.hold(&font, size, screens, &[(1, stick[0], stick[1]), (2, c_stick[0], c_stick[1]), (3, a[0], a[1])]);
         assert_eq!((held.stick, held.c_stick), (Some((0.0, 0.0)), Some((0.0, 0.0))));
         assert!(held.keys.contains(&A));
@@ -468,5 +487,9 @@ mod tests {
         // the C-stick's finger lifted, the circle pad's still held
         let held = controls.hold(&font, size, screens, &[(1, stick[0] - 900.0, stick[1])]);
         assert!(held.c_stick.is_none() && near(held.stick, (-1.0, 0.0)));
+        // the Tilt pad, pushed right, tilts and holds nothing else
+        controls.hold(&font, size, screens, &[(4, tilt[0], tilt[1])]);
+        let held = controls.hold(&font, size, screens, &[(4, tilt[0] + 500.0, tilt[1])]);
+        assert!(near(held.tilt, (1.0, 0.0)) && held.stick.is_none() && held.keys.is_empty(), "{:?}", held.tilt);
     }
 }

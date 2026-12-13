@@ -478,7 +478,10 @@ pub fn run(mut args: Vec<String>) {
         let controls_overlay = on_screen.as_ref().map(|held| controls.overlay(&font, held));
         tick += 1;
         input::stick_keys(&mut keys, &held, &axes, &settings);
-        let tilt = input::tilt(&keys, &axes, &settings);
+        let tilt = match on_screen.as_ref().and_then(|held| held.tilt) {
+            Some((x, y)) => input::reverse_tilt((x, y), &settings),
+            None => input::tilt(&keys, &axes, &settings),
+        };
         // none while the menu waits for a key to bind
         let shortcuts = if menu.binding() {
             hotkeys.idle(&keys);

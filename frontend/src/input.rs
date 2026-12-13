@@ -1004,7 +1004,11 @@ pub fn tilt(keys: &HashSet<u16>, axes: &[i32; 8], settings: &Settings) -> (f32, 
     if !cursor_mode(settings) || !keys.contains(&L2) {
         return (0.0, 0.0);
     }
-    let (x, y) = position(axes, settings, 1);
+    reverse_tilt(position(axes, settings, 1), settings)
+}
+
+/// a tilt the way the player has it, either way reversed or not.
+pub fn reverse_tilt((x, y): (f32, f32), settings: &Settings) -> (f32, f32) {
     let reversed = |reverse: bool| if reverse { -1.0 } else { 1.0 };
     (x * reversed(settings.reverse_tilt_x), y * reversed(settings.reverse_tilt_y))
 }
