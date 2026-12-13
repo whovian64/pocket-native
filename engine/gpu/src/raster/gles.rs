@@ -5071,6 +5071,11 @@ impl Gles {
         true
     }
 
+    /// the ranges that are a drawing's, whole, not written back yet.
+    pub(crate) fn drawn_over(&self, ranges: &[(u32, u32)]) -> Vec<(u32, u32)> {
+        self.surfaces.iter().filter(|s| s.dirty.is_some()).map(|s| (s.addr, s.size())).filter(|range| ranges.contains(range)).collect()
+    }
+
     pub(crate) fn before_overwrite<M: GpuMemory>(&mut self, memory: &mut M, addr: u32, len: u32) -> Result<(), String> {
         let end = addr as u64 + len as u64;
         for s in &mut self.surfaces {
@@ -6865,6 +6870,25 @@ mod tests {
         gles.surfaces[picture].dirty = Some((160, 240));
         assert!(gles.fill_takes_rows(picture, base, base as u64 + 512 * 4 * 304));
         assert_eq!(gles.surfaces[picture].dirty, None);
+    }
+
+    #[test]
+    fn only_a_drawing_flushed_by_itself_is_read_after() {
+        let mut gles = match Gles::new() {
+            Ok(gles) => gles,
+            Err(error) => {
+                eprintln!("no OpenGL ES here, skipped: {error}");
+                return;
+            }
+        };
+        // a Mii's face, 64x64 in RGBA4
+        let (addr, len) = (0x1000u32, 64 * 64 * 2);
+        let mut memory = Flat(vec![0; 0x10000]);
+        let face = gles.surface_rows(&mut memory, addr, (64, 64), Kind::Color(ColorFormat::Rgba4), true, None).unwrap();
+        assert!(gles.drawn_over(&[(addr, len)]).is_empty(), "nothing drawn yet");
+        gles.surfaces[face].drew((0, 64));
+        assert!(gles.drawn_over(&[(0, 0x10000), (addr, len / 2), (addr + 8, len)]).is_empty(), "flushes of more, less and elsewhere");
+        assert_eq!(gles.drawn_over(&[(0, 0x10000), (addr, len)]), [(addr, len)]);
     }
 
     #[test]

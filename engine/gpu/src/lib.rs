@@ -1205,6 +1205,20 @@ impl Gpu {
         let _ = (memory, addr, len);
     }
 
+    /// writes back the pictures just drawn over memory the title flushed
+    /// right before, exactly theirs: it did so to read them with its CPU,
+    /// as Miis' faces are, which a title keeps the drawn parts of.
+    pub fn write_back_flushed<M: GpuMemory>(&mut self, memory: &mut M, flushed: &[(u32, u32)]) {
+        #[cfg(feature = "gles")]
+        if let Some(hardware) = self.resources.hardware.as_ref() {
+            for (addr, len) in hardware.drawn_over(flushed) {
+                self.sync_memory_for(memory, addr, len, "sync for the title's CPU to read");
+            }
+        }
+        #[cfg(not(feature = "gles"))]
+        let _ = (memory, flushed);
+    }
+
     pub fn before_overwrite<M: GpuMemory>(&mut self, memory: &mut M, addr: u32, len: u32) {
         self.twins_touch((addr, len), None);
         #[cfg(feature = "gles")]

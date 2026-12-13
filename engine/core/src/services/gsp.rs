@@ -187,7 +187,7 @@ pub fn handle(system: &mut System, buffer: &CommandBuffer, header: Header) -> bo
         FLUSH_DATA_CACHE | INVALIDATE_DATA_CACHE | STORE_DATA_CACHE => {
             if id != INVALIDATE_DATA_CACHE {
                 let (address, size) = (buffer.get(&mut system.memory, 1), buffer.get(&mut system.memory, 2));
-                zakuro_gpu::journal::note(address, size);
+                system.flushed(address, size);
             }
             buffer.reply(&mut system.memory, id, &[]);
             true

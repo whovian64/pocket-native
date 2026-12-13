@@ -151,6 +151,9 @@ pub struct System {
     panel: (Option<([Option<[i32; 4]>; 2], Option<(i32, i32)>, bool, bool, usize)>, u32),
     /// the buffers the screens were given last, as virtual addresses.
     screen_buffers: Vec<u32>,
+    /// what the title flushed since its last command list, an address and a
+    /// size each.
+    flushed: Vec<(u32, u32)>,
     /// the dynamic module loader's state.
     pub cro: cro::CroManager,
     /// errors the title reported through err:f, newest last.
@@ -266,6 +269,7 @@ impl System {
             showing: [None, None],
             panel: (None, 0),
             screen_buffers: Vec::new(),
+            flushed: Vec::new(),
             cro: cro::CroManager::default(),
             fatal_errors: Vec::new(),
             undefined_seen: BTreeMap::new(),
@@ -1213,9 +1217,20 @@ impl System {
         self.gpu_work(&[], move |gpu, _, _| gpu.set_framebuffer(screen, active, left, right, stride, format));
     }
 
+    /// the title's CPU flushed a range out of its cache.
+    pub fn flushed(&mut self, addr: u32, len: u32) {
+        zakuro_gpu::journal::note(addr, len);
+        if self.flushed.len() == 64 {
+            self.flushed.remove(0);
+        }
+        self.flushed.push((addr, len));
+    }
+
     pub fn submit_command_list(&mut self, paddr: u32, size: u32) {
+        let flushed = std::mem::take(&mut self.flushed);
         self.gpu_work(&[services::gsp::InterruptId::P3d], move |gpu, renderer, guest| {
             gpu.process_command_list(guest, renderer, paddr, size);
+            gpu.write_back_flushed(guest, &flushed);
         });
     }
 
