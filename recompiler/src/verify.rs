@@ -491,6 +491,11 @@ pub fn verify(name: &str, pristine: &Memory, library: &Library, functions: &[u32
             let flush = if random.next().is_multiple_of(2) { 1 << 24 } else { 0 };
             cpu.vfp.fpscr = (random.next() % 8) << 16 | stride | flush;
         }
+        // every NaN the default one, as the console starts each thread
+        cpu.vfp.fpscr |= 1 << 25;
+        #[cfg(target_arch = "aarch64")]
+        // SAFETY: the two bits the code leaves to the cpu, as the engine sets them
+        unsafe { std::arch::asm!("msr fpcr, {mode}", mode = in(reg) (cpu.vfp.fpscr & 0x0300_0000) as u64) };
         cpu.cp15.thread_id_ro = TLS;
         a.cpu = cpu.clone();
         b.cpu = cpu.clone();
