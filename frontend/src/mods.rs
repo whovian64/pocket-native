@@ -43,7 +43,7 @@ impl Mods {
             .flatten()
             .flatten()
             .map(|entry| entry.path())
-            .filter(|path| path.is_dir() && root(path).is_some())
+            .filter(|path| path.is_dir() && !path.file_name().is_some_and(|name| name.to_string_lossy().starts_with('.')) && root(path).is_some())
             .map(|path| Mod { name: path.file_name().unwrap_or_default().to_string_lossy().into_owned(), on: !path.join("off").exists(), path })
             .collect();
         list.sort_by(|a, b| a.name.cmp(&b.name));

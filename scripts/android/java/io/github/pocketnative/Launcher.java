@@ -96,6 +96,7 @@ public final class Launcher extends Activity {
     private static final int IMPORT_DRIVER = 7;
     private static final int IMPORT_TEXTURES = 8;
     private static final int IMPORT_SAVE = 9;
+    private static final int IMPORT_MOD = 10;
     /** a shortcut's intent: the game in the "game" extra, played at once. */
     private static final String PLAY_GAME = "io.github.pocketnative.PLAY";
     private static final String RELEASES = "https://api.github.com/repos/whovian64/pocket-native/releases/latest";
@@ -796,6 +797,22 @@ public final class Launcher extends Activity {
                     })
                     .setNegativeButton("Cancel", null).show()), across());
         }
+        File[] mods = mods(game).listFiles((java.io.FileFilter) folder -> folder.isDirectory() && !folder.getName().startsWith("."));
+        if (mods != null) {
+            java.util.Arrays.sort(mods);
+            for (File mod : mods) {
+                page.addView(row(mod.getName(), new File(mod, "off").exists() ? "Off" : "On", v -> modMenu(game, mod)));
+            }
+        }
+        page.addView(button("Import mod", v -> {
+            if (gameProcess() != 0) {
+                Toast.makeText(this, "Close the game first", Toast.LENGTH_LONG).show();
+                return;
+            }
+            prefs().edit().putString("mod_for", game.getPath()).apply();
+            startActivityForResult(new Intent(Intent.ACTION_OPEN_DOCUMENT_TREE), IMPORT_MOD);
+        }), across());
+        page.addView(help("A mod folder with a romfs folder or code.ips inside."));
         page.addView(button("Import save", v -> {
             if (gameProcess() != 0) {
                 Toast.makeText(this, "Close the game first", Toast.LENGTH_LONG).show();
@@ -1327,6 +1344,84 @@ public final class Launcher extends Activity {
     /** where the engine looks for the game's texture pack. */
     private static File textures(File game) {
         return new File(new File(game, "data"), "textures");
+    }
+
+    /** where the engine looks for the game's mods, a folder each. */
+    private static File mods(File game) {
+        return new File(game, "mods");
+    }
+
+    /** a mod turned on or off, or removed. */
+    private void modMenu(File game, File mod) {
+        boolean off = new File(mod, "off").exists();
+        new AlertDialog.Builder(this).setTitle(mod.getName())
+                .setItems(new String[] {off ? "Turn on" : "Turn off", "Remove"}, (picked, which) -> {
+                    if (gameProcess() != 0) {
+                        Toast.makeText(this, "Close the game first", Toast.LENGTH_LONG).show();
+                        return;
+                    }
+                    if (which == 1) {
+                        deleteAll(mod);
+                    } else if (off) {
+                        new File(mod, "off").delete();
+                    } else {
+                        try {
+                            new File(mod, "off").createNewFile();
+                        } catch (IOException error) {
+                            Toast.makeText(this, "Could not turn it off", Toast.LENGTH_LONG).show();
+                        }
+                    }
+                    showGame(game, gamePart);
+                }).show();
+    }
+
+    /** a picked mod folder as one of the game's mods, the PC programs some carry left out. */
+    private String importMod(Uri tree, File game, Progress progress) throws IOException {
+        if (!new File(game, "game.3ds").isFile()) {
+            throw new IOException("that game is not here any more");
+        }
+        List<Document> files = new ArrayList<>();
+        packFiles(tree, DocumentsContract.getTreeDocumentId(tree), "", 0, files);
+        List<Document> kept = new ArrayList<>();
+        long total = 0;
+        boolean mod = false, pack = false;
+        for (Document file : files) {
+            String path = file.name.toLowerCase(java.util.Locale.ROOT);
+            String last = path.substring(path.lastIndexOf('/') + 1);
+            pack |= last.matches("tex1_[0-9]+x[0-9]+_.*\\.png");
+            mod |= path.startsWith("romfs/") || path.contains("/romfs/") || last.equals("code.ips");
+            if (last.matches(".*\\.(exe|dll|bat|cmd|ps1|vbs|com|scr|msi|jar|sh)")) {
+                continue;
+            }
+            kept.add(file);
+            total += Math.max(file.size, 0);
+        }
+        if (!mod) {
+            return pack ? "That's a texture pack, use Import texture pack" : "No romfs folder or code.ips in that folder";
+        }
+        String id = DocumentsContract.getTreeDocumentId(tree);
+        String name = id.substring(Math.max(id.lastIndexOf('/'), id.lastIndexOf(':')) + 1);
+        if (name.isEmpty() || name.startsWith(".")) {
+            name = "Mod";
+        }
+        File target = new File(mods(game), name), part = new File(mods(game), "." + name + ".part");
+        deleteAll(part);
+        try {
+            long done = 0;
+            for (Document file : kept) {
+                copy(open(tree, file.id), new File(part, file.name), "the mod", -1, null);
+                done += Math.max(file.size, 0);
+                progress.at("Copying the mod", done, total);
+            }
+            deleteAll(target);
+            if (!part.renameTo(target)) {
+                throw new IOException("could not put it in place");
+            }
+        } catch (IOException error) {
+            deleteAll(part);
+            throw error;
+        }
+        return "Mod imported";
     }
 
     /** a picked texture pack folder as the game's, in place of the one it had. */
@@ -2008,6 +2103,17 @@ public final class Launcher extends Activity {
             File game = new File(prefs().getString("textures_for", ""));
             inBackground("Adding", progress -> {
                 String said = importTextures(uri, game, progress);
+                runOnUiThread(() -> {
+                    if (game.equals(shownGame)) {
+                        showGame(shownGame, gamePart);
+                    }
+                });
+                return said;
+            });
+        } else if (request == IMPORT_MOD) {
+            File game = new File(prefs().getString("mod_for", ""));
+            inBackground("Adding", progress -> {
+                String said = importMod(uri, game, progress);
                 runOnUiThread(() -> {
                     if (game.equals(shownGame)) {
                         showGame(shownGame, gamePart);
