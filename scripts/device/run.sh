@@ -9,6 +9,16 @@ rom="${2:-$game/game.3ds}"
 data="$game/data"
 mkdir -p "$data" "$dir/config"
 
+# launchers an earlier build named by the title id, beside the one named as the
+# game: the ports list would have it twice. Only one as we wrote it goes
+top="$(dirname "$dir")"
+for old in "$top"/000400??????????.sh; do
+    id="$(basename "$old" .sh)"
+    ours="exec \"\$(dirname \"\$0\")/pocket-native/run.sh\" $id"
+    [ -f "$old" ] && [ "$(cat "$old")" = "#!/bin/bash"$'\n'"$ours" ] || continue
+    grep -lxF "$ours" "$top"/*.sh 2>/dev/null | grep -qvxF "$old" && rm -f "$old"
+done
+
 export ZAKURO_FAST=1 ZAKURO_KMS=1 ZAKURO_DATA="$data" ZAKURO_RECOMPILED="$game/title.so" ZAKURO_SHADER_MANIFEST="$data/shaders.txt" ZAKURO_VERTEX_LIST="$game/vertex/vertex.txt"
 export POCKET_NATIVE_TITLES="$dir/titles" POCKET_NATIVE_POWER="$dir/power.sh" POCKET_NATIVE_CONFIG="$dir/config"
 # draws to leave out besides the game's options, as ZAKURO_DROP_DRAWS takes them
