@@ -32,7 +32,7 @@ pub struct Cheats {
     latin1: bool,
     /// the game's code, which cheats written into do nothing but what a
     /// build puts there.
-    code: Range<u32>,
+    pub(crate) code: Range<u32>,
     pub list: Vec<Cheat>,
     pub imported: Option<Imported>,
     /// cheats typed in, waiting for a name or to be added, and what the
@@ -237,7 +237,7 @@ impl Cheats {
 
     /// the code mods and code cheats on in the game's folder.
     pub fn code_mods(&self, folder: &Path) -> Result<CodeMods, String> {
-        Ok(CodeMods::new(mods::patches(folder)?, &self.list, &self.code))
+        Ok(CodeMods::new(mods::patches(folder)?, &self.list, &self.code).with_modules(mods::modules(folder)?))
     }
 
     /// a cheat on or off, in its file at once.

@@ -248,6 +248,8 @@ pub struct Title {
     code: (u64, u64),
     /// the code as code mods changed it, read in its place.
     patched: Option<Vec<u8>>,
+    /// modules from mods, in place of the game's of the same name.
+    pub mod_modules: Vec<Vec<u8>>,
     pub romfs: Option<RomFs>,
 }
 
@@ -319,7 +321,7 @@ impl Title {
             .ok_or(Error("the ExeFS has no .code".into()))?;
 
         let romfs = if has_romfs { read_romfs(&mut file, romfs_offset, read).ok() } else { None };
-        Ok(Title { file: Mutex::new(file), program_id, exheader, code, patched: None, romfs })
+        Ok(Title { file: Mutex::new(file), program_id, exheader, code, patched: None, mod_modules: Vec::new(), romfs })
     }
 
     pub fn program_id(&self) -> u64 {

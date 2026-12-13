@@ -81,11 +81,14 @@ pub fn handle(system: &mut System, buffer: &CommandBuffer, header: Header) -> bo
                     copy_back(system, base, size);
                     shrink(system, base, if fix_size == 0 { size } else { fix_size });
                     if let (Some(library), Some(module)) = (&system.recompiled, system.cro.modules.last()) {
-                        // a module a mod changed runs in the interpreter, the library's is the game's own
-                        if system.services.fs.mods.as_ref().is_some_and(|mods| mods.changes_module(&module.name)) {
-                            log::warn!("mods: {} is the mod's, it runs in the interpreter", module.name);
-                        } else {
+                        // the library's code is for the module's file it was built with, the game's own or
+                        // a mod's; another one runs in the interpreter
+                        let file = system.services.fs.mods.as_ref().and_then(|mods| mods.module_file(&module.name));
+                        let now = file.map(|path| std::fs::read(path).map_or(0, |bytes| recomp_abi::mods::hash(&bytes)));
+                        if library.mod_module(&module.name) == now {
                             library.place(&module.name, module.base);
+                        } else {
+                            log::warn!("mods: {} isn't the one the game was built with, it runs in the interpreter until the game is built again", module.name);
                         }
                     }
                     buffer.reply(&mut system.memory, id, &[fix_size])

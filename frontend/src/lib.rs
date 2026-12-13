@@ -101,6 +101,7 @@ fn apply_power(power: Power) {
 /// what the player is told when the code mods on aren't those the game
 /// was built with.
 const MODS_NOTE: &str = if cfg!(target_os = "android") { "Code mods changed, rebuild the game" } else { "Code mods changed, rebuild on the PC" };
+const LEFT_OUT_NOTE: &str = "A code mod was left out, see log.txt";
 
 /// runs the frontend with the program's arguments, the ROM first, or
 /// --probe, the ROM and frames. Ends the process when the game is done.
@@ -291,11 +292,20 @@ pub fn run(mut args: Vec<String>) {
         let built = library.code_mods().map_or(0, |(stamp, _)| stamp);
         let folder = std::path::absolute(&data).unwrap_or_else(|_| data.clone());
         match cheats.code_mods(folder.parent().unwrap_or(&folder)) {
-            Ok(now) if now.stamp() != built => {
-                log::warn!("the code mods and code cheats on, {:016X}, aren't those the code was built with, {built:016X}: build the game again for them", now.stamp());
-                mods_note = Some(MODS_NOTE);
+            Ok(mut now) => {
+                // the ones that don't fit the game's code, which its build left out too
+                let code = (!now.patches.is_empty() || !now.cheats.is_empty()).then(|| system.title.as_ref().map(|title| title.code())).flatten();
+                if let Some(Ok(mut code)) = code {
+                    for line in now.apply(&mut code, &cheats.code) {
+                        log::warn!("{line}. The game runs without it; if that's wrong, report it with this line.");
+                        mods_note = Some(LEFT_OUT_NOTE);
+                    }
+                }
+                if now.stamp() != built {
+                    log::warn!("the code mods and code cheats on, {:016X}, aren't those the code was built with, {built:016X}: build the game again for them", now.stamp());
+                    mods_note = Some(MODS_NOTE);
+                }
             }
-            Ok(_) => {}
             Err(error) => log::warn!("could not read the code mods, {error}"),
         }
     }

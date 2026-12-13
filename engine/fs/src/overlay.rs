@@ -23,9 +23,8 @@ pub struct Overlay {
     open: Mutex<Option<(usize, std::fs::File)>>,
     pub replaced: usize,
     pub added: usize,
-    /// the modules a mod brings its own of, by name, which the game's
-    /// recompiled code isn't for.
-    modules: Vec<String>,
+    /// the modules a mod brings its own of, by name, with their files.
+    modules: Vec<(String, PathBuf)>,
 }
 
 fn align16(value: u64) -> u64 {
@@ -130,7 +129,11 @@ impl Overlay {
             return None;
         }
 
-        let modules = files.iter().zip(&from).filter(|(_, path)| path.is_some()).filter_map(|(file, _)| file.name.to_ascii_lowercase().strip_suffix(".cro").map(str::to_owned)).collect();
+        let modules = files
+            .iter()
+            .zip(&from)
+            .filter_map(|(file, path)| Some((file.name.to_ascii_lowercase().strip_suffix(".cro")?.to_owned(), path.clone()?)))
+            .collect();
         let mut placed = Vec::new();
         let mut cursor = align16(rom_len);
         for (file, path) in files.iter_mut().zip(&from) {
@@ -154,9 +157,9 @@ impl Overlay {
         })
     }
 
-    /// whether a mod brings its own module called name.
-    pub fn changes_module(&self, name: &str) -> bool {
-        self.modules.iter().any(|module| module.eq_ignore_ascii_case(name))
+    /// the file of the module called name, when a mod brings its own.
+    pub fn module_file(&self, name: &str) -> Option<&Path> {
+        self.modules.iter().find(|(module, _)| module.eq_ignore_ascii_case(name)).map(|(_, path)| path.as_path())
     }
 
     pub fn size(&self) -> u64 {
@@ -275,7 +278,7 @@ mod tests {
 
         let overlay = Overlay::new(&romfs, &[first.clone(), second.clone()]).unwrap();
         assert_eq!((overlay.replaced, overlay.added), (1, 1));
-        assert!(!overlay.changes_module("One"));
+        assert!(overlay.module_file("One").is_none());
         let laid = read_all(&overlay, &image, romfs.base);
         let back = RomFs::parse_level3(&laid, 0).unwrap();
         assert_eq!(content(&back, &laid, "Stage/One.szs"), vec![9; 5]);

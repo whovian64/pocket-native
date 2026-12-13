@@ -179,6 +179,9 @@ pub struct Library {
     /// the code mods it was built with: their stamp, and the bytes they
     /// changed as an IPS32 patch of the code.
     mods: Option<(u64, *const u8, usize)>,
+    /// the modules translated from mods' files, by name, with the hash of
+    /// the file each came from.
+    mod_modules: Vec<(String, u64)>,
     /// the library the tables are in, none when they are linked in.
     #[cfg(feature = "load")]
     _library: Option<libloading::Library>,
@@ -213,6 +216,13 @@ impl Library {
                 let patch = symbol(b"recomp_mods").map_or(std::ptr::null(), |patch| patch as *const u8);
                 (*(stamp as *const u64), patch, if patch.is_null() { 0 } else { size })
             });
+            if let Ok(text) = symbol(b"recomp_mod_modules") {
+                let text = std::ffi::CStr::from_ptr(text as *const std::ffi::c_char).to_string_lossy();
+                code.mod_modules = text.lines().filter_map(|line| {
+                    let (name, hash) = line.rsplit_once(' ')?;
+                    Some((name.to_owned(), u64::from_str_radix(hash, 16).ok()?))
+                }).collect();
+            }
             code._library = Some(library);
             Ok(code)
         }
@@ -231,6 +241,12 @@ impl Library {
         self.mods.map(|(stamp, patch, size)| (stamp, if size == 0 { &[][..] } else { unsafe { std::slice::from_raw_parts(patch, size) } }))
     }
 
+    /// the hash of the mod's file the module called name was translated
+    /// from, none for a module from the game's own files.
+    pub fn mod_module(&self, name: &str) -> Option<u64> {
+        self.mod_modules.iter().find(|(module, _)| module == name).map(|&(_, hash)| hash)
+    }
+
     /// the code linked into the program.
     pub fn linked(linked: &Linked) -> Result<Library, String> {
         if !(OLDEST_ABI..=ABI).contains(&linked.abi) {
@@ -244,6 +260,7 @@ impl Library {
             placed: std::sync::RwLock::new(Vec::new()),
             fastmem: false,
             mods: None,
+            mod_modules: Vec::new(),
             #[cfg(feature = "load")]
             _library: None,
         })
@@ -394,7 +411,7 @@ int main(void) {
         let tables = "#include \"recomp.h\"\nRECOMP_EXPORT const uint32_t recomp_abi = RECOMP_ABI;\nRECOMP_EXPORT const uint32_t recomp_entry_count = 0;\nRECOMP_EXPORT const Entry recomp_entries[1];\nRECOMP_EXPORT const uint32_t recomp_module_count = 0;\nRECOMP_EXPORT const Module recomp_modules[1];\n";
         std::fs::write(dir.join("entries.c"), tables).unwrap();
         let patch: Vec<u8> = (0..100u8).collect();
-        std::fs::write(dir.join("mods.c"), mods::source(0x0123_4567_89AB_CDEF, &patch)).unwrap();
+        std::fs::write(dir.join("mods.c"), mods::source(0x0123_4567_89AB_CDEF, &patch, &[("DllField".to_owned(), 0xFEDC_BA98_7654_3210)])).unwrap();
         let compiler = std::env::var("CC").unwrap_or_else(|_| "cc".to_owned());
         let build = |name: &str, sources: &[&str]| {
             Command::new(&compiler).args(["-w", "-shared", "-fPIC", "-o", name]).args(sources).current_dir(&dir).status().is_ok_and(|status| status.success())
@@ -405,6 +422,7 @@ int main(void) {
         }
         let with = Library::open(&dir.join("with.so")).unwrap();
         assert_eq!(with.code_mods(), Some((0x0123_4567_89AB_CDEF, &patch[..])));
+        assert_eq!((with.mod_module("DllField"), with.mod_module("DllBag")), (Some(0xFEDC_BA98_7654_3210), None));
         assert_eq!(Library::open(&dir.join("without.so")).unwrap().code_mods(), None);
         drop(with);
         std::fs::remove_dir_all(&dir).ok();

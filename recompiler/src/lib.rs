@@ -92,8 +92,14 @@ pub fn module_files(title: &Title) -> Vec<(cro::Module, Vec<u8>)> {
             Some(count) => unpack(&bytes, count),
             None => vec![bytes],
         })
+        .chain(title.mod_modules.iter().cloned())
         .filter_map(|bytes| Some((cro::parse(&bytes)?, bytes)))
-        .collect()
+        // a mod's module goes in place of the game's of the same name
+        .fold(Vec::new(), |mut files: Vec<(cro::Module, Vec<u8>)>, (module, bytes)| {
+            files.retain(|(other, _)| other.name != module.name);
+            files.push((module, bytes));
+            files
+        })
 }
 
 /// how many files a "SARC" archive with a "CRC" table holds, Smash Bros.

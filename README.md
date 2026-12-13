@@ -280,7 +280,10 @@ A mod's `code.ips` (beside its `romfs`, or in `exefs/`) changes the
 game's code, so it only goes in when the game is built: build or rebuild
 it on the PC after turning one on or off. The game keeps running the code
 it was built with, and says so at the start when the mods on have
-changed since.
+changed since. A mod's own modules, `.cro` files in its `romfs`, get
+built in the same way. A `code.ips` that doesn't fit the game, one made
+for another version of it say, is left out, and the build and `log.txt`
+say why, so you can send us that line.
 
 **amiibo.** Dumps of your own amiibo, the `.bin` files, go in an `amiibo`
 folder beside `games` (`pocket-native/amiibo/`), or Import amiibo on the

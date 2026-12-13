@@ -94,9 +94,10 @@ pub fn diff(original: &[u8], patched: &[u8]) -> Vec<u8> {
 
 /// the C a library carries code mods in, their stamp and the patch of
 /// what they changed, which Library::code_mods reads back.
-pub fn source(stamp: u64, patch: &[u8]) -> String {
+pub fn source(stamp: u64, patch: &[u8], modules: &[(String, u64)]) -> String {
+    let listed: String = modules.iter().map(|(name, hash)| format!("{name} {hash:016X}\\n")).collect();
     let mut source = format!(
-        "#include \"recomp.h\"\n\nRECOMP_EXPORT const uint64_t recomp_mods_stamp = 0x{stamp:016X}ull;\nRECOMP_EXPORT const uint32_t recomp_mods_size = {};\nRECOMP_EXPORT const uint8_t recomp_mods[] = {{\n",
+        "#include \"recomp.h\"\n\nRECOMP_EXPORT const uint64_t recomp_mods_stamp = 0x{stamp:016X}ull;\nRECOMP_EXPORT const char recomp_mod_modules[] = \"{listed}\";\nRECOMP_EXPORT const uint32_t recomp_mods_size = {};\nRECOMP_EXPORT const uint8_t recomp_mods[] = {{\n",
         patch.len()
     );
     for row in patch.chunks(32) {
@@ -135,14 +136,22 @@ pub fn code_ips(root: &Path) -> Option<PathBuf> {
     child(root, "code.ips").filter(|file| file.is_file()).or_else(|| child(&child(root, "exefs")?, "code.ips"))
 }
 
-/// the code.ips of each mod a game's folder has on, mods/<name>/ in the
-/// order of their names. a mod with a file named off in it is off.
-pub fn patches(folder: &Path) -> Result<Vec<(String, Vec<u8>)>, String> {
+/// FNV-1a, what tells a module a mod brings from another.
+pub fn hash(bytes: &[u8]) -> u64 {
+    bytes.iter().fold(0xCBF2_9CE4_8422_2325u64, |hash, &byte| (hash ^ byte as u64).wrapping_mul(0x0000_0100_0000_01B3))
+}
+
+fn at(path: &Path, error: std::io::Error) -> String {
+    format!("{}, {error}", path.display())
+}
+
+/// the mods a game's folder has on, mods/<name>/ in the order of their
+/// names, each with its root. a mod with a file named off in it is off.
+fn enabled(folder: &Path) -> Result<Vec<(String, PathBuf)>, String> {
     let mods = folder.join("mods");
     if !mods.is_dir() {
         return Ok(Vec::new());
     }
-    let at = |path: &Path, error: std::io::Error| format!("{}, {error}", path.display());
     let mut dirs: Vec<(String, PathBuf)> = std::fs::read_dir(&mods)
         .map_err(|e| at(&mods, e))?
         .flatten()
@@ -150,14 +159,39 @@ pub fn patches(folder: &Path) -> Result<Vec<(String, Vec<u8>)>, String> {
         .filter(|(name, path)| path.is_dir() && !name.starts_with('.'))
         .collect();
     dirs.sort();
+    Ok(dirs.into_iter().filter(|(_, dir)| !dir.join("off").exists()).filter_map(|(name, dir)| Some((name, root(&dir)?))).collect())
+}
+
+/// the code.ips of each mod a game's folder has on, in turn.
+pub fn patches(folder: &Path) -> Result<Vec<(String, Vec<u8>)>, String> {
     let mut found = Vec::new();
-    for (name, dir) in dirs {
-        if dir.join("off").exists() {
-            continue;
-        }
-        let Some(file) = root(&dir).and_then(|root| code_ips(&root)) else { continue };
+    for (name, root) in enabled(folder)? {
+        let Some(file) = code_ips(&root) else { continue };
         found.push((name, std::fs::read(&file).map_err(|e| at(&file, e))?));
     }
+    Ok(found)
+}
+
+/// the modules, .cro files, the mods on bring in their romfs, by file name
+/// without .cro, a later mod's over an earlier one's.
+pub fn modules(folder: &Path) -> Result<Vec<(String, Vec<u8>)>, String> {
+    let mut found: Vec<(String, Vec<u8>)> = Vec::new();
+    for (_, root) in enabled(folder)? {
+        let mut dirs: Vec<PathBuf> = child(&root, "romfs").filter(|dir| dir.is_dir()).into_iter().collect();
+        while let Some(dir) = dirs.pop() {
+            for path in std::fs::read_dir(&dir).map_err(|e| at(&dir, e))?.flatten().map(|entry| entry.path()) {
+                let name = path.file_name().unwrap_or_default().to_string_lossy().into_owned();
+                if path.is_dir() {
+                    dirs.push(path);
+                } else if let Some(stem) = name.len().checked_sub(4).filter(|&cut| name.is_char_boundary(cut) && name[cut..].eq_ignore_ascii_case(".cro")).map(|cut| name[..cut].to_owned()) {
+                    let bytes = std::fs::read(&path).map_err(|e| at(&path, e))?;
+                    found.retain(|(other, _)| !other.eq_ignore_ascii_case(&stem));
+                    found.push((stem, bytes));
+                }
+            }
+        }
+    }
+    found.sort_by_key(|(name, _)| name.to_ascii_lowercase());
     Ok(found)
 }
 
@@ -166,6 +200,8 @@ pub fn patches(folder: &Path) -> Result<Vec<(String, Vec<u8>)>, String> {
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct CodeMods {
     pub patches: Vec<(String, Vec<u8>)>,
+    /// the modules the mods bring, by file name, see [modules].
+    pub modules: Vec<(String, Vec<u8>)>,
     /// the cheats by name, with their writes, an address and the bytes.
     pub cheats: Vec<(String, Vec<(u32, Vec<u8>)>)>,
 }
@@ -179,7 +215,11 @@ impl CodeMods {
             .map(|cheat| (cheat.name.clone(), writes(cheat, text)))
             .filter(|(_, writes)| !writes.is_empty())
             .collect();
-        CodeMods { patches, cheats }
+        CodeMods { patches, modules: Vec::new(), cheats }
+    }
+
+    pub fn with_modules(self, modules: Vec<(String, Vec<u8>)>) -> CodeMods {
+        CodeMods { modules, ..self }
     }
 
     /// those of a game's folder, its mods and cheats/<title id>.txt.
@@ -190,11 +230,11 @@ impl CodeMods {
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => Vec::new(),
             Err(error) => return Err(format!("{}, {error}", file.display())),
         };
-        Ok(CodeMods::new(patches(folder)?, &cheats, text))
+        Ok(CodeMods::new(patches(folder)?, &cheats, text).with_modules(modules(folder)?))
     }
 
     pub fn is_empty(&self) -> bool {
-        self.patches.is_empty() && self.cheats.is_empty()
+        self.patches.is_empty() && self.cheats.is_empty() && self.modules.is_empty()
     }
 
     /// what tells one set of them from another, 0 for none.
@@ -220,23 +260,42 @@ impl CodeMods {
             eat(&(bytes.len() as u64).to_le_bytes());
             eat(bytes);
         }
+        for (name, bytes) in &self.modules {
+            eat(b"cro");
+            eat(name.to_ascii_lowercase().as_bytes());
+            eat(&self::hash(bytes).to_le_bytes());
+        }
         hash.max(1)
     }
 
     /// patches code, the executable's .code decompressed, text at its
-    /// start: the mods in turn, then the cheats.
-    pub fn apply(&self, code: &mut [u8], text: &Range<u32>) -> Result<(), String> {
-        for (name, patch) in &self.patches {
-            apply_ips(code, patch).map_err(|error| format!("the mod {name}'s code.ips {error}"))?;
-        }
-        for (name, writes) in &self.cheats {
-            for (address, bytes) in writes {
-                let at = (address - text.start) as usize;
-                let into = code.get_mut(at..at + bytes.len()).ok_or_else(|| format!("the cheat {name} writes past the code at 0x{address:08X}"))?;
-                into.copy_from_slice(bytes);
+    /// start: the mods in turn, then the cheats. one that doesn't fit the
+    /// code is left out, and why is given back, a line each.
+    pub fn apply(&mut self, code: &mut [u8], text: &Range<u32>) -> Vec<String> {
+        let mut left_out = Vec::new();
+        self.patches.retain(|(name, patch)| match apply_ips(code, patch) {
+            Ok(()) => true,
+            Err(error) => {
+                let why = if error.contains("past the code") || error.contains("cuts the code") { ", it may be made for another version of the game" } else { ", the file may be damaged" };
+                left_out.push(format!("left out the mod {name}: its code.ips {error}{why}"));
+                false
             }
-        }
-        Ok(())
+        });
+        self.cheats.retain(|(name, writes)| {
+            let size = code.len();
+            let place = |address: u32, len: usize| address.checked_sub(text.start).map(|at| at as usize..at as usize + len).filter(|range| range.end <= size);
+            if let Some((address, _)) = writes.iter().find(|(address, bytes)| place(*address, bytes.len()).is_none()) {
+                left_out.push(format!("left out the cheat {name}: it writes at 0x{address:08X}, past the code's end at 0x{:08X}", text.start as usize + size));
+                return false;
+            }
+            for (address, bytes) in writes {
+                if let Some(range) = place(*address, bytes.len()) {
+                    code[range].copy_from_slice(bytes);
+                }
+            }
+            true
+        });
+        left_out
     }
 }
 
@@ -355,10 +414,10 @@ mod tests {
         std::fs::write(game.join("mods").join("one").join("code.ips"), ips(&[(0x10, &[1, 2, 3, 4])])).unwrap();
         let cheats = "[Code]\n*citra_enabled\n00100010 E3A00001\n[Off]\n00100020 E3A00001\n[Data]\n*citra_enabled\n08100000 00000001\n";
         std::fs::write(game.join("cheats").join("0004000000055D00.txt"), cheats).unwrap();
-        let mods = CodeMods::find(&game, 0x0004_0000_0005_5D00, &TEXT).unwrap();
+        let mut mods = CodeMods::find(&game, 0x0004_0000_0005_5D00, &TEXT).unwrap();
         assert_eq!(mods.cheats, [("Code".to_owned(), vec![(0x0010_0010, vec![0x01, 0x00, 0xA0, 0xE3])])]);
         let mut code = vec![0u8; 0x40];
-        mods.apply(&mut code, &TEXT).unwrap();
+        assert!(mods.apply(&mut code, &TEXT).is_empty());
         assert_eq!(code[0x10..0x14], [0x01, 0x00, 0xA0, 0xE3]);
         // the same set read by the host, from its own list, stamps the same
         let host = CodeMods::new(patches(&game).unwrap(), &cheats::parse(cheats), &TEXT);
@@ -368,6 +427,50 @@ mod tests {
         off[0].enabled = false;
         assert_ne!(CodeMods::new(patches(&game).unwrap(), &off, &TEXT).stamp(), mods.stamp());
         assert_eq!(CodeMods::new(Vec::new(), &off, &TEXT).stamp(), 0);
+        std::fs::remove_dir_all(game).unwrap();
+    }
+
+    #[test]
+    fn what_doesnt_fit_is_left_out_and_said_why() {
+        let game = folder("left-out");
+        std::fs::create_dir_all(game.join("cheats")).unwrap();
+        for (name, patch) in [("a fine", ips(&[(0, &[1])])), ("b other version", ips(&[(0x1000, &[2])])), ("c broken", b"PATCH\0".to_vec())] {
+            std::fs::create_dir_all(game.join("mods").join(name)).unwrap();
+            std::fs::write(game.join("mods").join(name).join("code.ips"), patch).unwrap();
+        }
+        std::fs::write(game.join("cheats").join("0004000000055D00.txt"), "[Far]\n*citra_enabled\n00101FF0 E3A00001\n").unwrap();
+        let mut mods = CodeMods::find(&game, 0x0004_0000_0005_5D00, &TEXT).unwrap();
+        let mut code = vec![0u8; 0x40];
+        let said = mods.apply(&mut code, &TEXT);
+        assert_eq!(said.len(), 3, "{said:?}");
+        assert!(said[0].starts_with("left out the mod b other version: its code.ips writes") && said[0].ends_with("another version of the game"), "{}", said[0]);
+        assert!(said[1].starts_with("left out the mod c broken") && said[1].ends_with("damaged"), "{}", said[1]);
+        assert!(said[2].starts_with("left out the cheat Far"), "{}", said[2]);
+        assert_eq!(code[0], 1);
+        // what's left stamps as a set of only the fine one would
+        let fine = CodeMods::new(vec![("a fine".to_owned(), ips(&[(0, &[1])]))], &[], &TEXT);
+        assert_eq!(mods.stamp(), fine.stamp());
+        std::fs::remove_dir_all(game).unwrap();
+    }
+
+    #[test]
+    fn modules_come_from_the_mods_on_a_later_one_over() {
+        let game = folder("modules");
+        let put = |path: &str, bytes: &[u8]| {
+            let path = game.join(path);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, bytes).unwrap();
+        };
+        put("mods/a/romfs/DllField.cro", b"a");
+        put("mods/a/romfs/sub/DllBag.CRO", b"bag");
+        put("mods/b/luma/titles/0004000000055D00/romfs/dllfield.cro", b"b");
+        put("mods/c/romfs/DllBox.cro", b"c");
+        put("mods/c/off", b"");
+        let found = modules(&game).unwrap();
+        assert_eq!(found, [("DllBag".to_owned(), b"bag".to_vec()), ("dllfield".to_owned(), b"b".to_vec())]);
+        let with = CodeMods::find(&game, 0x0004_0000_0005_5D00, &TEXT).unwrap();
+        assert!(!with.is_empty());
+        assert_ne!(with.stamp(), 0);
         std::fs::remove_dir_all(game).unwrap();
     }
 }

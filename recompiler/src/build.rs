@@ -133,8 +133,8 @@ pub fn generate(
         sources.push(name);
     }
     match &patch {
-        Some((stamp, patch)) => {
-            write(&dir.join("mods.c"), abi::mods::source(*stamp, patch).as_bytes())?;
+        Some((stamp, patch, modules)) => {
+            write(&dir.join("mods.c"), abi::mods::source(*stamp, patch, modules).as_bytes())?;
             sources.push("mods.c".to_owned());
         }
         None => {
@@ -149,21 +149,39 @@ pub fn generate(
 /// puts the code mods and code cheats on in a game's folder into the
 /// title's code, giving their stamp and the patch of what they changed,
 /// none when there are none.
-pub fn code_mods(title: &mut Title, folder: &Path, events: &(dyn Fn(Event) + Sync)) -> Result<Option<(u64, Vec<u8>)>, String> {
+pub fn code_mods(title: &mut Title, folder: &Path, events: &(dyn Fn(Event) + Sync)) -> Result<Option<(u64, Vec<u8>, Vec<(String, u64)>)>, String> {
     let text = title.exheader.text;
     let text = text.address..text.address + text.num_pages * 0x1000;
-    let mods = abi::mods::CodeMods::find(folder, title.program_id(), &text)?;
+    let mut mods = abi::mods::CodeMods::find(folder, title.program_id(), &text)?;
     if mods.is_empty() {
         return Ok(None);
     }
     let original = title.code().map_err(|error| format!("could not read the code, {error}"))?;
     let mut code = original.clone();
-    mods.apply(&mut code, &text)?;
+    for line in mods.apply(&mut code, &text) {
+        events(Event::Note(format!("{line}. The game is built without it; if that's wrong, report it with this line.")));
+    }
     let names: Vec<&str> = mods.patches.iter().map(|(name, _)| name.as_str()).chain(mods.cheats.iter().map(|(name, _)| name.as_str())).collect();
-    events(Event::Note(format!("with the code mods and code cheats on: {}", names.join(", "))));
+    if !names.is_empty() {
+        events(Event::Note(format!("with the code mods and code cheats on: {}", names.join(", "))));
+    }
+    // the mods' modules, by the name each gives itself, with their file's hash
+    let mut modules = Vec::new();
+    for (file, bytes) in &mods.modules {
+        match crate::cro::parse(bytes).filter(|module| !module.name.is_empty() && module.name.bytes().all(|b| b.is_ascii_graphic() && b != b'"' && b != b'\\')) {
+            Some(module) => {
+                modules.push((module.name, abi::mods::hash(bytes)));
+                title.mod_modules.push(bytes.clone());
+            }
+            None => events(Event::Note(format!("the mods' {file}.cro isn't a module this can read, it runs in the interpreter"))),
+        }
+    }
+    if !modules.is_empty() {
+        events(Event::Note(format!("with the mods' modules: {}", modules.iter().map(|(name, _)| name.as_str()).collect::<Vec<_>>().join(", "))));
+    }
     let patch = abi::mods::diff(&original, &code);
     title.patch_code(code);
-    Ok(Some((mods.stamp(), patch)))
+    Ok(Some((mods.stamp(), patch, modules)))
 }
 
 /// recompiles the title at rom into a library and returns where it ended
