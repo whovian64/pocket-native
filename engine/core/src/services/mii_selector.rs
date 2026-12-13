@@ -68,7 +68,7 @@ const MII_ID: u32 = 0x9000_0000 | (421 * 86_400 / 2);
 
 /// the console's own Mii, named after the console's user as cfg names it,
 /// with the face a new male Mii starts with.
-fn console_mii(name: &str) -> [u8; STORE_DATA_SIZE] {
+pub(crate) fn console_mii(name: &str) -> [u8; STORE_DATA_SIZE] {
     let mut mii = [0u8; STORE_DATA_SIZE];
     // the format's version, then made on a 3DS
     mii[0x00] = 3;
