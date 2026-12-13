@@ -56,6 +56,8 @@ pull requests:
 - **buffgwen**: nuubOS's Wayland window ([#82](https://github.com/whovian64/pocket-native/pull/82))
 - **Marlos001**: homebrew saves on the SD card ([#78](https://github.com/whovian64/pocket-native/pull/78))
   and vertex buffers kept alive through index uploads ([#87](https://github.com/whovian64/pocket-native/pull/87))
+- **jacob-sl**: draws merged on Panfrost handhelds ([#151](https://github.com/whovian64/pocket-native/pull/151))
+  and less memory used there ([#150](https://github.com/whovian64/pocket-native/pull/150))
 
 ## Menu font
 
