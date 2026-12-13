@@ -2598,7 +2598,13 @@ impl Gles {
         // SAFETY: on the GL thread, every object is made from its context
         unsafe {
             let name = format!("{} ({})", gl.get_parameter_string(glow::RENDERER), gl.get_parameter_string(glow::VERSION));
-            let _ = RENDERER_NAME.set(name.clone());
+            if RENDERER_NAME.set(name.clone()).is_ok() && !vulkan() {
+                // once the game has started and loaded what it has
+                let _ = std::thread::Builder::new().name("saved programs".into()).spawn(|| {
+                    std::thread::sleep(std::time::Duration::from_secs(60));
+                    trim_cache();
+                });
+            }
             let vertex_array = gl.create_vertex_array()?;
             let vertices = Ring::new(&gl, glow::ARRAY_BUFFER, 8 << 20, VERTEX_SIZE)?;
             gl.bind_vertex_array(Some(vertex_array));
