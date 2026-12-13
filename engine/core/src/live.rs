@@ -157,7 +157,9 @@ unsafe fn write_code(_writes: &BTreeMap<usize, Vec<u8>>) -> Result<(), String> {
 
 #[cfg(any(target_os = "linux", target_os = "android"))]
 unsafe fn move_page(copy: *mut u8, place: usize, page: usize) -> bool {
-    unsafe { libc::mremap(copy.cast(), page, page, libc::MREMAP_MAYMOVE | libc::MREMAP_FIXED, place as *mut libc::c_void) != libc::MAP_FAILED }
+    // the system call itself, the crate has no mremap for Android:
+    // MREMAP_MAYMOVE and MREMAP_FIXED
+    unsafe { libc::syscall(libc::SYS_mremap, copy, page, page, 1 | 2, place) != -1 }
 }
 
 #[cfg(all(unix, not(any(target_os = "linux", target_os = "android"))))]
