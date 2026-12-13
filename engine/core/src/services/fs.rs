@@ -839,19 +839,22 @@ fn file_command(
             let size = buffer.get(&mut system.memory, 3);
             let source = buffer.get(&mut system.memory, 6);
 
-            let written = match backing {
+            let (result, written) = match backing {
                 Some(FileBacking::Host(path)) => {
                     let mut data = vec![0u8; size as usize];
                     system.memory.read_bytes(source, &mut data);
-                    host_archive::write_at(&path, offset, &data) as u32
+                    match host_archive::write_at(&path, offset, &data) {
+                        Ok(()) => (0, size),
+                        Err(code) => (code.0, 0),
+                    }
                 }
                 // anything else is read-only, the ROM image and the
                 // generated system archives have nowhere to put writes.
-                _ => 0,
+                _ => (0, 0),
             };
 
             buffer.set(&mut system.memory, 0, Header::new(command, 2, 2).0);
-            buffer.set(&mut system.memory, 1, 0);
+            buffer.set(&mut system.memory, 1, result);
             buffer.set(&mut system.memory, 2, written);
             buffer.set(&mut system.memory, 3, (size << 4) | 0xA);
             buffer.set(&mut system.memory, 4, source);

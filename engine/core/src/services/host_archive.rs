@@ -2,6 +2,7 @@
 
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use zakuro_common::result::{errors, ResultCode};
 
@@ -168,8 +169,12 @@ impl HostArchive {
         if !Self::parent_exists(&host) {
             return Err(errors::FS_PATH_NOT_FOUND);
         }
-        let file = std::fs::File::create(&host).map_err(io_error)?;
-        file.set_len(size).map_err(io_error)
+        std::fs::File::create(&host).and_then(|file| file.set_len(size)).map_err(|error| {
+            // none rather than one of the wrong size, which the title would
+            // take for its save
+            let _ = std::fs::remove_file(&host);
+            io_error(error)
+        })
     }
 
     pub fn delete_file(&self, path: &str) -> Result<(), ResultCode> {
@@ -277,36 +282,72 @@ pub fn read_at(path: &Path, offset: u64, buffer: &mut [u8]) -> usize {
     total
 }
 
-/// when the title last wrote to its saves, for the frontend to say so: the
-/// handheld should keep its power until what was written reached the card.
+/// when the title last changed its saves, until that reached the card, for
+/// the frontend to say so: the handheld should keep its power until then.
 static WROTE: std::sync::Mutex<Option<std::time::Instant>> = std::sync::Mutex::new(None);
+static SETTLING: AtomicBool = AtomicBool::new(false);
+static FULL: AtomicBool = AtomicBool::new(false);
 
-fn wrote() {
-    *WROTE.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(std::time::Instant::now());
+fn last_write() -> std::sync::MutexGuard<'static, Option<std::time::Instant>> {
+    WROTE.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
-/// whether the title changed its saves in the last moment.
-pub fn saving() -> bool {
-    WROTE.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).is_some_and(|at| at.elapsed() < std::time::Duration::from_millis(1500))
+fn wrote() {
+    *last_write() = Some(std::time::Instant::now());
+}
+
+/// whether what the title changed in its saves has yet to reach the card.
+/// asked every frame: a moment after the last change the card is told to
+/// take it all, renamed and deleted files too, on a thread of its own.
+pub fn saving(saves: &Path) -> bool {
+    let Some(at) = *last_write() else { return false };
+    if at.elapsed() >= std::time::Duration::from_millis(1500) && !SETTLING.swap(true, Ordering::AcqRel) {
+        let saves = saves.to_owned();
+        let spawned = std::thread::Builder::new().name("saves".into()).spawn(move || {
+            settle(&saves);
+            SETTLING.store(false, Ordering::Release);
+        });
+        if spawned.is_err() {
+            *last_write() = None;
+            SETTLING.store(false, Ordering::Release);
+        }
+    }
+    true
+}
+
+/// everything written to the storage saves are on reaches it before this
+/// returns, if the title changed any.
+pub fn settle(saves: &Path) {
+    let Some(at) = *last_write() else { return };
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    if let Ok(folder) = std::fs::File::open(saves) {
+        // SAFETY: the descriptor of the folder just opened
+        unsafe { libc::syncfs(std::os::fd::AsRawFd::as_raw_fd(&folder)) };
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "android")))]
+    let _ = saves;
+    last_write().take_if(|last| *last == at);
+}
+
+/// whether a save found no room since this was last asked.
+pub fn storage_full() -> bool {
+    FULL.swap(false, Ordering::Relaxed)
 }
 
 /// writes data at offset, growing the file if needed.
-pub fn write_at(path: &Path, offset: u64, data: &[u8]) -> usize {
+pub fn write_at(path: &Path, offset: u64, data: &[u8]) -> Result<(), ResultCode> {
     wrote();
-    let result = std::fs::OpenOptions::new()
+    std::fs::OpenOptions::new()
         .write(true)
         .open(path)
         .and_then(|mut file| {
             file.seek(SeekFrom::Start(offset))?;
             file.write_all(data)
-        });
-    match result {
-        Ok(()) => data.len(),
-        Err(error) => {
-            log::error!("fs: writing {path:?} failed: {error}");
-            0
-        }
-    }
+        })
+        .map_err(|error| {
+            log::error!("fs: writing {path:?} failed");
+            io_error(error)
+        })
 }
 
 /// makes what was written to a file reach the card.
@@ -331,6 +372,10 @@ pub fn set_size(path: &Path, size: u64) -> Result<(), ResultCode> {
 
 fn io_error(error: std::io::Error) -> ResultCode {
     log::error!("fs: host filesystem error: {error}");
+    if error.kind() == std::io::ErrorKind::StorageFull {
+        FULL.store(true, Ordering::Relaxed);
+        return errors::FS_NO_SPACE;
+    }
     errors::FS_NOT_IMPLEMENTED
 }
 
@@ -392,8 +437,9 @@ mod tests {
         assert_eq!(archive.create_file("/missing/x", 4), Err(errors::FS_PATH_NOT_FOUND));
 
         let host = archive.open_file("/dir/data.bin", false).unwrap();
-        assert_eq!(write_at(&host, 2, b"abcd"), 4);
-        assert!(saving(), "a write shows as saving");
+        assert_eq!(write_at(&host, 2, b"abcd"), Ok(()));
+        assert!(saving(&base), "a write shows as saving");
+        settle(&base);
         assert_eq!(size_of(&host), 6);
         let mut buffer = [0u8; 8];
         assert_eq!(read_at(&host, 0, &mut buffer), 6);
@@ -424,5 +470,13 @@ mod tests {
     fn paths_cannot_escape_the_archive() {
         let archive = HostArchive::at("/tmp/zakuro-never-created");
         assert_eq!(archive.resolve("/../etc/passwd"), Err(errors::FS_INVALID_PATH));
+    }
+
+    /// a full card: the title hears of it, and so does the frontend, once
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn a_full_card_fails_the_write() {
+        assert_eq!(write_at(Path::new("/dev/full"), 0, b"save"), Err(errors::FS_NO_SPACE));
+        assert!(storage_full() && !storage_full());
     }
 }

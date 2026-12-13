@@ -419,6 +419,7 @@ pub fn run(mut args: Vec<String>) {
     let paced = probe.is_none() || std::env::var_os("ZAKURO_PROBE_PACED").is_some();
     loop {
         let began = Instant::now();
+        let saving = zakuro_core::services::host_archive::saving(&data);
         let (mut keys, mut axes, fingers, second_touch, pad_used, motion) = {
             let mut pad = pad.lock().unwrap();
             let keys: HashSet<u16> = pad.keys.union(&pad.let_go).copied().collect();
@@ -913,14 +914,15 @@ pub fn run(mut args: Vec<String>) {
                     last_speed = (ran as f64 * 100.0 / 60.0 / fps_since.elapsed().as_secs_f64()).round() as u32;
                     (last_fps, fps, fps_since, ran) = (fps, 0, Instant::now(), 0);
                     let crashed = (settings::crashed() == settings::Crashed::LastTime && settings.renderer.is_none()).then_some(settings::CRASHED_NOTE);
-                    if let Some(said) = zakuro_gpu::vulkan_note().or(crashed).filter(|_| !vulkan_said) {
+                    if zakuro_core::services::host_archive::storage_full() {
+                        note = Some(("Storage full, game not saved", Instant::now() + Duration::from_secs(4)));
+                    } else if let Some(said) = zakuro_gpu::vulkan_note().or(crashed).filter(|_| !vulkan_said) {
                         (note, vulkan_said) = (Some((said, Instant::now() + Duration::from_secs(4))), true);
                     } else if let Some(said) = mods_note.filter(|_| note.is_none_or(|(_, at)| at.elapsed() >= Duration::from_secs(2))) {
                         (note, mods_note) = (Some((said, Instant::now() + Duration::from_secs(4))), None);
                     }
                 }
                 let said = note.filter(|(_, at)| at.elapsed() < Duration::from_secs(2)).map(|(said, _)| said);
-                let saving = zakuro_core::services::host_archive::saving();
                 if second || said != status.as_ref().and_then(|status: &Status| status.note) || saving != status.as_ref().is_some_and(|status| status.saving) {
                     let building = zakuro_gpu::compiling();
                     building_since = if building > 0 { building_since.or(Some(Instant::now())) } else { None };
@@ -1019,6 +1021,7 @@ pub fn run(mut args: Vec<String>) {
     (game.layout, game.swapped) = (Some(settings.layout), Some(settings.swapped));
     settings::save(&game_path, &game);
     system.stop_gpu();
+    zakuro_core::services::host_archive::settle(&data);
     if let Some(before) = BEFORE_EXIT.get() {
         before(exit_code);
     }

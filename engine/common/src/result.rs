@@ -294,6 +294,9 @@ pub mod errors {
     /// 0xC82044BE
     pub const FS_ALREADY_EXISTS: ResultCode =
         ResultCode::new(Level::Status, Summary::NothingHappened, Module::Fs, 190);
+    /// 0xC86044D2, no room left on the SD card.
+    pub const FS_NO_SPACE: ResultCode =
+        ResultCode::new(Level::Status, Summary::OutOfResource, Module::Fs, 210);
     /// 0xD960442C
     pub const FS_NOT_IMPLEMENTED: ResultCode =
         ResultCode::new(Level::Permanent, Summary::Internal, Module::Fs, 44);
@@ -366,6 +369,7 @@ mod tests {
             ("FS_UNEXPECTED_FILE_OR_DIRECTORY", FS_UNEXPECTED_FILE_OR_DIRECTORY.0, 0xE0C0_4702),
             ("FS_INVALID_PATH", FS_INVALID_PATH.0, 0xE0E0_46BE),
             ("FS_ALREADY_EXISTS", FS_ALREADY_EXISTS.0, 0xC820_44BE),
+            ("FS_NO_SPACE", FS_NO_SPACE.0, 0xC860_44D2),
             ("FS_NOT_IMPLEMENTED", FS_NOT_IMPLEMENTED.0, 0xD960_442C),
             ("UDS_WIRELESS_OFF", UDS_WIRELESS_OFF.0, 0xC941_1002),
         ] {
