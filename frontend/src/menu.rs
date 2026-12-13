@@ -612,7 +612,7 @@ fn label(field: Field, settings: &Settings, game: &GameSettings, profile: &Profi
             };
             return (row.name(), value.into());
         }
-        Field::AboveFilters => ("Up one folder", String::new()),
+        Field::AboveFilters => ("Previous folder", String::new()),
         Field::NoFilters => ("How to add filters", String::new()),
         Field::OwnScreens => ("Save for this game", if game.screens.is_some() { "On" } else { "Off" }.into()),
         Field::SetDefault => ("Set as default", if settings.screens == settings.default_screens() { "Saved" } else { "" }.into()),
@@ -877,7 +877,7 @@ fn help(field: Field, profile: &Profile) -> &str {
         Field::BuiltIn(1) => "The lines between a handheld screen's pixels.",
         Field::BuiltIn(_) => "The dark lines of an old TV.",
         Field::Filter(_) => "Some are slow on handhelds, watch the fps counter.",
-        Field::AboveFilters => "Back to the folder before.",
+        Field::AboveFilters => "Goes back one folder. B does the same.",
         Field::NoFilters if cfg!(target_os = "android") => "Import filters in the app: Settings > Display.",
         Field::NoFilters => "Put RetroArch's .glslp, .slangp, .glsl or .slang files in the filters folder, beside games.",
         Field::OwnScreens => "On keeps this game's own layout and filter. Off uses the default.",
