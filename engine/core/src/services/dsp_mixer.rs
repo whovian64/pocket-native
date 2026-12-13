@@ -165,56 +165,35 @@ pub struct Levels {
     limiter: bool,
 }
 
-/// the DSP's limiter, on while the title has it on: what would go past full
-/// scale turns the volume down at once to just reach it, and the volume comes
-/// back over about 80 ms, so loud parts keep their shape instead of clipping.
-#[derive(Debug, Clone, Copy)]
-pub struct Limiter {
-    gain: f32,
-}
-
-impl Default for Limiter {
-    fn default() -> Self {
-        Limiter { gain: 1.0 }
-    }
-}
-
-/// how much of the way back to full volume the limiter comes each sample.
-const RELEASE: f32 = 1.0 / (0.08 * 32728.0);
-
-impl Limiter {
-    fn gain(&mut self, [left, right]: [f32; 2]) -> f32 {
-        self.gain += (1.0 - self.gain) * RELEASE;
-        let peak = left.abs().max(right.abs());
-        if peak * self.gain > 32767.0 {
-            self.gain = 32767.0 / peak;
-        }
-        self.gain
-    }
+/// the DSP's soft clipping, on while the title has it on: a sample past
+/// three quarters of full scale bends towards full scale instead of being cut
+/// off there, each on its own, so nothing quieter changes.
+fn soft_clip(sample: f32) -> f32 {
+    const KNEE: f32 = 24576.0;
+    const ROOM: f32 = 32767.0 - KNEE;
+    let over = sample.abs() - KNEE;
+    if over <= 0.0 { sample } else { (KNEE + ROOM * (over / ROOM).tanh()).copysign(sample) }
 }
 
 /// what the speakers play of the voices' mixes, with what the title made
 /// of those it processes in their place.
-pub fn final_from(voices: &[VoiceMix], processed: [Option<QuadFrame>; 2], levels: Levels, limiter: &mut Limiter) -> Frame {
+pub fn final_from(voices: &[VoiceMix], processed: [Option<QuadFrame>; 2], levels: Levels) -> Frame {
     let mut mixes = mix(voices, [true, processed[0].is_none(), processed[1].is_none()]);
     for (mix, processed) in mixes[1..].iter_mut().zip(processed) {
         if let Some(processed) = processed {
             *mix = processed;
         }
     }
-    final_mix(&mixes, levels, limiter)
+    final_mix(&mixes, levels)
 }
 
 /// what the speakers play of the three intermediate mixes.
-fn final_mix(mixes: &[QuadFrame; 3], levels: Levels, limiter: &mut Limiter) -> Frame {
+fn final_mix(mixes: &[QuadFrame; 3], levels: Levels) -> Frame {
     let mut sums = [[0.0f32; 2]; FRAME_SAMPLES];
     for (volume, mix) in levels.volume.iter().zip(mixes) {
         downmix(&mut sums, mix, *volume, levels.output);
     }
-    sums.map(|pair| {
-        let gain = if levels.limiter { limiter.gain(pair) } else { 1.0 };
-        pair.map(|sample| ((sample * gain) as i32).clamp(-32768, 32767) as i16)
-    })
+    sums.map(|pair| pair.map(|sample| (if levels.limiter { soft_clip(sample) } else { sample } as i32).clamp(-32768, 32767) as i16))
 }
 
 /// puts what was played where the title can read it, in region write.
@@ -258,22 +237,19 @@ mod tests {
     fn the_output_clips_instead_of_wrapping() {
         let mixes = [[[30000, -30000, 0, 0]; FRAME_SAMPLES], [[10000, -10000, 0, 0]; FRAME_SAMPLES], [[0; 4]; FRAME_SAMPLES]];
         let levels = Levels { volume: [1.0, 1.0, 0.0], output: Output::Stereo, limiter: false };
-        assert_eq!(final_mix(&mixes, levels, &mut Limiter::default())[0], [32767, -32768]);
+        assert_eq!(final_mix(&mixes, levels)[0], [32767, -32768]);
     }
 
     #[test]
-    fn the_limiter_keeps_loud_parts_in_shape() {
-        // loud and half as loud in turn, past full scale
-        let loud = std::array::from_fn(|i| if i % 2 == 0 { [40000, 40000, 0, 0] } else { [20000, 20000, 0, 0] });
+    fn soft_clipping_bends_only_what_is_loud() {
+        let loud = std::array::from_fn(|i| [[40000, 30000, 20000][i % 3], -40000, 0, 0]);
         let mixes = [loud, [[0; 4]; FRAME_SAMPLES], [[0; 4]; FRAME_SAMPLES]];
         let mut levels = Levels { volume: [1.0, 0.0, 0.0], output: Output::Stereo, limiter: false };
-        let clipped = final_mix(&mixes, levels, &mut Limiter::default());
-        assert_eq!((clipped[10][0], clipped[11][0]), (32767, 20000));
+        assert_eq!(final_mix(&mixes, levels)[..3].iter().map(|pair| pair[0]).collect::<Vec<_>>(), [32767, 30000, 20000]);
         levels.limiter = true;
-        let limited = final_mix(&mixes, levels, &mut Limiter::default());
-        assert!(limited[10][0] <= 32767 && (limited[10][0] as f32 / limited[11][0] as f32 - 2.0).abs() < 0.01, "{:?}", &limited[10..12]);
-        // quiet enough to need none, the limiter changes nothing
-        let quiet = [[[1000, -2000, 0, 0]; FRAME_SAMPLES], [[0; 4]; FRAME_SAMPLES], [[0; 4]; FRAME_SAMPLES]];
-        assert_eq!(final_mix(&quiet, levels, &mut Limiter::default())[5], [1000, -2000]);
+        let soft = final_mix(&mixes, levels);
+        // under full scale, louder still louder, the quiet one as it was
+        assert!(soft[0][0] < 32767 && soft[0][0] > soft[1][0] && soft[1][0] > 24576 && soft[1][0] < 30000, "{:?}", &soft[..3]);
+        assert_eq!((soft[2][0], soft[0][1]), (20000, -soft[0][0]));
     }
 }

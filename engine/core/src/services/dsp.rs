@@ -81,7 +81,6 @@ pub struct DspState {
     /// the 24 voices the audio firmware plays.
     voices: super::dsp_voices::Voices,
     mixer: super::dsp_mixer::Mixer,
-    limiter: super::dsp_mixer::Limiter,
     /// what came out of the speakers since the frontend last took it.
     pub output: Vec<[i16; 2]>,
     /// the thread mixing frames, when there is one.
@@ -114,9 +113,8 @@ pub fn start_sound_thread(dsp: &mut DspState) {
     let (jobs, receiver) = std::sync::mpsc::channel::<Job>();
     let (done, frames) = std::sync::mpsc::channel();
     let spawned = std::thread::Builder::new().name("sound".into()).spawn(move || {
-        let mut limiter = super::dsp_mixer::Limiter::default();
         for (mixing, processed, levels) in receiver {
-            if done.send(super::dsp_mixer::final_from(&mixing, processed, levels, &mut limiter)).is_err() {
+            if done.send(super::dsp_mixer::final_from(&mixing, processed, levels)).is_err() {
                 return;
             }
         }
@@ -419,7 +417,7 @@ pub fn advance(system: &mut System) {
         }
         return;
     }
-    let frame = super::dsp_mixer::final_from(&mixing, processed, levels, &mut dsp.limiter);
+    let frame = super::dsp_mixer::final_from(&mixing, processed, levels);
     super::dsp_mixer::write_final(&mut system.memory, mixer, 1 - read, &frame);
     play(dsp, &frame);
 }
