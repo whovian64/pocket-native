@@ -582,6 +582,53 @@ pub(super) fn count_build(vertex: &str, fragment: &str, waited: std::time::Durat
 /// link into the next program that has the same one: programs share their
 /// vertex stages far more than not, and each was compiled anew. The objects
 /// belong to the context, shared with the GL thread's.
+/// true on Linux handhelds with under 2 GiB total RAM (e.g. 1 GiB RK3568
+/// devices), overridable with ZAKURO_LOW_RAM=0 or 1.
+pub(super) fn low_ram_handheld() -> bool {
+    static LOW: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *LOW.get_or_init(|| match std::env::var("ZAKURO_LOW_RAM").as_deref() {
+        Ok("1") => true,
+        Ok("0") => false,
+        _ => {
+            #[cfg(target_os = "linux")]
+            {
+                std::fs::read_to_string("/proc/meminfo")
+                    .ok()
+                    .and_then(|t| {
+                        t.lines()
+                            .find_map(|l| l.strip_prefix("MemTotal:")?.split_whitespace().next()?.parse::<u64>().ok())
+                    })
+                    .is_some_and(|kib| kib < 2_097_152)
+            }
+            #[cfg(not(target_os = "linux"))]
+            {
+                false
+            }
+        }
+    })
+}
+
+/// Ask glibc to return freed top-of-heap pages (such as Mesa's NIR/Bifrost
+/// compiler allocations) to the kernel instead of retaining them in arenas.
+pub(super) fn trim_glibc_heap() {
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    {
+        extern "C" {
+            fn malloc_trim(pad: usize) -> libc::c_int;
+        }
+        // SAFETY: glibc's malloc_trim(0) is thread-safe and only releases free heap pages.
+        unsafe {
+            malloc_trim(0);
+        }
+    }
+}
+
+static CLEAR_SHADERS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+pub(super) fn request_shader_cache_clear() {
+    CLEAR_SHADERS.store(true, std::sync::atomic::Ordering::Relaxed);
+}
+
 pub(super) const KEPT_SHADERS: usize = 512;
 
 thread_local! {
@@ -609,7 +656,8 @@ pub(super) fn keep_shader(gl: &glow::Context, stage: u32, source: &str, shader: 
         }
         SHADERS.with(|shaders| {
             let mut shaders = shaders.borrow_mut();
-            if shaders.len() >= KEPT_SHADERS {
+            let limit = if low_ram_handheld() { 32 } else { KEPT_SHADERS };
+            if shaders.len() >= limit {
                 for (_, old) in shaders.drain() {
                     gl.delete_shader(old);
                 }
@@ -883,20 +931,40 @@ impl Compiler {
                     // a driver that can compile in threads of its own may use as
                     // many as it likes for this context's programs
                     if gl.supported_extensions().contains("GL_KHR_parallel_shader_compile") {
+                        let driver_threads = std::env::var("ZAKURO_DRIVER_COMPILER_THREADS")
+                            .ok()
+                            .and_then(|v| v.parse::<u32>().ok())
+                            .unwrap_or(if low_ram_handheld() { 1 } else { u32::MAX });
                         // SAFETY: the context is current, the extension names it
-                        unsafe { gl.max_shader_compiler_threads(u32::MAX) };
-                        log::info!("the driver compiles this thread's shaders in threads of its own");
+                        unsafe { gl.max_shader_compiler_threads(driver_threads) };
+                        if driver_threads == u32::MAX {
+                            log::info!("the driver compiles this thread's shaders in threads of its own");
+                        } else {
+                            log::info!("low RAM: limiting driver shader compiler threads to {driver_threads}");
+                        }
                     }
                     let _ = ready.send(true);
                     // one job at a time off the shared queue, the lock let go
                     // before the build
                     while let Some(job) = received.take() {
+                        if CLEAR_SHADERS.swap(false, std::sync::atomic::Ordering::Relaxed) {
+                            SHADERS.with(|shaders| {
+                                for (_, old) in shaders.borrow_mut().drain() {
+                                    // SAFETY: context is current on this compiler thread
+                                    unsafe { gl.delete_shader(old) };
+                                }
+                            });
+                            trim_glibc_heap();
+                        }
                         let result = if job.preload && SKIP.load(std::sync::atomic::Ordering::Relaxed) {
                             Err(SKIPPED.to_owned())
                         } else {
                             let result = build_program(&gl, &job.vertex, &job.fragment, job.cached.as_deref());
                             // SAFETY: the context is current on this thread
                             unsafe { gl.finish() };
+                            if low_ram_handheld() {
+                                trim_glibc_heap();
+                            }
                             match result {
                                 // a list of thousands kept on the GPU fills a small one's driver
                                 Ok(program) if job.saved && job.cached.as_deref().is_some_and(std::path::Path::exists) => {
