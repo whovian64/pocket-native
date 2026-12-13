@@ -177,6 +177,8 @@ extern "C" fn on_signal(signal: libc::c_int, info: *mut libc::siginfo_t, context
         }
         line.text(b"\n");
         libc::write(LOG.load(Ordering::Relaxed), line.bytes.as_ptr() as *const libc::c_void, line.len);
+        // first, before reading anything that could fault again
+        zakuro_gpu::note_compiler_crash(LOG.load(Ordering::Relaxed), pc);
         if let Some(message) = abort_message() {
             let mut line = Line { bytes: [0; 512], len: 0 };
             line.text(b"abort message: ");
@@ -186,7 +188,6 @@ extern "C" fn on_signal(signal: libc::c_int, info: *mut libc::siginfo_t, context
         }
         #[cfg(target_arch = "aarch64")]
         frames(context.uc_mcontext.regs[29], context.uc_mcontext.sp);
-        zakuro_gpu::note_compiler_crash(LOG.load(Ordering::Relaxed), pc);
         // the handler before takes it from here, the signal coming again
         // as the instruction runs again, or as abort raises it once more
         let slot = SIGNALS.iter().position(|&s| s == signal).unwrap_or(0);
