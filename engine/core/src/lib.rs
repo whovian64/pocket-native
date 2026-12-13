@@ -64,6 +64,9 @@ pub struct Config {
     pub clock: Option<u64>,
     /// the play coins the shared extra data is made with.
     pub play_coins: u16,
+    /// folders laid over the game's RomFS in turn, a later one's files over
+    /// an earlier one's.
+    pub romfs_mods: Vec<std::path::PathBuf>,
 }
 
 impl Default for Config {
@@ -84,6 +87,7 @@ impl Default for Config {
             resolution: 1.0,
             clock: None,
             play_coins: services::fs::FIRST_PLAY_COINS,
+            romfs_mods: Vec::new(),
         }
     }
 }

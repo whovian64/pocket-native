@@ -9,6 +9,7 @@ pub mod ncch;
 pub mod ncsd;
 mod reader;
 pub mod romfs;
+pub mod overlay;
 pub mod romfs_build;
 
 use std::path::{Path, PathBuf};

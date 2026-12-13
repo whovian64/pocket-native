@@ -111,6 +111,8 @@ pub enum FileBacking {
     Host(PathBuf),
     /// read-only bytes generated in memory.
     Memory(Vec<u8>),
+    /// the game's RomFS with the mods over it.
+    Mods { size: u64 },
 }
 
 impl FileBacking {
@@ -119,6 +121,7 @@ impl FileBacking {
             FileBacking::RomImage { size, .. } => *size,
             FileBacking::Host(path) => host_archive::size_of(path),
             FileBacking::Memory(data) => data.len() as u64,
+            FileBacking::Mods { size } => *size,
         }
     }
 }
@@ -160,6 +163,8 @@ pub struct FsState {
     /// the tick each medium, the game's and the SD card, is busy until. a
     /// medium reads one request after another.
     pub busy_until: [u64; 2],
+    /// the game's RomFS with the mods over it, when there are mods.
+    pub mods: Option<std::sync::Arc<zakuro_fs::overlay::Overlay>>,
 }
 
 impl Default for FsState {
@@ -173,6 +178,7 @@ impl Default for FsState {
             directories: HashMap::new(),
             next_directory: 0,
             busy_until: [0; 2],
+            mods: None,
             priority: 0,
         }
     }
@@ -1100,9 +1106,12 @@ fn open_ncch_kind(system: &mut System, kind: u32) -> Option<u32> {
         SELF_NCCH_ROMFS | SELF_NCCH_UPDATE_ROMFS => {
             let romfs = title.romfs.as_ref()?;
             let size = title.ncch.romfs_size.saturating_sub(0x1000);
-            let backing = FileBacking::RomImage {
-                offset: romfs.base,
-                size,
+            let backing = match &system.services.fs.mods {
+                Some(mods) => FileBacking::Mods { size: mods.size() },
+                None => FileBacking::RomImage {
+                    offset: romfs.base,
+                    size,
+                },
             };
             log::debug!(
                 "fs: opened SelfNCCH RomFS at file offset 0x{:X}, {} MiB",
@@ -1158,6 +1167,18 @@ fn read_delay(length: u32) -> u64 {
     (u64::from(length) * 94 + 582_778).max(663_124)
 }
 
+/// keeps the order the game first reads each block of the ROM in.
+fn note_rom_blocks(start: usize, count: usize) {
+    let mut blocks = ROM_BLOCKS.lock().unwrap();
+    let (seen, order) = &mut *blocks;
+    let seen = seen.get_or_insert_with(HashSet::new);
+    for block in start / ROM_BLOCK..=(start + count.max(1) - 1) / ROM_BLOCK {
+        if seen.insert(block as u32) {
+            order.push(block as u32);
+        }
+    }
+}
+
 fn read_file(system: &mut System, file_id: u32, offset: u64, size: u32, dest: u32) -> u32 {
     let Some(file) = system.services.fs.files.get(&file_id).cloned() else {
         return 0;
@@ -1182,21 +1203,28 @@ fn read_file(system: &mut System, file_id: u32, offset: u64, size: u32, dest: u3
             };
             // copying through a temporary keeps the borrow of title from
             // overlapping the mutable borrow of memory.
-            {
-                let mut blocks = ROM_BLOCKS.lock().unwrap();
-                let (seen, order) = &mut *blocks;
-                let seen = seen.get_or_insert_with(HashSet::new);
-                for block in start / ROM_BLOCK..=(start + count.max(1) - 1) / ROM_BLOCK {
-                    if seen.insert(block as u32) {
-                        order.push(block as u32);
-                    }
-                }
-            }
+            note_rom_blocks(start, count);
             let started = std::time::Instant::now();
             let data = slice.to_vec();
             ROM_READS[0].fetch_add(started.elapsed().as_micros() as u64, std::sync::atomic::Ordering::Relaxed);
             ROM_READS[1].fetch_add(count as u64, std::sync::atomic::Ordering::Relaxed);
             system.memory.write_bytes(dest, &data);
+            count as u32
+        }
+        FileBacking::Mods { .. } => {
+            let (Some(mods), Some(title)) = (system.services.fs.mods.clone(), system.title.as_ref()) else {
+                return 0;
+            };
+            let image = title.image().data();
+            let mut data = vec![0u8; size as usize];
+            let count = mods.read(offset, &mut data, &mut |at, out| match image.get(at as usize..at as usize + out.len()) {
+                Some(slice) => {
+                    note_rom_blocks(at as usize, out.len());
+                    out.copy_from_slice(slice);
+                }
+                None => log::warn!("fs: read past the end of the ROM image"),
+            });
+            system.memory.write_bytes(dest, &data[..count]);
             count as u32
         }
         FileBacking::Host(path) => {

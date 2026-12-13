@@ -10,22 +10,22 @@ pub struct BuildFile {
 const INVALID: u32 = 0xFFFF_FFFF;
 
 /// one directory while the tree is being assembled.
-struct Dir {
-    name: String,
-    parent: usize,
-    children: Vec<usize>,
-    files: Vec<usize>,
+pub(crate) struct Dir {
+    pub(crate) name: String,
+    pub(crate) parent: usize,
+    pub(crate) children: Vec<usize>,
+    pub(crate) files: Vec<usize>,
     /// offset in the built metadata table, filled in during layout.
-    offset: u32,
+    pub(crate) offset: u32,
 }
 
 /// one file while the tree is being assembled.
-struct File {
-    name: String,
-    parent: usize,
-    data_offset: u64,
-    data_size: u64,
-    offset: u32,
+pub(crate) struct File {
+    pub(crate) name: String,
+    pub(crate) parent: usize,
+    pub(crate) data_offset: u64,
+    pub(crate) data_size: u64,
+    pub(crate) offset: u32,
 }
 
 /// builds a level-3 RomFS image containing files.
@@ -100,6 +100,15 @@ pub fn build(files: &[BuildFile]) -> Vec<u8> {
         dirs[parent].files.push(index);
     }
 
+    let mut out = lay_out(&mut dirs, &mut entries, false);
+    out.extend_from_slice(&data);
+    out
+}
+
+/// the header and the four tables for dirs and files whose data is already
+/// placed, padded to where the file data starts. A game's own images keep the
+/// root in the directory hash table, the system archives built here don't.
+pub(crate) fn lay_out(dirs: &mut [Dir], entries: &mut [File], hash_root: bool) -> Vec<u8> {
     // lay the metadata tables out so every entry knows its own offset before
     // anything has to write a sibling or child pointer to it.
     let mut dir_meta_size = 0u32;
@@ -126,8 +135,7 @@ pub fn build(files: &[BuildFile]) -> Vec<u8> {
         let first_child = dir.children.first().map_or(INVALID, |&c| dirs[c].offset);
         let first_file = dir.files.first().map_or(INVALID, |&f| entries[f].offset);
 
-        // the root is not in the hash table, nothing ever looks it up by name.
-        let next_hash = if index == 0 {
+        let next_hash = if index == 0 && !hash_root {
             INVALID
         } else {
             let bucket = hash(parent, &dir.name) as usize % dir_buckets;
@@ -173,7 +181,7 @@ pub fn build(files: &[BuildFile]) -> Vec<u8> {
     let file_meta_offset = file_hash_offset + file_hash_size;
     let file_data_offset = align_up(file_meta_offset + file_meta_size, 16);
 
-    let mut out = Vec::with_capacity(file_data_offset as usize + data.len());
+    let mut out = Vec::with_capacity(file_data_offset as usize);
     for value in [
         HEADER_SIZE,
         dir_hash_offset,
@@ -197,7 +205,6 @@ pub fn build(files: &[BuildFile]) -> Vec<u8> {
     }
     out.extend_from_slice(&file_meta);
     out.resize(file_data_offset as usize, 0);
-    out.extend_from_slice(&data);
     out
 }
 

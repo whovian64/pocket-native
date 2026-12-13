@@ -140,6 +140,13 @@ pub fn load(path: impl AsRef<std::path::Path>, mut config: Config) -> Result<Sys
         }
     }
 
+    if let Some(romfs) = title.romfs.as_ref().filter(|_| !system.config.romfs_mods.is_empty()) {
+        system.services.fs.mods = zakuro_fs::overlay::Overlay::new(romfs, &system.config.romfs_mods).map(std::sync::Arc::new);
+        match &system.services.fs.mods {
+            Some(mods) => log::info!("mods: {} files replaced, {} added", mods.replaced, mods.added),
+            None => log::info!("mods: nothing in {} folders", system.config.romfs_mods.len()),
+        }
+    }
     system.title = Some(title);
     Ok(system)
 }
