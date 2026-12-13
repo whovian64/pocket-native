@@ -1,63 +1,7 @@
 //! Gateway (Action Replay) codes, as Citra's and Azahar's cheat files hold
 //! them, run against the game's memory once a frame.
 
-/// what marks a cheat that is on in its file.
-const ENABLED: &str = "*citra_enabled";
-
-/// a cheat from the file: its name, whether the file has it on, its notes,
-/// its lines as the file has them, and the two words of each that reads as
-/// a code.
-#[derive(Debug, Clone, PartialEq, Default)]
-pub struct Cheat {
-    pub name: String,
-    pub enabled: bool,
-    pub notes: Vec<String>,
-    pub codes: Vec<String>,
-    pub lines: Vec<(u32, u32)>,
-}
-
-impl Cheat {
-    /// the same cheat but for being on or off.
-    pub fn same(&self, other: &Cheat) -> bool {
-        (&self.name, &self.notes, &self.codes) == (&other.name, &other.notes, &other.codes)
-    }
-}
-
-fn words(line: &str) -> Option<(u32, u32)> {
-    let (first, second) = line.split_once(char::is_whitespace)?;
-    Some((u32::from_str_radix(first, 16).ok()?, u32::from_str_radix(second.trim(), 16).ok()?))
-}
-
-/// the cheats in a file, read as Azahar reads them: "[name]", then
-/// "*citra_enabled" for one that is on, "*" and a note, and a code a line,
-/// two words in hex. a line that isn't one is kept, and skipped when it
-/// runs, and a cheat with no lines is left out.
-pub fn parse(text: &str) -> Vec<Cheat> {
-    let mut cheats = Vec::new();
-    let mut cheat = Cheat::default();
-    for line in text.trim_start_matches('\u{feff}').lines() {
-        let line = line.replace('\0', "");
-        let line = line.trim();
-        if line.len() >= 2 && line.starts_with('[') {
-            let name = line[1..].strip_suffix(']').unwrap_or(&line[1..]).trim().to_owned();
-            let done = std::mem::replace(&mut cheat, Cheat { name, ..Cheat::default() });
-            if !done.codes.is_empty() {
-                cheats.push(done);
-            }
-        } else if line == ENABLED {
-            cheat.enabled = true;
-        } else if let Some(note) = line.strip_prefix('*') {
-            cheat.notes.push(note.to_owned());
-        } else if !line.is_empty() {
-            cheat.lines.extend(words(line));
-            cheat.codes.push(line.to_owned());
-        }
-    }
-    if !cheat.codes.is_empty() {
-        cheats.push(cheat);
-    }
-    cheats
-}
+pub use recomp_abi::cheats::{fixed_writes, parse, Cheat, ENABLED};
 
 /// the file of the cheats, as Azahar writes one.
 pub fn file(cheats: &[Cheat]) -> String {

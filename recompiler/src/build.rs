@@ -32,6 +32,9 @@ pub struct Options<'a> {
     pub dir: Option<&'a Path>,
     /// C files of functions written by hand, see docs/overrides.md.
     pub overrides: Option<&'a Path>,
+    /// a built game's folder, whose code mods and code cheats that are on
+    /// go into the code.
+    pub mods: Option<&'a Path>,
     /// set from elsewhere to stop it.
     pub cancel: Option<&'a AtomicBool>,
 }
@@ -45,14 +48,19 @@ pub struct Generated {
 }
 
 /// writes the title at rom as C in the dir pick chooses, the overrides with
-/// it.
+/// it, and the code with the code mods in the game's folder mods.
 pub fn generate(
     rom: &Path,
     pick: impl FnOnce(&Title) -> PathBuf,
     overrides: Option<&Path>,
+    mods: Option<&Path>,
     events: &(dyn Fn(Event) + Sync),
 ) -> Result<Generated, String> {
-    let title = Title::load(rom).map_err(|error| format!("could not load {}, {error}", rom.display()))?;
+    let mut title = Title::load(rom).map_err(|error| format!("could not load {}, {error}", rom.display()))?;
+    let patch = match mods {
+        Some(folder) => code_mods(&mut title, folder, events)?,
+        None => None,
+    };
     let mut programs = crate::programs(&title).map_err(|error| format!("could not read the code, {error}"))?;
     let dir = pick(&title);
     let mut files = match overrides {
@@ -124,9 +132,38 @@ pub fn generate(
         write(&dir.join(&name), file.source.as_bytes())?;
         sources.push(name);
     }
+    match &patch {
+        Some((stamp, patch)) => {
+            write(&dir.join("mods.c"), abi::mods::source(*stamp, patch).as_bytes())?;
+            sources.push("mods.c".to_owned());
+        }
+        None => {
+            let _ = std::fs::remove_file(dir.join("mods.c"));
+        }
+    }
     let bytes = generated.iter().map(|(_, contents)| contents.len()).sum();
     events(Event::Generated { files: generated.len(), bytes, overrides: replaced.len() });
     Ok(Generated { title, dir, sources })
+}
+
+/// puts the code mods and code cheats on in a game's folder into the
+/// title's code, giving their stamp and the patch of what they changed,
+/// none when there are none.
+pub fn code_mods(title: &mut Title, folder: &Path, events: &(dyn Fn(Event) + Sync)) -> Result<Option<(u64, Vec<u8>)>, String> {
+    let text = title.exheader.text;
+    let text = text.address..text.address + text.num_pages * 0x1000;
+    let mods = abi::mods::CodeMods::find(folder, title.program_id(), &text)?;
+    if mods.is_empty() {
+        return Ok(None);
+    }
+    let original = title.code().map_err(|error| format!("could not read the code, {error}"))?;
+    let mut code = original.clone();
+    mods.apply(&mut code, &text)?;
+    let names: Vec<&str> = mods.patches.iter().map(|(name, _)| name.as_str()).chain(mods.cheats.iter().map(|(name, _)| name.as_str())).collect();
+    events(Event::Note(format!("with the code mods and code cheats on: {}", names.join(", "))));
+    let patch = abi::mods::diff(&original, &code);
+    title.patch_code(code);
+    Ok(Some((mods.stamp(), patch)))
 }
 
 /// recompiles the title at rom into a library and returns where it ended
@@ -135,7 +172,7 @@ pub fn build(rom: &Path, options: &Options, events: &(dyn Fn(Event) + Sync)) -> 
     compile::check()?;
     let stopped = || options.cancel.is_some_and(|cancel| cancel.load(Ordering::Relaxed));
     let pick = |title: &Title| options.dir.map(Path::to_owned).unwrap_or_else(|| cache_dir(title.program_id()));
-    let generated = generate(rom, pick, options.overrides, events)?;
+    let generated = generate(rom, pick, options.overrides, options.mods, events)?;
     if stopped() {
         return Err("stopped".to_owned());
     }
@@ -245,4 +282,66 @@ pub fn install(library: &Path, program_id: u64) -> Result<PathBuf, String> {
         .and_then(|_| std::fs::rename(&partial, &target))
         .map_err(|error| format!("could not install {}, {error}", target.display()))?;
     Ok(target)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// a bare executable partition whose code is words at 0x00100000, in a
+    /// page of its own.
+    fn cxi(words: &[u32]) -> Vec<u8> {
+        let mut image = vec![0u8; 0x1C00];
+        let put = |image: &mut Vec<u8>, at: usize, value: u32| image[at..at + 4].copy_from_slice(&value.to_le_bytes());
+        image[0x100..0x104].copy_from_slice(b"NCCH");
+        put(&mut image, 0x104, 0xE);
+        image[0x118..0x120].copy_from_slice(&0x0004_0000_0005_5D00u64.to_le_bytes());
+        image[0x18F] = 0x04 | 0x02;
+        put(&mut image, 0x1A0, 5);
+        put(&mut image, 0x1A4, 9);
+        for (at, value) in [(0x210, 0x0010_0000), (0x214, 1), (0x218, 0x1000), (0x220, 0x0010_1000), (0x230, 0x0010_1000)] {
+            put(&mut image, at, value);
+        }
+        image[0xA00..0xA05].copy_from_slice(b".code");
+        put(&mut image, 0xA0C, 0x1000);
+        for (i, &word) in words.iter().enumerate() {
+            put(&mut image, 0xC00 + i * 4, word);
+        }
+        image
+    }
+
+    /// the code mods on in the game's folder go into the code that is
+    /// translated, and the patch of them into the library's sources.
+    #[test]
+    fn code_mods_are_translated_and_carried() {
+        let dir = std::env::temp_dir().join(format!("recomp-build-mods-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let folder = dir.join("0004000000055D00");
+        std::fs::create_dir_all(folder.join("mods").join("one")).unwrap();
+        std::fs::create_dir_all(folder.join("cheats")).unwrap();
+        let rom = dir.join("game.cxi");
+        // mov r0, #0; bx lr, which the mod makes mov r0, #7 and the cheat
+        // mov r1, #9 after it
+        std::fs::write(&rom, cxi(&[0xE3A0_0000, 0xE12F_FF1E])).unwrap();
+        std::fs::write(folder.join("mods").join("one").join("code.ips"), b"PATCH\x00\x00\x00\x00\x04\x07\x00\xA0\xE3EOF").unwrap();
+        std::fs::write(folder.join("cheats").join("0004000000055D00.txt"), "[Code]\n*citra_enabled\n00100004 E3A01009\n00100008 E12FFF1E\n").unwrap();
+        let events = |_| {};
+        let generated = generate(&rom, |_| dir.join("c"), None, Some(&folder), &events).unwrap();
+        assert!(generated.sources.contains(&"mods.c".to_owned()));
+        let code = generated.title.code().unwrap();
+        assert_eq!(code[..12], [0x07, 0x00, 0xA0, 0xE3, 0x09, 0x10, 0xA0, 0xE3, 0x1E, 0xFF, 0x2F, 0xE1]);
+        let c: String = generated.sources.iter().filter(|name| name.starts_with("code")).map(|name| std::fs::read_to_string(dir.join("c").join(name)).unwrap()).collect();
+        assert!(c.contains("E3A00007") && c.contains("E3A01009"), "{c}");
+        let mods = std::fs::read_to_string(dir.join("c").join("mods.c")).unwrap();
+        let text = 0x0010_0000..0x0010_1000;
+        let stamp = abi::mods::CodeMods::find(&folder, 0x0004_0000_0005_5D00, &text).unwrap().stamp();
+        assert!(mods.contains(&format!("0x{stamp:016X}ull")));
+        // and with none on, none
+        std::fs::write(folder.join("mods").join("one").join("off"), b"").unwrap();
+        std::fs::remove_file(folder.join("cheats").join("0004000000055D00.txt")).unwrap();
+        let generated = generate(&rom, |_| dir.join("c"), None, Some(&folder), &events).unwrap();
+        assert!(!generated.sources.contains(&"mods.c".to_owned()) && !dir.join("c").join("mods.c").exists());
+        assert_eq!(generated.title.code().unwrap()[..4], [0x00, 0x00, 0xA0, 0xE3]);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 }

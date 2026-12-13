@@ -246,6 +246,8 @@ pub struct Title {
     pub exheader: ExHeader,
     /// where .code is in the dump, and how big.
     code: (u64, u64),
+    /// the code as code mods changed it, read in its place.
+    patched: Option<Vec<u8>>,
     pub romfs: Option<RomFs>,
 }
 
@@ -317,7 +319,7 @@ impl Title {
             .ok_or(Error("the ExeFS has no .code".into()))?;
 
         let romfs = if has_romfs { read_romfs(&mut file, romfs_offset, read).ok() } else { None };
-        Ok(Title { file: Mutex::new(file), program_id, exheader, code, romfs })
+        Ok(Title { file: Mutex::new(file), program_id, exheader, code, patched: None, romfs })
     }
 
     pub fn program_id(&self) -> u64 {
@@ -334,12 +336,20 @@ impl Title {
 
     /// the code, the three segments one after another, decompressed.
     pub fn code(&self) -> Result<Vec<u8>, Error> {
+        if let Some(patched) = &self.patched {
+            return Ok(patched.clone());
+        }
         let raw = self.read(self.code.0, self.code.1 as usize)?;
         let code = if self.exheader.compress_code { decompress(&raw)? } else { raw };
         if gba_virtual_console(&code) {
             return error("a GBA Virtual Console game: the 3DS runs these on its GBA hardware, there is no 3DS code to recompile");
         }
         Ok(code)
+    }
+
+    /// has code read as this from now on, the code mods' patched.
+    pub fn patch_code(&mut self, code: Vec<u8>) {
+        self.patched = Some(code);
     }
 
     /// the console's Mii parts (CFL_Res.dat), which a few titles carry among
