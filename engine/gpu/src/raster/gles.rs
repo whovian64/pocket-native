@@ -4042,15 +4042,29 @@ impl Gles {
 
     pub(crate) fn before_fill<M: GpuMemory>(&mut self, memory: &mut M, addr: u32, len: u32, _width: u32) -> Result<(), String> {
         let end = addr as u64 + len as u64;
+        static DROP_PARTIAL_COLOR: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let drop_color = *DROP_PARTIAL_COLOR.get_or_init(|| match std::env::var("ZAKURO_DROP_PARTIAL_FILL").as_deref() {
+            Ok("0") => false,
+            _ => true,
+        });
         let (dropped, partial): (Vec<usize>, Vec<usize>) = (0..self.surfaces.len())
             .filter(|&i| {
                 let s = &self.surfaces[i];
                 s.dirty_overlaps(addr, len) && (s.addr < addr || s.addr as u64 + s.size() as u64 > end)
             })
-            .partition(|&i| matches!(self.surfaces[i].kind, Kind::Depth(_)) && crate::fast_with(crate::speedup::CLEARS));
+            .partition(|&i| {
+                let s = &self.surfaces[i];
+                crate::fast_with(crate::speedup::CLEARS)
+                    && (matches!(s.kind, Kind::Depth(_))
+                        || (drop_color && matches!(s.kind, Kind::Color(_)) && s.addr == addr && len >= s.size() / 4))
+            });
         // a depth buffer a fill runs over in part is another buffer's memory
         // by now, its depth past the fill went with the frame that drew it:
-        // Smash clears its bottom screen over the top screen's depth
+        // Smash clears its bottom screen over the top screen's depth. Similarly,
+        // a framebuffer-sized fill starting at a color surface's base address
+        // (e.g. Yo-Kai Watch 2 clearing its 240x320 bottom screen over the
+        // 480x400 top screen at 0x1F244700) is reusing that VRAM rather than
+        // preserving the tail, avoiding a ~38 ms glReadPixels write_back every frame.
         for index in dropped {
             let s = &mut self.surfaces[index];
             s.shadow.resize(s.size() as usize, 0);
