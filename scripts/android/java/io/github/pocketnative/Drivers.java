@@ -380,7 +380,7 @@ final class Drivers {
         }
     }
 
-    private static String displayName(Context context, Uri uri) {
+    static String displayName(Context context, Uri uri) {
         try (Cursor cursor = context.getContentResolver().query(uri, new String[] {OpenableColumns.DISPLAY_NAME}, null, null, null)) {
             if (cursor != null && cursor.moveToFirst()) {
                 return new File(cursor.getString(0)).getName();
