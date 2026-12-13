@@ -837,7 +837,7 @@ fn help(field: Field, profile: &Profile) -> &str {
         Field::Cheat(_) => "Some cheats only work while a button is held.",
         Field::Import => "Adds new cheats from this file in the cheats folder.",
         Field::NoCheats => "Put Citra or Azahar cheat files here, named by title ID, then import.",
-        Field::Mod(index) if crate::mods::lock().list.get(index).is_some_and(|found| found.code) => CODE_HELP,
+        Field::Mod(index) if !crate::cheats::lock().live && crate::mods::lock().list.get(index).is_some_and(|found| found.code) => CODE_HELP,
         Field::Mod(_) => "Applies when the game restarts.",
         Field::NoMods => "Put each mod in its own folder here, with its romfs folder inside.",
         Field::Add => "Type or paste Gateway codes.",

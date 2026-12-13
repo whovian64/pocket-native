@@ -88,6 +88,9 @@ fn jump(out: &mut String, scope: &Scope, target: u32, thumb: bool) -> bool {
     false
 }
 
+/// where a source file says which of its functions stay apart.
+const APART: &str = "/* apart */\n";
+
 /// instructions per source file, so the files compile in parallel.
 const FILE_SIZE: usize = 20_000;
 
@@ -175,6 +178,8 @@ pub fn generate_with(units: &[Unit], overrides: &[Override], a64: bool) -> Vec<(
     let mut inner: Vec<u32> = Vec::new();
     let mut sources: Vec<String> = Vec::new();
     let mut source = String::new();
+    // the executable's functions in it, told apart before anything calls them
+    let mut apart = String::new();
     // the headers the file being written includes
     let mut included = BTreeSet::new();
     let mut size = 0;
@@ -182,6 +187,10 @@ pub fn generate_with(units: &[Unit], overrides: &[Override], a64: bool) -> Vec<(
     let mut modules = String::new();
     let mut originals = String::new();
     let mut original_headers = BTreeSet::new();
+    // the executable's code by the functions that run it, for the host to
+    // know which of them a change to it changes
+    let mut ranges: Vec<[u32; 3]> = Vec::new();
+    let mut replacing = String::new();
 
     for (index, unit) in units.iter().enumerate() {
         let prefix = if unit.module.is_some() { format!("m{index:03}_") } else { String::new() };
@@ -210,6 +219,10 @@ pub fn generate_with(units: &[Unit], overrides: &[Override], a64: bool) -> Vec<(
         for &item in &replaced {
             let Some(original) = names.insert(item.address, item.name.clone()) else { continue };
             let address = item.address & !1;
+            if unit.module.is_none() {
+                let home = containers.get(&address).copied().unwrap_or(address);
+                emit!(replacing, "    {{0x{:08X}u, 0x{:08X}u, {original}}},", item.address, home | item.address & 1);
+            }
             let at = if unit.module.is_some() { format!("{prefix}base + 0x{address:X}u") } else { format!("0x{address:08X}u") };
             emit!(originals, "static inline void {}(Context *ctx) {{", item.original);
             emit!(originals, "    ctx->r[15] = {at};");
@@ -274,10 +287,27 @@ pub fn generate_with(units: &[Unit], overrides: &[Override], a64: bool) -> Vec<(
 
         let include = format!("#include \"{header}\"\n\n");
         let mut written = 0;
+        for (&entry, function) in functions.iter().filter(|_| unit.module.is_none()) {
+            let home = key(entry, function.mode) | if translated.contains(&entry) { recomp_abi::live::TRANSLATED } else { 0 };
+            for &address in &function.instructions {
+                let size = match function.mode {
+                    Mode::Arm => 4,
+                    Mode::Thumb => {
+                        let half = |at| unit.program.text.read16(at).unwrap_or(0);
+                        crate::thumb::decode(half(address), Some(half(address + 2)), address).1
+                    }
+                };
+                match ranges.last_mut() {
+                    Some([_, end, last]) if *last == home && *end == address => *end += size,
+                    _ => ranges.push([address, address + size, home]),
+                }
+            }
+        }
         let mut starts: BTreeMap<u32, BTreeSet<u32>> = BTreeMap::new();
         for (&entry, function) in &functions {
             if source.is_empty() {
                 source.push_str("#include \"recomp.h\"\n#ifdef RECOMP_FASTMEM\n#undef RECOMP_VIEW\n#define RECOMP_VIEW(ctx) view\n#endif\n");
+                source.push_str(APART);
             }
             if included.insert(index) {
                 source.push_str(&include);
@@ -300,7 +330,7 @@ pub fn generate_with(units: &[Unit], overrides: &[Override], a64: bool) -> Vec<(
                 // every block taken, the C would only hand on what isn't
                 // its own: none of it, unless something calls it by name
                 if !needs_c && taken == resumable.labels && !names.values().any(|name| *name == c_name) && !replaced.iter().any(|item| item.address == entry) {
-                    text = text.replace(&format!("\tb {c_name}\n"), "\tb recomp_out\n");
+                    text = text.replace(&format!("\tb {c_name}\n"), "\tb recomp_out\n").replace(&format!("\t.long {c_name} - .\n"), "\t.long 0\n");
                     c = false;
                 }
                 assembly.last_mut().expect("a file to write into").push_str(&text);
@@ -308,11 +338,14 @@ pub fn generate_with(units: &[Unit], overrides: &[Override], a64: bool) -> Vec<(
                 written += function.instructions.len();
             }
             if c {
+                if unit.module.is_none() {
+                    emit!(apart, "RECOMP_APART void {}(Context *ctx);", name(&prefix, entry, function.mode == Mode::Thumb));
+                }
                 write_function(&mut source, unit.program, &scope, entry, resumable);
                 size += function.instructions.len();
             }
             if size >= FILE_SIZE {
-                sources.push(std::mem::take(&mut source));
+                sources.push(std::mem::take(&mut source).replacen(APART, &std::mem::take(&mut apart), 1));
                 included.clear();
                 size = 0;
             }
@@ -361,10 +394,19 @@ pub fn generate_with(units: &[Unit], overrides: &[Override], a64: bool) -> Vec<(
         emit!(tables, "}};\n");
     }
     if !source.is_empty() {
-        sources.push(source);
+        sources.push(source.replacen(APART, &apart, 1));
     }
 
+    if !replacing.is_empty() {
+        emit!(tables, "#ifdef __ELF__\nRECOMP_EXPORT const Replaced recomp_replaced[] = {{\n{replacing}    {{0, 0, 0}},\n}};\n#endif");
+    }
+    files.push(("ranges.c".to_owned(), recomp_abi::live::source(&ranges)));
+
     if a64 {
+        // the way out of a translated function the host took out
+        if let Some(first) = assembly.first_mut().filter(|_| !inner.is_empty()) {
+            first.push_str(a64::TAKEN_OUT);
+        }
         // what the assembly of a function the C isn't written for hands on
         emit!(tables, "void recomp_out(Context *ctx) {{\n    CALL(recomp_call);\n}}\n");
         // the translated function at an address of the executable, the way in

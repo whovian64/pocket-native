@@ -162,6 +162,22 @@ const DEPTH_LIMIT: u32 = 2048;
 /// A32 condition codes as A64 writes them, in the same order.
 const CONDITIONS: [&str; 14] = ["eq", "ne", "hs", "lo", "mi", "pl", "vs", "vc", "hi", "ls", "ge", "lt", "gt", "le"];
 
+/// where the host leads a translated function it took out, whose way in
+/// from the others comes here with its address in w22: everything back to
+/// the context, and out to the host for it to go on from there.
+pub const TAKEN_OUT: &str = "\t.globl recomp_taken_out
+\t.type recomp_taken_out, %function
+\t.p2align 4
+recomp_taken_out:
+\tpn_flush_inline
+\tstr w22, [x19, #60]
+\tmov w16, #3
+\tstr w16, [x19, #76]
+\tmov x26, #0
+\tret
+\t.size recomp_taken_out, .-recomp_taken_out
+";
+
 /// the name of a function's assembly.
 pub fn name(prefix: &str, entry: u32) -> String {
     format!("{prefix}a_{entry:08X}")
@@ -2295,6 +2311,13 @@ pub fn write(out: &mut String, program: &Program, entry: u32, function: &Functio
     emit!(out, "\t.hidden {name}");
     emit!(out, "\t.type {name}, %function");
     emit!(out, "\t.p2align 4");
+    let inner = format!("{prefix}b_{entry:08X}");
+    if !w.relative {
+        // the function's other ways in, for the host to take it out by, see
+        // live.rs
+        emit!(out, "\t.long {c_name} - .");
+        emit!(out, "\t.long {inner} - .");
+    }
     emit!(out, "{name}:");
     // in at the entry, anywhere else translated through the blocks' tree,
     // the rest the C's. a module's base, in w1 till then, goes in w27 once
@@ -2317,7 +2340,6 @@ pub fn write(out: &mut String, program: &Program, entry: u32, function: &Functio
     }
     emit!(out, "\tpn_reload");
     emit!(out, "\tb {}", w.block(entry));
-    let inner = format!("{prefix}b_{entry:08X}");
     emit!(out, "\t.globl {inner}");
     emit!(out, "\t.hidden {inner}");
     emit!(out, "\t.type {inner}, %function");

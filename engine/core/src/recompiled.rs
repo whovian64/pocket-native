@@ -7,11 +7,13 @@
 use std::cell::Cell;
 use std::ffi::c_void;
 use std::path::Path;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{PoisonError, RwLock};
 
 use recomp_abi::{Code, Context, Host, EXIT_BUDGET, EXIT_SVC, EXIT_UNWIND};
 use zakuro_cpu::{Bus, Cpu, Exit};
 
+use crate::live::Taken;
 use crate::memory::Memory;
 use crate::System;
 
@@ -38,6 +40,10 @@ pub struct Library {
     /// it starts over when that is behind.
     placings: AtomicU64,
     seen: [AtomicU64; 3],
+    /// the functions the interpreter runs instead, whose code changed, and
+    /// whether there are any.
+    taken: RwLock<Taken>,
+    any_taken: AtomicBool,
 }
 
 // SAFETY: each core reads and fills its own found only; the code's tables
@@ -350,9 +356,46 @@ impl Library {
             found: [Library::nothing_found(), Library::nothing_found(), Library::nothing_found()],
             placings: AtomicU64::new(0),
             seen: [AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0)],
+            taken: RwLock::default(),
+            any_taken: AtomicBool::new(false),
         }
     }
 
+    /// whether the library says which code its functions came from.
+    pub fn knows_code(&self) -> bool {
+        self.code.knows_code()
+    }
+
+    /// leaves the functions with code in changed to the interpreter, also
+    /// the ones it has already or them alone, and how many it has then.
+    /// none of the library's code may be running.
+    pub(crate) fn take_out(&self, changed: &[std::ops::Range<u32>], also: bool) -> Result<usize, String> {
+        let mut taken = self.taken.write().unwrap_or_else(PoisonError::into_inner);
+        let mut homes = self.code.homes(changed);
+        if also {
+            if homes.is_subset(taken.homes()) {
+                return Ok(taken.homes().len());
+            }
+            homes.extend(taken.homes());
+        }
+        let (count, before) = (homes.len(), taken.homes().len());
+        let done = taken.set(&self.code, homes);
+        self.any_taken.store(!taken.codes.is_empty(), Ordering::Release);
+        self.placings.fetch_add(1, Ordering::Release);
+        if count != before {
+            log::log!(if also { log::Level::Debug } else { log::Level::Info }, "{count} functions changed since the game was built, the interpreter runs them");
+        }
+        done.map(|()| count)
+    }
+
+    /// whether the library has code for address that is taken out.
+    pub fn taken_out(&self, address: u32) -> bool {
+        self.any_taken.load(Ordering::Acquire) && self.code.lookup(address).is_some_and(|code| self.is_taken(code))
+    }
+
+    fn is_taken(&self, code: Code) -> bool {
+        self.taken.read().unwrap_or_else(PoisonError::into_inner).codes.contains(&(code as usize))
+    }
 
     /// every slot of found empty, an address no code starts at in each.
     fn nothing_found() -> Box<[Found]> {
@@ -390,7 +433,10 @@ impl Library {
         match slot.get() {
             (seen, code) if seen == address => code,
             _ => {
-                let code = self.code.lookup(address);
+                let mut code = self.code.lookup(address);
+                if self.any_taken.load(Ordering::Acquire) {
+                    code = code.filter(|&code| !self.is_taken(code));
+                }
                 slot.set((address, code));
                 code
             }

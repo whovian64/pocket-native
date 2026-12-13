@@ -5,6 +5,7 @@
 //! the cheat files that some of them come from.
 
 pub mod cheats;
+pub mod live;
 pub mod mods;
 
 use std::ffi::{c_char, c_void, CStr};
@@ -186,6 +187,12 @@ pub struct Library {
     /// the modules it was translated from, by name, with their hashes, none
     /// in a library from before the list.
     module_hashes: Option<Vec<(String, u64)>>,
+    /// the code its functions came from, see [live], none in a library from
+    /// before that, those written by hand, and the way out of translated
+    /// ones.
+    ranges: Option<(*const [u32; 3], usize)>,
+    replaced: *const live::Replaced,
+    taken_out: usize,
     /// the library the tables are in, none when they are linked in.
     #[cfg(feature = "load")]
     _library: Option<libloading::Library>,
@@ -227,6 +234,11 @@ impl Library {
                     Some((name.to_owned(), u64::from_str_radix(hash, 16).ok()?))
                 }).collect());
             }
+            if let (Ok(ranges), Ok(count)) = (symbol(b"recomp_ranges"), symbol(b"recomp_range_count")) {
+                code.ranges = Some((ranges as *const [u32; 3], *(count as *const u32) as usize));
+                code.replaced = symbol(b"recomp_replaced").map_or(std::ptr::null(), |replaced| replaced as *const live::Replaced);
+                code.taken_out = symbol(b"recomp_taken_out").map_or(0, |out| out as usize);
+            }
             code._library = Some(library);
             Ok(code)
         }
@@ -256,6 +268,40 @@ impl Library {
         self.module_hashes.as_ref()?.iter().find(|(module, _)| module == name).map(|&(_, hash)| hash)
     }
 
+    /// whether the library says which code its functions came from, so that
+    /// the host can change it while the game runs.
+    pub fn knows_code(&self) -> bool {
+        self.ranges.is_some()
+    }
+
+    /// the functions with code in changed, the guest's addresses in order.
+    pub fn homes(&self, changed: &[std::ops::Range<u32>]) -> std::collections::BTreeSet<u32> {
+        // SAFETY: the table lives as long as the library does
+        self.ranges.map(|(ranges, count)| live::homes(unsafe { std::slice::from_raw_parts(ranges, count) }, changed)).unwrap_or_default()
+    }
+
+    /// every way into a function that homes gave, those written by hand for
+    /// code of it too.
+    pub fn ways_in(&self, home: u32) -> Vec<live::WayIn> {
+        let code = |address: u32| self.entries().binary_search_by_key(&address, |entry| entry.address).ok().map(|i| self.entries()[i].code);
+        // SAFETY: home is the library's, and its entry point the function
+        let mut ways = code(live::entry(home)).map_or_else(Vec::new, |code| unsafe { live::ways_in(home, code, self.taken_out) });
+        let mut at = self.replaced;
+        while !at.is_null() {
+            // SAFETY: the table ends with one that has no code
+            let (replaced, next) = unsafe { (&*at, at.add(1)) };
+            let Some(original) = replaced.original else { break };
+            if replaced.home == live::entry(home) {
+                ways.push(live::WayIn::Code(original as usize));
+                ways.extend(code(replaced.address).map(|code| live::WayIn::Code(code as usize)));
+            }
+            at = next;
+        }
+        ways.sort_unstable();
+        ways.dedup();
+        ways
+    }
+
     /// the code linked into the program.
     pub fn linked(linked: &Linked) -> Result<Library, String> {
         if !(OLDEST_ABI..=ABI_MODS).contains(&linked.abi) {
@@ -270,6 +316,9 @@ impl Library {
             fastmem: false,
             mods: None,
             module_hashes: None,
+            ranges: None,
+            replaced: std::ptr::null(),
+            taken_out: 0,
             #[cfg(feature = "load")]
             _library: None,
         })

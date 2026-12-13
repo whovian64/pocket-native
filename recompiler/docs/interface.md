@@ -42,6 +42,10 @@ Zakuro does it on its own.
 | `recomp_entries` | `const Entry[]` | The executable's entries |
 | `recomp_module_count` | `const uint32_t` | Number of modules |
 | `recomp_modules` | `const Module[]` | One per CRO module |
+| `recomp_range_count` | `const uint32_t` | Number of ranges, on ELF systems |
+| `recomp_ranges` | `const uint32_t[][3]` | Which guest code each function came from |
+| `recomp_replaced` | `const Replaced[]` | The functions written by hand, up to one with no `original` |
+| `recomp_taken_out` | `void (void)` | The way out of a translated function, with AArch64 assembly |
 
 Check `recomp_abi` first, and refuse to run the library when it is not the
 version you were written for. The version goes up whenever the layout of any
@@ -71,6 +75,28 @@ This matters because the host sometimes returns to an address whose C frame is
 already gone, after an unwind or an svc (see below). Several entries can share
 one `code`, because a function dispatches internally to the right place from
 `r[15]`.
+
+### Ranges
+
+A host that changes the executable's code while the library runs, for a
+cheat or a mod, has to stop the functions that code became. Each range is
+the first address of a piece of guest code, the one after its last, and the
+function it went into, as its entry's `address` has it. Bit 1 is set on an
+ARM function that was translated to AArch64 assembly.
+
+Such a function is never inlined, and nothing is assumed of it where it is
+called, so a host can write a jump over its start and interpret the guest's
+code in its place. Functions call each other directly, so leaving it out of
+the lookup isn't enough. A translated one has two more ways in, which the
+two 32-bit offsets right before its code lead to, counted from where each of
+them is: its C twin, or 0 for none, and the entry other translated functions
+call it through, which has to leave through `recomp_taken_out` with the
+function's address in `w22`.
+
+A range covers instructions only. Literals and jump tables are read from
+guest memory as the code runs, so those can change freely.
+`recomp_abi::live` and `engine/core/src/live.rs` do all of this for Pocket
+Native.
 
 ### Modules
 

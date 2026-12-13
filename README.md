@@ -280,13 +280,15 @@ game > Mods** turns each one on or off, from the next start of the game.
 On Android, Import mod on the game's page picks the mod's folder.
 
 A mod's `code.ips` (beside its `romfs`, or in `exefs/`) changes the
-game's code, so it only goes in when the game is built: build or rebuild
-it on the PC after turning one on or off. The game keeps running the code
-it was built with, and says so at the start when the mods on have
-changed since. A mod's own modules, `.cro` files in its `romfs`, get
-built in the same way. A `code.ips` that doesn't fit the game, one made
-for another version of it say, is left out, and the build and `log.txt`
-say why, so you can send us that line.
+game's code. It goes in when the game starts, with no rebuild: the parts
+it changes run interpreted and the rest stays recompiled. That's slower
+for those parts, so if a mod that changes a lot of code slows your game
+down, rebuild the game with the mod on and its code gets recompiled too,
+and so do a mod's own modules, `.cro` files in its `romfs`. Games built
+with 0.6.6 or before need one rebuild first, and say so at the start. A
+`code.ips` that doesn't fit the game, one made for another version of it
+say, is left out, and the build and `log.txt` say why, so you can send us
+that line.
 
 **amiibo.** Dumps of your own amiibo, the `.bin` files, go in an `amiibo`
 folder beside `games` (`pocket-native/amiibo/`), or Import amiibo on the
@@ -304,11 +306,10 @@ folder, in a `cheats` folder beside `games` (`pocket-native/cheats/` on a
 Linux handheld), then pick **This game > Cheats > Import cheats**. It
 adds the ones the game doesn't have yet and leaves the rest, on or off,
 as they are. A `cheats.txt` put in the game's folder is taken in when
-the game starts. Codes that write into the game's own code go in when
-the game is built, like a mod's `code.ips`, so rebuild it after turning
-one on or off. Ones that only write there under a condition, or from
-an offset or a pointer, don't do anything here, since that code runs
-recompiled; the menu marks them.
+the game starts. Codes that write into the game's own code work right
+away too, also ones under a condition, like a button held. Only games
+built with 0.6.6 or before need one rebuild first; the menu marks those
+codes there.
 
 **Add cheats** takes codes typed or pasted in, either codes alone, which
 it asks a name for (Cheat 1 if left blank), or a cheat file's text with

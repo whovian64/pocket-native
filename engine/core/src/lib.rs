@@ -5,6 +5,7 @@ pub mod cheats;
 pub mod cro;
 pub mod dual;
 pub mod hints;
+pub mod live;
 pub mod kernel;
 pub mod loader;
 pub mod memory;
@@ -520,7 +521,7 @@ impl System {
                 let (pc, thumb) = (self.cpu.regs[15], self.cpu.cpsr.thumb);
                 interpreted_at(pc | thumb as u32);
                 if let (Some(hints), Some(library)) = (&mut self.hints, &self.recompiled) {
-                    if !library.has_code(pc | thumb as u32) && hints.interpreted(pc, thumb) && self.hints_logged < 300 {
+                    if !library.has_code(pc | thumb as u32) && !library.taken_out(pc | thumb as u32) && hints.interpreted(pc, thumb) && self.hints_logged < 300 {
                         self.hints_logged += 1;
                         let before = self.history[(self.history_index + HISTORY_LENGTH - 2) % HISTORY_LENGTH];
                         let (left, why, thread) = self.library_left;

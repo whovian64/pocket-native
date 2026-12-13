@@ -31,8 +31,13 @@ pub struct Cheats {
     /// the file's bytes were not UTF-8, each kept as a character.
     latin1: bool,
     /// the game's code, which cheats written into do nothing but what a
-    /// build puts there.
+    /// build puts there, unless the engine can change the code as it runs.
     pub(crate) code: Range<u32>,
+    pub(crate) live: bool,
+    /// the mods' patches the game started with, and whether the cheats that
+    /// write into its code may have changed since it last had them.
+    patches: Vec<(String, Vec<u8>)>,
+    changed: bool,
     pub list: Vec<Cheat>,
     pub imported: Option<Imported>,
     /// cheats typed in, waiting for a name or to be added, and what the
@@ -125,7 +130,7 @@ fn read(path: &Path) -> std::io::Result<(Vec<Cheat>, bool)> {
 }
 
 impl Cheats {
-    pub const NONE: Cheats = Cheats { file: None, imports: Vec::new(), latin1: false, code: 0..0, list: Vec::new(), imported: None, adding: None, added: None };
+    pub const NONE: Cheats = Cheats { file: None, imports: Vec::new(), latin1: false, code: 0..0, live: false, patches: Vec::new(), changed: false, list: Vec::new(), imported: None, adding: None, added: None };
 
     /// the cheats of the game whose data folder this is. the cheats.txt
     /// before is taken in, and the switches the menu kept in the game's
@@ -145,7 +150,7 @@ impl Cheats {
             }
         }
         imports.push(before.clone());
-        let mut cheats = Cheats { file: Some(file.clone()), imports, latin1: false, code, list: Vec::new(), imported: None, adding: None, added: None };
+        let mut cheats = Cheats { file: Some(file.clone()), imports, latin1: false, code, live: false, patches: Vec::new(), changed: false, list: Vec::new(), imported: None, adding: None, added: None };
         match read(&file) {
             Ok((list, latin1)) => (cheats.list, cheats.latin1) = (list, latin1),
             Err(error) => {
@@ -223,27 +228,36 @@ impl Cheats {
     /// whether a cheat writes into the game's code where a build can't put
     /// it, under a condition or after an offset, which does nothing.
     pub fn writes_code(&self, index: usize) -> bool {
-        self.list.get(index).is_some_and(|cheat| {
+        !self.live && self.list.get(index).is_some_and(|cheat| {
             let built: Vec<usize> = cheats::fixed_writes(&cheat.lines).into_iter().filter(|(_, address, _)| self.code.contains(address)).map(|(line, ..)| line).collect();
             let rest: Vec<(u32, u32)> = cheat.lines.iter().enumerate().filter(|(line, _)| !built.contains(line)).map(|(_, &line)| line).collect();
             cheats::writes_into(&rest, &self.code)
         })
     }
 
-    /// whether a cheat writes into the game's code where a build puts it.
+    /// whether a cheat writes into the game's code where only a build puts
+    /// it.
     pub fn builds_code(&self, index: usize) -> bool {
-        self.list.get(index).is_some_and(|cheat| !mods::writes(cheat, &self.code).is_empty())
+        !self.live && self.list.get(index).is_some_and(|cheat| !mods::writes(cheat, &self.code).is_empty())
     }
 
-    /// the code mods and code cheats on in the game's folder.
-    pub fn code_mods(&self, folder: &Path) -> Result<CodeMods, String> {
-        Ok(CodeMods::new(mods::patches(folder)?, &self.list, &self.code).with_modules(mods::modules(folder)?))
+    /// the code mods and code cheats on in the game's folder, as it starts.
+    pub fn code_mods(&mut self, folder: &Path) -> Result<CodeMods, String> {
+        self.patches = mods::patches(folder)?;
+        Ok(CodeMods::new(self.patches.clone(), &self.list, &self.code).with_modules(mods::modules(folder)?))
+    }
+
+    /// the same with the cheats on now, the mods those it started with, if
+    /// a cheat was switched since the last time.
+    pub fn changed_code(&mut self) -> Option<CodeMods> {
+        (std::mem::take(&mut self.changed) && self.live).then(|| CodeMods::new(self.patches.clone(), &self.list, &self.code))
     }
 
     /// a cheat on or off, in its file at once.
     pub fn switch(&mut self, index: usize) {
         let Some(cheat) = self.list.get_mut(index) else { return };
         cheat.enabled = !cheat.enabled;
+        self.changed |= !mods::writes(cheat, &self.code).is_empty();
         if let Err(error) = self.save() {
             log::warn!("could not save {}, {error}", self.file_name());
         }
@@ -279,6 +293,7 @@ impl Cheats {
         if let (Some((path, list)), Imported::Added(_)) = (before, imported) {
             self.forget(&path, &list);
         }
+        self.changed |= added > 0;
         log::info!("cheats imported, {imported:?}, {} now", self.list.len());
         self.imported = Some(imported);
         imported
@@ -463,6 +478,15 @@ mod tests {
         assert_eq!(loaded.list.iter().map(|cheat| (cheat.name.as_str(), cheat.enabled)).collect::<Vec<_>>(), [("Max money", true), ("Code patch", false), ("All items", true)]);
         assert_eq!(loaded.list[0].lines, [(0x0812_3456, 0x0098_967F)]);
         assert_eq!((0..3).map(|index| (loaded.writes_code(index), loaded.builds_code(index))).collect::<Vec<_>>(), [(false, false), (false, true), (false, false)]);
+        // in an engine that changes the code as it runs, switching one that
+        // writes there has it do so, once
+        let mut live = Cheats { live: true, ..loaded };
+        assert!(!live.builds_code(1));
+        live.switch(0);
+        assert_eq!(live.changed_code(), None);
+        live.switch(1);
+        assert_eq!(live.changed_code().unwrap().cheats, [("Code patch".to_owned(), vec![(0x0010_1000, vec![0x01, 0x00, 0xA0, 0xE3])])]);
+        assert_eq!(live.changed_code(), None);
         std::fs::remove_dir_all(root).unwrap();
     }
 

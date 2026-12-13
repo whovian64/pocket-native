@@ -275,39 +275,40 @@ pub fn run(mut args: Vec<String>) {
     sound::play(samples);
     // cheats/<title id>.txt in the game's folder, as Citra and Azahar keep them
     let code = system.title.as_ref().map_or(0..0, |title| title.exheader.text.address..title.exheader.text.address + title.exheader.text.num_pages * 0x1000);
-    let (cheats, switched) = cheats::Cheats::load(&data, title_id, code, &mut game.cheats);
+    let (mut cheats, switched) = cheats::Cheats::load(&data, title_id, code, &mut game.cheats);
     if switched {
         settings::save(&game_path, &game);
     }
+    cheats.live = system.code_changes();
     if !cheats.list.is_empty() {
         let on = cheats.list.iter().filter(|cheat| cheat.enabled).count();
         let code = (0..cheats.list.len()).filter(|&index| cheats.writes_code(index)).count();
         let built = (0..cheats.list.len()).filter(|&index| cheats.builds_code(index)).count();
         log::info!("{} cheats in {}, {on} on, {built} patching the game's code in its build, {code} writing into it with no effect", cheats.list.len(), cheats.file_name());
     }
-    // the code mods and code cheats on, against those the code was built
-    // with, which it runs with until it is built again
+    // the code mods and code cheats on put in the game's code, which a
+    // library from before the engine could runs without, until it is built
+    // again with them
+    let folder = std::path::absolute(&data).unwrap_or_else(|_| data.clone());
     let mut mods_note = None;
-    if let Some(library) = &system.recompiled {
-        let built = library.code_mods().map_or(0, |(stamp, _)| stamp);
-        let folder = std::path::absolute(&data).unwrap_or_else(|_| data.clone());
-        match cheats.code_mods(folder.parent().unwrap_or(&folder)) {
-            Ok(mut now) => {
-                // the ones that don't fit the game's code, which its build left out too
-                let code = (!now.patches.is_empty() || !now.cheats.is_empty()).then(|| system.title.as_ref().map(|title| title.code())).flatten();
-                if let Some(Ok(mut code)) = code {
-                    for line in now.apply(&mut code, &cheats.code) {
-                        log::warn!("{line}. The game runs without it; if that's wrong, report it with this line.");
-                        mods_note = Some(LEFT_OUT_NOTE);
-                    }
-                }
-                if now.stamp() != built {
-                    log::warn!("the code mods and code cheats on, {:016X}, aren't those the code was built with, {built:016X}: build the game again for them", now.stamp());
-                    mods_note = Some(MODS_NOTE);
+    match cheats.code_mods(folder.parent().unwrap_or(&folder)) {
+        Ok(mut now) => {
+            let built = system.recompiled.as_ref().and_then(|library| library.code_mods()).map_or(0, |(stamp, _)| stamp);
+            let code = !now.patches.is_empty() || !now.cheats.is_empty();
+            if cheats.live && (code || built != 0) {
+                (mods_note, cheats.live) = change_code(&mut system, &mut now, &cheats.code, true);
+            } else if code {
+                // the ones that don't fit the code, which its build left out
+                if let Some(Ok(mut code)) = system.title.as_ref().map(|title| title.code()) {
+                    mods_note = left_out(now.apply(&mut code, &cheats.code));
                 }
             }
-            Err(error) => log::warn!("could not read the code mods, {error}"),
+            if !cheats.live && system.recompiled.is_some() && now.stamp() != built {
+                log::warn!("the code mods and code cheats on, {:016X}, aren't those the code was built with, {built:016X}: build the game again for them", now.stamp());
+                mods_note = Some(MODS_NOTE);
+            }
         }
+        Err(error) => log::warn!("could not read the code mods, {error}"),
     }
     cheats::set(cheats);
     amiibo::load(&data);
@@ -785,14 +786,23 @@ pub fn run(mut args: Vec<String>) {
                 }
             }
         }
-        if probe.is_some() && script.is_empty() {
-            system.set_input(InputState { buttons: probe::Probe::buttons(frame_number), ..Default::default() });
+        let input = if probe.is_some() && script.is_empty() {
+            InputState { buttons: probe::Probe::buttons(frame_number), ..Default::default() }
         } else if script.is_empty() {
-            system.set_input(InputState { buttons, circle_x, circle_y, c_stick_x, c_stick_y, touch: touching.then_some((cursor.0 as u16, cursor.1 as u16)), tilt, motion: motion.filter(|_| tilt == (0.0, 0.0)) });
+            InputState { buttons, circle_x, circle_y, c_stick_x, c_stick_y, touch: touching.then_some((cursor.0 as u16, cursor.1 as u16)), tilt, motion: motion.filter(|_| tilt == (0.0, 0.0)) }
         } else {
-            system.set_input(scripted_input(&script, frame_number));
+            scripted_input(&script, frame_number)
+        };
+        let pad = input.buttons.bits();
+        system.set_input(input);
+        // a cheat that writes into the code switched in the menu
+        let switched = cheats::lock().changed_code();
+        if let Some(mut now) = switched {
+            let code = cheats::lock().code.clone();
+            let (note, done) = change_code(&mut system, &mut now, &code, false);
+            mods_note = if done { note } else { Some(MODS_NOTE) };
         }
-        cheats::run(&mut system.memory, buttons.bits());
+        cheats::run(&mut system.cheat_space(), pad);
         if let Some((from, frames)) = host_profile {
             if frame_number == from {
                 profiler::start();
@@ -1105,6 +1115,28 @@ enum Typing {
     Name,
     Cheats,
     CheatName,
+}
+
+/// the mods and cheats left out of the game's code, in the log, and what
+/// the screen says of them.
+fn left_out(lines: Vec<String>) -> Option<&'static str> {
+    for line in &lines {
+        log::warn!("{line}. The game runs without it; if that's wrong, report it with this line.");
+    }
+    (!lines.is_empty()).then_some(LEFT_OUT_NOTE)
+}
+
+/// puts the code mods and cheats in now into the game's code: what the
+/// screen says then, and whether it could.
+fn change_code(system: &mut System, now: &mut zakuro_core::mods::CodeMods, text: &std::ops::Range<u32>, starting: bool) -> (Option<&'static str>, bool) {
+    let mut lines = Vec::new();
+    match system.change_code(starting, |code| lines = now.apply(code, text)) {
+        Ok(_) => (left_out(lines), true),
+        Err(error) => {
+            log::warn!("could not change the game's code, {error}");
+            (left_out(lines), false)
+        }
+    }
 }
 
 /// the keyboard for cheat codes or a cheat file's text, from what was typed

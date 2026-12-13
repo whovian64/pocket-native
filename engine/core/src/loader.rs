@@ -2,6 +2,7 @@
 
 use zakuro_common::memory_map::*;
 use zakuro_common::ConsoleModel;
+use zakuro_fs::ncch::{CodeSetInfo, ExHeader};
 use zakuro_fs::{MemoryType, Title};
 
 use crate::memory::{self, MemoryState, Permission};
@@ -239,6 +240,34 @@ fn map_special_pages(system: &mut System, app_bytes: u32, app_mem_type: u32) {
     );
 }
 
+/// a part of the game's code, and where in .code it starts.
+pub(crate) struct Segment {
+    pub name: &'static str,
+    pub info: CodeSetInfo,
+    permission: Permission,
+    start: u32,
+}
+
+impl Segment {
+    /// its bytes of a .code that long: .text and .rodata in whole pages, as
+    /// the console maps them, a translation's patch puts its code in the
+    /// padding after .text. .data's stays zero, .bss starts there.
+    pub fn bytes(&self, len: usize) -> std::ops::Range<usize> {
+        let start = self.start as usize;
+        let whole = if self.name == ".data" { self.info.size } else { self.info.num_pages * PAGE_SIZE } as usize;
+        start..(start + whole).min(len).max(start + self.info.size as usize)
+    }
+}
+
+pub(crate) fn segments(exheader: &ExHeader) -> [Segment; 3] {
+    let (text, rodata) = (exheader.text.num_pages * PAGE_SIZE, exheader.rodata.num_pages * PAGE_SIZE);
+    [
+        Segment { name: ".text", info: exheader.text, permission: Permission::RX, start: 0 },
+        Segment { name: ".rodata", info: exheader.rodata, permission: Permission::READ, start: text },
+        Segment { name: ".data", info: exheader.data, permission: Permission::RW, start: text + rodata },
+    ]
+}
+
 /// the code mapped as the library was built from it, with the code mods
 /// it carries, whatever the game's folder has on now.
 fn map_code(system: &mut System, title: &Title, mods: Option<(u64, &[u8])>) -> Result<(), LoadError> {
@@ -251,23 +280,8 @@ fn map_code(system: &mut System, title: &Title, mods: Option<(u64, &[u8])>) -> R
         }
     }
 
-    let segments = [
-        (".text", exheader.text, Permission::RX, 0u32),
-        (
-            ".rodata",
-            exheader.rodata,
-            Permission::READ,
-            exheader.text.num_pages * PAGE_SIZE,
-        ),
-        (
-            ".data",
-            exheader.data,
-            Permission::RW,
-            (exheader.text.num_pages + exheader.rodata.num_pages) * PAGE_SIZE,
-        ),
-    ];
-
-    for (name, info, permission, source_offset) in segments {
+    for segment in segments(exheader) {
+        let Segment { name, info, permission, .. } = segment;
         if info.num_pages == 0 {
             continue;
         }
@@ -289,13 +303,7 @@ fn map_code(system: &mut System, title: &Title, mods: Option<(u64, &[u8])>) -> R
         // segment's real size and its page-aligned size is defined.
         system.memory.zero_physical(block.addr, mapped_size);
 
-        // .text and .rodata in whole pages, as the console maps them: a
-        // translation's patch puts its code in the padding after .text.
-        // .data's stays zero, .bss starts there
-        let start = source_offset as usize;
-        let whole = if name == ".data" { info.size } else { mapped_size } as usize;
-        let end = (start + whole).min(code.len()).max(start + info.size as usize);
-        let bytes = code.get(start..end).ok_or(LoadError::ShortCodeImage)?;
+        let bytes = code.get(segment.bytes(code.len())).ok_or(LoadError::ShortCodeImage)?;
         // the write has to go to physical memory, .text and .rodata are about
         // to be visible to the guest without write permission.
         system.memory.write_physical(block.addr, bytes);

@@ -86,10 +86,26 @@ typedef struct Module {
     const Entry *entries;
 } Module;
 
+/* a function written by hand, the one whose code it has the place of, and
+   what that became. */
+typedef struct Replaced {
+    uint32_t address;
+    uint32_t home;
+    Code original;
+} Replaced;
+
 #ifdef _WIN32
 #define RECOMP_EXPORT __declspec(dllexport)
 #else
 #define RECOMP_EXPORT __attribute__((visibility("default")))
+#endif
+/* a function the host can put its own in front of while it runs, when a
+   cheat or a mod changes the guest code it came from: never part of
+   another, and nothing assumed of it where it is called. */
+#ifdef __ELF__
+#define RECOMP_APART __attribute__((weak))
+#else
+#define RECOMP_APART
 #endif
 #define LIKELY(x) __builtin_expect(!!(x), 1)
 #define UNLIKELY(x) __builtin_expect(!!(x), 0)
@@ -700,8 +716,8 @@ static inline void recomp_call(Context *ctx) {
 
 /* a function written by hand to run instead of the one at address, odd for
    Thumb, or at an offset in a module. see docs/overrides.md. */
-#define RECOMP_OVERRIDE(address) void override_##address(Context *ctx)
-#define RECOMP_OVERRIDE_IN(module, offset) void override_##module##_##offset(Context *ctx)
+#define RECOMP_OVERRIDE(address) RECOMP_APART void override_##address(Context *ctx)
+#define RECOMP_OVERRIDE_IN(module, offset) RECOMP_APART void override_##module##_##offset(Context *ctx)
 
 /* the generated function an override replaces, to run with CALL. */
 #define RECOMP_ORIGINAL(address) original_##address

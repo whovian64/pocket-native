@@ -1,0 +1,291 @@
+//! changing a game's code while its library runs, for the code mods and
+//! cheats the library wasn't built with: the new code goes in the game's
+//! memory, and the functions it is in are taken out of the library, the
+//! host's own code over every way into them, so that the interpreter runs
+//! them. the rest of the library runs on as it was, at no cost.
+
+use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::ops::Range;
+
+use recomp_abi::live::WayIn;
+use recomp_abi::{Context, EXIT_UNWIND};
+use zakuro_common::memory_map::PAGE_SIZE;
+
+use crate::cheats::Space;
+use crate::memory::Memory;
+use crate::recompiled::Library;
+use crate::System;
+
+/// what stands in for a function taken out: the host goes on from r15.
+unsafe extern "C" fn taken_out(ctx: *mut Context) {
+    unsafe { (*ctx).exit = EXIT_UNWIND };
+}
+
+/// the functions taken out of a library, and what was at their ways in.
+#[derive(Default)]
+pub(crate) struct Taken {
+    homes: BTreeSet<u32>,
+    /// their code, which lookups don't give any more.
+    pub(crate) codes: HashSet<usize>,
+    was: BTreeMap<usize, Vec<u8>>,
+}
+
+impl Taken {
+    /// takes out homes and puts back the ones not among them. nothing of
+    /// the library may be running.
+    pub(crate) fn set(&mut self, library: &recomp_abi::Library, homes: BTreeSet<u32>) -> Result<(), String> {
+        if homes == self.homes {
+            return Ok(());
+        }
+        let mut writes = BTreeMap::new();
+        let (mut codes, mut was) = (HashSet::new(), BTreeMap::new());
+        for way in homes.iter().flat_map(|&home| library.ways_in(home)) {
+            let (at, jump) = match way {
+                WayIn::Code(at) => {
+                    codes.insert(at);
+                    (at, jump(taken_out as *const () as usize)?)
+                }
+                WayIn::Inner { out: 0, .. } => return Err("the library has no way out of its translated functions".into()),
+                WayIn::Inner { at, address, out } => (at, jump_inner(out, address)?),
+            };
+            let old = self.was.get(&at).cloned().unwrap_or_else(|| {
+                // SAFETY: a function of the library's, longer than the jump
+                let old = unsafe { std::slice::from_raw_parts(at as *const u8, jump.len()) }.to_vec();
+                writes.insert(at, jump);
+                old
+            });
+            was.insert(at, old);
+        }
+        // the ones that were out and aren't now
+        writes.extend(self.was.iter().filter(|(at, _)| !was.contains_key(at)).map(|(&at, old)| (at, old.clone())));
+        // SAFETY: the bytes are the library's own functions', none running
+        unsafe { write_code(&writes) }?;
+        *self = Taken { homes, codes, was };
+        Ok(())
+    }
+
+    pub(crate) fn homes(&self) -> &BTreeSet<u32> {
+        &self.homes
+    }
+}
+
+/// the machine code of a jump to the host's code at to.
+fn jump(to: usize) -> Result<Vec<u8>, String> {
+    let mut code = if cfg!(target_arch = "aarch64") {
+        // ldr x16, 8; br x16
+        [0x5800_0050u32, 0xD61F_0200].map(u32::to_le_bytes).concat()
+    } else if cfg!(target_arch = "x86_64") {
+        // jmp [rip]
+        vec![0xFF, 0x25, 0, 0, 0, 0]
+    } else {
+        return Err("not on this processor".into());
+    };
+    code.extend(to.to_le_bytes());
+    Ok(code)
+}
+
+/// the same to the way out of a translated function, with the guest's
+/// address of it in w22.
+fn jump_inner(to: usize, address: u32) -> Result<Vec<u8>, String> {
+    if !cfg!(target_arch = "aarch64") {
+        return Err("not on this processor".into());
+    }
+    // ldr w22, 12; ldr x16, 12; br x16
+    let mut code = [0x1800_0076u32, 0x5800_0070, 0xD61F_0200, address].map(u32::to_le_bytes).concat();
+    code.extend(to.to_le_bytes());
+    Ok(code)
+}
+
+/// writes into code that is mapped to run. each page gets a copy with the
+/// writes in it put in its place, as systems that let no program write to
+/// its code, Android's, allow. all of them or, failing, none.
+#[cfg(unix)]
+unsafe fn write_code(writes: &BTreeMap<usize, Vec<u8>>) -> Result<(), String> {
+    use std::io::Error;
+    let page = unsafe { libc::sysconf(libc::_SC_PAGESIZE) } as usize;
+    let mut pages: BTreeMap<usize, *mut u8> = BTreeMap::new();
+    for (&at, bytes) in writes {
+        for place in (at / page..=(at + bytes.len() - 1) / page).map(|index| index * page) {
+            pages.insert(place, std::ptr::null_mut());
+        }
+    }
+    let drop_copies = |pages: &BTreeMap<usize, *mut u8>| {
+        for copy in pages.values().filter(|copy| !copy.is_null()) {
+            unsafe { libc::munmap(copy.cast(), page) };
+        }
+    };
+    for place in pages.keys().copied().collect::<Vec<_>>() {
+        let copy = unsafe { libc::mmap(std::ptr::null_mut(), page, libc::PROT_READ | libc::PROT_WRITE, libc::MAP_PRIVATE | libc::MAP_ANONYMOUS, -1, 0) };
+        if copy == libc::MAP_FAILED {
+            drop_copies(&pages);
+            return Err(format!("no memory for the changed code, {}", Error::last_os_error()));
+        }
+        pages.insert(place, copy.cast());
+        let bytes = unsafe {
+            std::ptr::copy_nonoverlapping(place as *const u8, copy.cast(), page);
+            std::slice::from_raw_parts_mut(copy.cast::<u8>(), page)
+        };
+        for (&at, new) in writes.range(..place + page) {
+            let (from, to) = (at.max(place), (at + new.len()).min(place + page));
+            if from < to {
+                bytes[from - place..to - place].copy_from_slice(&new[from - at..to - at]);
+            }
+        }
+        if unsafe { libc::mprotect(copy, page, libc::PROT_READ | libc::PROT_EXEC) } != 0 {
+            let error = Error::last_os_error();
+            drop_copies(&pages);
+            return Err(format!("the system runs no code made here, {error}"));
+        }
+    }
+    for (&place, copy) in &mut pages {
+        if unsafe { move_page(*copy, place, page) } {
+            *copy = std::ptr::null_mut();
+            unsafe { sync_code(place, page) };
+        } else {
+            let error = Error::last_os_error();
+            drop_copies(&pages);
+            return Err(format!("the changed code could not go in place, {error}"));
+        }
+    }
+    Ok(())
+}
+
+#[cfg(not(unix))]
+unsafe fn write_code(_writes: &BTreeMap<usize, Vec<u8>>) -> Result<(), String> {
+    Err("not on this system".into())
+}
+
+#[cfg(any(target_os = "linux", target_os = "android"))]
+unsafe fn move_page(copy: *mut u8, place: usize, page: usize) -> bool {
+    unsafe { libc::mremap(copy.cast(), page, page, libc::MREMAP_MAYMOVE | libc::MREMAP_FIXED, place as *mut libc::c_void) != libc::MAP_FAILED }
+}
+
+#[cfg(all(unix, not(any(target_os = "linux", target_os = "android"))))]
+unsafe fn move_page(_copy: *mut u8, _place: usize, _page: usize) -> bool {
+    false
+}
+
+/// has the processor fetch the code at place anew.
+#[cfg(target_arch = "aarch64")]
+unsafe fn sync_code(place: usize, size: usize) {
+    use std::arch::asm;
+    unsafe {
+        let ctr: u64;
+        asm!("mrs {}, ctr_el0", out(reg) ctr);
+        let (data, code) = (4usize << (ctr >> 16 & 15), 4usize << (ctr & 15));
+        for line in (place..place + size).step_by(data) {
+            asm!("dc cvau, {}", in(reg) line);
+        }
+        asm!("dsb ish");
+        for line in (place..place + size).step_by(code) {
+            asm!("ic ivau, {}", in(reg) line);
+        }
+        asm!("dsb ish", "isb");
+    }
+}
+
+#[cfg(not(target_arch = "aarch64"))]
+unsafe fn sync_code(_place: usize, _size: usize) {}
+
+/// where now isn't what it was, as addresses from base on.
+fn differences(was: &[u8], now: &[u8], base: u32) -> Vec<Range<u32>> {
+    let mut found: Vec<Range<u32>> = Vec::new();
+    for (index, _) in was.iter().zip(now).enumerate().filter(|(_, (was, now))| was != now) {
+        let at = base + index as u32;
+        match found.last_mut() {
+            Some(range) if range.end == at => range.end += 1,
+            _ => found.push(at..at + 1),
+        }
+    }
+    found
+}
+
+impl System {
+    /// whether the game's code can change while it runs: its library says
+    /// what its functions came from, or it has none.
+    pub fn code_changes(&self) -> bool {
+        self.recompiled.as_ref().is_none_or(|library| library.knows_code())
+    }
+
+    /// has the game run the code change makes of its own from here on, its
+    /// data changed too before it starts. how many functions the
+    /// interpreter runs for it. the game has to be between two frames.
+    pub fn change_code(&mut self, starting: bool, change: impl FnOnce(&mut [u8])) -> Result<usize, String> {
+        let title = self.title.as_ref().ok_or("no game runs")?;
+        let mut built = title.code().map_err(|error| error.to_string())?;
+        let mut now = built.clone();
+        change(&mut now);
+        let segments = crate::loader::segments(&title.exheader);
+        let mut out = 0;
+        if let Some(library) = &self.recompiled {
+            if let Some((_, patch)) = library.code_mods() {
+                let _ = crate::mods::apply_ips(&mut built, patch);
+            }
+            let text = &title.exheader.text;
+            let size = (text.num_pages * PAGE_SIZE) as usize;
+            let changed = differences(&built[..size.min(built.len())], &now[..size.min(now.len())], text.address);
+            out = library.take_out(&changed, false)?;
+        }
+        drop(built);
+        let mut old = vec![0; PAGE_SIZE as usize];
+        for (name, address, bytes) in segments.iter().filter_map(|segment| Some((segment.name, segment.info.address, now.get(segment.bytes(now.len()))?))) {
+            if name == ".data" && !starting {
+                continue;
+            }
+            for (index, page) in bytes.chunks(old.len()).enumerate() {
+                let at = address + (index * old.len()) as u32;
+                self.memory.read_bytes_quiet(at, &mut old[..page.len()]);
+                if old[..page.len()] != *page {
+                    self.memory.poke_bytes(at, page);
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    /// the game's memory for its cheats, whose writes into its code count.
+    pub fn cheat_space(&mut self) -> impl Space + '_ {
+        let text = self.title.as_ref().map_or(0..0, |title| title.exheader.text.address..title.exheader.text.address + title.exheader.text.num_pages * PAGE_SIZE);
+        CheatSpace { library: self.recompiled.as_deref().filter(|library| library.knows_code()), memory: &mut self.memory, text }
+    }
+}
+
+struct CheatSpace<'a> {
+    memory: &'a mut Memory,
+    library: Option<&'a Library>,
+    text: Range<u32>,
+}
+
+impl Space for CheatSpace<'_> {
+    fn read(&mut self, addr: u32, out: &mut [u8]) {
+        self.memory.read(addr, out);
+    }
+
+    fn write(&mut self, addr: u32, data: &[u8]) {
+        let end = addr.saturating_add(data.len() as u32);
+        if addr < self.text.end && self.text.start < end {
+            let mut now = vec![0; data.len()];
+            self.memory.read(addr, &mut now);
+            if now == data {
+                return;
+            }
+            if let Some(Err(error)) = self.library.map(|library| library.take_out(std::slice::from_ref(&(addr..end)), true)) {
+                log::warn!("a cheat's change to the code at {addr:08X} has no effect, {error}");
+            }
+        }
+        self.memory.write(addr, data);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn differences_join_what_is_side_by_side() {
+        let mut now = vec![0u8; 16];
+        (now[2], now[3], now[9]) = (1, 1, 1);
+        assert_eq!(differences(&[0; 16], &now, 0x10_0000), [0x10_0002..0x10_0004, 0x10_0009..0x10_000A]);
+        assert!(differences(&now, &now, 0).is_empty());
+    }
+}
