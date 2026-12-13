@@ -409,6 +409,7 @@ pub struct Gpu {
     /// time that comes soon after it took up again turns it off for the title.
     pub skip_right_eye: bool,
     right_buffers: Vec<u32>,
+    left_buffers: Vec<u32>,
     twins: Twins,
     stereo: bool,
     left_eye: Option<u32>,
@@ -510,6 +511,7 @@ impl Gpu {
             skip_bottom: true,
             skip_right_eye: true,
             right_buffers: Vec::new(),
+            left_buffers: Vec::new(),
             twins: Twins::default(),
             stereo: false,
             left_eye: None,
@@ -567,7 +569,16 @@ impl Gpu {
                 buffers.push((screen, value));
                 log::debug!("screen {screen} given buffer 0x{value:08X}");
             }
-            if screen == 0 && matches!(relative, LCD_FB_A_RIGHT | LCD_FB_B_RIGHT) && value != 0 && !self.right_buffers.contains(&value) {
+            // one buffer given to both eyes, or to each in turn, is never the
+            // right eye's own: Resident Evil Revelations turns three that way
+            if screen == 0 && matches!(relative, LCD_FB_A_LEFT | LCD_FB_B_LEFT) && value != 0 && !self.left_buffers.contains(&value) {
+                if self.left_buffers.len() == 8 {
+                    self.left_buffers.remove(0);
+                }
+                self.left_buffers.push(value);
+                self.right_buffers.retain(|&buffer| buffer != value);
+            }
+            if screen == 0 && matches!(relative, LCD_FB_A_RIGHT | LCD_FB_B_RIGHT) && value != 0 && !self.left_buffers.contains(&value) && !self.right_buffers.contains(&value) {
                 if self.right_buffers.len() == 4 {
                     self.right_buffers.remove(0);
                 }
@@ -739,11 +750,10 @@ impl Gpu {
         let reached = self.on_screen(memory, output_paddr, (output_end - output_paddr as u64) as u32);
         // a picture copied to the right eye's own buffer, which the panels
         // never show, as Planet Robobot sends each one to both eyes
-        let top = &self.framebuffers[0];
-        let right_only = fast() && self.skip_right_eye && matches!(reached, Some((0, buffer)) if self.right_buffers.contains(&buffer) && buffer != top.address_a_left && buffer != top.address_b_left);
-        if let Some((screen, buffer)) = reached.filter(|_| !right_only) {
+        let right_only = fast() && self.skip_right_eye && matches!(reached, Some((0, buffer)) if self.right_buffers.contains(&buffer));
+        if let Some((screen, buffer)) = reached {
             self.stale[screen].retain(|&stale| stale != buffer);
-            if self.skipping {
+            if self.skipping || right_only {
                 self.stale[screen].push(buffer);
             } else {
                 self.fresh[screen] = Some(buffer);
@@ -2268,6 +2278,21 @@ mod tests {
         assert_eq!(pixel(start), [0, 255, 0, 255], "the flipped output begins with the input's last line");
         assert_eq!(pixel(start + 2 * 3), [255, 0, 0, 255]);
         assert_eq!(&memory.0[0x200..start], &[0; 6], "nothing before where it starts");
+    }
+
+    #[test]
+    fn a_buffer_the_left_eye_shows_is_not_the_right_eyes_own() {
+        // Resident Evil Revelations, three buffers in turn, each for both eyes
+        let mut gpu = Gpu::new();
+        for (turn, buffer) in [0x1000, 0x2000, 0x3000, 0x1000].into_iter().enumerate() {
+            gpu.set_framebuffer(0, turn as u32 & 1, buffer, buffer, 0, 0);
+        }
+        assert!(gpu.right_buffers.is_empty());
+        // a buffer of its own for each eye, then one taken over by the left
+        gpu.set_framebuffer(0, 0, 0x1000, 0x4000, 0, 0);
+        assert_eq!(gpu.right_buffers, [0x4000]);
+        gpu.set_framebuffer(0, 1, 0x4000, 0x5000, 0, 0);
+        assert_eq!(gpu.right_buffers, [0x5000]);
     }
 
     #[test]
