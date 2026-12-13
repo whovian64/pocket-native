@@ -19,6 +19,7 @@ mod amiibo;
 mod busy;
 mod cheats;
 mod crash;
+mod filters;
 mod font;
 mod hint;
 pub mod input;
@@ -182,8 +183,7 @@ pub fn run(mut args: Vec<String>) {
     if settings.name == "Zakuro" {
         settings.name = "Player".into();
     }
-    // the layout this game was left in, over the one used last
-    (settings.layout, settings.swapped) = (game.layout.unwrap_or(settings.layout), game.swapped.unwrap_or(settings.swapped));
+    settings.show_screens_of(&mut game);
     // the menu's rotation over ZAKURO_PANEL_ROTATE, before the panel starts
     let rotate = match settings.rotation {
         Rotation::Auto => None,
@@ -317,6 +317,22 @@ pub fn run(mut args: Vec<String>) {
     let mut menu = Menu::default();
     let mut overlay: Option<Arc<Overlay>> = None;
     let mut controls = touch::Controls::load();
+    let mut arranging: Option<layout::Editor> = None;
+    // a filter that took the last start down stays off
+    let hung = filters::load(&data);
+    if let Some(hung) = &hung {
+        log::warn!("the filter {hung} ended the last start, it is off now");
+        if settings.screens.filter == *hung {
+            settings.screens.filter.clear();
+            settings.keep_screens(&mut game);
+        }
+        if let Some(screens) = settings.default_screens.as_mut().filter(|screens| screens.filter == *hung) {
+            screens.filter.clear();
+        }
+        settings::save(&settings_path, &settings);
+        settings::save(&game_path, &game);
+    }
+    filters::apply(&settings.screens.filter);
     // whether the menu went up, and with which of the touch controls' overlays
     let (mut menu_drawn, mut menu_controls) = (false, None);
     // the software keyboard a title or the menu has open, whether it went
@@ -326,7 +342,7 @@ pub fn run(mut args: Vec<String>) {
     // since when shaders have been building, said on screen after a second
     let mut building_since: Option<Instant> = None;
     // what the screen says for a moment after a hotkey, and since when
-    let mut note: Option<(&str, Instant)> = None;
+    let mut note: Option<(&str, Instant)> = hung.map(|_| ("Filter off, the last start crashed", Instant::now() + Duration::from_secs(4)));
     // the shortcuts, and what they go by
     let mut hotkeys = input::Hotkeys::default();
     let mut combos = input::Combos::of(&settings, input::osh_pb());
@@ -459,6 +475,26 @@ pub fn run(mut args: Vec<String>) {
             std::thread::sleep(frame);
             continue;
         }
+        // Custom's screens placed, with the game paused in them
+        if let Some(mut editor) = arranging.take() {
+            tick += 1;
+            input::stick_keys(&mut keys, &held, &axes, &settings);
+            let size = zakuro_gpu::layout_size();
+            let pressed = keys.difference(&held).copied().collect();
+            if matches!(editor.step(&mut settings, size, &keys, &pressed, &fingers), layout::Editing::Done) {
+                settings.keep_screens(&mut game);
+                settings::save(&game_path, &game);
+                next = Instant::now();
+            } else {
+                let shown = layout::shown(&settings);
+                system.present_panel(shown, None, vec![editor.overlay(&font, &settings, size)], settings.smooth, None);
+                arranging = Some(editor);
+            }
+            hotkeys.idle(&keys);
+            held = keys;
+            std::thread::sleep(frame);
+            continue;
+        }
         // the touch controls hold keys and the circle pad as the gamepad
         // would, and the fingers on none of them touch the screens
         let on_screen = (settings.touch_controls && !pad_used).then(|| controls.hold(&font, zakuro_gpu::layout_size(), layout::shown(&settings), &fingers));
@@ -500,7 +536,7 @@ pub fn run(mut args: Vec<String>) {
             // a finger in the keyboard's pixels, over the bottom screen
             let areas = layout::typing(&settings);
             let finger = match (second_touch, areas[1]) {
-                (Some((across, down)), _) if zakuro_gpu::second_window() && !settings.swapped => Some((across * 640.0, down * 480.0)),
+                (Some((across, down)), _) if zakuro_gpu::second_window() && !settings.screens.swapped => Some((across * 640.0, down * 480.0)),
                 (_, Some(area)) => {
                     let (left, top, scale) = zakuro_gpu::fitted(area);
                     fingers.first().map(|&(_, x, y)| ((x - left) / scale, (y - top) / scale))
@@ -597,6 +633,7 @@ pub fn run(mut args: Vec<String>) {
                 Action::None => {}
                 Action::Redraw => menu_drawn = false,
                 Action::Changed => {
+                    filters::apply(&settings.screens.filter);
                     apply_options(&mut system, &game, &profile, &base_drops);
                     let advanced = Advanced::of(&game, &profile);
                     (most_skipped, shown_only) = (fixed_skip.unwrap_or(advanced.frame_skip), advanced.shown_only);
@@ -611,7 +648,7 @@ pub fn run(mut args: Vec<String>) {
                 }
                 Action::Resume => {
                     settings::save(&settings_path, &settings);
-                    (game.layout, game.swapped) = (Some(settings.layout), Some(settings.swapped));
+                    settings.keep_screens(&mut game);
                     settings::save(&game_path, &game);
                     (overlay, status, next) = (None, None, Instant::now());
                 }
@@ -623,6 +660,12 @@ pub fn run(mut args: Vec<String>) {
                     settings::save(&settings_path, &settings);
                     (overlay, status) = (None, None);
                     controls.start_editing();
+                    continue;
+                }
+                Action::EditLayout => {
+                    settings::save(&settings_path, &settings);
+                    (overlay, status) = (None, None);
+                    arranging = Some(layout::Editor::new(&settings));
                     continue;
                 }
                 Action::EditName => {
@@ -664,8 +707,8 @@ pub fn run(mut args: Vec<String>) {
         }
         for shortcut in shortcuts {
             match shortcut {
-                Shortcut::Swap => settings.swapped = !settings.swapped,
-                Shortcut::OneScreen => settings.layout = if settings.layout == Layout::TopOnly { Layout::BigTop } else { Layout::TopOnly },
+                Shortcut::Swap => settings.screens.swapped = !settings.screens.swapped,
+                Shortcut::OneScreen => settings.screens.layout = if settings.screens.layout == Layout::TopOnly { Layout::BigTop } else { Layout::TopOnly },
                 Shortcut::Layout => note = Some((menu::next_layout(&mut settings), Instant::now())),
                 Shortcut::Dpad => {
                     let (dpad, said) = match settings.dpad {
@@ -773,7 +816,7 @@ pub fn run(mut args: Vec<String>) {
         // a finger on the bottom screen where it is shown touches there, and
         // moves the cursor along: on the panel, unless the bottom screen is on
         // a second window by itself, or there
-        let bottom_alone = zakuro_gpu::second_window() && !settings.swapped;
+        let bottom_alone = zakuro_gpu::second_window() && !settings.screens.swapped;
         if let Some((across, down)) = second_touch.filter(|_| bottom_alone) {
             cursor = ((across * 320.0).clamp(0.0, 319.0), (down * 240.0).clamp(0.0, 239.0));
             touching = true;
@@ -951,6 +994,7 @@ pub fn run(mut args: Vec<String>) {
                 let pointer = areas[1].filter(|_| cursor_shown).map(|[x, y, width, height]| (x + (cursor.0 * width as f32 / 320.0) as i32, y + (cursor.1 * height as f32 / 240.0) as i32));
                 let timing = interpolating.then(|| zakuro_gpu::Timing { at: frame_number as f64 + at, step: if per_frame > 1.0 { 1.0 / per_frame } else { every as f64 } });
                 system.present_panel(areas, pointer, overlays(&overlay, &controls_overlay), settings.smooth, timing);
+                filters::lasted();
                 if starting.is_some_and(|before| zakuro_gpu::shown() > before) {
                     settings::started_in(&config_dir);
                     starting = None;
@@ -1017,8 +1061,9 @@ pub fn run(mut args: Vec<String>) {
     if settings.play_coins.is_some() {
         settings.play_coins = zakuro_core::services::fs::play_coins(&data).or(settings.play_coins);
     }
+    filters::ended();
     settings::save(&settings_path, &settings);
-    (game.layout, game.swapped) = (Some(settings.layout), Some(settings.swapped));
+    settings.keep_screens(&mut game);
     settings::save(&game_path, &game);
     system.stop_gpu();
     zakuro_core::services::host_archive::settle(&data);

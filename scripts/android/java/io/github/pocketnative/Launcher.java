@@ -98,6 +98,7 @@ public final class Launcher extends Activity {
     private static final int IMPORT_SAVE = 9;
     private static final int IMPORT_MOD = 10;
     private static final int IMPORT_AMIIBO = 11;
+    private static final int IMPORT_FILTERS = 12;
     /** a shortcut's intent: the game in the "game" extra, played at once. */
     private static final String PLAY_GAME = "io.github.pocketnative.PLAY";
     private static final String RELEASES = "https://api.github.com/repos/whovian64/pocket-native/releases/latest";
@@ -1234,7 +1235,7 @@ public final class Launcher extends Activity {
         if (file == null || !plainAdvanced(file.table("advanced"))) {
             return null;
         }
-        for (String key : new String[] {"options", "advanced", "buttons", "cheats"}) {
+        for (String key : new String[] {"options", "advanced", "buttons", "cheats", "screens"}) {
             if (file.get(null, key) != null) {
                 return null;
             }
@@ -1451,14 +1452,20 @@ public final class Launcher extends Activity {
         for (int n = 2; new File(mods(game), name).exists(); n++) {
             name = base + " " + n;
         }
-        File target = new File(mods(game), name), part = new File(mods(game), "." + name + ".part");
+        putIn(tree, kept, total, new File(mods(game), name), "the mod", progress);
+        return "Mod imported";
+    }
+
+    /** a picked folder's files as the one given, in place of what was there once they are all over. */
+    private void putIn(Uri tree, List<Document> files, long total, File target, String what, Progress progress) throws IOException {
+        File part = new File(target.getParentFile(), "." + target.getName() + ".part");
         deleteAll(part);
         try {
             long done = 0;
-            for (Document file : kept) {
-                copy(open(tree, file.id), new File(part, file.name), "the mod", -1, null);
+            for (Document file : files) {
+                copy(open(tree, file.id), new File(part, file.name), what, -1, null);
                 done += Math.max(file.size, 0);
-                progress.at("Copying the mod", done, total);
+                progress.at("Copying " + what, done, total);
             }
             deleteAll(target);
             if (!part.renameTo(target)) {
@@ -1468,7 +1475,33 @@ public final class Launcher extends Activity {
             deleteAll(part);
             throw error;
         }
-        return "Mod imported";
+    }
+
+    private File filters() {
+        return new File(new File(getFilesDir(), "config"), "filters");
+    }
+
+    /** a picked folder of filters, what they include and their pictures with them, in place of one of the same name. */
+    private String importFilters(Uri tree, Progress progress) throws IOException {
+        List<Document> files = new ArrayList<>(), kept = new ArrayList<>();
+        packFiles(tree, DocumentsContract.getTreeDocumentId(tree), "", 0, files);
+        long total = 0;
+        int count = 0;
+        for (Document file : files) {
+            String name = file.name.toLowerCase(java.util.Locale.ROOT);
+            if (name.matches(".*\\.(glsl|glslp|slang|slangp|inc|h|png|params)")) {
+                kept.add(file);
+                count += name.matches(".*\\.(glsl|glslp|slang|slangp)") ? 1 : 0;
+                total += Math.max(file.size, 0);
+            }
+        }
+        if (count == 0) {
+            return "No filters in that folder";
+        }
+        String id = DocumentsContract.getTreeDocumentId(tree);
+        String name = id.substring(Math.max(id.lastIndexOf('/'), id.lastIndexOf(':')) + 1);
+        putIn(tree, kept, total, new File(filters(), name.isEmpty() || name.startsWith(".") ? "Filters" : name), "the filters", progress);
+        return count == 1 ? "Filter imported" : count + " filters imported";
     }
 
     /** a picked texture pack folder as the game's, in place of the one it had. */
@@ -1487,23 +1520,7 @@ public final class Launcher extends Activity {
         if (images == 0) {
             return "No textures in that folder";
         }
-        File part = new File(new File(game, "data"), ".textures.part");
-        deleteAll(part);
-        try {
-            long done = 0;
-            for (Document file : files) {
-                copy(open(tree, file.id), new File(part, file.name), "the texture pack", -1, null);
-                done += Math.max(file.size, 0);
-                progress.at("Copying the texture pack", done, total);
-            }
-            deleteAll(textures(game));
-            if (!part.renameTo(textures(game))) {
-                throw new IOException("could not put it in place");
-            }
-        } catch (IOException error) {
-            deleteAll(part);
-            throw error;
-        }
+        putIn(tree, files, total, textures(game), "the texture pack", progress);
         return "Texture pack imported";
     }
 
@@ -2185,6 +2202,16 @@ public final class Launcher extends Activity {
                 runOnUiThread(() -> {
                     if (game.equals(shownGame)) {
                         showGame(shownGame, gamePart);
+                    }
+                });
+                return said;
+            });
+        } else if (request == IMPORT_FILTERS) {
+            inBackground("Adding", progress -> {
+                String said = importFilters(uri, progress);
+                runOnUiThread(() -> {
+                    if (tab == SETTINGS && "Display".equals(category)) {
+                        showSettings("Display");
                     }
                 });
                 return said;
@@ -3003,7 +3030,7 @@ public final class Launcher extends Activity {
     /** Settings' pages, as listed. Device holds what goes for every game on this device. */
     private List<Category> categories() {
         return java.util.Arrays.asList(
-                new Category("Display", "Orientation, aspect ratio, resolution, smooth scaling, screens", this::display),
+                new Category("Display", "Orientation, aspect ratio, resolution, smooth scaling, screens, filters", this::display),
                 new Category("Device", "Touch controls and graphics", this::device),
                 new Category("Games and storage", "Where games are kept, the games' logs", this::storage),
                 new Category("About", "Pocket Native " + version() + (updateOut == null ? ", updates" : ", " + updateOut + " is out"), this::about));
@@ -3073,7 +3100,30 @@ public final class Launcher extends Activity {
                         }
                     }
                 }));
+        page.addView(heading("Filters"));
+        page.addView(button("Import filters", v -> startActivityForResult(new Intent(Intent.ACTION_OPEN_DOCUMENT_TREE), IMPORT_FILTERS)), across());
+        page.addView(help("Pick a folder of RetroArch, Dolphin, Citra or Azahar shaders (.glsl, .glslp, .slang, .slangp). Choose one in game: Menu > Settings > Filter."));
+        String[] added = filters().list((dir, name) -> !name.startsWith("."));
+        boolean any = added != null && added.length > 0;
+        Button delete = button("Delete filters", v -> deleteFilters(added));
+        delete.setEnabled(any);
+        delete.setAlpha(any ? 1f : 0.4f);
+        page.addView(delete, across());
+        page.addView(help(any ? "Remove a folder you imported." : "No filters imported yet."));
         page.addView(note("Changes take effect the next time a game starts. More settings are in the menu in game, the Menu button or Back."));
+    }
+
+    private void deleteFilters(String[] added) {
+        java.util.Arrays.sort(added, String.CASE_INSENSITIVE_ORDER);
+        new AlertDialog.Builder(this).setTitle("Delete filters")
+                .setItems(added, (list, which) -> new AlertDialog.Builder(this).setTitle("Delete " + added[which] + "?")
+                        .setMessage("Games using a filter from it show without one.")
+                        .setPositiveButton("Delete", (dialog, button) -> {
+                            deleteAll(new File(filters(), added[which]));
+                            showSettings("Display");
+                        })
+                        .setNegativeButton("Cancel", null).show())
+                .setNegativeButton("Cancel", null).show();
     }
 
     private void device(LinearLayout page) {

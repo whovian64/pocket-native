@@ -28,6 +28,7 @@ use crate::{GpuMemory, Picture, ScreenRef};
 
 mod between;
 mod display;
+mod filter;
 mod prepare;
 mod programs;
 mod sources;
@@ -91,7 +92,7 @@ use display::*;
 use prepare::Precache;
 use programs::*;
 use sources::*;
-pub use display::{ask_frame_rate, asked_frame_rate, clipboard, layout_scale, layout_size, panel_timing, paste, refresh_rate, second_window, set_second_shows_top, set_second_stretched, set_refresh_rate, set_second_window, set_stacked, set_top_crop, set_typing, set_window, stacked, typed, Typed};
+pub use display::{set_filter, set_filter_failed, filter_failed, set_look, Look, ask_frame_rate, asked_frame_rate, clipboard, layout_scale, layout_size, panel_timing, paste, refresh_rate, second_window, set_second_shows_top, set_second_stretched, set_refresh_rate, set_second_window, set_stacked, set_top_crop, set_typing, set_window, stacked, typed, Typed};
 pub use programs::{compiling, compiling_stand_ins, note_compiler_crash, preparing, skip_preparing, waited_draws};
 pub(crate) use programs::{COMPILING, WAITED};
 
@@ -2381,7 +2382,7 @@ impl Worker {
                     if let Some(output) = output {
                         let ((width, height), turn) = panel_shape(&output);
                         set_layout(if turn.is_some_and(|turn| turn != 2) { (height, width) } else { (width, height) });
-                        PANEL.with(|screen| *screen.borrow_mut() = Some(Panel { egl, output, program: None, textures: [None, None], empty: None, linear: None, overlay: None, overlay_textures: HashMap::new(), between: Between::default(), canvas: None, second: None }));
+                        PANEL.with(|screen| *screen.borrow_mut() = Some(Panel { egl, output, program: None, textures: [None, None], empty: None, linear: None, overlay: None, overlay_textures: HashMap::new(), between: Between::default(), canvas: None, second: None, filter: None, pictures: Default::default() }));
                     }
                     // SAFETY: on the GL thread, its context current
                     let _ = programs::RENDERER.set(unsafe { format!("{} ({})", gl.get_parameter_string(glow::RENDERER), gl.get_parameter_string(glow::VERSION)) });

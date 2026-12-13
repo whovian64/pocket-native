@@ -202,8 +202,9 @@ motion controls.
 
 Every setting has a line of help at the bottom of the menu.
 
-- **Settings:** layout (big top, side by side, one screen, original size
-  and more), aspect ratio, render resolution (Native up to 10x), smooth
+- **Settings:** layout (big top, side by side, one screen, original size,
+  the small screen over the big one, your own and more), a **Filter** over
+  the screens, aspect ratio, render resolution (Native up to 10x), smooth
   scaling, frame interpolation, rotation, the fps counter, clock and
   battery, shader and saving popups, and **Speed**, kept per game: frame
   cap (20, 30 or 60, and 90, 120 or Unlimited on a faster display),
@@ -223,9 +224,10 @@ Every setting has a line of help at the bottom of the menu.
   **Cheats**, each on or off, with **Import cheats** and **Add cheats**
 - **Advanced settings**, **Reset** and **Quit**
 
-The layout and which screen is on top are kept per game, a game played
-for the first time starting with the last one used. Strong devices (PCs,
-strong phones) start at 2x resolution and 60 fps.
+The layout, which screen is on top and the filter are kept per game once
+you change them there. **Set as default** uses them in every game without
+its own, and **Save for this game** turned off goes back to that default.
+Strong devices (PCs, strong phones) start at 2x resolution and 60 fps.
 
 **Advanced settings** are saved per game. They switch the engine's speed
 hacks and its graphics, CPU and loading options for a game that doesn't
@@ -260,6 +262,20 @@ under **Settings > Speed**, and the sound skips along with it.
 over the bottom screen, the game waiting under it: the d-pad and A type,
 or a finger on the bottom screen. On one panel where the bottom screen
 is small, it's shown by itself while you type.
+
+**Layouts.** Overlay puts the small screen over a corner of the big one,
+with its position, size and opacity below the layout. Hybrid shows the big
+screen with both small ones beside it. Custom is experimental: **Edit
+layout** moves and resizes both screens, by touch or with the buttons, for
+the way the device is held then.
+
+**Filters.** LCD grid and Scanlines are built in. Your own go in a `filters`
+folder beside `games`, in folders as their packs come: RetroArch's presets
+and shaders (`.glslp`, `.slangp`, `.glsl`, `.slang`) and the one file shaders
+of Dolphin, Citra and Azahar. In the Android app, Import filters is under
+Settings > Display. Not every shader works on OpenGL ES, the menu says "Not
+supported" for one that doesn't, and big presets are too slow for handhelds.
+A filter that takes a game down at the start is off the next time.
 
 **Texture packs.** A Citra or Azahar texture pack goes in a `textures`
 folder in the game's `data` folder, next to its `log.txt`: what the pack

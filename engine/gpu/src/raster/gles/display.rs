@@ -2,6 +2,7 @@
 //! the layout of the screens, the overlay and presenting.
 
 use super::*;
+use super::filter;
 use std::ffi::{c_char, CStr, OsStr};
 
 type SdlGetError = unsafe extern "C" fn() -> *const c_char;
@@ -174,6 +175,49 @@ pub(super) static SECOND_STRETCHED: std::sync::atomic::AtomicBool = std::sync::a
 /// how much of the top screen's width is cut off each side, f32 bits, 0
 /// for none.
 pub(super) static TOP_CROP: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+/// how the screens are drawn where a layout overlaps them: how solid the top
+/// one and the bottom one are, 1 for not see-through, and an area each is
+/// drawn in again, smaller, beside the big one.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub struct Look {
+    pub solid: [f32; 2],
+    pub again: [Option<[i32; 4]>; 2],
+}
+
+impl Default for Look {
+    fn default() -> Self {
+        Look { solid: [1.0; 2], again: [None; 2] }
+    }
+}
+
+static LOOK: std::sync::Mutex<Look> = std::sync::Mutex::new(Look { solid: [1.0; 2], again: [None; 2] });
+
+pub fn set_look(look: Look) {
+    *LOOK.lock().unwrap() = look;
+}
+
+/// the filter over the screens and a name for it, none for none, and the
+/// name of one that didn't build.
+static FILTER: std::sync::Mutex<Option<(String, Arc<crate::preset::Preset>)>> = std::sync::Mutex::new(None);
+static FAILED: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+
+pub fn set_filter(filter: Option<(String, Arc<crate::preset::Preset>)>) {
+    *FILTER.lock().unwrap() = filter;
+}
+
+/// notes whether a filter could be used, for the log and filter_failed.
+pub fn set_filter_failed(name: &str, error: Option<&str>) {
+    if let Some(error) = error {
+        log::warn!("filter {name}: {error}");
+    }
+    *FAILED.lock().unwrap() = error.map(|_| name.to_owned());
+}
+
+/// whether the filter of that name was tried and can't be used.
+pub fn filter_failed(name: &str) -> bool {
+    FAILED.lock().unwrap().as_deref() == Some(name)
+}
 
 /// cuts that much of the top screen's width off each side, 0.1 for the 4:3
 /// middle of its 5:3, the area it is shown in the part that is left.
@@ -1082,13 +1126,26 @@ pub(super) unsafe fn draw_parts(
     layout: (i32, i32),
     parts: Vec<Part>,
 ) -> Result<(), String> {
-            let framebuffer_height = height;
+            let look = *LOOK.lock().unwrap();
+            let wanted = FILTER.lock().unwrap().clone();
+            let filtered = panel.prepare_filter(gl, wanted);
+            gl.bind_vertex_array(panel.empty);
+            // the bigger screen under the smaller where they overlap
+            let mut parts = parts;
+            let size = |part: &Part| match part {
+                Part::Surface { area, .. } | Part::Pixels { area, .. } => area[2] * area[3],
+                _ => -1,
+            };
+            if parts.len() > 1 && size(&parts[1]) > size(&parts[0]) {
+                parts.swap(0, 1);
+            }
             let bottom = parts.iter().find_map(|part| match part {
                 Part::Surface { top: false, area, .. } | Part::Pixels { index: 1, area, .. } => Some(*area),
                 _ => None,
             });
+            let again = |top: bool| look.again[!top as usize].map(|area| fit.area(area));
             for part in parts {
-                let (texture, screen, upright, area, smooth, clip) = match part {
+                let (texture, screen, upright, area, smooth, top) = match part {
                     Part::Cursor { x, y } => {
                         let (x, y) = (fit.x(x), fit.y(y));
                         gl.enable(glow::SCISSOR_TEST);
@@ -1101,7 +1158,7 @@ pub(super) unsafe fn draw_parts(
                         continue;
                     }
                     Part::Surface { texture, screen, area, smooth, top, picture } => {
-                        let (area, clip) = cropped(fit.area(area), top, height);
+                        let whole = fit.area(area);
                         let step = match picture {
                             Some((version, timing)) => panel.between.step((texture, version), timing),
                             None => {
@@ -1120,13 +1177,25 @@ pub(super) unsafe fn draw_parts(
                             gl.bind_framebuffer(glow::FRAMEBUFFER, framebuffer);
                         }
                         if let Step::Blend { at, .. } = step {
-                            let gl_area = [area[0], height - area[1] - area[3], area[2], area[3]];
-                            panel.between.draw(gl, framebuffer, gl_area, clip, smooth.then_some(linear), at)?;
+                            if filtered {
+                                let (copy, [w, h]) = panel.screen_for_filter(gl, top, [screen[0], screen[1]])?;
+                                panel.between.draw(gl, Some(copy), [0, 0, w, -h], None, Some(linear), at)?;
+                                panel.filter_over(gl, top, [Some(whole), again(top)], height, look.solid[!top as usize], smooth, framebuffer)?;
+                            } else {
+                                see_through(gl, look.solid[!top as usize]);
+                                for area in [Some(whole), again(top)].into_iter().flatten() {
+                                    let (area, clip) = cropped(area, top, height);
+                                    let gl_area = [area[0], height - area[1] - area[3], area[2], area[3]];
+                                    panel.between.draw(gl, framebuffer, gl_area, clip, smooth.then_some(linear), at)?;
+                                }
+                                gl.disable(glow::BLEND);
+                            }
+                            gl.bind_vertex_array(panel.empty);
                             gl.use_program(Some(program));
                             continue;
                         }
                         gl.use_program(Some(program));
-                        (texture, screen, 0, area, smooth, clip)
+                        (texture, screen, 0, whole, smooth, top)
                     }
                     Part::Overlay(overlay) if overlay.bottom && bottom.is_some() => {
                         let (left, top, scale) = crate::fitted(bottom.unwrap_or_default());
@@ -1165,26 +1234,56 @@ pub(super) unsafe fn draw_parts(
                         };
                         gl.bind_texture(glow::TEXTURE_2D, Some(texture));
                         gl.tex_sub_image_2d(glow::TEXTURE_2D, 0, 0, 0, width as i32, height as i32, glow::RGBA, glow::UNSIGNED_BYTE, glow::PixelUnpackData::Slice(Some(&pixels)));
-                        let (area, clip) = cropped(fit.area(area), index == 0, framebuffer_height);
-                        (texture, [width as i32, height as i32, 0, 0], 1, area, smooth, clip)
+                        (texture, [width as i32, height as i32, 0, 0], 1, fit.area(area), smooth, index == 0)
                     }
                 };
-                let y = height - area[1] - area[3];
-                gl.viewport(area[0], y, area[2], area[3]);
-                gl.uniform_4_i32(gl.get_uniform_location(program, "area").as_ref(), area[0], y, area[2], area[3]);
-                gl.uniform_4_i32(gl.get_uniform_location(program, "screen").as_ref(), screen[0], screen[1], screen[2], screen[3]);
-                gl.uniform_1_i32(gl.get_uniform_location(program, "upright").as_ref(), upright);
-                gl.uniform_1_i32(gl.get_uniform_location(program, "smooth_scale").as_ref(), smooth as i32);
-                gl.bind_sampler(0, smooth.then_some(linear));
-                gl.bind_texture(glow::TEXTURE_2D, Some(texture));
-                if let Some([x, y, width, height]) = clip {
-                    gl.enable(glow::SCISSOR_TEST);
-                    gl.scissor(x, y, width, height);
+                if filtered {
+                    let (copy, [w, h]) = panel.screen_for_filter(gl, top, [screen[0], screen[1]])?;
+                    let turned = panel.pictures.turned(gl)?;
+                    gl.bind_framebuffer(glow::FRAMEBUFFER, Some(copy));
+                    present_one(gl, turned, texture, [0, 0, w, h], screen, upright, Some(linear));
+                    panel.filter_over(gl, top, [Some(area), again(top)], height, look.solid[!top as usize], smooth, framebuffer)?;
+                    gl.bind_vertex_array(panel.empty);
+                    gl.use_program(Some(program));
+                    continue;
                 }
-                gl.draw_arrays(glow::TRIANGLES, 0, 3);
-                gl.disable(glow::SCISSOR_TEST);
+                see_through(gl, look.solid[!top as usize]);
+                for area in [Some(area), again(top)].into_iter().flatten() {
+                    let (area, clip) = cropped(area, top, height);
+                    if let Some([x, y, width, height]) = clip {
+                        gl.enable(glow::SCISSOR_TEST);
+                        gl.scissor(x, y, width, height);
+                    }
+                    present_one(gl, program, texture, [area[0], height - area[1] - area[3], area[2], area[3]], screen, upright, smooth.then_some(linear));
+                    gl.disable(glow::SCISSOR_TEST);
+                }
+                gl.disable(glow::BLEND);
             }
     Ok(())
+}
+
+/// a screen's picture with the present program over an area of what is bound,
+/// its bottom row first.
+unsafe fn present_one(gl: &glow::Context, program: glow::Program, texture: glow::Texture, area: [i32; 4], screen: [i32; 4], upright: i32, linear: Option<glow::Sampler>) {
+    gl.use_program(Some(program));
+    gl.viewport(area[0], area[1], area[2], area[3]);
+    gl.uniform_4_i32(gl.get_uniform_location(program, "area").as_ref(), area[0], area[1], area[2], area[3]);
+    gl.uniform_4_i32(gl.get_uniform_location(program, "screen").as_ref(), screen[0], screen[1], screen[2], screen[3]);
+    gl.uniform_1_i32(gl.get_uniform_location(program, "upright").as_ref(), upright);
+    gl.uniform_1_i32(gl.get_uniform_location(program, "smooth_scale").as_ref(), linear.is_some() as i32);
+    gl.bind_sampler(0, linear);
+    gl.bind_texture(glow::TEXTURE_2D, Some(texture));
+    gl.draw_arrays(glow::TRIANGLES, 0, 3);
+}
+
+/// what is drawn next over what is there, that much of it, all of it at 1.
+pub(super) unsafe fn see_through(gl: &glow::Context, solid: f32) {
+    if solid < 1.0 {
+        gl.enable(glow::BLEND);
+        gl.blend_equation(glow::FUNC_ADD);
+        gl.blend_color(0.0, 0.0, 0.0, solid);
+        gl.blend_func(glow::CONSTANT_ALPHA, glow::ONE_MINUS_CONSTANT_ALPHA);
+    }
 }
 
 pub(super) fn show(gl: GlRef, parts: Vec<Part>, frames: u32) -> Result<(), String> {
@@ -1575,6 +1674,10 @@ pub(super) struct Panel {
     pub(super) canvas: Option<Canvas>,
     /// the surface on the second window, the window and its size.
     pub(super) second: Option<(egl::types::EGLSurface, *mut c_void, (i32, i32))>,
+    /// the filter over the screens by its name, none where it doesn't build,
+    /// and the pictures it keeps.
+    pub(super) filter: Option<(String, Option<filter::Filter>)>,
+    pub(super) pictures: filter::Pictures,
 }
 
 thread_local! {

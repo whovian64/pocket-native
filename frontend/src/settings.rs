@@ -38,6 +38,50 @@ pub enum Layout {
     SideBySide,
     Original,
     BigBeside,
+    /// the small screen over a corner of the big one.
+    Overlay,
+    /// the big screen with both small beside it.
+    Hybrid,
+    /// as the player placed them.
+    Custom,
+}
+
+/// the corner of the big screen the small one is over.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum Corner {
+    TopRight,
+    TopLeft,
+    #[default]
+    BottomRight,
+    BottomLeft,
+}
+
+impl Corner {
+    pub const ALL: [Corner; 4] = [Corner::TopRight, Corner::TopLeft, Corner::BottomRight, Corner::BottomLeft];
+}
+
+/// where the player put a screen, four numbers in the file: its middle in parts of the display, its
+/// size in parts of the biggest that fits, and how solid it is in percent,
+/// 0 for not shown.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(from = "[f32; 4]", into = "[f32; 4]")]
+pub struct Spot {
+    pub x: f32,
+    pub y: f32,
+    pub size: f32,
+    pub solid: u32,
+}
+
+impl From<[f32; 4]> for Spot {
+    fn from([x, y, size, solid]: [f32; 4]) -> Spot {
+        Spot { x, y, size, solid: solid as u32 }
+    }
+}
+
+impl From<Spot> for [f32; 4] {
+    fn from(spot: Spot) -> [f32; 4] {
+        [spot.x, spot.y, spot.size, spot.solid as f32]
+    }
 }
 
 /// the screens stretched over the display they are on rather than kept in
@@ -184,12 +228,45 @@ pub enum Renderer {
     Vulkan,
 }
 
+/// the layout and the filter, which a game has its own of or goes by the
+/// default.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
-pub struct Settings {
+pub struct Screens {
     pub layout: Layout,
     /// the bottom screen in the top one's place.
     pub swapped: bool,
+    /// the filter over the screens, its path in the filters folder or the
+    /// name of one built in, empty for none.
+    pub filter: String,
+    /// Overlay's small screen: its corner, its height and how solid it is,
+    /// in percent of the big one's.
+    pub small_corner: Corner,
+    pub small_size: u32,
+    pub small_solid: u32,
+    /// Custom's two screens on a display on its side and upright.
+    pub custom_sideways: Option<[Spot; 2]>,
+    pub custom_upright: Option<[Spot; 2]>,
+}
+
+impl Default for Screens {
+    fn default() -> Self {
+        Screens { layout: Layout::BigTop, swapped: false, filter: String::new(), small_corner: Corner::default(), small_size: 35, small_solid: 75, custom_sideways: None, custom_upright: None }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Settings {
+    /// the screens as they are now, the game's own or the default.
+    #[serde(skip)]
+    pub screens: Screens,
+    /// the ones of every game without its own.
+    #[serde(rename = "screens")]
+    pub default_screens: Option<Screens>,
+    /// the layout used last, before there was a default.
+    pub(crate) layout: Option<Layout>,
+    pub(crate) swapped: Option<bool>,
     pub smooth: bool,
     /// with a screen on each display, which of them fill their displays
     /// rather than keep their shape with bars.
@@ -269,8 +346,10 @@ pub struct Settings {
 impl Default for Settings {
     fn default() -> Self {
         Settings {
-            layout: Layout::BigTop,
-            swapped: false,
+            screens: Screens::default(),
+            default_screens: None,
+            layout: None,
+            swapped: None,
             smooth: true,
             stretched: Stretch::Off,
             aspect: Aspect::Original,
@@ -319,6 +398,33 @@ impl Settings {
         if self.interpolate_to > 0 {
             (self.interpolation, self.frame_cap) = (true, self.frame_cap.max(self.interpolate_to));
             self.interpolate_to = 0;
+        }
+    }
+
+    /// the default for every game without its own screens.
+    pub fn default_screens(&self) -> Screens {
+        self.default_screens.clone().unwrap_or_else(|| Screens { layout: self.layout.unwrap_or(Layout::BigTop), swapped: self.swapped.unwrap_or(false), ..Screens::default() })
+    }
+
+    /// the screens a game starts with, its own over the default. Before
+    /// there was a default each game kept the layout it was left in, which
+    /// stays its own where it isn't the one every game was in.
+    pub fn show_screens_of(&mut self, game: &mut GameSettings) {
+        if let (None, Some(layout)) = (&game.screens, game.layout) {
+            let left = (layout, game.swapped.unwrap_or(false));
+            if left != (self.layout.unwrap_or(Layout::BigTop), self.swapped.unwrap_or(false)) {
+                game.screens = Some(Screens { layout: left.0, swapped: left.1, ..Screens::default() });
+            }
+        }
+        (game.layout, game.swapped) = (None, None);
+        self.screens = game.screens.clone().unwrap_or_else(|| self.default_screens());
+    }
+
+    /// the screens as they are now kept for the game once they aren't the
+    /// default any more.
+    pub fn keep_screens(&self, game: &mut GameSettings) {
+        if game.screens.as_ref().map_or_else(|| self.screens != self.default_screens(), |own| *own != self.screens) {
+            game.screens = Some(self.screens.clone());
         }
     }
 
@@ -460,9 +566,11 @@ pub struct GameSettings {
     pub region: u8,
     pub options: BTreeMap<String, bool>,
     pub advanced: Option<Advanced>,
-    /// the screens' layout and swap the game was last left in.
-    pub layout: Option<Layout>,
-    pub swapped: Option<bool>,
+    /// the game's own layout and filter, over the default.
+    pub screens: Option<Screens>,
+    /// the layout it was left in, before there was a default.
+    pub(crate) layout: Option<Layout>,
+    pub(crate) swapped: Option<bool>,
     /// the game's own frame cap and power.
     pub frame_cap: Option<u32>,
     pub power: Option<Power>,
@@ -516,7 +624,7 @@ fn known_keys<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<BTree
 
 impl Default for GameSettings {
     fn default() -> Self {
-        GameSettings { language: LANGUAGE_ENGLISH, region: REGION_USA, options: BTreeMap::new(), advanced: None, layout: None, swapped: None, frame_cap: None, power: None, buttons: BTreeMap::new(), cheats: BTreeMap::new() }
+        GameSettings { language: LANGUAGE_ENGLISH, region: REGION_USA, options: BTreeMap::new(), advanced: None, screens: None, layout: None, swapped: None, frame_cap: None, power: None, buttons: BTreeMap::new(), cheats: BTreeMap::new() }
     }
 }
 
@@ -838,6 +946,26 @@ pub fn write_safely(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// the layouts kept before there was a default: a game left in another
+    /// than the last one used has it as its own, and both files read back.
+    #[test]
+    fn layouts_from_before_a_default_stay() {
+        let mut settings: Settings = toml::from_str("layout = \"SideBySide\"\nswapped = true\n").unwrap();
+        let mut same: GameSettings = toml::from_str("layout = \"SideBySide\"\nswapped = true\n").unwrap();
+        let mut other: GameSettings = toml::from_str("layout = \"TopOnly\"\nswapped = false\n").unwrap();
+        settings.show_screens_of(&mut same);
+        assert!(same.screens.is_none() && settings.screens.layout == Layout::SideBySide && settings.screens.swapped);
+        settings.show_screens_of(&mut other);
+        assert!(other.screens.is_some() && settings.screens.layout == Layout::TopOnly && !settings.screens.swapped);
+        settings.screens.custom_upright = Some([Spot { x: 0.5, y: 0.25, size: 1.0, solid: 100 }; 2]);
+        settings.keep_screens(&mut other);
+        settings.default_screens = Some(Screens { filter: "crt/a \"b\".slangp".into(), ..Screens::default() });
+        let again: Settings = toml::from_str(&toml::to_string(&settings).unwrap()).unwrap();
+        assert_eq!(again.default_screens(), settings.default_screens());
+        let again: GameSettings = toml::from_str(&toml::to_string(&other).unwrap()).unwrap();
+        assert_eq!(again, other);
+    }
 
     /// the drivers as Drivers.java lists them: the system's, the built-in
     /// Turnip once, then folders with a meta.json by name, named by it or,

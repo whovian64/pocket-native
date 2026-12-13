@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 use crate::font::{rgba, Canvas};
 use crate::input::{self, Shortcut, A, B, DOWN, FN, LEFT, MAPPED, RIGHT, UP, X};
 use crate::profile::Profile;
-use crate::settings::{defaults, Advanced, Aspect, Buttons, Crashed, Cursor, Dpad, GameSettings, Invert, Key, Layout, Power, Renderer, RightStick, Rotation, Settings, Speed, Stick, Stretch, CRASHED_NOTE};
+use crate::settings::{defaults, Advanced, Aspect, Buttons, Corner, Crashed, Cursor, Dpad, GameSettings, Invert, Key, Layout, Power, Renderer, RightStick, Rotation, Settings, Speed, Stick, Stretch, CRASHED_NOTE};
 
 const PANEL: [u8; 3] = [13, 20, 32];
 const EDGE: [u8; 3] = [40, 110, 210];
@@ -29,6 +29,17 @@ enum Field {
     Aspect,
     Resolution,
     Smooth,
+    /// a filter built in by its place, one of the player's own or a folder of
+    /// them, the folder above, and where they go while there are none.
+    BuiltIn(usize),
+    Filter(usize),
+    AboveFilters,
+    NoFilters,
+    OwnScreens,
+    SetDefault,
+    SmallCorner,
+    SmallSize,
+    SmallSolid,
     Stretch,
     Interpolate,
     ShowFps,
@@ -50,6 +61,7 @@ enum Field {
     ReverseTiltY,
     TouchControls,
     EditControls,
+    EditLayout,
     Resume,
     Reset,
     Quit,
@@ -164,6 +176,7 @@ enum Page {
     Cheats,
     Adding,
     Mods,
+    Filters,
 }
 
 impl Page {
@@ -174,6 +187,7 @@ impl Page {
             Page::Buttons | Page::Sticks | Page::Shortcuts => Page::Controls,
             Page::Cheats | Page::Mods => Page::Game,
             Page::Adding => Page::Cheats,
+            Page::Filters => Page::Settings,
             _ => Page::Main,
         }
     }
@@ -198,6 +212,7 @@ impl Page {
             Page::Cheats => ("Cheats", "This game"),
             Page::Adding => ("Add cheats", "This game"),
             Page::Mods => ("Mods", "This game"),
+            Page::Filters => ("Filter", "Settings"),
         }
     }
 }
@@ -205,7 +220,7 @@ impl Page {
 impl Field {
     /// picked with A rather than changed with left and right.
     fn action(self) -> bool {
-        matches!(self, Field::Resume | Field::Reset | Field::Quit | Field::Restart | Field::Compatible | Field::Defaults | Field::Back | Field::EditControls | Field::Name | Field::Open(_) | Field::Unmap | Field::Import | Field::NoCheats | Field::Shortcut(_) | Field::Unbind | Field::Add | Field::Adding(_) | Field::NotCode(_) | Field::Save | Field::Edit | Field::ImportDriver)
+        matches!(self, Field::Resume | Field::Reset | Field::Quit | Field::Restart | Field::Compatible | Field::Defaults | Field::Back | Field::EditControls | Field::EditLayout | Field::BuiltIn(_) | Field::Filter(_) | Field::AboveFilters | Field::NoFilters | Field::SetDefault | Field::Name | Field::Open(_) | Field::Unmap | Field::Import | Field::NoCheats | Field::Shortcut(_) | Field::Unbind | Field::Add | Field::Adding(_) | Field::NotCode(_) | Field::Save | Field::Edit | Field::ImportDriver)
     }
 }
 
@@ -219,6 +234,7 @@ pub enum Action {
     Quit,
     /// the touch controls to move and size.
     EditControls,
+    EditLayout,
     /// the owner's name to type.
     EditName,
     /// cheats to type in.
@@ -226,7 +242,7 @@ pub enum Action {
 }
 
 /// the layouts the menu goes through, with the screens swapped or not.
-const LAYOUTS: [(Layout, bool, &str); 7] = [
+const LAYOUTS: [(Layout, bool, &str); 12] = [
     (Layout::BigTop, false, "Big top"),
     (Layout::BigTop, true, "Swapped"),
     (Layout::TopOnly, false, "Top only"),
@@ -234,6 +250,11 @@ const LAYOUTS: [(Layout, bool, &str); 7] = [
     (Layout::SideBySide, false, "Side by side"),
     (Layout::BigBeside, false, "Big top, small beside"),
     (Layout::Original, false, "Original size"),
+    (Layout::Overlay, false, "Overlay"),
+    (Layout::Overlay, true, "Overlay, swapped"),
+    (Layout::Hybrid, false, "Hybrid"),
+    (Layout::Hybrid, true, "Hybrid, swapped"),
+    (Layout::Custom, false, "Custom (experimental)"),
 ];
 const RESOLUTIONS: [f32; 10] = [1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0, 10.0];
 /// the languages and regions in cfg's order.
@@ -287,6 +308,8 @@ fn useful(field: Field, settings: &Settings) -> bool {
     match field {
         Field::TouchControls | Field::EditControls => crate::input::shared().is_some(),
         Field::Stretch => zakuro_gpu::second_window() || zakuro_gpu::stacked(),
+        Field::SmallCorner | Field::SmallSize | Field::SmallSolid => settings.screens.layout == Layout::Overlay,
+        Field::EditLayout => settings.screens.layout == Layout::Custom,
         Field::Rotation => crate::input::shared().is_none(),
         Field::Power => std::env::var_os("POCKET_NATIVE_POWER").is_some(),
         Field::Renderer => zakuro_gpu::vulkan_usable() || (zakuro_gpu::VULKAN_BUILT && settings.renderer(defaults()) == Renderer::Vulkan),
@@ -365,7 +388,8 @@ fn every(page: Page, profile: &Profile) -> Vec<(&'static str, Vec<Field>)> {
             ("", vec![Field::Reset, Field::Quit]),
         ],
         Page::Settings => vec![
-            ("Screens", vec![Field::Layout, Field::Aspect, Field::Resolution, Field::Smooth, Field::Stretch, Field::Interpolate, Field::Rotation]),
+            ("Layout and filter", vec![Field::Layout, Field::SmallCorner, Field::SmallSize, Field::SmallSolid, Field::EditLayout, Field::Open(Page::Filters), Field::OwnScreens, Field::SetDefault]),
+            ("Screens", vec![Field::Aspect, Field::Resolution, Field::Smooth, Field::Stretch, Field::Interpolate, Field::Rotation]),
             ("Overlay", vec![Field::ShowFps, Field::ShowClock, Field::ShowBuilding, Field::ShowSaving]),
             ("Speed", vec![Field::FrameCap, Field::Power, Field::Toggle(0), Field::Toggle(29), Field::Toggle(30), Field::FrameSkip, Field::FastForward]),
             back,
@@ -412,6 +436,16 @@ fn every(page: Page, profile: &Profile) -> Vec<(&'static str, Vec<Field>)> {
             0 => vec![("No cheats yet", vec![Field::NoCheats]), ("", vec![Field::Import, Field::Add, Field::Back])],
             count => vec![("Cheats", (0..count).map(Field::Cheat).collect()), ("", vec![Field::Import, Field::Add, Field::Back])],
         },
+        Page::Filters => {
+            let shelf = crate::filters::lock();
+            let built_in = ("", (0..crate::filters::built_in().count()).map(Field::BuiltIn).collect());
+            let own = match shelf.above() {
+                Some(_) => ("Your filters", std::iter::once(Field::AboveFilters).chain((0..shelf.rows.len()).map(Field::Filter)).collect()),
+                None if shelf.rows.is_empty() => ("No filters of your own yet", vec![Field::NoFilters]),
+                None => ("Your filters", (0..shelf.rows.len()).map(Field::Filter).collect()),
+            };
+            vec![built_in, own, ("", vec![Field::Back])]
+        }
         Page::Mods => match crate::mods::lock().list.len() {
             0 => vec![("No mods yet", vec![Field::NoMods]), ("", vec![Field::Back])],
             count => vec![("Mods", (0..count).map(Field::Mod).collect()), ("", vec![Field::Back])],
@@ -453,10 +487,10 @@ fn step<T: Copy + PartialEq>(values: &[T], current: T, by: isize) -> T {
 fn label(field: Field, settings: &Settings, game: &GameSettings, profile: &Profile) -> (String, String) {
     let (name, value) = match field {
         Field::Layout => {
-            let named = LAYOUTS.iter().find(|(layout, swapped, _)| (*layout, *swapped) == (settings.layout, settings.swapped));
+            let named = LAYOUTS.iter().find(|(layout, swapped, _)| (*layout, *swapped) == (settings.screens.layout, settings.screens.swapped));
             let value = match named {
                 Some((.., name)) => name.to_string(),
-                None => format!("{}, swapped", LAYOUTS.iter().find(|(layout, ..)| *layout == settings.layout).map_or("", |(.., name)| name)),
+                None => format!("{}, swapped", LAYOUTS.iter().find(|(layout, ..)| *layout == settings.screens.layout).map_or("", |(.., name)| name)),
             };
             ("Layout", value)
         }
@@ -562,6 +596,38 @@ fn label(field: Field, settings: &Settings, game: &GameSettings, profile: &Profi
         Field::ReverseTiltY => ("Reverse tilt Y", if settings.reverse_tilt_y { "On" } else { "Off" }.into()),
         Field::TouchControls => ("Touch controls", if settings.touch_controls { "On" } else { "Off" }.into()),
         Field::EditControls => ("Edit touch controls", "→".into()),
+        Field::EditLayout => ("Edit layout", "→".into()),
+        Field::BuiltIn(index) => {
+            let name = crate::filters::built_in().nth(index).unwrap_or_default();
+            return (crate::filters::title(name), if settings.screens.filter == name { "Selected" } else { "" }.into());
+        }
+        Field::Filter(index) => {
+            let shelf = crate::filters::lock();
+            let Some(row) = shelf.rows.get(index) else { return Default::default() };
+            let value = match row {
+                crate::filters::Row::Folder(_) => "→",
+                crate::filters::Row::Filter(path) if zakuro_gpu::filter_failed(path) => "Not supported",
+                crate::filters::Row::Filter(path) if settings.screens.filter == *path => "Selected",
+                crate::filters::Row::Filter(_) => "",
+            };
+            return (row.name(), value.into());
+        }
+        Field::AboveFilters => ("Up one folder", String::new()),
+        Field::NoFilters => ("How to add filters", String::new()),
+        Field::OwnScreens => ("Save for this game", if game.screens.is_some() { "On" } else { "Off" }.into()),
+        Field::SetDefault => ("Set as default", if settings.screens == settings.default_screens() { "Saved" } else { "" }.into()),
+        Field::SmallCorner => (
+            "Small screen position",
+            match settings.screens.small_corner {
+                Corner::TopRight => "Top right",
+                Corner::TopLeft => "Top left",
+                Corner::BottomRight => "Bottom right",
+                Corner::BottomLeft => "Bottom left",
+            }
+            .into(),
+        ),
+        Field::SmallSize => ("Small screen size", format!("{}%", settings.screens.small_size)),
+        Field::SmallSolid => ("Small screen opacity", format!("{}%", settings.screens.small_solid)),
         Field::Resume => ("Resume", String::new()),
         Field::Reset => ("Reset", String::new()),
         Field::Quit => ("Quit", String::new()),
@@ -610,6 +676,7 @@ fn label(field: Field, settings: &Settings, game: &GameSettings, profile: &Profi
                     0 => "→".into(),
                     on => format!("{on} on →"),
                 },
+                Page::Filters => format!("{} →", crate::filters::title(&settings.screens.filter)),
                 Page::Mods => match crate::mods::lock().on() {
                     0 => "→".into(),
                     on => format!("{on} on →"),
@@ -679,16 +746,30 @@ fn label(field: Field, settings: &Settings, game: &GameSettings, profile: &Profi
 fn change(field: Field, by: isize, settings: &mut Settings, game: &mut GameSettings, profile: &Profile) {
     match field {
         Field::Layout => {
-            let at = LAYOUTS.iter().position(|(layout, swapped, _)| (*layout, *swapped) == (settings.layout, settings.swapped));
-            let at = at.or_else(|| LAYOUTS.iter().position(|(layout, ..)| *layout == settings.layout)).unwrap_or(0) as isize;
+            let at = LAYOUTS.iter().position(|(layout, swapped, _)| (*layout, *swapped) == (settings.screens.layout, settings.screens.swapped));
+            let at = at.or_else(|| LAYOUTS.iter().position(|(layout, ..)| *layout == settings.screens.layout)).unwrap_or(0) as isize;
             let (layout, swapped, _) = LAYOUTS[(at + by).rem_euclid(LAYOUTS.len() as isize) as usize];
-            (settings.layout, settings.swapped) = (layout, swapped);
+            (settings.screens.layout, settings.screens.swapped) = (layout, swapped);
         }
         Field::Aspect => settings.aspect = step(&Aspect::ALL, settings.aspect, by),
         // one saved between them, as 1.5, steps to the whole one that way
         Field::Resolution if settings.resolution.fract() != 0.0 => settings.resolution = if by > 0 { settings.resolution.ceil() } else { settings.resolution.floor() },
         Field::Resolution => settings.resolution = step(&RESOLUTIONS, settings.resolution, by),
         Field::Smooth => settings.smooth = !settings.smooth,
+        Field::BuiltIn(index) => settings.screens.filter = crate::filters::built_in().nth(index).unwrap_or_default().to_owned(),
+        Field::Filter(index) => {
+            let row = crate::filters::lock().rows.get(index).cloned();
+            if let Some(crate::filters::Row::Filter(path)) = row {
+                settings.screens.filter = path;
+            }
+        }
+        // on keeps them for this game, off goes back to the default
+        Field::OwnScreens if game.screens.is_some() => (game.screens, settings.screens) = (None, settings.default_screens()),
+        Field::OwnScreens => game.screens = Some(settings.screens.clone()),
+        Field::SetDefault => (game.screens, settings.default_screens) = (None, Some(settings.screens.clone())),
+        Field::SmallCorner => settings.screens.small_corner = step(&Corner::ALL, settings.screens.small_corner, by),
+        Field::SmallSize => settings.screens.small_size = step(&[20, 25, 30, 35, 40, 45, 50], settings.screens.small_size, by),
+        Field::SmallSolid => settings.screens.small_solid = step(&[25, 50, 75, 100], settings.screens.small_solid, by),
         Field::Stretch => {
             let at = Stretch::ALL.iter().position(|&stretch| stretch == settings.stretched).unwrap_or(0) as isize;
             settings.stretched = Stretch::ALL[(at + by).rem_euclid(Stretch::ALL.len() as isize) as usize];
@@ -757,8 +838,9 @@ fn change(field: Field, by: isize, settings: &mut Settings, game: &mut GameSetti
             crate::cheats::lock().import();
         }
         Field::NoCheats | Field::NoMods | Field::Add | Field::Adding(_) | Field::NotCode(_) | Field::Save | Field::Edit | Field::ImportDriver => {}
-        Field::Resume | Field::Reset | Field::Quit | Field::Restart | Field::Back | Field::EditControls | Field::Name | Field::Open(_) | Field::Layer | Field::Shortcut(_) => {}
+        Field::Resume | Field::Reset | Field::Quit | Field::Restart | Field::Back | Field::EditControls | Field::EditLayout | Field::AboveFilters | Field::NoFilters | Field::Name | Field::Open(_) | Field::Layer | Field::Shortcut(_) => {}
     }
+    settings.keep_screens(game);
 }
 
 /// what the help under the list says about a field.
@@ -790,6 +872,19 @@ fn help(field: Field, profile: &Profile) -> &str {
         Field::ReverseTiltX => "Inverts left-right tilt (L2 + right stick, or the Tilt pad).",
         Field::ReverseTiltY => "Inverts up-down tilt (L2 + right stick, or the Tilt pad).",
         Field::TouchControls => "On-screen buttons. Hidden while a gamepad is in use.",
+        Field::EditLayout => "Move and resize both screens.",
+        Field::BuiltIn(0) => "No filter.",
+        Field::BuiltIn(1) => "The lines between a handheld screen's pixels.",
+        Field::BuiltIn(_) => "The dark lines of an old TV.",
+        Field::Filter(_) => "Some are slow on handhelds, watch the fps counter.",
+        Field::AboveFilters => "Back to the folder before.",
+        Field::NoFilters if cfg!(target_os = "android") => "Import filters in the app: Settings > Display.",
+        Field::NoFilters => "Put RetroArch's .glslp, .slangp, .glsl or .slang files in the filters folder, beside games.",
+        Field::OwnScreens => "On keeps this game's own layout and filter. Off uses the default.",
+        Field::SetDefault => "Uses this layout and filter in every game without its own.",
+        Field::SmallCorner => "Where the small screen goes.",
+        Field::SmallSize => "The small screen's size.",
+        Field::SmallSolid => "Lower shows more of the game behind it.",
         Field::EditControls => "Add, remove, move and resize controls for this orientation.",
         Field::Resume => "Return to the game.",
         Field::Reset => "Restart the game from the beginning.",
@@ -827,6 +922,7 @@ fn help(field: Field, profile: &Profile) -> &str {
             Page::Cheats => "Turn cheats on or off, or import more.",
             Page::Adding => "",
             Page::Mods => "Turn mods on or off.",
+            Page::Filters => "A look for the screens, or one of your own.",
         },
         Field::Map(_) => "A to bind, X to clear. Dimmed means inherited.",
         Field::Unmap => "Restores the default bindings.",
@@ -917,7 +1013,7 @@ fn map_clear(map: &mut BTreeMap<String, Key>, name: &str) {
 /// the layout after the one shown, for its shortcut, and its name.
 pub fn next_layout(settings: &mut Settings) -> &'static str {
     change(Field::Layout, 1, settings, &mut GameSettings::default(), &Profile::default());
-    LAYOUTS.iter().find(|(layout, swapped, _)| (*layout, *swapped) == (settings.layout, settings.swapped)).map_or("", |(.., name)| name)
+    LAYOUTS.iter().find(|(layout, swapped, _)| (*layout, *swapped) == (settings.screens.layout, settings.screens.swapped)).map_or("", |(.., name)| name)
 }
 
 /// text cut short with "..." to be no wider than width.
@@ -981,6 +1077,19 @@ impl Menu {
         Action::Redraw
     }
 
+    /// out of a folder of filters, onto it.
+    fn above(&mut self, profile: &Profile, settings: &Settings) -> Action {
+        let mut shelf = crate::filters::lock();
+        let from = shelf.at().to_owned();
+        if let Some(above) = shelf.above() {
+            shelf.open(above);
+        }
+        let row = shelf.rows.iter().position(|row| *row == crate::filters::Row::Folder(from.clone()));
+        drop(shelf);
+        self.cursor = fields(self.page, profile, settings).iter().position(|&field| row.map(Field::Filter) == Some(field)).unwrap_or(0);
+        Action::Redraw
+    }
+
     /// the page of the cheats typed in, on Add.
     pub fn adding(&mut self, profile: &Profile, settings: &Settings) {
         (self.page, self.confirm) = (Page::Adding, None);
@@ -1036,6 +1145,9 @@ impl Menu {
             if self.confirm.take().is_some() {
                 return Action::Redraw;
             }
+            if self.page == Page::Filters && crate::filters::lock().above().is_some() {
+                return self.above(profile, settings);
+            }
             if self.page != Page::Main {
                 return self.back(profile, settings);
             }
@@ -1051,13 +1163,30 @@ impl Menu {
                 Action::Resume
             }
             Field::Open(page) => {
+                if page == Page::Filters {
+                    crate::filters::lock().open(String::new());
+                }
                 (self.page, self.cursor, self.confirm) = (page, 0, None);
+                Action::Redraw
+            }
+            Field::AboveFilters => self.above(profile, settings),
+            Field::Filter(index) if matches!(crate::filters::lock().rows.get(index), Some(crate::filters::Row::Folder(_))) => {
+                let mut shelf = crate::filters::lock();
+                if let Some(crate::filters::Row::Folder(path)) = shelf.rows.get(index).cloned() {
+                    shelf.open(path);
+                }
+                drop(shelf);
+                self.cursor = crate::filters::built_in().count();
                 Action::Redraw
             }
             Field::Back => self.back(profile, settings),
             Field::EditControls => {
                 self.open = false;
                 Action::EditControls
+            }
+            Field::EditLayout => {
+                self.open = false;
+                Action::EditLayout
             }
             Field::Reset | Field::Quit | Field::Restart if self.confirm != Some(self.cursor) => {
                 self.confirm = Some(self.cursor);
@@ -1103,6 +1232,7 @@ impl Menu {
             Field::Unmap if self.all_games => settings.mapping.clear(),
             field => change(field, by, settings, game, profile),
         }
+        settings.keep_screens(game);
     }
 
     /// the keys held while a row waits for its key: the first pressed binds
@@ -1282,7 +1412,7 @@ impl Menu {
             }
             let (name, value, dim) = self.row(field, settings, game, profile);
             // a cheat's name, the file's, cut short to stay clear of its value
-            let name = if matches!(field, Field::Cheat(_) | Field::Mod(_) | Field::Adding(_) | Field::NotCode(_)) { shortened(canvas, BIG, &name, x1 - x0 - 52.0 - canvas.measure(BIG, &value)) } else { name };
+            let name = if matches!(field, Field::Cheat(_) | Field::Mod(_) | Field::Filter(_) | Field::Adding(_) | Field::NotCode(_)) { shortened(canvas, BIG, &name, x1 - x0 - 52.0 - canvas.measure(BIG, &value)) } else { name };
             let value = if field == Field::Save { shortened(canvas, BIG, &value, x1 - x0 - 52.0 - canvas.measure(BIG, &name)) } else { value };
             if self.confirm == Some(index) {
                 let ask = match field {
@@ -1483,7 +1613,7 @@ mod tests {
     use super::*;
     use crate::font::Font;
 
-    const PAGES: [Page; 17] = [Page::Main, Page::Settings, Page::Device, Page::Controls, Page::Game, Page::Advanced, Page::Hacks, Page::Graphics, Page::Cpu, Page::Loading, Page::System, Page::Buttons, Page::Sticks, Page::Shortcuts, Page::Cheats, Page::Adding, Page::Mods];
+    const PAGES: [Page; 18] = [Page::Main, Page::Settings, Page::Device, Page::Controls, Page::Game, Page::Advanced, Page::Hacks, Page::Graphics, Page::Cpu, Page::Loading, Page::System, Page::Buttons, Page::Sticks, Page::Shortcuts, Page::Cheats, Page::Adding, Page::Mods, Page::Filters];
 
     /// the tests that set the game's cheats, one at a time.
     static CHEATS: std::sync::Mutex<()> = std::sync::Mutex::new(());
@@ -1539,13 +1669,34 @@ mod tests {
     fn every_setting_has_its_place() {
         let fields = everywhere(&Profile::default());
         let settings = [
-            Field::Layout, Field::Aspect, Field::Resolution, Field::Smooth, Field::Stretch, Field::Interpolate, Field::ShowFps, Field::ShowClock, Field::ShowBuilding, Field::ShowSaving, Field::Rotation,
+            Field::Layout, Field::Aspect, Field::Resolution, Field::Smooth, Field::OwnScreens, Field::SetDefault, Field::SmallCorner, Field::SmallSize, Field::SmallSolid, Field::EditLayout, Field::Stretch, Field::Interpolate, Field::ShowFps, Field::ShowClock, Field::ShowBuilding, Field::ShowSaving, Field::Rotation,
             Field::FrameCap, Field::FastForward, Field::Power, Field::FrameSkip, Field::TouchSpeed, Field::Cursor, Field::Buttons, Field::LeftStick, Field::Dpad, Field::RightStick, Field::ReverseTiltX, Field::ReverseTiltY,
             Field::TouchControls, Field::EditControls, Field::Language, Field::Region, Field::Name, Field::PlayCoins, Field::Amiibo, Field::Renderer, Field::GpuDriver, Field::ImportDriver, Field::Resume, Field::Reset, Field::Quit, Field::Restart, Field::Compatible, Field::Defaults, Field::Unmap,
         ];
         for setting in settings {
             assert_eq!(fields.iter().filter(|&&field| field == setting).count(), 1, "{setting:?}");
         }
+    }
+
+    /// a layout or filter picked is the game's own, a new default leaves
+    /// another game's own alone, and off goes back to the default.
+    #[test]
+    fn a_games_screens_stay_over_a_new_default() {
+        let (profile, mut settings) = (Profile::default(), Settings::default());
+        let (mut one, mut two) = (GameSettings::default(), GameSettings::default());
+        settings.show_screens_of(&mut one);
+        assert_eq!(label(Field::OwnScreens, &settings, &one, &profile).1, "Off");
+        change(Field::BuiltIn(1), 1, &mut settings, &mut one, &profile);
+        assert_eq!((label(Field::OwnScreens, &settings, &one, &profile).1, label(Field::Open(Page::Filters), &settings, &one, &profile).1), ("On".into(), "LCD grid →".into()));
+        settings.show_screens_of(&mut two);
+        assert!(settings.screens.filter.is_empty());
+        change(Field::BuiltIn(2), 1, &mut settings, &mut two, &profile);
+        change(Field::SetDefault, 1, &mut settings, &mut two, &profile);
+        assert!(two.screens.is_none() && settings.default_screens().filter == "Scanlines");
+        settings.show_screens_of(&mut one);
+        assert_eq!(settings.screens.filter, "LCD grid");
+        change(Field::OwnScreens, 1, &mut settings, &mut one, &profile);
+        assert!(one.screens.is_none() && settings.screens.filter == "Scanlines");
     }
 
     /// every page but the paused one opens from its parent, from one entry,

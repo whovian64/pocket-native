@@ -273,7 +273,8 @@ impl Between {
         }
 
         gl.bind_framebuffer(glow::FRAMEBUFFER, panel);
-        gl.viewport(area[0], area[1], area[2], area[3]);
+        // a height below 0 is for the top row first
+        gl.viewport(area[0], area[1], area[2], area[3].abs());
         gl.use_program(Some(blend));
         bind(0, earlier.texture);
         bind(1, newer.texture);
@@ -283,7 +284,7 @@ impl Between {
         sampler(blend, "earlier", 0);
         sampler(blend, "newer", 1);
         sampler(blend, "motion", 2);
-        gl.uniform_4_i32(gl.get_uniform_location(blend, "area").as_ref(), area[0], area[1], area[2], area[3]);
+        gl.uniform_4_i32(gl.get_uniform_location(blend, "area").as_ref(), area[0], area[1] - area[3].min(0), area[2], area[3]);
         gl.uniform_1_f32(gl.get_uniform_location(blend, "at").as_ref(), at);
         if let Some([x, y, width, height]) = clip {
             gl.enable(glow::SCISSOR_TEST);

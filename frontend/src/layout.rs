@@ -1,7 +1,13 @@
 //! where the screens go, left, top, width and height, in the size the GPU
 //! lays them out in: 640x480 on the R36S, the panel's shape on others.
 
-use crate::settings::{Aspect, Layout, Stretch};
+use std::collections::HashSet;
+use std::sync::Arc;
+
+use crate::font::{rgba, Canvas, Font};
+use crate::input;
+use crate::settings::{Aspect, Corner, Layout, Settings, Spot, Stretch};
+use zakuro_gpu::Look;
 
 /// whether a gamepad has been used, which hides the touch controls.
 pub static PAD_USED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -15,43 +21,63 @@ fn stretch(settings: &crate::settings::Settings) -> Stretch {
     if settings.aspect == Aspect::Stretch { Stretch::Both } else { settings.stretched }
 }
 
+/// where the two screens go, and how solid and whether again.
+type Places = ([Option<[i32; 4]>; 2], Look);
+
 /// the areas for the screens as the settings have them, or with a second
 /// window to show one by itself, the other filling the panel and the one
 /// there the whole of its own size, which the second window fills.
 pub fn shown(settings: &crate::settings::Settings) -> [Option<[i32; 4]>; 2] {
-    let size = zakuro_gpu::layout_size();
+    let (shown, look) = places(settings, zakuro_gpu::layout_size());
+    // once, the panel's thread reads it at any time
+    zakuro_gpu::set_look(look);
+    shown
+}
+
+fn places(settings: &crate::settings::Settings, size: (u32, u32)) -> Places {
     // the second window's screens keep the 3DS's shapes
     zakuro_gpu::set_top_crop(if zakuro_gpu::second_window() && !zakuro_gpu::stacked() { 0.0 } else { settings.aspect.crop() });
     if zakuro_gpu::stacked() {
-        return stacked(settings, size);
+        return (stacked(settings, size), Look::default());
     }
     if !zakuro_gpu::second_window() {
         // a portrait window with the touch controls under the screens keeps
         // them to its top part, until a gamepad hides the controls
         let portrait = settings.touch_controls && !PAD_USED.load(std::sync::atomic::Ordering::Relaxed) && size.1 > size.0;
-        let room = if portrait { (size.0, size.1 * 11 / 20) } else { size };
-        let mut shown = areas(settings.layout, settings.swapped, settings.aspect, room);
-        if portrait {
-            let top = shown.iter().flatten().map(|area| area[1]).min().unwrap_or(0);
-            shown.iter_mut().flatten().for_each(|area| area[1] -= top);
-        }
-        return shown;
+        return on_one(settings, size, portrait);
     }
-    zakuro_gpu::set_second_shows_top(settings.swapped);
+    zakuro_gpu::set_second_shows_top(settings.screens.swapped);
     let (width, height) = (size.0 as f32, size.1 as f32);
-    let (here, there) = if settings.swapped { (BOTTOM, TOP) } else { (TOP, BOTTOM) };
+    let (here, there) = if settings.screens.swapped { (BOTTOM, TOP) } else { (TOP, BOTTOM) };
     let scale = (width / here[0]).min(height / here[1]);
     let (a, b) = ((here[0] * scale).round() as i32, (here[1] * scale).round() as i32);
     // the screen on the panel is the top one unless they are swapped, and
     // the second window stretches the other as the settings say
-    let filled = if stretch(settings).stretches(!settings.swapped) {
+    let filled = if stretch(settings).stretches(!settings.screens.swapped) {
         Some([0, 0, size.0 as i32, size.1 as i32])
     } else {
         Some([(size.0 as i32 - a) / 2, (size.1 as i32 - b) / 2, a, b])
     };
-    zakuro_gpu::set_second_stretched(stretch(settings).stretches(settings.swapped));
+    zakuro_gpu::set_second_stretched(stretch(settings).stretches(settings.screens.swapped));
     let alone = Some([0, 0, there[0] as i32, there[1] as i32]);
-    if settings.swapped { [alone, filled] } else { [filled, alone] }
+    (if settings.screens.swapped { [alone, filled] } else { [filled, alone] }, Look::default())
+}
+
+/// both screens on the one panel, at its top with the touch controls under
+/// them.
+fn on_one(settings: &Settings, size: (u32, u32), controls: bool) -> Places {
+    let room = if controls { (size.0, size.1 * 11 / 20) } else { size };
+    let (mut shown, mut look) = match settings.screens.layout {
+        Layout::Overlay => overlaid(settings, room),
+        Layout::Hybrid => hybrid(settings, room),
+        Layout::Custom => return placed(&spots(settings, size), size),
+        layout => (areas(layout, settings.screens.swapped, settings.aspect, room), Look::default()),
+    };
+    if controls {
+        let top = shown.iter().flatten().map(|area| area[1]).min().unwrap_or(0);
+        shown.iter_mut().chain(&mut look.again).flatten().for_each(|area| area[1] -= top);
+    }
+    (shown, look)
 }
 
 /// the areas while the keyboard is up over the bottom screen: as shown when
@@ -62,6 +88,7 @@ pub fn typing(settings: &crate::settings::Settings) -> [Option<[i32; 4]>; 2] {
     if zakuro_gpu::second_window() || zakuro_gpu::stacked() || shown[1].is_some_and(|area| area[2] as f32 * zakuro_gpu::layout_scale() >= 600.0) {
         return shown;
     }
+    zakuro_gpu::set_look(Look::default());
     areas(Layout::TopOnly, true, settings.aspect, zakuro_gpu::layout_size())
 }
 
@@ -86,7 +113,7 @@ fn stacked(settings: &crate::settings::Settings, (width, height): (u32, u32)) ->
         Some([(width - a) / 2, y + (half - b) / 2, a, b])
     };
     // the 3DS's top screen, then its bottom one
-    let top_above = !settings.swapped;
+    let top_above = !settings.screens.swapped;
     let top = [TOP[1] * aspect.ratio(), TOP[1]];
     [place(top, top_above, stretch(settings).stretches(true)), place(BOTTOM, !top_above, stretch(settings).stretches(false))]
 }
@@ -121,7 +148,7 @@ pub fn areas(layout: Layout, swapped: bool, aspect: Aspect, (width, height): (u3
             let top = (height - b - d) / 2;
             [Some([(width - a) / 2, top, a, b]), Some([(width - c) / 2, top + b, c, d])]
         }
-        Layout::TopOnly => {
+        Layout::TopOnly | Layout::Overlay | Layout::Hybrid | Layout::Custom => {
             let [a, b] = size(first, fit(first[0], first[1]));
             [Some([(width - a) / 2, (height - b) / 2, a, b]), None]
         }
@@ -143,6 +170,188 @@ pub fn areas(layout: Layout, swapped: bool, aspect: Aspect, (width, height): (u3
     };
     let shown = if swapped { [second, first] } else { [first, second] };
     if aspect == Aspect::Stretch { stretched(shown, (width, height)) } else { shown }
+}
+
+/// the big screen as big as fits, the small one in a corner of the display,
+/// the big one over on the other side, where it covers the least of it.
+fn overlaid(settings: &Settings, room: (u32, u32)) -> Places {
+    let mut shown = areas(Layout::TopOnly, settings.screens.swapped, settings.aspect, room);
+    let (big, small) = if settings.screens.swapped { (1, 0) } else { (0, 1) };
+    let shape = if small == 0 { TOP[0] / TOP[1] } else { BOTTOM[0] / BOTTOM[1] };
+    let (width, height) = (room.0 as i32, room.1 as i32);
+    let [_, _, wide, tall] = shown[big].unwrap_or_default();
+    let h = tall * settings.screens.small_size as i32 / 100;
+    let w = (h as f32 * shape).round() as i32;
+    let (right, low) = (matches!(settings.screens.small_corner, Corner::TopRight | Corner::BottomRight), matches!(settings.screens.small_corner, Corner::BottomRight | Corner::BottomLeft));
+    shown[small] = Some([if right { width - w } else { 0 }, if low { height - h } else { 0 }, w, h]);
+    shown[big] = Some([if right { 0 } else { width - wide }, if low { 0 } else { height - tall }, wide, tall]);
+    let mut look = Look::default();
+    look.solid[small] = settings.screens.small_solid as f32 / 100.0;
+    (shown, look)
+}
+
+/// the big screen, and beside it both at half its size, one over the other.
+fn hybrid(settings: &Settings, (width, height): (u32, u32)) -> Places {
+    let top = [TOP[1] * settings.aspect.ratio(), TOP[1]];
+    let (first, second) = if settings.screens.swapped { (BOTTOM, top) } else { (top, BOTTOM) };
+    let column = first[0].max(second[0]) / 2.0;
+    let scale = (width as f32 / (first[0] + column)).min(height as f32 / first[1]);
+    let at = |x: f32, y: f32, [w, h]: [f32; 2], by: f32| [(x * scale).round() as i32, (y * scale).round() as i32, (w * by * scale).round() as i32, (h * by * scale).round() as i32];
+    let (left, above) = ((width as f32 / scale - first[0] - column) / 2.0, (height as f32 / scale - first[1]) / 2.0);
+    let beside = |screen: [f32; 2]| left + first[0] + (column - screen[0] / 2.0) / 2.0;
+    let (big, again) = (at(left, above, first, 1.0), at(beside(first), above, first, 0.5));
+    let small = at(beside(second), above + first[1] / 2.0, second, 0.5);
+    let mut look = Look::default();
+    look.again[settings.screens.swapped as usize] = Some(again);
+    (if settings.screens.swapped { [Some(small), Some(big)] } else { [Some(big), Some(small)] }, look)
+}
+
+/// Custom's screens on a display of this shape, Big top's until moved.
+pub fn spots(settings: &Settings, size: (u32, u32)) -> [Spot; 2] {
+    let kept = if size.1 > size.0 { settings.screens.custom_upright } else { settings.screens.custom_sideways };
+    kept.unwrap_or_else(|| {
+        let places = areas(Layout::BigTop, false, Aspect::Original, size);
+        [0, 1].map(|index| {
+            let [x, y, w, h] = places[index].unwrap_or_default().map(|side| side as f32);
+            Spot { x: (x + w / 2.0) / size.0 as f32, y: (y + h / 2.0) / size.1 as f32, size: w / biggest(index, size), solid: 100 }
+        })
+    })
+}
+
+/// how wide a screen is at its biggest on a display of this size.
+fn biggest(index: usize, (width, height): (u32, u32)) -> f32 {
+    let [w, h] = [TOP, BOTTOM][index];
+    (width as f32 / w).min(height as f32 / h) * w
+}
+
+fn placed(spots: &[Spot; 2], size: (u32, u32)) -> Places {
+    let shown = [0, 1].map(|index| {
+        let (spot, shape) = (spots[index], [TOP, BOTTOM][index]);
+        let w = spot.size * biggest(index, size);
+        let h = w * shape[1] / shape[0];
+        let (x, y) = (spot.x * size.0 as f32 - w / 2.0, spot.y * size.1 as f32 - h / 2.0);
+        (spot.solid > 0).then(|| [x, y, w, h].map(|side| side.round() as i32))
+    });
+    (shown, Look { solid: spots.map(|spot| spot.solid as f32 / 100.0), again: [None; 2] })
+}
+
+/// the player placing Custom's screens, with buttons alone or with a finger.
+pub struct Editor {
+    picked: usize,
+    before: (Layout, [Option<[Spot; 2]>; 2]),
+    /// frames the d-pad has been held, which moves faster after a while.
+    held: u32,
+    /// the finger dragging and how far off the screen's middle it is.
+    drag: Option<(i32, [f32; 2])>,
+}
+
+pub enum Editing {
+    Going,
+    Done,
+}
+
+impl Editor {
+    pub fn new(settings: &Settings) -> Editor {
+        Editor { picked: 1, before: (settings.screens.layout, [settings.screens.custom_sideways, settings.screens.custom_upright]), held: 0, drag: None }
+    }
+
+    /// a frame of the buttons held, pressed the ones not held the frame
+    /// before, and the fingers down.
+    pub fn step(&mut self, settings: &mut Settings, size: (u32, u32), held: &HashSet<u16>, pressed: &HashSet<u16>, fingers: &[(i32, f32, f32)]) -> Editing {
+        let mut spots = spots(settings, size);
+        let (w, h) = (size.0 as f32, size.1 as f32);
+        if pressed.contains(&input::B) {
+            (settings.screens.layout, [settings.screens.custom_sideways, settings.screens.custom_upright]) = self.before;
+            return Editing::Done;
+        }
+        if pressed.contains(&input::A) {
+            return Editing::Done;
+        }
+        if pressed.contains(&input::Y) {
+            self.picked = 1 - self.picked;
+        }
+        let touched = |spots: &[Spot; 2], x: f32, y: f32| {
+            let (places, _) = placed(spots, size);
+            let mut on: Vec<usize> = (0..2).filter(|&index| places[index].is_some_and(|[l, t, w, h]| (l as f32..(l + w) as f32).contains(&x) && (t as f32..(t + h) as f32).contains(&y))).collect();
+            on.sort_by_key(|&index| places[index].map(|area| area[2]));
+            on.first().copied()
+        };
+        match self.drag {
+            Some((id, off)) => match fingers.iter().find(|finger| finger.0 == id) {
+                Some(&(_, x, y)) => (spots[self.picked].x, spots[self.picked].y) = ((x + off[0]) / w, (y + off[1]) / h),
+                None => self.drag = None,
+            },
+            None => {
+                if let Some((&(id, x, y), on)) = fingers.first().and_then(|finger| Some((finger, touched(&spots, finger.1, finger.2)?))) {
+                    self.picked = on;
+                    self.drag = Some((id, [spots[on].x * w - x, spots[on].y * h - y]));
+                }
+            }
+        }
+        let other = spots[1 - self.picked].solid;
+        let spot = &mut spots[self.picked];
+        let way = |keys: [u16; 2]| held.contains(&keys[1]) as i32 as f32 - held.contains(&keys[0]) as i32 as f32;
+        let (across, down) = (way([input::LEFT, input::RIGHT]) + way([input::LEFT_STICK[2], input::LEFT_STICK[3]]), way([input::UP, input::DOWN]) + way([input::LEFT_STICK[0], input::LEFT_STICK[1]]));
+        let grow = way([input::L1, input::R1]);
+        self.held = if (across, down, grow) == (0.0, 0.0, 0.0) { 0 } else { self.held + 1 };
+        // a press goes a pixel of the R36S's, held it speeds up
+        let step = match self.held {
+            1 => 1.0,
+            2..=15 => 0.0,
+            16..=45 => 2.0,
+            _ => 6.0,
+        } / 480.0;
+        spot.x += across * step * h / w;
+        spot.y += down * step;
+        spot.size = (spot.size + grow * step).clamp(0.15, 1.0);
+        if pressed.contains(&input::X) {
+            // the other one stays, or this one does
+            let steps: &[u32] = if other > 0 { &[100, 75, 50, 25, 0] } else { &[100, 75, 50, 25] };
+            spot.solid = steps[(steps.iter().position(|&solid| solid == spot.solid).unwrap_or(0) + 1) % steps.len()];
+        }
+        // all of it stays on the display
+        let shape = [TOP, BOTTOM][self.picked];
+        let half = spot.size * biggest(self.picked, size) / 2.0;
+        let (across, down) = (half / w, half * shape[1] / shape[0] / h);
+        spot.x = if across >= 0.5 { 0.5 } else { spot.x.clamp(across, 1.0 - across) };
+        spot.y = if down >= 0.5 { 0.5 } else { spot.y.clamp(down, 1.0 - down) };
+        let kept = if pressed.contains(&input::SELECT) { None } else { Some(spots) };
+        if h > w { settings.screens.custom_upright = kept } else { settings.screens.custom_sideways = kept }
+        Editing::Going
+    }
+
+    /// the picked screen framed, and what the buttons do.
+    pub fn overlay(&self, font: &Font, settings: &Settings, size: (u32, u32)) -> Arc<zakuro_gpu::Overlay> {
+        let mut canvas = Canvas::new(font, size);
+        let (w, h) = (size.0 as f32, size.1 as f32);
+        let spots = spots(settings, size);
+        let (places, _) = placed(&spots.map(|spot| Spot { solid: 100, ..spot }), size);
+        for index in [1 - self.picked, self.picked] {
+            let [l, t, w, h] = places[index].unwrap_or_default().map(|side| side as f32);
+            let picked = index == self.picked;
+            canvas.outline([l, t, l + w, t + h], if picked { 4.0 } else { 2.0 }, rgba(if picked { [47, 111, 224] } else { [255, 255, 255] }, if picked { 255 } else { 110 }));
+        }
+        let spot = spots[self.picked];
+        let solid = if spot.solid == 0 { "Hidden".to_owned() } else { format!("Opacity {}%", spot.solid) };
+        let lines = [
+            format!("{}   Size {}%   {solid}", ["Top screen", "Bottom screen"][self.picked], (spot.size * 100.0).round()),
+            "D-pad  Move     L / R  Size     X  Opacity".to_owned(),
+            "Y  Other screen     Select  Reset     A  Save     B  Cancel".to_owned(),
+        ];
+        let face = 1;
+        let wide = lines.iter().map(|line| canvas.measure(face, line)).fold(0.0, f32::max) + 24.0;
+        let tall = lines.len() as f32 * 22.0 + 12.0;
+        // away from the picked screen's middle
+        let top = if spot.y > 0.5 { 10.0 } else { h - tall - 10.0 };
+        canvas.fill([(w - wide) / 2.0, top, (w + wide) / 2.0, top + tall], rgba([20, 20, 24], 225));
+        for (index, line) in lines.iter().enumerate() {
+            let x = (w - canvas.measure(face, line)) / 2.0;
+            canvas.text(face, line, x, top + 8.0 + index as f32 * 22.0, rgba([255, 255, 255], if index == 0 { 255 } else { 200 }), false);
+        }
+        let mut overlay = canvas.finish();
+        overlay.whole = true;
+        Arc::new(overlay)
+    }
 }
 
 /// the screens stretched together, out of shape, over all of the room.
@@ -179,6 +388,27 @@ mod tests {
         }
     }
 
+    /// every layout keeps its screens, Hybrid's third too, in the room there
+    /// is, at the top of it over the touch controls, and but for Overlay
+    /// and Custom none over another.
+    #[test]
+    fn screens_stay_off_each_other() {
+        for (size, controls) in [((640, 480), false), ((960, 540), false), ((1080, 2340), true), ((1080, 1440), true), ((1080, 2340), false)] {
+            for (layout, swapped) in [Layout::BigTop, Layout::SideBySide, Layout::Original, Layout::BigBeside, Layout::Hybrid, Layout::Overlay].into_iter().flat_map(|layout| [(layout, false), (layout, true)]) {
+                let settings = Settings { screens: crate::settings::Screens { layout, swapped, ..Default::default() }, ..Settings::default() };
+                let (shown, look) = on_one(&settings, size, controls);
+                let all: Vec<[i32; 4]> = shown.into_iter().chain(look.again).flatten().collect();
+                assert_eq!(all.len(), if layout == Layout::Hybrid { 3 } else { 2 });
+                let room = if controls { size.1 as i32 * 11 / 20 } else { size.1 as i32 };
+                assert!(all.iter().all(|[x, y, w, h]| *x >= 0 && *y >= 0 && x + w <= size.0 as i32 + 1 && y + h <= room + 1), "{layout:?} {size:?} {all:?}");
+                assert!(!controls || all.iter().any(|area| area[1] == 0), "{layout:?} {size:?} {all:?}");
+                // a pixel over from rounding is fine
+                let over = |a: &[i32; 4], b: &[i32; 4]| (0..2).all(|side| a[side] + a[side + 2] > b[side] + 1 && b[side] + b[side + 2] > a[side] + 1);
+                assert!(layout == Layout::Overlay || all.iter().enumerate().all(|(index, a)| all[index + 1..].iter().all(|b| !over(a, b))), "{layout:?} {swapped} {size:?} {all:?}");
+            }
+        }
+    }
+
     /// the aspect ratios on the R36S: the top screen wider, whole pixels
     /// only, or both stretched over the panel together.
     #[test]
@@ -206,9 +436,9 @@ mod tests {
         let rg_ds = (640, 960);
         let mut settings = Settings::default();
         assert_eq!(stacked(&settings, rg_ds), [Some([0, 48, 640, 384]), Some([0, 480, 640, 480])]);
-        settings.swapped = true;
+        settings.screens.swapped = true;
         assert_eq!(stacked(&settings, rg_ds), [Some([0, 528, 640, 384]), Some([0, 0, 640, 480])]);
-        settings.swapped = false;
+        settings.screens.swapped = false;
         settings.stretched = Stretch::Top;
         assert_eq!(stacked(&settings, rg_ds), [Some([0, 0, 640, 480]), Some([0, 480, 640, 480])]);
         // the aspect's Stretch, the one the Android app's Device page sets,

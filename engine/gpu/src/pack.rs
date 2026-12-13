@@ -563,7 +563,7 @@ fn etc1_colors(block: u64) -> [[[u8; 3]; 4]; 2] {
 
 /// a PNG as RGBA8 rows from the top, turned over when stored from the
 /// bottom, halved down to kept, with its smaller sizes after it.
-fn read_png(path: &Path, flipped: bool, kept: u32) -> Result<Picture, String> {
+pub(crate) fn read_png(path: &Path, flipped: bool, kept: u32) -> Result<Picture, String> {
     let file = std::fs::File::open(path).map_err(|error| error.to_string())?;
     let mut decoder = png::Decoder::new_with_limits(std::io::BufReader::new(file), png::Limits { bytes: 1 << 30 });
     decoder.set_transformations(png::Transformations::normalize_to_color8());
