@@ -36,6 +36,9 @@ pub(crate) struct Device {
     pub(crate) name: String,
     /// the driver's name and version, as it gives them
     pub(crate) driver: String,
+    /// Turnip, which can't always tell how a hardware buffer is laid out
+    #[cfg(target_os = "android")]
+    pub(crate) turnip: bool,
     /// the longest side the driver takes for an image, a framebuffer and
     /// the viewport
     pub(crate) largest: u32,
@@ -225,6 +228,8 @@ impl Device {
             memory,
             caps,
             name,
+            #[cfg(target_os = "android")]
+            turnip: driver.contains("(driver id 18)"),
             driver,
             largest,
             pool,
@@ -408,22 +413,25 @@ impl Device {
         }
     }
 
-    /// a colour image for GL, its memory made by `allocate` for the image.
-    fn external_image(&self, (width, height): (u32, u32), handle: vk::ExternalMemoryHandleTypeFlags, allocate: impl FnOnce(vk::Image) -> Result<vk::DeviceMemory, String>) -> Result<Image, String> {
+    /// a colour image for GL, its memory made by `allocate` for the image:
+    /// shared as the handle's kind, or in plain rows with none.
+    fn external_image(&self, (width, height): (u32, u32), handle: Option<vk::ExternalMemoryHandleTypeFlags>, allocate: impl FnOnce(vk::Image) -> Result<vk::DeviceMemory, String>) -> Result<Image, String> {
         let format = vk::Format::R8G8B8A8_UNORM;
-        let mut external = vk::ExternalMemoryImageCreateInfo::default().handle_types(handle);
-        let info = vk::ImageCreateInfo::default()
+        let mut external = vk::ExternalMemoryImageCreateInfo::default().handle_types(handle.unwrap_or_default());
+        let mut info = vk::ImageCreateInfo::default()
             .image_type(vk::ImageType::TYPE_2D)
             .format(format)
             .extent(vk::Extent3D { width, height, depth: 1 })
             .mip_levels(1)
             .array_layers(1)
             .samples(vk::SampleCountFlags::TYPE_1)
-            .tiling(vk::ImageTiling::OPTIMAL)
+            .tiling(if handle.is_some() { vk::ImageTiling::OPTIMAL } else { vk::ImageTiling::LINEAR })
             .usage(vk::ImageUsageFlags::SAMPLED | vk::ImageUsageFlags::TRANSFER_SRC | vk::ImageUsageFlags::TRANSFER_DST | vk::ImageUsageFlags::COLOR_ATTACHMENT)
             .sharing_mode(vk::SharingMode::EXCLUSIVE)
-            .initial_layout(vk::ImageLayout::UNDEFINED)
-            .push_next(&mut external);
+            .initial_layout(vk::ImageLayout::UNDEFINED);
+        if handle.is_some() {
+            info = info.push_next(&mut external);
+        }
         unsafe {
             let image = self.device.create_image(&info, None).map_err(vk_error("create a shared image"))?;
             let memory = match allocate(image) {
@@ -455,7 +463,7 @@ impl Device {
         let memory_fd = self.memory_fd.as_ref().ok_or("no external memory")?;
         let handle = vk::ExternalMemoryHandleTypeFlags::OPAQUE_FD;
         let mut size = 0;
-        let image = self.external_image(extent, handle, |image| unsafe {
+        let image = self.external_image(extent, Some(handle), |image| unsafe {
             let requirements = self.device.get_image_memory_requirements(image);
             size = requirements.size;
             let kind = self.memory_type(requirements.memory_type_bits, vk::MemoryPropertyFlags::DEVICE_LOCAL)?;
@@ -475,11 +483,13 @@ impl Device {
     }
 
     /// a colour image in a new hardware buffer, which GL takes in through an
-    /// EGL image.
+    /// EGL image. Turnip reads the layout from the buffer's handle, and takes
+    /// one it doesn't know, as Samsung's on Android 17, for compressed tiles:
+    /// there the memory goes under an image of ours in plain rows as long.
     #[cfg(target_os = "android")]
     pub(crate) fn buffer_image(&self, (width, height): (u32, u32)) -> Result<(Image, HardwareBuffer), String> {
         let loader = self.hardware_buffers.as_ref().ok_or("no hardware buffers")?;
-        let buffer = HardwareBuffer::new(width, height)?;
+        let buffer = HardwareBuffer::new(width, height, self.turnip)?;
         let mut format = vk::AndroidHardwareBufferFormatPropertiesANDROID::default();
         let mut properties = vk::AndroidHardwareBufferPropertiesANDROID::default().push_next(&mut format);
         unsafe { loader.get_android_hardware_buffer_properties(buffer.0, &mut properties) }.map_err(vk_error("read a hardware buffer's properties"))?;
@@ -488,7 +498,20 @@ impl Device {
             return Err(format!("a hardware buffer in format {} rather than rgba8", format.format.as_raw()));
         }
         let kind = (0..self.memory.memory_type_count).find(|&i| bits & (1 << i) != 0).ok_or("no memory type for a hardware buffer")?;
-        let image = self.external_image((width, height), vk::ExternalMemoryHandleTypeFlags::ANDROID_HARDWARE_BUFFER_ANDROID, |image| unsafe {
+        if self.turnip {
+            let stride = buffer.stride()?;
+            let image = self.external_image((stride, height), None, |image| unsafe {
+                let layout = self.device.get_image_subresource_layout(image, vk::ImageSubresource::default().aspect_mask(vk::ImageAspectFlags::COLOR));
+                if layout.offset != 0 || layout.row_pitch != stride as u64 * 4 || layout.row_pitch * height as u64 > size {
+                    return Err(format!("a hardware buffer's rows of {stride} pixels don't fit Vulkan's of {} bytes", layout.row_pitch));
+                }
+                let mut import = vk::ImportAndroidHardwareBufferInfoANDROID::default().buffer(buffer.0);
+                let info = vk::MemoryAllocateInfo::default().allocation_size(size).memory_type_index(kind).push_next(&mut import);
+                self.device.allocate_memory(&info, None).map_err(vk_error("take in a hardware buffer"))
+            })?;
+            return Ok((image, buffer));
+        }
+        let image = self.external_image((width, height), Some(vk::ExternalMemoryHandleTypeFlags::ANDROID_HARDWARE_BUFFER_ANDROID), |image| unsafe {
             let mut dedicated = vk::MemoryDedicatedAllocateInfo::default().image(image);
             let mut import = vk::ImportAndroidHardwareBufferInfoANDROID::default().buffer(buffer.0);
             let info = vk::MemoryAllocateInfo::default().allocation_size(size).memory_type_index(kind).push_next(&mut dedicated).push_next(&mut import);
@@ -1096,6 +1119,7 @@ struct BufferDesc {
 struct BufferFns {
     allocate: unsafe extern "C" fn(*const BufferDesc, *mut *mut vk::AHardwareBuffer) -> i32,
     release: unsafe extern "C" fn(*mut vk::AHardwareBuffer),
+    describe: unsafe extern "C" fn(*const vk::AHardwareBuffer, *mut BufferDesc),
 }
 
 #[cfg(target_os = "android")]
@@ -1106,6 +1130,7 @@ fn buffer_fns() -> Result<&'static BufferFns, String> {
         let fns = BufferFns {
             allocate: *library.get(b"AHardwareBuffer_allocate\0").map_err(|error| error.to_string())?,
             release: *library.get(b"AHardwareBuffer_release\0").map_err(|error| error.to_string())?,
+            describe: *library.get(b"AHardwareBuffer_describe\0").map_err(|error| error.to_string())?,
         };
         std::mem::forget(library);
         Ok(fns)
@@ -1116,14 +1141,24 @@ fn buffer_fns() -> Result<&'static BufferFns, String> {
 
 #[cfg(target_os = "android")]
 impl HardwareBuffer {
-    fn new(width: u32, height: u32) -> Result<HardwareBuffer, String> {
-        // rgba8, sampled and drawn into on the GPU
-        let desc = BufferDesc { width, height, layers: 1, format: 1, usage: 1 << 8 | 1 << 9, stride: 0, rfu0: 0, rfu1: 0 };
+    fn new(width: u32, height: u32, rows: bool) -> Result<HardwareBuffer, String> {
+        // rgba8, sampled and drawn into on the GPU, and now and then read and
+        // written on the CPU for one in plain rows
+        let usage = 1 << 8 | 1 << 9 | if rows { 2 | 2 << 4 } else { 0 };
+        let desc = BufferDesc { width, height, layers: 1, format: 1, usage, stride: 0, rfu0: 0, rfu1: 0 };
         let mut buffer = std::ptr::null_mut();
         match unsafe { (buffer_fns()?.allocate)(&desc, &mut buffer) } {
             0 if !buffer.is_null() => Ok(HardwareBuffer(buffer)),
             error => Err(format!("could not allocate a hardware buffer, {error}")),
         }
+    }
+
+    /// the pixels from one row to the next.
+    fn stride(&self) -> Result<u32, String> {
+        let mut desc = BufferDesc { width: 0, height: 0, layers: 0, format: 0, usage: 0, stride: 0, rfu0: 0, rfu1: 0 };
+        // SAFETY: the buffer is ours, allocated in new
+        unsafe { (buffer_fns()?.describe)(self.0, &mut desc) };
+        Ok(desc.stride)
     }
 }
 

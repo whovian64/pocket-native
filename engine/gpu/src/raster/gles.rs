@@ -1590,7 +1590,11 @@ unsafe fn buffered(gl: &glow::Context, fns: &BufferFns, texture: glow::Texture, 
             (fns.target_texture)(glow::TEXTURE_2D, image);
             let screen = BufferScreen { texture, image, extent, shown: false };
             match gl.get_error() {
-                glow::NO_ERROR => screens[slot] = Some(screen),
+                glow::NO_ERROR => {
+                    let agreed = agrees(gl, fns, &screen, slot);
+                    screens[slot] = Some(BufferScreen { shown: true, ..screen });
+                    agreed?;
+                }
                 error => {
                     let_go_buffer(gl, fns, screen);
                     return Err(format!("GL could not take in Vulkan's hardware buffer, 0x{error:X}"));
@@ -1615,28 +1619,59 @@ unsafe fn buffered(gl: &glow::Context, fns: &BufferFns, texture: glow::Texture, 
             None
         };
         let ready = vk(|vk| vk.share_through_buffer(texture, slot, gl_done))?;
-        if ready >= 0 {
-            let attributes = [egl::SYNC_NATIVE_FENCE_FD_ANDROID as i32, ready, egl::NONE as i32];
-            let sync = egl.CreateSyncKHR(display, egl::SYNC_NATIVE_FENCE_ANDROID, attributes.as_ptr());
-            if sync.is_null() {
-                libc::close(ready);
-                return Err(format!("EGL could not take in Vulkan's sync file, 0x{:X}", egl.GetError()));
-            }
-            // GL waits on the GPU, or where EGL can't, here
-            let waited = egl.WaitSyncKHR(display, sync, 0) == egl::TRUE as i32 || {
-                if !BUFFER_WAITS_ON_CPU.replace(true) {
-                    log::warn!("EGL could not wait for Vulkan's copy on the GPU, 0x{:X}, waiting for it here", egl.GetError());
-                }
-                egl.ClientWaitSyncKHR(display, sync, 0, egl::FOREVER) == egl::CONDITION_SATISFIED as i32
-            };
-            egl.DestroySyncKHR(display, sync);
-            if !waited {
-                return Err(format!("EGL could not wait for Vulkan's copy, 0x{:X}", egl.GetError()));
-            }
-        }
+        wait_for_copy(fns, ready)?;
         screen.shown = true;
         Ok(screen.texture)
     })
+}
+
+/// GL's next commands after Vulkan's copy, whose sync file this takes.
+/// SAFETY: on the GL thread
+#[cfg(all(feature = "vulkan", target_os = "android"))]
+unsafe fn wait_for_copy(fns: &BufferFns, ready: i32) -> Result<(), String> {
+    let (egl, display) = (&fns.egl, fns.display);
+    if ready < 0 {
+        return Ok(());
+    }
+    let attributes = [egl::SYNC_NATIVE_FENCE_FD_ANDROID as i32, ready, egl::NONE as i32];
+    let sync = egl.CreateSyncKHR(display, egl::SYNC_NATIVE_FENCE_ANDROID, attributes.as_ptr());
+    if sync.is_null() {
+        libc::close(ready);
+        return Err(format!("EGL could not take in Vulkan's sync file, 0x{:X}", egl.GetError()));
+    }
+    // GL waits on the GPU, or where EGL can't, here
+    let waited = egl.WaitSyncKHR(display, sync, 0) == egl::TRUE as i32 || {
+        if !BUFFER_WAITS_ON_CPU.replace(true) {
+            log::warn!("EGL could not wait for Vulkan's copy on the GPU, 0x{:X}, waiting for it here", egl.GetError());
+        }
+        egl.ClientWaitSyncKHR(display, sync, 0, egl::FOREVER) == egl::CONDITION_SATISFIED as i32
+    };
+    egl.DestroySyncKHR(display, sync);
+    if !waited {
+        return Err(format!("EGL could not wait for Vulkan's copy, 0x{:X}", egl.GetError()));
+    }
+    Ok(())
+}
+
+/// whether GL finds in a new hardware buffer what Vulkan writes there: two
+/// drivers that lay it out differently show noise and report nothing.
+/// SAFETY: on the GL thread
+#[cfg(all(feature = "vulkan", target_os = "android"))]
+unsafe fn agrees(gl: &glow::Context, fns: &BufferFns, screen: &BufferScreen, slot: usize) -> Result<(), String> {
+    let (width, height) = (screen.extent.0, screen.extent.1.min(64));
+    let wrote: Vec<u8> = (0..width * height).flat_map(|texel| (texel.wrapping_mul(0x9E37_79B1) | 0xFF00_0000).to_le_bytes()).collect();
+    let pattern = vk(|vk| vk.texture(ash::vk::Format::R8G8B8A8_UNORM, screen.extent))?;
+    let ready = vk(|vk| vk.upload_to(pattern, 0, 0, (0, 0, width, height), &wrote).and_then(|_| vk.share_through_buffer(pattern, slot, None)));
+    vk(|vk| vk.delete_texture(pattern));
+    wait_for_copy(fns, ready?)?;
+    let framebuffer = gl.create_framebuffer()?;
+    let mut read = vec![0u8; wrote.len()];
+    gl.bind_framebuffer(glow::READ_FRAMEBUFFER, Some(framebuffer));
+    gl.framebuffer_texture_2d(glow::READ_FRAMEBUFFER, glow::COLOR_ATTACHMENT0, glow::TEXTURE_2D, Some(screen.texture), 0);
+    gl.read_pixels(0, 0, width as i32, height as i32, glow::RGBA, glow::UNSIGNED_BYTE, glow::PixelPackData::Slice(Some(&mut read)));
+    gl.bind_framebuffer(glow::READ_FRAMEBUFFER, None);
+    gl.delete_framebuffer(framebuffer);
+    if read == wrote { Ok(()) } else { Err("GL reads a hardware buffer differently from how Vulkan writes it".to_owned()) }
 }
 
 #[cfg(all(feature = "vulkan", target_os = "android"))]
