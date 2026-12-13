@@ -309,6 +309,7 @@ pub fn start(system: &mut System, core: u8) {
         .name(format!("{name} core"))
         .spawn(move || {
             let shared = shared;
+            let _needed = crate::Needed;
             CORE.with(|me| me.set(core));
             core_thread(shared.0, core);
         })

@@ -227,6 +227,18 @@ pub enum StepOutcome {
     Faulted,
 }
 
+/// held by a thread the title waits for: a panic there ends the process,
+/// which would otherwise wait for it without end, quitting too.
+pub(crate) struct Needed;
+
+impl Drop for Needed {
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            std::process::abort();
+        }
+    }
+}
+
 impl System {
     pub fn new(config: Config) -> System {
         let boot_clock = config.clock.unwrap_or_else(memory::config::host_clock);
@@ -1003,6 +1015,7 @@ impl System {
         }
         let (jobs, receiver) = std::sync::mpsc::channel::<GpuJob>();
         let spawned = std::thread::Builder::new().name("gpu".into()).spawn(move || {
+            let _needed = Needed;
             for job in receiver {
                 job();
             }
