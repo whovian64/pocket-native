@@ -6154,7 +6154,8 @@ impl Gles {
         static CULL: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         let culled = crate::fast() && !*CULL.get_or_init(|| crate::switch("ZAKURO_NO_CULL", "culling off")) && count >= 300 && color_mask != 0 && !stencil_test;
         let job = DrawJob {
-            occlusion: culled.then(|| (mesh as u64 ^ vertex.rotate_left(17) ^ (draw.target as u64) << 32, self.pictures)),
+            // the area too: a mesh drawn for both screens into one buffer, as Pokemon-Amie does, is two
+            occlusion: culled.then(|| (mesh as u64 ^ vertex.rotate_left(17) ^ (draw.target as u64) << 32 ^ (left as u64 | (bottom as u64) << 12 | (right as u64) << 24 | (top as u64) << 36).rotate_left(20), self.pictures)),
             framebuffer,
             program,
             fingerprint: self.fingerprints.1.get(&program).copied().unwrap_or(0),
