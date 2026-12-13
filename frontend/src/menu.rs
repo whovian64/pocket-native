@@ -68,6 +68,10 @@ enum Field {
     Back,
     /// a page this one opens.
     Open(Page),
+    /// a mod in the game's mods folder, on or off.
+    Mod(usize),
+    /// where mods go, while there are none.
+    NoMods,
     /// a 3DS input on the buttons page, and clearing them, of this game or
     /// of every game.
     Map(usize),
@@ -157,6 +161,7 @@ enum Page {
     Shortcuts,
     Cheats,
     Adding,
+    Mods,
 }
 
 impl Page {
@@ -165,7 +170,7 @@ impl Page {
         match self {
             Page::Hacks | Page::Graphics | Page::Cpu | Page::Loading | Page::System => Page::Advanced,
             Page::Buttons | Page::Sticks | Page::Shortcuts => Page::Controls,
-            Page::Cheats => Page::Game,
+            Page::Cheats | Page::Mods => Page::Game,
             Page::Adding => Page::Cheats,
             _ => Page::Main,
         }
@@ -190,6 +195,7 @@ impl Page {
             Page::Shortcuts => ("Shortcuts", "All games"),
             Page::Cheats => ("Cheats", "This game"),
             Page::Adding => ("Add cheats", "This game"),
+            Page::Mods => ("Mods", "This game"),
         }
     }
 }
@@ -372,7 +378,7 @@ fn every(page: Page, profile: &Profile) -> Vec<(&'static str, Vec<Field>)> {
             ("Tilt", vec![Field::ReverseTiltX, Field::ReverseTiltY]),
             back,
         ],
-        Page::Game => vec![("Options", (0..profile.options.len()).map(Field::Option).collect()), ("", vec![Field::Open(Page::Cheats), Field::Back])],
+        Page::Game => vec![("Options", (0..profile.options.len()).map(Field::Option).collect()), ("", vec![Field::Open(Page::Cheats), Field::Open(Page::Mods), Field::Back])],
         Page::Advanced => vec![
             ("", [Page::Hacks, Page::Graphics, Page::Cpu, Page::Loading, Page::System].map(Field::Open).to_vec()),
             ("", vec![Field::Restart, Field::Compatible, Field::Defaults, Field::Back]),
@@ -401,6 +407,10 @@ fn every(page: Page, profile: &Profile) -> Vec<(&'static str, Vec<Field>)> {
         Page::Cheats => match crate::cheats::lock().list.len() {
             0 => vec![("No cheats yet", vec![Field::NoCheats]), ("", vec![Field::Import, Field::Add, Field::Back])],
             count => vec![("Cheats", (0..count).map(Field::Cheat).collect()), ("", vec![Field::Import, Field::Add, Field::Back])],
+        },
+        Page::Mods => match crate::mods::lock().list.len() {
+            0 => vec![("No mods yet", vec![Field::NoMods]), ("", vec![Field::Back])],
+            count => vec![("Mods", (0..count).map(Field::Mod).collect()), ("", vec![Field::Back])],
         },
         Page::Adding => {
             let cheats = crate::cheats::lock();
@@ -595,6 +605,10 @@ fn label(field: Field, settings: &Settings, game: &GameSettings, profile: &Profi
                     0 => "→".into(),
                     on => format!("{on} on →"),
                 },
+                Page::Mods => match crate::mods::lock().on() {
+                    0 => "→".into(),
+                    on => format!("{on} on →"),
+                },
                 _ => "→".into(),
             };
             (name, value)
@@ -625,6 +639,12 @@ fn label(field: Field, settings: &Settings, game: &GameSettings, profile: &Profi
             ("Import cheats", value)
         }
         Field::NoCheats => ("Cheat folder", crate::cheats::lock().folder()),
+        Field::Mod(index) => {
+            let mods = crate::mods::lock();
+            let Some(found) = mods.list.get(index) else { return Default::default() };
+            return (found.name.clone(), ON_OFF[found.on as usize].to_owned());
+        }
+        Field::NoMods => ("Mod folder", crate::mods::lock().folder.clone()),
         Field::Add => {
             let value = match crate::cheats::lock().added {
                 None => String::new(),
@@ -726,10 +746,11 @@ fn change(field: Field, by: isize, settings: &mut Settings, game: &mut GameSetti
         Field::Unmap => game.buttons.clear(),
         Field::Unbind => settings.shortcuts.clear(),
         Field::Cheat(index) => crate::cheats::lock().switch(index),
+        Field::Mod(index) => crate::mods::lock().switch(index),
         Field::Import => {
             crate::cheats::lock().import();
         }
-        Field::NoCheats | Field::Add | Field::Adding(_) | Field::NotCode(_) | Field::Save | Field::Edit | Field::ImportDriver => {}
+        Field::NoCheats | Field::NoMods | Field::Add | Field::Adding(_) | Field::NotCode(_) | Field::Save | Field::Edit | Field::ImportDriver => {}
         Field::Resume | Field::Reset | Field::Quit | Field::Restart | Field::Back | Field::EditControls | Field::Name | Field::Open(_) | Field::Layer | Field::Shortcut(_) => {}
     }
 }
@@ -798,6 +819,7 @@ fn help(field: Field, profile: &Profile) -> &str {
             Page::Shortcuts => "Shortcuts for the menu, quitting, screens, sticks and fast forward.",
             Page::Cheats => "Turn cheats on or off, or import more.",
             Page::Adding => "",
+            Page::Mods => "Turn mods on or off.",
         },
         Field::Map(_) => "A to bind, X to clear. Dimmed means inherited.",
         Field::Unmap => "Restores the default bindings.",
@@ -808,6 +830,8 @@ fn help(field: Field, profile: &Profile) -> &str {
         Field::Cheat(_) => "Some cheats only work while a button is held.",
         Field::Import => "Adds new cheats from this file in the cheats folder.",
         Field::NoCheats => "Put Citra or Azahar cheat files here, named by title ID, then import.",
+        Field::Mod(_) => "Applies when the game restarts.",
+        Field::NoMods => "Put each mod in its own folder here, with its romfs folder inside.",
         Field::Add => "Type or paste Gateway codes.",
         Field::Adding(index) if !crate::cheats::lock().goes_in(index) => "Name already used, skipped.",
         Field::Adding(_) => "New cheat, starts off.",
@@ -1249,7 +1273,7 @@ impl Menu {
             }
             let (name, value, dim) = self.row(field, settings, game, profile);
             // a cheat's name, the file's, cut short to stay clear of its value
-            let name = if matches!(field, Field::Cheat(_) | Field::Adding(_) | Field::NotCode(_)) { shortened(canvas, BIG, &name, x1 - x0 - 52.0 - canvas.measure(BIG, &value)) } else { name };
+            let name = if matches!(field, Field::Cheat(_) | Field::Mod(_) | Field::Adding(_) | Field::NotCode(_)) { shortened(canvas, BIG, &name, x1 - x0 - 52.0 - canvas.measure(BIG, &value)) } else { name };
             let value = if field == Field::Save { shortened(canvas, BIG, &value, x1 - x0 - 52.0 - canvas.measure(BIG, &name)) } else { value };
             if self.confirm == Some(index) {
                 let ask = match field {
@@ -1450,7 +1474,7 @@ mod tests {
     use super::*;
     use crate::font::Font;
 
-    const PAGES: [Page; 16] = [Page::Main, Page::Settings, Page::Device, Page::Controls, Page::Game, Page::Advanced, Page::Hacks, Page::Graphics, Page::Cpu, Page::Loading, Page::System, Page::Buttons, Page::Sticks, Page::Shortcuts, Page::Cheats, Page::Adding];
+    const PAGES: [Page; 17] = [Page::Main, Page::Settings, Page::Device, Page::Controls, Page::Game, Page::Advanced, Page::Hacks, Page::Graphics, Page::Cpu, Page::Loading, Page::System, Page::Buttons, Page::Sticks, Page::Shortcuts, Page::Cheats, Page::Adding, Page::Mods];
 
     /// the tests that set the game's cheats, one at a time.
     static CHEATS: std::sync::Mutex<()> = std::sync::Mutex::new(());

@@ -24,6 +24,7 @@ pub mod input;
 mod keyboard;
 mod layout;
 mod menu;
+mod mods;
 mod pacing;
 mod probe;
 mod profile;
@@ -188,7 +189,12 @@ pub fn run(mut args: Vec<String>) {
     if let Some(rotate) = rotate {
         std::env::set_var("ZAKURO_PANEL_ROTATE", rotate);
     }
+    // the mods that are on, laid over the game's RomFS
+    let mods = mods::Mods::load(&data.parent().unwrap_or(std::path::Path::new(".")).join("mods"));
+    let romfs_mods = mods.romfs();
+    mods::set(mods);
     let config = Config {
+        romfs_mods,
         recompiled: std::env::var("ZAKURO_RECOMPILED").ok().filter(|_| advanced.recompiled).map(Into::into),
         hardware_renderer: true,
         software_draws: !advanced.gpu_drawing,
