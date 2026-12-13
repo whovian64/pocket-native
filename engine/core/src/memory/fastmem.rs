@@ -56,6 +56,9 @@ impl View {
 
     /// size bytes of the shared file from offset at vaddr.
     pub fn map(&self, vaddr: u32, size: u32, fd: i32, offset: u64) -> bool {
+        if vaddr as usize + size as usize > SPAN {
+            return false;
+        }
         // SAFETY: inside the reservation, which only this view uses
         let mapped = unsafe {
             libc::mmap(
@@ -72,11 +75,12 @@ impl View {
 
     /// leaves size bytes at vaddr unmapped again.
     pub fn unmap(&self, vaddr: u32, size: u32) {
+        let size = (size as usize).min(SPAN - vaddr as usize);
         // SAFETY: as in map
         unsafe {
             libc::mmap(
                 self.base.add(vaddr as usize) as *mut libc::c_void,
-                size as usize,
+                size,
                 libc::PROT_NONE,
                 libc::MAP_PRIVATE | libc::MAP_ANONYMOUS | libc::MAP_FIXED | libc::MAP_NORESERVE,
                 -1,
@@ -149,6 +153,27 @@ extern "C" fn on_fault(signal: libc::c_int, info: *mut libc::siginfo_t, context:
                 action.sa_sigaction = libc::SIG_DFL;
                 libc::sigaction(signal, &action, std::ptr::null_mut());
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// a title's addresses near the end of its own don't reach the host's
+    #[test]
+    fn nothing_past_the_view_is_mapped() {
+        let Some(view) = View::new() else { return };
+        assert!(!view.map(0xFFFF_F000, 0x10_0000, -1, 0));
+        // SAFETY: a page of its own, at a place asked for right after the view
+        let after = unsafe { view.base().add(SPAN) };
+        let page = unsafe { libc::mmap(after.cast(), 0x1000, libc::PROT_READ | libc::PROT_WRITE, libc::MAP_PRIVATE | libc::MAP_ANONYMOUS | libc::MAP_FIXED_NOREPLACE, -1, 0) };
+        if page == after.cast() {
+            unsafe { after.write_volatile(1) };
+            view.unmap(0xFFFF_F000, 0x10_0000);
+            assert_eq!(unsafe { after.read_volatile() }, 1);
+            unsafe { libc::munmap(page, 0x1000) };
         }
     }
 }

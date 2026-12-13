@@ -123,15 +123,16 @@ fn run(system: &mut System, number: u32) {
             system.cpu.regs[0] = 0;
         }
         _ => {
-            log::warn!(
-                "unimplemented svc 0x{number:02X} at 0x{:08X} (r0={:08X} r1={:08X} r2={:08X} r3={:08X})",
-                system.cpu.current_pc(),
-                system.cpu.regs[0],
-                system.cpu.regs[1],
-                system.cpu.regs[2],
-                system.cpu.regs[3],
-            );
-            system.unimplemented_svcs.insert(number);
+            if system.unimplemented_svcs.insert(number) {
+                log::warn!(
+                    "unimplemented svc 0x{number:02X} at 0x{:08X} (r0={:08X} r1={:08X} r2={:08X} r3={:08X})",
+                    system.cpu.current_pc(),
+                    system.cpu.regs[0],
+                    system.cpu.regs[1],
+                    system.cpu.regs[2],
+                    system.cpu.regs[3],
+                );
+            }
             system.cpu.regs[0] = errors::UNIMPLEMENTED.0;
         }
     }

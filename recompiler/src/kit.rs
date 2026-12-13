@@ -457,7 +457,7 @@ fn wav(cwav: &[u8]) -> Option<Vec<u8>> {
 }
 
 fn adpcm(data: &[u8], coefficients: &[i64], count: usize) -> Vec<i16> {
-    let mut samples = Vec::with_capacity(count);
+    let mut samples = Vec::with_capacity(count.min(data.len() * 2));
     let (mut old, mut older) = (0i64, 0i64);
     for frame in data.chunks(8) {
         let scale = 1i64 << (frame[0] & 0xF);
