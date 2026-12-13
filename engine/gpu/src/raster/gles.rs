@@ -1534,16 +1534,17 @@ fn mergeable(a: &DrawJob, b: &DrawJob) -> bool {
 }
 
 /// runs of draws alike made one on Arm's Mali driver, which takes the
-/// longest over each draw (Mario Kart 7 on the R36S +23-36% in a race); on
-/// the S25 it gained nothing, a draw costing Adreno little, and Panfrost's
-/// is untried. ZAKURO_MERGE_DRAWS=1 or 0 to choose.
+/// longest over each draw (Mario Kart 7 on the R36S +23-36% in a race, and on
+/// Mali-G52 Panfrost / Mesa 25.0.7 gles thread 68% -> 25% and 15-20 -> 30 fps
+/// at 1.25x); on the S25 it gained nothing, a draw costing Adreno little.
+/// ZAKURO_MERGE_DRAWS=1 or 0 to choose.
 fn merging() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {
         let on = match std::env::var("ZAKURO_MERGE_DRAWS").as_deref() {
             Ok("0") => false,
             Ok(_) => true,
-            Err(_) => programs::RENDERER.get().is_some_and(|renderer| renderer.contains("Mali") && !renderer.contains("Mesa") && !renderer.contains("Panfrost")),
+            Err(_) => programs::RENDERER.get().is_some_and(|renderer| renderer.contains("Mali")),
         };
         if on {
             log::info!("switch: draws alike merged into one, ZAKURO_MERGE_DRAWS");
