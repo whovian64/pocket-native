@@ -61,11 +61,13 @@ impl Gles {
         // earlier versions: the list is kept with each program once
         let (mut kept, mut repeated, mut capped) = (vec![MANIFEST_HEADER], 0, false);
         for line in text.lines().skip(1) {
-            // past the driver's cap the rest build as they're drawn
+            // past the driver's cap the rest build as they're drawn, or on a
+            // Panfrost short of memory now, saved and let go of
             let prepared = self.programs.len() + self.compiler.as_ref().map_or(0, |compiler| compiler.pending.len());
             if !capped && self.program_cap != 0 && prepared >= self.program_cap * 4 / 5 {
-                log::info!("{prepared} programs prepared, the most this driver keeps, the rest build as they're drawn");
                 capped = true;
+                self.precaching = queue && programs::low_ram();
+                log::info!("{prepared} programs prepared, the most this driver keeps, the rest {}", if self.precaching { "only saved" } else { "build as they're drawn" });
             }
             kept.push(line);
             let mut fields = line.split_whitespace();
@@ -102,7 +104,7 @@ impl Gles {
                 repeated += 1;
                 continue;
             }
-            if capped {
+            if capped && !self.precaching {
                 continue;
             }
             // generic, the draws take the generic program with their vertex
@@ -118,7 +120,7 @@ impl Gles {
             }
             programs += began.elapsed();
         }
-        self.preloading = false;
+        (self.preloading, self.precaching) = (false, false);
         if repeated > 0 {
             let fresh = path.with_extension("txt.new");
             let written = std::fs::write(&fresh, kept.iter().map(|line| format!("{line}\n")).collect::<String>()).and_then(|()| std::fs::rename(&fresh, &path));

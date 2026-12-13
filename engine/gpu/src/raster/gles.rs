@@ -2684,7 +2684,7 @@ impl Gles {
             LOCAL.with(|local| {
                 *local.borrow_mut() = Some(Local { cache: Cached::default(), disturbed: true, uniforms, shading, inputs, indices, vertices, resident: Resident::default(), tables, tables_at: None, table_sets: Default::default(), clears: Vec::new(), occlusion: Occlusion::default() });
             });
-            let program_cap = std::env::var("ZAKURO_PROGRAM_CAP").ok().and_then(|cap| cap.parse().ok()).unwrap_or(if name.contains("r13p0") { 200 } else { 0 });
+            let program_cap = std::env::var("ZAKURO_PROGRAM_CAP").ok().and_then(|cap| cap.parse().ok()).unwrap_or(if name.contains("r13p0") || programs::low_ram() { 200 } else { 0 });
             let mut gles = Gles {
                 gl,
                 worker,
@@ -4200,7 +4200,14 @@ impl Gles {
         self.stamped = None;
         log::info!("let go of {} programs, keeping {} at most for this driver", programs.len(), self.program_cap);
         let gl = self.gl;
-        self.worker.post_keeping(move || programs.into_iter().for_each(|program| delete_program(&gl, program)));
+        self.worker.post_keeping(move || {
+            programs.into_iter().for_each(|program| delete_program(&gl, program));
+            if programs::low_ram() {
+                // SAFETY: on the GL thread, the driver taking their memory back
+                unsafe { gl.finish() };
+                programs::trim_heap();
+            }
+        });
     }
 
     /// takes up what the compiler thread finished, waiting for one when
@@ -5131,8 +5138,10 @@ impl Gles {
         if flushes.is_multiple_of(120) && self.room_made.is_none_or(|at| flushes - at > self.room_wait) {
             if let Some((available, low)) = memory_available_mib().filter(|&(mib, low)| mib < low) {
                 // the driver keeping what it took, a purge gives little back,
-                // and one every few seconds is a hitch every few seconds
-                self.room_wait = if self.room_made.is_some() && available < self.room_left + 32 { (self.room_wait * 2).min(9600) } else { 600 };
+                // and one every few seconds is a hitch every few seconds. next
+                // to nothing left, it's that or the system ending the game
+                let most = if programs::low_ram() && available < 64 { 600 } else { 9600 };
+                self.room_wait = if self.room_made.is_some() && available < self.room_left + 32 { (self.room_wait * 2).min(most) } else { 600 };
                 self.room_left = available;
                 self.make_room(&format!("{available} MiB of memory left, under {low}"));
             }
@@ -5221,6 +5230,7 @@ impl Gles {
                 programs.into_iter().for_each(|program| delete_program(&gl, program));
                 gl.finish();
             }
+            programs::trim_heap();
         });
     }
 

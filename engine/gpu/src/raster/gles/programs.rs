@@ -683,6 +683,28 @@ pub(super) fn count_build(vertex: &str, fragment: &str, waited: std::time::Durat
 /// belong to the context, shared with the GL thread's.
 pub(super) const KEPT_SHADERS: usize = 512;
 
+/// Panfrost on a handheld of 1 GB: Mesa's compiler works in this process and
+/// the memory it and its programs take stays taken, until the system has none
+/// left. fewer of both are kept there. ZAKURO_LOW_RAM=1 or 0 to choose.
+pub(super) fn low_ram() -> bool {
+    static LOW: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *LOW.get_or_init(|| match std::env::var("ZAKURO_LOW_RAM").as_deref() {
+        Ok("0") => false,
+        Ok(_) => true,
+        Err(_) => RENDERER.get().is_some_and(|renderer| renderer.contains("Panfrost")) && super::memory_total_mib().is_some_and(|mib| mib < 2048),
+    })
+}
+
+/// hands the memory the compiler freed back to the system, which glibc keeps
+/// for later otherwise.
+pub(super) fn trim_heap() {
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    if low_ram() {
+        // SAFETY: only lets go of free pages, from any thread
+        unsafe { libc::malloc_trim(0) };
+    }
+}
+
 thread_local! {
     pub(super) static SHADERS: std::cell::RefCell<rustc_hash::FxHashMap<(u32, u64), glow::Shader>> = std::cell::RefCell::new(Default::default());
 }
@@ -708,7 +730,7 @@ pub(super) fn keep_shader(gl: &glow::Context, stage: u32, source: &str, shader: 
         }
         SHADERS.with(|shaders| {
             let mut shaders = shaders.borrow_mut();
-            if shaders.len() >= KEPT_SHADERS {
+            if shaders.len() >= if low_ram() { 32 } else { KEPT_SHADERS } {
                 for (_, old) in shaders.drain() {
                     gl.delete_shader(old);
                 }
@@ -1013,10 +1035,11 @@ impl Compiler {
                     // what Linux takes 0 for, the game's threads going first
                     unsafe { libc::setpriority(libc::PRIO_PROCESS, 0, 10) };
                     // a driver that can compile in threads of its own may use as
-                    // many as it likes for this context's programs
+                    // many as it likes for this context's programs, short of
+                    // memory one
                     if gl.supported_extensions().contains("GL_KHR_parallel_shader_compile") {
                         // SAFETY: the context is current, the extension names it
-                        unsafe { gl.max_shader_compiler_threads(u32::MAX) };
+                        unsafe { gl.max_shader_compiler_threads(if low_ram() { 1 } else { u32::MAX }) };
                         log::info!("the driver compiles this thread's shaders in threads of its own");
                     }
                     let _ = ready.send(true);
@@ -1042,6 +1065,7 @@ impl Compiler {
                             }
                         };
                         if !job.load {
+                            trim_heap();
                             BUILDING.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
                         }
                         if job.key.0[29] != 0 {
