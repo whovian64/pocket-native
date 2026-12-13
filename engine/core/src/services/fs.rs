@@ -299,10 +299,16 @@ fn open_host_archive(system: &System, archive_id: u32, path: &[u8]) -> Result<Ho
 const PLAY_COINS: u32 = 0xF000_000B;
 
 /// the Mii database with the console's Mii, when there is none: Mario Kart 7
-/// stops at "There are currently no Mii characters" without one.
+/// stops at "There are currently no Mii characters" without one. one with no
+/// Mii in any of its hundred places is the title's own, from versions that
+/// had none to give it.
 fn make_mii_database(archive: &HostArchive, name: &str) -> Result<(), ResultCode> {
     let file = archive.resolve("CFL_DB.dat")?;
-    if file.exists() {
+    let empty = match std::fs::read(&file) {
+        Ok(db) => db.get(8..8 + 100 * 0x5C).is_some_and(|miis| miis.iter().all(|&byte| byte == 0)),
+        Err(error) => error.kind() == std::io::ErrorKind::NotFound,
+    };
+    if !empty {
         return Ok(());
     }
     std::fs::write(file, super::mii_selector::database(name)).map_err(|_| errors::FS_NOT_FORMATTED)
@@ -1353,6 +1359,26 @@ mod tests {
 
     /// the play coins are made with the count given, and changing them
     /// keeps the rest of the file.
+    #[test]
+    fn a_mii_database_with_no_mii_gets_one_and_any_other_stays() {
+        let dir = std::env::temp_dir().join(format!("zakuro-mii-database-{}", std::process::id()));
+        let archive = HostArchive::ext_data(&dir, PLAY_COINS as u64, true);
+        archive.format(FormatInfo::default()).unwrap();
+        let file = archive.resolve("CFL_DB.dat").unwrap();
+        let made = super::super::mii_selector::database("Player");
+        let mut db = made.clone();
+        db[8..8 + 0x5C].fill(0);
+        std::fs::write(&file, &db).unwrap();
+        make_mii_database(&archive, "Player").unwrap();
+        assert!(std::fs::read(&file).unwrap() == made);
+        // the user's own, a Mii in a later place
+        db[8 + 0x5C * 3] = 3;
+        std::fs::write(&file, &db).unwrap();
+        make_mii_database(&archive, "Player").unwrap();
+        assert!(std::fs::read(&file).unwrap() == db);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
     #[test]
     fn play_coins_change_keeping_the_rest() {
         let dir = std::env::temp_dir().join(format!("pn-play-coins-{}", std::process::id()));
