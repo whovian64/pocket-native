@@ -40,17 +40,17 @@ an RX6H. From 0.5.0 such a crash names the shader in the game's
 
 | Game | Status | Tried on | Notes |
 |---|---|---|---|
-| 2048 | Plays well | Reported: H700 (knulli), 0.6 test | 25 to 30 fps, the music sounding a little choppy |
+| 2048 | Plays well | Reported: RG CubeXX (knulli), 0.6 and 0.6.7 tests | 30 fps, or 60 with the cap at 60. One of its two pictures flickered or went black on the 0.6.7 tests, which should be fixed in 0.6.7. If it isn't, **Skip right eye** off should do it |
 | 6180 the Moon | Slow | Reported: H700 (knulli), 0.6 test | Mostly above 25 fps in play, with dips to 15 to 20 and the level select at 10 fps with stuttering sound. The bottom screen disappears and comes back now and then. The same in New 3DS mode |
 | 80's Overdrive | Plays well | Reported: H700 (muOS), 0.6.5 | Full speed |
-| Aero Porter | Plays well | Reported: H700 (knulli), 0.6 test | The splash video at about 6 fps, then 30 fps with no dips |
+| Aero Porter | Plays well | Reported: RG CubeXX (knulli), 0.6 tests | 60 fps with the cap at 60. The splash video runs at about 15 fps with its sound fine. Its profile turns on **Real-time GPU**, without which the video flickers at 60 |
 | Alien on the Run | Playable | Reported: H700 (knulli), 0.6 test | In the low 20s fps. Some things looked wrong with Speed hacks on, fine with them off |
 | Andro Dunos II | Starts | Reported: H700 (muOS), 0.4.6 | Full speed for the half minute its log covers, European version |
 | The Angry Video Game Nerd Adventures | Plays well | Reported: H700 (knulli), 0.6 test | 30 fps with no problems |
 | Animal Crossing: New Leaf | Playable | R36S, PC, reported: RG DS (Android), 0.4.6 | Tuned on the US version. A steady 30 fps on the RG DS, where its own bottom screen used to show the game's bottom screen at half the rate, fixed now. The first visit to town takes a few minutes building shaders. One report of things no longer drawing after a long session on a Mali-G31 handheld is being looked into. A rock solid 30 fps on an H700 under knulli on the 0.6 test |
 | Apollo Justice: Ace Attorney | Slow | Reported: H700 (knulli), 0.6 test | The intro videos, which can't be skipped, at about 5 fps with choppy sound, then over 20 fps in the game |
 | Art of Balance TOUCH! | Slow | Reported: H700 (knulli), 0.6 test | 10 to 15 fps in play, with choppy sound |
-| Attack of the Friday Monsters! A Tokyo Tale | Plays well | Reported: H700 (knulli), 0.6 test | The splash video is choppy, then 30 fps. A train in the distance came and went with Hide scenery out of view on |
+| Attack of the Friday Monsters! A Tokyo Tale | Plays well | Reported: RG CubeXX (knulli), 0.6 tests | 60 fps. The splash video runs at about 15 fps with its sound fine. A train in the distance came and went with **Hide scenery out of view** on |
 | Azure Striker Gunvolt: Striker Pack | Plays well | Reported: RX6H, 0.2, H700 (knulli), 0.6 test | Full speed on an H700 on the 0.6 test through the first game's first level and its boss, menus included. Skipped frames in the game select menu on 0.2 |
 | Banana Bliss: Jungle Puzzles | Plays well | Reported: H700 (knulli), 0.6 test | Full speed |
 | The Battle Cats POP! | Plays well | Reported: H700 (knulli), 0.6 test | Full speed |
@@ -81,6 +81,10 @@ an RX6H. From 0.5.0 such a crash names the shader in the game's
 | Futuridium EP Deluxe | Slow | Reported: RG CubeXX, 0.6.6 | About 15 fps in play with choppy sound. Parts of it ran interpreted, rebuilding with its title.hints may help |
 | Go! Go! Kokopolo 3D: Space Recipe for Disaster | Plays well | Reported: RG CubeXX, 0.6.6 | 60 fps through the tutorial and the opening videos |
 | Go! Go! Kokopolo: Harmonious Forest Revenge | Broken | Reported: RG CubeXX, 0.6.6 | A black screen with sound. Parts of it ran interpreted, rebuilding with its title.hints may help |
+| Gotta Protectors | Plays well | Reported: RG CubeXX (knulli), 0.6.7 test | A steady 60 fps on the default settings. It asks you to blow into the microphone at the start, which START skips |
+| Gunman Clive | Plays well | Reported: RG CubeXX (knulli), 0.6.7 test | A steady 60 fps through the first three levels on the default settings |
+| Gunman Clive 2 | Plays well | Reported: RG CubeXX (knulli), 0.6.7 test | A steady 60 fps through most of the first level |
+| Gurumin 3D: A Monstrous Adventure | Plays well | Reported: RG CubeXX (knulli), 0.6.7 test | 60 fps indoors and about 30 in town, so a cap of 30 suits it. The opening video runs at 14 to 15 fps with its sound fine. Slight rectangles in the background here and there |
 | Hyrule Warriors Legends | Starts | PC | The opening plays, but it keeps the 3DS's CPU three quarters busy, so expect it to be slow on a handheld |
 | Ikachan | Plays well | Reported: H700 (muOS), 0.6.5 | Full speed |
 | Inazuma Eleven 3: Team Ogre Attacks! | Playable | Reported: RG DS (Android), 0.5.5 | European release with an undub patch. 16 to 18 fps, the sound no longer stutters and the touch screen answers. Its intro flashes less than before |
@@ -100,7 +104,8 @@ an RX6H. From 0.5.0 such a crash names the shader in the game's
 | Mario & Luigi: Dream Team | Plays well | Reported: 0.2, H700 (muOS), 0.6.5 | A black screen on 0.2. Full speed on an H700 (0.6.5). On a Retroid Pocket G2 (Adreno) it crashes while building its shaders, #108 |
 | Mario & Luigi: Paper Jam | Plays well | Reported: H700 (muOS), 0.6.5 | Full speed |
 | Mario & Luigi: Superstar Saga + Bowser's Minions | Plays well | Reported: H700 (muOS), 0.6.5 | Full speed |
-| Mario Kart 7 | Playable | R36S, PC, reported: H700 (muOS), 0.6.5 | Tuned on the US version. Races run well once a track's shaders are built, the first race on a track stutters. Some testers report it slower than that. On 0.5.5 races run at full speed on my R36S on the default settings, dipping at the countdown. Since 0.4.3 a first start goes straight to the menus, where it used to stop at "There are currently no Mii characters". Full speed on an H700 (0.6.5) |
+| Mario Kart 7 | Playable | R36S, PC, reported: H700 (muOS), 0.6.5 | Tuned on the US version. Races run well once a track's shaders are built, the first race on a track stutters. Some testers report it slower than that. On 0.5.5 races run at full speed on my R36S on the default settings, dipping at the countdown. Since 0.4.3 a first start goes straight to the menus, where it used to stop at "There are currently no Mii characters". Full speed on an H700 (0.6.5) Miis have their faces from 0.6.7, given the console's Mii parts, see [START_HERE](../START_HERE.md) |
+| Mario Tennis Open | Plays well | Reported: Mali-G57, 0.6.7 test | Runs great. Miis had no eyes or mouth, which should be fixed in 0.6.7 |
 | Metroid Prime: Federation Force | Slow | PC, R36S sim | The opening plays into the training. About 6 fps in the R36S sim, its GPU flat out |
 | Metroid: Samus Returns | Starts | R36S, PC | The intro plays into the game. The black frames between its intro pictures are the game's own fades. About 60% of full speed on the R36S on 0.4.3, against about a third on 0.4.0 |
 | Minecraft: New Nintendo 3DS Edition | Playable | R36S, PC, S25 (Android) | A New 3DS title. On 0.6.5 it runs at full speed in a world at around 14 fps on my R36S. Its profile turns on Real-time GPU and turns frame skip off, which took it from slow motion to full speed. Building new terrain is slower |
@@ -125,14 +130,14 @@ an RX6H. From 0.5.0 such a crash names the shader in the game's
 | Radiant Historia: Perfect Chronology | Playable | Reported: RG DS (Android), 0.5.5 | Text and some 3D pieces get black pops and shadows, and the bottom screen clips against the top. With **Clears on the GPU** off only the text keeps its pops |
 | Rayman 3D | Plays well | Reported: H700 (muOS), 0.6.5 | Full speed |
 | Rayman Origins | Playable | Reported: R36S clone, 0.2, RG DS (Android), 0.4.6 | Plays well. The intro stutters, and the picture holds for a second when changing characters or skins |
-| Resident Evil: Revelations | Starts | PC, reported: RX6H, 0.4.6, 0.4.9 | The opening runs at full speed, then the RX6H's Mali driver crashed in its shader compiler within a minute, every time, and at the start on 0.4.9. From 0.5.0 the next start should get past that. On the PC it plays into the first episode |
+| Resident Evil: Revelations | Starts | PC, reported: RX6H, 0.4.6, 0.4.9, Mali-G31, 0.6.7 test | The opening runs at full speed, then the RX6H's Mali driver crashed in its shader compiler within a minute, every time, and at the start on 0.4.9. From 0.5.0 the next start should get past that. On the PC it plays into the first episode. On the 0.6.7 tests the top screen could go black outside videos, with **Real-time GPU** on, which should be fixed in 0.6.7 |
 | Resident Evil: The Mercenaries 3D | Broken | Reported: R36H (dArkOSen), 0.5.5 | Black screen from the start, with **Most compatible** too. The log has it running at full speed with nothing drawn on the bottom screen |
 | Shantae and the Pirate's Curse | Playable | Reported: H700 (muOS), 0.4.7 | Full speed with **Frame skip** on |
 | Shin Megami Tensei IV | Playable | Reported: RX6H, 0.2 | Slows down at times |
 | Shin Megami Tensei: Strange Journey Redux | Playable | Reported: RX6H, 0.2 | Slows down at times |
 | Sonic Generations | Slow | Reported: R36S clone, 0.2 | Very slow |
 | Sonic Lost World | Playable | Reported: R36S | A steady frame rate once its shaders are built, tried through Windy Hill's tutorial and first act |
-| Star Fox 64 3D | Starts | PC, reported: 0.4.7 | Building it made 22 GB of C on 0.4.7, and it stopped at "Initializing game data". 0.5.0 builds it at a normal size and gets to the title and the training demo. The European release still didn't build until 0.5.5, which also fixes the smeared pause menu |
+| Star Fox 64 3D | Starts | PC, reported: 0.4.7 | Building it made 22 GB of C on 0.4.7, and it stopped at "Initializing game data". 0.5.0 builds it at a normal size and gets to the title and the training demo. The European release still didn't build until 0.5.5, which also fixes the smeared pause menu. The top screen flashed black on the 0.6.7 tests, fixed in 0.6.7 |
 | Super Mario 3D Land | Playable | Reported: several, 0.2, R36S, 0.4.0, 0.4.3, H700 (muOS), 0.4.7, RK3326 handheld, 0.5.0 | About full speed on an H700 on 0.4.7. Coins, blocks and enemies flickered when one of a kind was out of view, fixed in 0.5.0. On the R36S, 0.4.3 froze about 20 seconds in when the GPU driver failed to build a shader, fixed in 0.4.5, and some spots maxed out its GPU on 0.4.0. Sometimes crashed at the start before 0.2.5. Some handhelds went to a white screen on 0.5.0, fixed in 0.5.5. On one RK3326 handheld with Mali's driver, 0.5.0 took about 3 minutes to start, the driver failing to build some of its shaders, and froze at the end of a level, not seen on the PC: a log from 0.5.5 would help |
 | Super Monkey Ball 3D | Plays well | Reported: H700 (muOS), 0.6.5 | Full speed |
 | Super Smash Bros. for Nintendo 3DS | Playable | R36S, PC, reported: RG DS (Android), 0.4.3, R36S clone, RX6H, 0.4.6, H700 (muOS), 0.4.7 | Menus are fine. 25 to 30 fps in matches on an R36S clone on 0.4.6, about three quarters speed on our R36S on a busy stage. Frequent slowdowns on the RG DS on 0.4.3. Crashed once in the Mali driver's shader compiler on an RX6H. 96% speed on average on an H700 on 0.4.7, but crashed about three minutes in: 0.5.0 answers the system calls Smash got nothing back from (the console's country, its save's secure value), likely the cause |
