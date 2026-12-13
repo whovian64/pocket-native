@@ -265,6 +265,17 @@ much for a handheld with 1 GB. On Android the game's folder is in the
 app's own storage, out of a file manager's reach: Import texture pack on
 the game's page picks that folder.
 
+**Mods.** A Luma3DS or Citra mod, a fan translation say, goes in a folder
+of its own in a `mods` folder in the game's folder:
+`games/<title id>/mods/<any name>/`, with the mod's `romfs` folder inside.
+A mod laid out for Luma (`luma/titles/<title id>/romfs`) should work as it
+is. The game reads the mod's files in place of its own, the names matched
+whatever their case like on the console's SD card, and nothing gets
+copied, so a big mod costs no extra space. Several mods go over each
+other in name order, a later one's files over an earlier one's. **This
+game > Mods** turns each one on or off, from the next start of the game.
+On Android, Import mod on the game's page picks the mod's folder.
+
 **Cheats.** Cheats are kept the way Citra and Azahar keep them: one file
 per game named after its title id, `cheats/<title id>.txt` in the game's
 folder, with Gateway (Action Replay) codes and a `*citra_enabled` line on
