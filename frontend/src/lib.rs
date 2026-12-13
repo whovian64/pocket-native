@@ -790,7 +790,7 @@ pub fn run(mut args: Vec<String>) {
         let input = if probe.is_some() && script.is_empty() {
             InputState { buttons: probe::Probe::buttons(frame_number), ..Default::default() }
         } else if script.is_empty() {
-            InputState { buttons, circle_x, circle_y, c_stick_x, c_stick_y, touch: touching.then_some((cursor.0 as u16, cursor.1 as u16)), tilt, motion: motion.filter(|_| tilt == (0.0, 0.0)) }
+            InputState { buttons, circle_x, circle_y, c_stick_x, c_stick_y, touch: touching.then_some((cursor.0 as u16, cursor.1 as u16)), tilt, motion: motion.filter(|_| tilt == (0.0, 0.0)), blow: !hotkeys.holding() && input::blowing(&game_keys, &settings, &game.buttons) }
         } else {
             scripted_input(&script, frame_number)
         };

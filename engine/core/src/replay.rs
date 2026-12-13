@@ -1,7 +1,8 @@
 //! a run's inputs written down frame by frame, with the clock it started
 //! at, so the run can be played back exactly. a line per change of input,
 //! the frame it starts at, the buttons, the circle pad, the touch, the tilt
-//! and the C-stick, which recordings from before them leave out.
+//! and the C-stick, which recordings from before them leave out, and blow
+//! while the player blows into the microphone.
 
 use std::fs::File;
 use std::io::{BufRead, BufReader, BufWriter, Write};
@@ -30,13 +31,14 @@ impl Recorder {
             let (x, y) = input.touch.map_or((-1, -1), |(x, y)| (x as i32, y as i32));
             let (tilt_x, tilt_y) = input.tilt;
             let line = format!(
-                "{} {:x} {:?} {:?} {x} {y} {tilt_x:?} {tilt_y:?} {:?} {:?}",
+                "{} {:x} {:?} {:?} {x} {y} {tilt_x:?} {tilt_y:?} {:?} {:?}{}",
                 self.frame,
                 input.buttons.bits(),
                 input.circle_x,
                 input.circle_y,
                 input.c_stick_x,
-                input.c_stick_y
+                input.c_stick_y,
+                if input.blow { " blow" } else { "" }
             );
             // written through at once, the run may end in a crash
             if writeln!(self.out, "{line}").and_then(|()| self.out.flush()).is_err() {
@@ -70,6 +72,10 @@ impl Replay {
             let parse = || -> Option<(u64, InputState)> {
                 let (tx, ty): (i32, i32) = (tx.parse().ok()?, ty.parse().ok()?);
                 let pair = |x: &str, y: &str| -> Option<[f32; 2]> { Some([x.parse().ok()?, y.parse().ok()?]) };
+                let (blow, rest) = match rest {
+                    [rest @ .., "blow"] => (true, rest),
+                    _ => (false, rest),
+                };
                 let (tilt, c_stick) = match rest {
                     [] => ((0.0, 0.0), [0.0; 2]),
                     [x, y] => (pair(x, y).map(|[x, y]| (x, y))?, [0.0; 2]),
@@ -87,6 +93,7 @@ impl Replay {
                         motion: None,
                         c_stick_x: c_stick[0],
                         c_stick_y: c_stick[1],
+                        blow,
                     },
                 ))
             };
@@ -130,6 +137,7 @@ mod tests {
             motion: None,
             c_stick_x: -0.75,
             c_stick_y: 1.0,
+            blow: true,
         };
         let mut recorder = Recorder::create(&path, 1234).unwrap();
         for frame in 0..10 {

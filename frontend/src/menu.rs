@@ -398,6 +398,7 @@ fn every(page: Page, profile: &Profile) -> Vec<(&'static str, Vec<Field>)> {
             ("Circle pad", (14..18).map(Field::Map).collect()),
             ("C-stick (New 3DS)", (18..22).map(Field::Map).collect()),
             ("Touch screen", vec![Field::Map(22)]),
+            ("Microphone", vec![Field::Map(23)]),
             ("", vec![Field::Unmap, Field::Back]),
         ],
         Page::Sticks => vec![

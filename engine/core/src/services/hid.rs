@@ -78,6 +78,8 @@ pub struct InputState {
     /// acceleration in g and the rotation in degrees a second, on the
     /// 3DS's axes, x to the right, y out of the screen and z down it.
     pub motion: Option<([f32; 3], [f32; 3])>,
+    /// the player blowing into the microphone.
+    pub blow: bool,
 }
 
 #[derive(Default)]

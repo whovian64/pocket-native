@@ -10,7 +10,7 @@ use serde::{Deserialize, Serialize};
 use zakuro_gpu::Overlay;
 
 use crate::font::{rgba, Canvas, Font};
-use crate::input::{A, B, DOWN, FN, L1, L2, LEFT, R1, R2, RIGHT, SELECT, START, UP, X, Y};
+use crate::input::{A, B, BLOW, DOWN, FN, L1, L2, LEFT, R1, R2, RIGHT, SELECT, START, UP, X, Y};
 
 /// the font's faces, the menu's list and its small one.
 const BIG: usize = 0;
@@ -35,7 +35,7 @@ type Part = (Kind, f32, f32, f32);
 
 /// the controls there are to place, by the names the player's file and the
 /// list to add them from have.
-const CONTROLS: [(&str, &[Part]); 16] = [
+const CONTROLS: [(&str, &[Part]); 17] = [
     ("Circle pad", &[(Kind::Stick, 0.0, 0.0, 1.7)]),
     ("D-pad", &[(Kind::Dpad, 0.0, 0.0, 1.45)]),
     ("C-stick", &[(Kind::CStick, 0.0, 0.0, 1.1)]),
@@ -52,6 +52,7 @@ const CONTROLS: [(&str, &[Part]); 16] = [
     ("Select", &[(Kind::Flat(SELECT, "Select"), 0.0, 0.0, 0.0)]),
     ("Menu", &[(Kind::Flat(FN, "Menu"), 0.0, 0.0, 0.0)]),
     ("Tilt", &[(Kind::Tilt, 0.0, 0.0, 1.0)]),
+    ("Blow", &[(Kind::Flat(BLOW, "Blow"), 0.0, 0.0, 0.0)]),
 ];
 
 /// the four face buttons as one control.

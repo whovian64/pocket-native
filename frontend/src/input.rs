@@ -33,6 +33,8 @@ pub const RIGHT: u16 = 547;
 /// that binds as a button does.
 pub const LEFT_STICK: [u16; 4] = [0x1000, 0x1001, 0x1002, 0x1003];
 pub const RIGHT_STICK: [u16; 4] = [0x1004, 0x1005, 0x1006, 0x1007];
+/// the touch controls' button that blows into the microphone.
+pub const BLOW: u16 = 0x1008;
 
 /// the handheld's inputs a mapping can put on a 3DS one, in the order the
 /// menu goes through them.
@@ -130,13 +132,15 @@ pub fn parse_combo(words: &str) -> Option<Vec<u16>> {
 }
 
 /// what a 3DS input of a mapping does: a button, the circle pad or the
-/// C-stick pushed all the way one way, or a touch where the cursor is.
+/// C-stick pushed all the way one way, a touch where the cursor is, or a
+/// breath on the microphone.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum Press {
     Button(PadState),
     Circle(f32, f32),
     CStick(f32, f32),
     Touch,
+    Blow,
 }
 
 /// the key that presses a 3DS input unless a mapping says: that one, A to Y
@@ -155,7 +159,7 @@ pub(crate) enum By {
 
 /// the 3DS's inputs a mapping can bind, by the name the settings keep and
 /// the menu's, the first eight as mappings have had them.
-pub(crate) const MAPPED: [(&str, &str, Press, By); 23] = [
+pub(crate) const MAPPED: [(&str, &str, Press, By); 24] = [
     ("A", "3DS A", Press::Button(PadState::A), By::Face(A)),
     ("B", "3DS B", Press::Button(PadState::B), By::Face(B)),
     ("X", "3DS X", Press::Button(PadState::X), By::Face(X)),
@@ -179,6 +183,7 @@ pub(crate) const MAPPED: [(&str, &str, Press, By); 23] = [
     ("CStickLeft", "C-stick ←", Press::CStick(-1.0, 0.0), By::Nothing),
     ("CStickRight", "C-stick →", Press::CStick(1.0, 0.0), By::Nothing),
     ("Touch", "Touch", Press::Touch, By::Cursor(R2)),
+    ("Blow", "Blow", Press::Blow, By::Nothing),
 ];
 
 /// the key that presses a 3DS input unless a mapping says.
@@ -924,7 +929,7 @@ pub fn controls(keys: &HashSet<u16>, axes: &[i32; 8], settings: &Settings, mappi
         match press {
             Press::Button(button) => buttons |= button,
             Press::Circle(x, y) => pushed = (pushed.0 + x, pushed.1 + y),
-            Press::CStick(..) | Press::Touch => {}
+            Press::CStick(..) | Press::Touch | Press::Blow => {}
         }
     }
     let mut circled = (0.0, 0.0);
@@ -980,6 +985,11 @@ pub fn c_stick(keys: &HashSet<u16>, axes: &[i32; 8], settings: &Settings, mappin
 /// whether the keys held touch where the cursor is.
 pub fn touching(keys: &HashSet<u16>, settings: &Settings, mapping: &BTreeMap<String, Key>) -> bool {
     held_inputs(keys, settings, mapping).any(|press| press == Press::Touch)
+}
+
+/// whether the keys held blow into the microphone.
+pub fn blowing(keys: &HashSet<u16>, settings: &Settings, mapping: &BTreeMap<String, Key>) -> bool {
+    keys.contains(&BLOW) || held_inputs(keys, settings, mapping).any(|press| press == Press::Blow)
 }
 
 /// how far the touch cursor goes, across and down from -1 to 1, from the
@@ -1562,6 +1572,7 @@ mod tests {
             ("CircleLeft".to_owned(), Key::Up),
             ("CStickDown".to_owned(), Key::R),
             ("Touch".to_owned(), Key::L2),
+            ("Blow".to_owned(), Key::RightStickUp),
             ("Start".to_owned(), Key::Off),
         ]);
         let keys = |held: &[u16]| held.iter().copied().collect::<HashSet<u16>>();
@@ -1573,6 +1584,7 @@ mod tests {
         assert_eq!(pressed(&[UP]), (PadState::UP, -1.0, 0.0));
         assert_eq!(super::c_stick(&keys(&[R1]), &[0; 8], &settings, &game), (0.0, -1.0));
         assert!(super::touching(&keys(&[L2]), &settings, &game) && !super::touching(&keys(&[R2]), &settings, &game));
+        assert!(super::blowing(&keys(&[super::RIGHT_STICK[0]]), &settings, &game) && super::blowing(&keys(&[super::BLOW]), &settings, &game) && !super::blowing(&keys(&[L2]), &settings, &game));
     }
 
     /// ZL and ZR are L2 and R2 while the right stick is the C-stick, R2

@@ -1,7 +1,7 @@
-//! mic:u, the microphone, which hears nothing: while sampling, silence goes
-//! into the title's shared block as the console's would, the offset in its
-//! last word moving on, and gain, power and clamp are kept as the title sets
-//! them.
+//! mic:u, the microphone, which hears silence, or the player blowing into it
+//! while a button says so: the samples go into the title's shared block as
+//! the console's would, the offset in its last word moving on, and gain,
+//! power and clamp are kept as the title sets them.
 
 use crate::kernel::ipc::{CommandBuffer, Header};
 use crate::kernel::object::{KObject, ObjectId};
@@ -27,6 +27,27 @@ pub struct MicState {
     gain: u32,
     power: u32,
     clamp: u32,
+    /// the last random number, and the breath's rumble made out of them.
+    noise: u32,
+    rumble: f32,
+}
+
+impl MicState {
+    /// a sample at a rate, signed: a breath on the microphone, loud noise
+    /// with most of it under 300 Hz, or silence.
+    fn sample(&mut self, blow: bool, hz: f64) -> i16 {
+        if !blow {
+            return 0;
+        }
+        self.noise ^= if self.noise == 0 { 0x2545_F491 } else { self.noise << 13 };
+        self.noise ^= self.noise >> 17;
+        self.noise ^= self.noise << 5;
+        let white = self.noise as i32 as f32 / i32::MAX as f32;
+        let kept = 1.0 - (-std::f32::consts::TAU * 300.0 / hz as f32).exp();
+        self.rumble += (white - self.rumble) * kept;
+        // as loud as before the high part was cut
+        (self.rumble / (kept / (2.0 - kept)).sqrt() * i16::MAX as f32) as i16
+    }
 }
 
 pub fn handle(system: &mut System, buffer: &CommandBuffer, header: Header) -> bool {
@@ -60,6 +81,7 @@ pub fn handle(system: &mut System, buffer: &CommandBuffer, header: Header) -> bo
             let mic = &mut system.services.mic;
             (mic.encoding, mic.rate, mic.start, mic.size, mic.looped) = (words[0] & 0xFF, words[1] & 0xFF, words[2], words[3], words[4] & 0xFF != 0);
             (mic.sampling, mic.offset, mic.owed) = (true, 0, 0.0);
+            log::info!("microphone: listening, encoding {}, rate {}, {:#X} bytes", mic.encoding, mic.rate, mic.size);
             None
         }
         0x0004 => {
@@ -106,9 +128,10 @@ pub fn handle(system: &mut System, buffer: &CommandBuffer, header: Header) -> bo
     true
 }
 
-/// a frame's silence into the shared block while sampling: the console
+/// a frame's samples into the shared block while sampling: the console
 /// writes every 15 samples, a frame's worth at once does for a title.
 pub fn update(system: &mut System) {
+    let blow = system.services.hid.input.blow;
     let mic = &mut system.services.mic;
     let Some((object, block)) = mic.memory.filter(|_| mic.sampling) else { return };
     let Some((paddr, block)) = (match system.kernel.objects.get(object) {
@@ -123,12 +146,8 @@ pub fn update(system: &mut System) {
     mic.owed += hz * if wide { 2.0 } else { 1.0 } / 60.0;
     let mut bytes = mic.owed as u32 & !(wide as u32);
     mic.owed -= bytes as f64;
-    // unsigned silence is the middle value, signed zero
-    let silence: &[u8] = match mic.encoding {
-        0 => &[0x80],
-        1 => &[0x00, 0x80],
-        _ => &[0],
-    };
+    // unsigned samples have silence at the middle value
+    let middle: u16 = if mic.encoding < 2 { 0x8000 } else { 0 };
     while bytes > 0 && room > 0 {
         if mic.offset >= room {
             if !mic.looped {
@@ -137,7 +156,11 @@ pub fn update(system: &mut System) {
             mic.offset = 0;
         }
         let run = bytes.min(room - mic.offset);
-        let fill: Vec<u8> = silence.iter().copied().cycle().take(run as usize).collect();
+        let fill: Vec<u8> = if wide {
+            (0..run / 2).flat_map(|_| (mic.sample(blow, hz) as u16 ^ middle).to_le_bytes()).collect()
+        } else {
+            (0..run).map(|_| ((mic.sample(blow, hz) as u16 ^ middle) >> 8) as u8).collect()
+        };
         system.memory.write_physical(paddr + mic.start + mic.offset, &fill);
         (mic.offset, bytes) = (mic.offset + run, bytes - run);
     }
@@ -214,5 +237,18 @@ mod tests {
         let mut sample = [0u8; 1];
         system.memory.read_physical(block.addr + 0x10, &mut sample);
         assert_eq!(sample[0], 0x80);
+        // blowing is loud, both ways from the middle, and stops with the button
+        let heard = |system: &mut System| {
+            request(system, &[0x0003_0140, 0, 0, 0, 0x200, 1]);
+            update(system);
+            let mut samples = [0u8; 0x200];
+            system.memory.read_physical(block.addr, &mut samples);
+            (samples.iter().copied().min().unwrap(), samples.iter().copied().max().unwrap())
+        };
+        system.services.hid.input.blow = true;
+        let (low, high) = heard(&mut system);
+        assert!(low < 0x30 && high > 0xD0, "{low:X} to {high:X}");
+        system.services.hid.input.blow = false;
+        assert_eq!(heard(&mut system), (0x80, 0x80));
     }
 }
