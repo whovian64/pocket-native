@@ -62,7 +62,7 @@ pub fn apply_ips(code: &mut [u8], patch: &[u8]) -> Result<(), String> {
     if let Some(size) = size.filter(|&size| size as usize != code.len()) {
         return Err(format!("cuts the code to 0x{size:X} bytes of 0x{:X}", code.len()));
     }
-    if let Some((offset, bytes)) = records.iter().find(|(offset, bytes)| *offset as usize + bytes.len() > code.len()) {
+    if let Some((offset, bytes)) = records.iter().find(|(offset, bytes)| (*offset as usize).checked_add(bytes.len()).is_none_or(|end| end > code.len())) {
         return Err(format!("writes 0x{:X} bytes at 0x{offset:X}, past the code's end at 0x{:X}", bytes.len(), code.len()));
     }
     for (offset, bytes) in records {
@@ -94,10 +94,9 @@ pub fn diff(original: &[u8], patched: &[u8]) -> Vec<u8> {
 
 /// the C a library carries code mods in, their stamp and the patch of
 /// what they changed, which Library::code_mods reads back.
-pub fn source(stamp: u64, patch: &[u8], modules: &[(String, u64)]) -> String {
-    let listed: String = modules.iter().map(|(name, hash)| format!("{name} {hash:016X}\\n")).collect();
+pub fn source(stamp: u64, patch: &[u8]) -> String {
     let mut source = format!(
-        "#include \"recomp.h\"\n\nRECOMP_EXPORT const uint64_t recomp_mods_stamp = 0x{stamp:016X}ull;\nRECOMP_EXPORT const char recomp_mod_modules[] = \"{listed}\";\nRECOMP_EXPORT const uint32_t recomp_mods_size = {};\nRECOMP_EXPORT const uint8_t recomp_mods[] = {{\n",
+        "#include \"recomp.h\"\n\nRECOMP_EXPORT const uint64_t recomp_mods_stamp = 0x{stamp:016X}ull;\nRECOMP_EXPORT const uint32_t recomp_mods_size = {};\nRECOMP_EXPORT const uint8_t recomp_mods[] = {{\n",
         patch.len()
     );
     for row in patch.chunks(32) {
@@ -120,12 +119,26 @@ pub fn child(dir: &Path, name: &str) -> Option<PathBuf> {
 /// where a mod keeps its romfs folder and code.ips: the mod's folder, or
 /// one inside it up to 5 deep, as a Luma mod's luma/titles/<title id>.
 pub fn root(dir: &Path) -> Option<PathBuf> {
+    // a pack for more than one game keeps each under its title id: the one
+    // of the game whose mods folder it is in, never another's
+    let title = |name: &str| name.len() == 16 && name.bytes().all(|b| b.is_ascii_hexdigit());
+    let id = dir.parent().and_then(Path::parent).and_then(Path::file_name).map(|name| name.to_string_lossy().to_ascii_uppercase()).filter(|name| title(name));
+    let other = |path: &Path| {
+        id.is_some()
+            && path.strip_prefix(dir).is_ok_and(|inner| {
+                inner.components().any(|part| {
+                    let part = part.as_os_str().to_string_lossy().to_ascii_uppercase();
+                    title(&part) && Some(&part) != id.as_ref()
+                })
+            })
+    };
     let mut level = vec![dir.to_path_buf()];
     for _ in 0..5 {
         if let Some(found) = level.iter().find(|dir| child(dir, "romfs").is_some_and(|path| path.is_dir()) || code_ips(dir).is_some()) {
             return Some(found.clone());
         }
-        level = level.iter().filter_map(|dir| std::fs::read_dir(dir).ok()).flat_map(|read| read.flatten().map(|entry| entry.path())).filter(|path| path.is_dir()).collect();
+        level = level.iter().filter_map(|dir| std::fs::read_dir(dir).ok()).flat_map(|read| read.flatten().map(|entry| entry.path())).filter(|path| path.is_dir() && !other(path)).collect();
+        level.sort();
     }
     None
 }
@@ -139,6 +152,30 @@ pub fn code_ips(root: &Path) -> Option<PathBuf> {
 /// FNV-1a, what tells a module a mod brings from another.
 pub fn hash(bytes: &[u8]) -> u64 {
     bytes.iter().fold(0xCBF2_9CE4_8422_2325u64, |hash, &byte| (hash ^ byte as u64).wrapping_mul(0x0000_0100_0000_01B3))
+}
+
+/// the hash of a CRO module, as far as its header says the file goes, eight
+/// bytes at a time: the engine hashes each module a game loads, and runs its
+/// translation only when it is the one the library was built from.
+pub fn module_hash(bytes: &[u8]) -> u64 {
+    let size = bytes.get(0x90..0x94).map_or(0, |size| u32::from_le_bytes(size.try_into().unwrap()) as usize);
+    let bytes = &bytes[..if (0x94..=bytes.len()).contains(&size) { size } else { bytes.len() }];
+    let (words, tail) = bytes.as_chunks::<8>();
+    let words = words.iter().fold(0xCBF2_9CE4_8422_2325u64, |hash, word| (hash ^ u64::from_le_bytes(*word)).wrapping_mul(0x0000_0100_0000_01B3));
+    tail.iter().fold(words, |hash, &byte| (hash ^ byte as u64).wrapping_mul(0x0000_0100_0000_01B3))
+}
+
+/// the source of the library's list of its modules with their hashes,
+/// "name HASH" a line.
+pub fn modules_source(modules: &[(String, u64)]) -> String {
+    let listed: String = modules.iter().map(|(name, hash)| format!("{} {hash:016X}\\n", c_string(name))).collect();
+    format!("#include \"recomp.h\"\n\nRECOMP_EXPORT const char recomp_module_hashes[] = \"{listed}\";\n")
+}
+
+/// text for inside a C string literal: a name from a mod's files or a
+/// module's header, which could otherwise close the string and go on as code.
+pub fn c_string(text: &str) -> String {
+    text.bytes().map(|byte| if byte.is_ascii_alphanumeric() || b" _.-".contains(&byte) { (byte as char).to_string() } else { format!("\\{byte:03o}") }).collect()
 }
 
 fn at(path: &Path, error: std::io::Error) -> String {
@@ -472,5 +509,19 @@ mod tests {
         assert!(!with.is_empty());
         assert_ne!(with.stamp(), 0);
         std::fs::remove_dir_all(game).unwrap();
+    }
+    #[test]
+    fn a_pack_for_two_games_gives_each_its_own() {
+        let top = folder("pack");
+        for (id, other) in [("0004000000055D00", "0004000000055E00"), ("0004000000055E00", "0004000000055D00")] {
+            let game = top.join(id);
+            for title in [id, other] {
+                let ips = game.join("mods").join("x and y").join("luma").join("titles").join(title).join("code.ips");
+                std::fs::create_dir_all(ips.parent().unwrap()).unwrap();
+                std::fs::write(ips, title).unwrap();
+            }
+            assert_eq!(patches(&game).unwrap(), [("x and y".to_owned(), id.as_bytes().to_vec())]);
+        }
+        std::fs::remove_dir_all(top).unwrap();
     }
 }

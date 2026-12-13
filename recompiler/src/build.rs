@@ -105,7 +105,13 @@ pub fn generate(
         .enumerate()
         .map(|(i, ((name, program), analysis))| codegen::Unit { module: (i > 0).then_some(name.as_str()), program, analysis })
         .collect();
-    let generated = codegen::generate(&units, &replaced);
+    let mut generated = codegen::generate(&units, &replaced);
+    // an engine from before code mods would run the code on the game's own
+    if patch.is_some() {
+        for (_, source) in generated.iter_mut() {
+            *source = source.replace("recomp_abi = RECOMP_ABI;", &format!("recomp_abi = {};", abi::ABI_MODS));
+        }
+    }
 
     let write = |path: &Path, contents: &[u8]| {
         std::fs::write(path, contents).map_err(|error| format!("could not write {}, {error}", path.display()))
@@ -132,9 +138,13 @@ pub fn generate(
         write(&dir.join(&name), file.source.as_bytes())?;
         sources.push(name);
     }
+    // each module with the hash of what it was translated from, for the
+    // engine to place its code only over that one
+    write(&dir.join("modules.c"), abi::mods::modules_source(&crate::module_hashes(&title)).as_bytes())?;
+    sources.push("modules.c".to_owned());
     match &patch {
-        Some((stamp, patch, modules)) => {
-            write(&dir.join("mods.c"), abi::mods::source(*stamp, patch, modules).as_bytes())?;
+        Some((stamp, patch)) => {
+            write(&dir.join("mods.c"), abi::mods::source(*stamp, patch).as_bytes())?;
             sources.push("mods.c".to_owned());
         }
         None => {
@@ -149,7 +159,7 @@ pub fn generate(
 /// puts the code mods and code cheats on in a game's folder into the
 /// title's code, giving their stamp and the patch of what they changed,
 /// none when there are none.
-pub fn code_mods(title: &mut Title, folder: &Path, events: &(dyn Fn(Event) + Sync)) -> Result<Option<(u64, Vec<u8>, Vec<(String, u64)>)>, String> {
+pub fn code_mods(title: &mut Title, folder: &Path, events: &(dyn Fn(Event) + Sync)) -> Result<Option<(u64, Vec<u8>)>, String> {
     let text = title.exheader.text;
     let text = text.address..text.address + text.num_pages * 0x1000;
     let mut mods = abi::mods::CodeMods::find(folder, title.program_id(), &text)?;
@@ -165,23 +175,23 @@ pub fn code_mods(title: &mut Title, folder: &Path, events: &(dyn Fn(Event) + Syn
     if !names.is_empty() {
         events(Event::Note(format!("with the code mods and code cheats on: {}", names.join(", "))));
     }
-    // the mods' modules, by the name each gives itself, with their file's hash
+    // the mods' modules, by the name each gives itself
     let mut modules = Vec::new();
     for (file, bytes) in &mods.modules {
         match crate::cro::parse(bytes).filter(|module| !module.name.is_empty() && module.name.bytes().all(|b| b.is_ascii_graphic() && b != b'"' && b != b'\\')) {
             Some(module) => {
-                modules.push((module.name, abi::mods::hash(bytes)));
+                modules.push(module.name);
                 title.mod_modules.push(bytes.clone());
             }
             None => events(Event::Note(format!("the mods' {file}.cro isn't a module this can read, it runs in the interpreter"))),
         }
     }
     if !modules.is_empty() {
-        events(Event::Note(format!("with the mods' modules: {}", modules.iter().map(|(name, _)| name.as_str()).collect::<Vec<_>>().join(", "))));
+        events(Event::Note(format!("with the mods' modules: {}", modules.join(", "))));
     }
     let patch = abi::mods::diff(&original, &code);
     title.patch_code(code);
-    Ok(Some((mods.stamp(), patch, modules)))
+    Ok(Some((mods.stamp(), patch)))
 }
 
 /// recompiles the title at rom into a library and returns where it ended

@@ -332,10 +332,14 @@ impl Library {
         self.code.code_mods()
     }
 
-    /// the hash of the mod's file the module called name was built from,
-    /// none for the game's own.
-    pub fn mod_module(&self, name: &str) -> Option<u64> {
-        self.code.mod_module(name)
+    /// whether the library lists the modules it was built from.
+    pub fn knows_modules(&self) -> bool {
+        self.code.knows_modules()
+    }
+
+    /// the hash of the module called name the library was built from.
+    pub fn module_hash(&self, name: &str) -> Option<u64> {
+        self.code.module_hash(name)
     }
 
     fn new(code: recomp_abi::Library) -> Library {

@@ -64,6 +64,12 @@ pub fn handle(system: &mut System, buffer: &CommandBuffer, header: Header) -> bo
                  data 0x{data_segment:08X}+0x{data_segment_size:X}, \
                  bss 0x{bss_segment:08X}+0x{bss_segment_size:X}, auto link {auto_link}"
             );
+            // the module as the game read it, before loading changes it
+            let hash = system.recompiled.as_ref().filter(|library| library.knows_modules()).map(|_| {
+                let mut bytes = vec![0u8; size as usize];
+                system.memory.read_bytes(source, &mut bytes);
+                recomp_abi::mods::module_hash(&bytes)
+            });
             let base = copy_in(system, address, source, size);
             let result = system.cro.load(
                 &mut system.memory,
@@ -81,14 +87,17 @@ pub fn handle(system: &mut System, buffer: &CommandBuffer, header: Header) -> bo
                     copy_back(system, base, size);
                     shrink(system, base, if fix_size == 0 { size } else { fix_size });
                     if let (Some(library), Some(module)) = (&system.recompiled, system.cro.modules.last()) {
-                        // the library's code is for the module's file it was built with, the game's own or
-                        // a mod's; another one runs in the interpreter
-                        let file = system.services.fs.mods.as_ref().and_then(|mods| mods.module_file(&module.name));
-                        let now = file.map(|path| std::fs::read(path).map_or(0, |bytes| recomp_abi::mods::hash(&bytes)));
-                        if library.mod_module(&module.name) == now {
+                        // the library's code is for the module it was built from, the game's own or a
+                        // mod's; another one, or a mod's in a library from before the list, runs in the
+                        // interpreter
+                        let same = match hash {
+                            Some(hash) => library.module_hash(&module.name) == Some(hash),
+                            None => system.services.fs.mods.as_ref().and_then(|mods| mods.module_file(&module.name)).is_none(),
+                        };
+                        if same {
                             library.place(&module.name, module.base);
                         } else {
-                            log::warn!("mods: {} isn't the one the game was built with, it runs in the interpreter until the game is built again", module.name);
+                            log::warn!("{} isn't the module the game was built from (a mod, or another version of the game), it runs in the interpreter until the game is built again", module.name);
                         }
                     }
                     buffer.reply(&mut system.memory, id, &[fix_size])

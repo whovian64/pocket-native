@@ -80,11 +80,11 @@ pub fn static_module(title: &Title) -> Option<cro::Module> {
 /// every CRO module in the RomFS with its file.
 pub fn module_files(title: &Title) -> Vec<(cro::Module, Vec<u8>)> {
     let Some(romfs) = &title.romfs else { return Vec::new() };
-    let mut files = Vec::new();
+    let mut found = Vec::new();
     if let Ok(root) = romfs.root() {
-        find_modules(romfs, &root, &mut files);
+        find_modules(romfs, &root, &mut found);
     }
-    files
+    let mut files = found
         .into_iter()
         .filter(|file| !file.name.to_ascii_lowercase().ends_with(".sarc") || title.read_romfs(file, 0, 12).is_some_and(|head| packed(&head).is_some()))
         .filter_map(|file| title.read_romfs(&file, 0, file.data_size as usize))
@@ -92,14 +92,22 @@ pub fn module_files(title: &Title) -> Vec<(cro::Module, Vec<u8>)> {
             Some(count) => unpack(&bytes, count),
             None => vec![bytes],
         })
-        .chain(title.mod_modules.iter().cloned())
         .filter_map(|bytes| Some((cro::parse(&bytes)?, bytes)))
-        // a mod's module goes in place of the game's of the same name
-        .fold(Vec::new(), |mut files: Vec<(cro::Module, Vec<u8>)>, (module, bytes)| {
+        .collect::<Vec<_>>();
+    // a mod's module goes in place of the game's of the same name
+    for bytes in &title.mod_modules {
+        if let Some(module) = cro::parse(bytes) {
             files.retain(|(other, _)| other.name != module.name);
-            files.push((module, bytes));
-            files
-        })
+            files.push((module, bytes.clone()));
+        }
+    }
+    files
+}
+
+/// each module the title's code is translated from, by name, with its hash,
+/// see [abi::mods::module_hash].
+pub fn module_hashes(title: &Title) -> Vec<(String, u64)> {
+    module_files(title).into_iter().map(|(module, bytes)| (module.name, abi::mods::module_hash(&bytes))).collect()
 }
 
 /// how many files a "SARC" archive with a "CRC" table holds, Smash Bros.

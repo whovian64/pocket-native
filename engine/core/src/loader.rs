@@ -386,7 +386,7 @@ mod tests {
         std::fs::write(dir.join("recomp.h"), recomp_abi::HEADER).unwrap();
         let tables = "#include \"recomp.h\"\nRECOMP_EXPORT const uint32_t recomp_abi = RECOMP_ABI;\nRECOMP_EXPORT const uint32_t recomp_entry_count = 0;\nRECOMP_EXPORT const Entry recomp_entries[1];\nRECOMP_EXPORT const uint32_t recomp_module_count = 0;\nRECOMP_EXPORT const Module recomp_modules[1];\n";
         std::fs::write(dir.join("entries.c"), tables).unwrap();
-        std::fs::write(dir.join("mods.c"), recomp_abi::mods::source(1, &recomp_abi::mods::diff(&original, &patched), &[])).unwrap();
+        std::fs::write(dir.join("mods.c"), recomp_abi::mods::source(1, &recomp_abi::mods::diff(&original, &patched))).unwrap();
         let built = std::process::Command::new(std::env::var("CC").unwrap_or_else(|_| "cc".to_owned()))
             .args(["-w", "-shared", "-fPIC", "-o", "title.so", "entries.c", "mods.c"])
             .current_dir(&dir)

@@ -18,6 +18,10 @@ pub const HEADER: &str = include_str!("../recomp.h");
 /// the interface version, which code has to match to be run.
 pub const ABI: u32 = 8;
 
+/// the version a library built with code mods says it is, which engines
+/// from before code mods refuse rather than run it on the code without them.
+pub const ABI_MODS: u32 = 9;
+
 /// the oldest version the host still runs, whose code stops at every svc
 /// and never reaches the host's.
 pub const OLDEST_ABI: u32 = 5;
@@ -179,9 +183,9 @@ pub struct Library {
     /// the code mods it was built with: their stamp, and the bytes they
     /// changed as an IPS32 patch of the code.
     mods: Option<(u64, *const u8, usize)>,
-    /// the modules translated from mods' files, by name, with the hash of
-    /// the file each came from.
-    mod_modules: Vec<(String, u64)>,
+    /// the modules it was translated from, by name, with their hashes, none
+    /// in a library from before the list.
+    module_hashes: Option<Vec<(String, u64)>>,
     /// the library the tables are in, none when they are linked in.
     #[cfg(feature = "load")]
     _library: Option<libloading::Library>,
@@ -216,12 +220,12 @@ impl Library {
                 let patch = symbol(b"recomp_mods").map_or(std::ptr::null(), |patch| patch as *const u8);
                 (*(stamp as *const u64), patch, if patch.is_null() { 0 } else { size })
             });
-            if let Ok(text) = symbol(b"recomp_mod_modules") {
+            if let Ok(text) = symbol(b"recomp_module_hashes") {
                 let text = std::ffi::CStr::from_ptr(text as *const std::ffi::c_char).to_string_lossy();
-                code.mod_modules = text.lines().filter_map(|line| {
+                code.module_hashes = Some(text.lines().filter_map(|line| {
                     let (name, hash) = line.rsplit_once(' ')?;
                     Some((name.to_owned(), u64::from_str_radix(hash, 16).ok()?))
-                }).collect();
+                }).collect());
             }
             code._library = Some(library);
             Ok(code)
@@ -241,16 +245,21 @@ impl Library {
         self.mods.map(|(stamp, patch, size)| (stamp, if size == 0 { &[][..] } else { unsafe { std::slice::from_raw_parts(patch, size) } }))
     }
 
-    /// the hash of the mod's file the module called name was translated
-    /// from, none for a module from the game's own files.
-    pub fn mod_module(&self, name: &str) -> Option<u64> {
-        self.mod_modules.iter().find(|(module, _)| module == name).map(|&(_, hash)| hash)
+    /// whether the library lists the modules it was translated from.
+    pub fn knows_modules(&self) -> bool {
+        self.module_hashes.is_some()
+    }
+
+    /// the hash of the module called name the library was translated from,
+    /// see [mods::module_hash].
+    pub fn module_hash(&self, name: &str) -> Option<u64> {
+        self.module_hashes.as_ref()?.iter().find(|(module, _)| module == name).map(|&(_, hash)| hash)
     }
 
     /// the code linked into the program.
     pub fn linked(linked: &Linked) -> Result<Library, String> {
-        if !(OLDEST_ABI..=ABI).contains(&linked.abi) {
-            return Err(format!("it was built for version {} of the interface, this is {ABI}", linked.abi));
+        if !(OLDEST_ABI..=ABI_MODS).contains(&linked.abi) {
+            return Err(format!("it was built for version {} of the interface, this is {ABI_MODS}", linked.abi));
         }
         Ok(Library {
             entries: linked.entries as *const Entry,
@@ -260,7 +269,7 @@ impl Library {
             placed: std::sync::RwLock::new(Vec::new()),
             fastmem: false,
             mods: None,
-            mod_modules: Vec::new(),
+            module_hashes: None,
             #[cfg(feature = "load")]
             _library: None,
         })
@@ -411,19 +420,23 @@ int main(void) {
         let tables = "#include \"recomp.h\"\nRECOMP_EXPORT const uint32_t recomp_abi = RECOMP_ABI;\nRECOMP_EXPORT const uint32_t recomp_entry_count = 0;\nRECOMP_EXPORT const Entry recomp_entries[1];\nRECOMP_EXPORT const uint32_t recomp_module_count = 0;\nRECOMP_EXPORT const Module recomp_modules[1];\n";
         std::fs::write(dir.join("entries.c"), tables).unwrap();
         let patch: Vec<u8> = (0..100u8).collect();
-        std::fs::write(dir.join("mods.c"), mods::source(0x0123_4567_89AB_CDEF, &patch, &[("DllField".to_owned(), 0xFEDC_BA98_7654_3210)])).unwrap();
+        std::fs::write(dir.join("mods.c"), mods::source(0x0123_4567_89AB_CDEF, &patch)).unwrap();
+        std::fs::write(dir.join("modules.c"), mods::modules_source(&[("DllField".to_owned(), 0xFEDC_BA98_7654_3210), ("a\"b\\c".to_owned(), 1)])).unwrap();
         let compiler = std::env::var("CC").unwrap_or_else(|_| "cc".to_owned());
         let build = |name: &str, sources: &[&str]| {
             Command::new(&compiler).args(["-w", "-shared", "-fPIC", "-o", name]).args(sources).current_dir(&dir).status().is_ok_and(|status| status.success())
         };
-        if !build("with.so", &["entries.c", "mods.c"]) || !build("without.so", &["entries.c"]) {
+        if !build("with.so", &["entries.c", "mods.c", "modules.c"]) || !build("without.so", &["entries.c"]) {
             eprintln!("no C compiler to build a library with, its code mods went unchecked");
             return;
         }
         let with = Library::open(&dir.join("with.so")).unwrap();
         assert_eq!(with.code_mods(), Some((0x0123_4567_89AB_CDEF, &patch[..])));
-        assert_eq!((with.mod_module("DllField"), with.mod_module("DllBag")), (Some(0xFEDC_BA98_7654_3210), None));
-        assert_eq!(Library::open(&dir.join("without.so")).unwrap().code_mods(), None);
+        assert_eq!((with.module_hash("DllField"), with.module_hash("DllBag")), (Some(0xFEDC_BA98_7654_3210), None));
+        // a name that would close the C string comes back whole
+        assert_eq!(with.module_hash("a\"b\\c"), Some(1));
+        let without = Library::open(&dir.join("without.so")).unwrap();
+        assert_eq!((without.code_mods(), without.knows_modules()), (None, false));
         drop(with);
         std::fs::remove_dir_all(&dir).ok();
     }

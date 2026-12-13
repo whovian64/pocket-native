@@ -342,7 +342,8 @@ pub fn generate_with(units: &[Unit], overrides: &[Override], a64: bool) -> Vec<(
                 emit!(tables, "uint32_t {prefix}base;");
                 emit!(
                     modules,
-                    "    {{\"{module}\", &{prefix}base, 0x{:X}u, {}, {prefix}entries}},",
+                    "    {{\"{}\", &{prefix}base, 0x{:X}u, {}, {prefix}entries}},",
+                    recomp_abi::mods::c_string(module),
                     unit.program.text.end(),
                     entries.len()
                 );
