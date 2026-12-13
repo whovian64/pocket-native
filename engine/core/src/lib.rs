@@ -8,6 +8,7 @@ pub mod hints;
 pub mod kernel;
 pub mod loader;
 pub mod memory;
+pub use recomp_abi::mods;
 pub mod replay;
 pub mod recompiled;
 pub mod services;

@@ -65,7 +65,11 @@ pub fn load(path: impl AsRef<std::path::Path>, mut config: Config) -> Result<Sys
     );
 
     map_special_pages(&mut system, app_bytes, app_mem_type);
-    map_code(&mut system, &title)?;
+    let library = match system.config.linked {
+        Some(_) => None,
+        None => open_library(&system, &title)?,
+    };
+    map_code(&mut system, &title, library.as_ref().and_then(|(library, _)| library.code_mods()))?;
     map_stack(&mut system, exheader.stack_size);
 
     system.kernel.heap_top = HEAP_VADDR;
@@ -105,27 +109,11 @@ pub fn load(path: impl AsRef<std::path::Path>, mut config: Config) -> Result<Sys
                 Err(error) => log::warn!("could not use the code linked in, {error}, interpreting everything"),
             }
         }
-    } else if let Some(path) = system.config.recompiled.clone().or_else(|| installed(&system, &title)) {
-        let path = if path.is_dir() { path.join(recomp_abi::library_name(title.program_id())) } else { path };
-        let opened = crate::recompiled::Library::open(&path).and_then(|library| {
-            if library.needs_fastmem() && system.memory.fastmem().is_null() {
-                Err("it was built for fastmem, which this host has no view for".to_owned())
-            } else {
-                Ok(library)
-            }
-        });
-        match opened {
-            Ok(library) => {
-                log::info!("running recompiled code from {}, {}", path.display(), library.describe());
-                system.recompiled = Some(std::sync::Arc::new(library));
-                let text = exheader_text(&title);
-                system.hints = Some(crate::hints::Hints::new(&path, text));
-            }
-            Err(error) if error.contains("of the interface") => {
-                return Err(LoadError::Library(format!("could not load {}, {error}", path.display())))
-            }
-            Err(error) => log::warn!("could not load {}, {error}, interpreting everything", path.display()),
-        }
+    } else if let Some((library, path)) = library {
+        log::info!("running recompiled code from {}, {}", path.display(), library.describe());
+        system.recompiled = Some(std::sync::Arc::new(library));
+        let text = exheader_text(&title);
+        system.hints = Some(crate::hints::Hints::new(&path, text));
     }
 
     if system.config.hardware_renderer && system.config.software_draws {
@@ -149,6 +137,30 @@ pub fn load(path: impl AsRef<std::path::Path>, mut config: Config) -> Result<Sys
     }
     system.title = Some(title);
     Ok(system)
+}
+
+/// the recompiled code for the title, from where the config says or where
+/// 3dsrecomp build installed it, none to interpret it all.
+fn open_library(system: &System, title: &Title) -> Result<Option<(crate::recompiled::Library, std::path::PathBuf)>, LoadError> {
+    let Some(path) = system.config.recompiled.clone().or_else(|| installed(system, title)) else { return Ok(None) };
+    let path = if path.is_dir() { path.join(recomp_abi::library_name(title.program_id())) } else { path };
+    let opened = crate::recompiled::Library::open(&path).and_then(|library| {
+        if library.needs_fastmem() && system.memory.fastmem().is_null() {
+            Err("it was built for fastmem, which this host has no view for".to_owned())
+        } else {
+            Ok(library)
+        }
+    });
+    match opened {
+        Ok(library) => Ok(Some((library, path))),
+        Err(error) if error.contains("of the interface") => {
+            Err(LoadError::Library(format!("could not load {}, {error}", path.display())))
+        }
+        Err(error) => {
+            log::warn!("could not load {}, {error}, interpreting everything", path.display());
+            Ok(None)
+        }
+    }
 }
 
 /// where the executable's code is.
@@ -227,9 +239,17 @@ fn map_special_pages(system: &mut System, app_bytes: u32, app_mem_type: u32) {
     );
 }
 
-fn map_code(system: &mut System, title: &Title) -> Result<(), LoadError> {
-    let code = title.code()?;
+/// the code mapped as the library was built from it, with the code mods
+/// it carries, whatever the game's folder has on now.
+fn map_code(system: &mut System, title: &Title, mods: Option<(u64, &[u8])>) -> Result<(), LoadError> {
+    let mut code = title.code()?;
     let exheader = &title.exheader;
+    if let Some((stamp, patch)) = mods {
+        match crate::mods::apply_ips(&mut code, patch) {
+            Ok(()) => log::info!("the code with the code mods it was built with, {stamp:016X}"),
+            Err(error) => log::warn!("the code mods the code was built with don't fit this game's code, it {error}"),
+        }
+    }
 
     let segments = [
         (".text", exheader.text, Permission::RX, 0u32),
@@ -329,4 +349,59 @@ fn map_stack(system: &mut System, stack_size: u32) {
     );
     system.memory.zero_physical(block.addr, size);
     log::debug!("mapped the main stack at 0x{base:08X}, 0x{size:X} bytes");
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+
+    /// the code is mapped with the code mods the library carries, the
+    /// bytes its translation read.
+    #[test]
+    fn the_code_is_mapped_with_the_mods_the_library_was_built_with() {
+        let dir = std::env::temp_dir().join(format!("zakuro-loader-mods-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        // a bare executable partition, mov r0, #0 and bx lr at 0x00100000
+        let mut image = vec![0u8; 0x1C00];
+        let put = |image: &mut Vec<u8>, at: usize, value: u32| image[at..at + 4].copy_from_slice(&value.to_le_bytes());
+        image[0x100..0x104].copy_from_slice(b"NCCH");
+        put(&mut image, 0x104, 0xE);
+        image[0x118..0x120].copy_from_slice(&0x0004_0000_0005_5D00u64.to_le_bytes());
+        image[0x18F] = 0x04 | 0x02;
+        put(&mut image, 0x1A0, 5);
+        put(&mut image, 0x1A4, 9);
+        for (at, value) in [(0x210, 0x0010_0000), (0x214, 1), (0x218, 0x1000), (0x220, 0x0010_1000), (0x230, 0x0010_1000)] {
+            put(&mut image, at, value);
+        }
+        image[0xA00..0xA05].copy_from_slice(b".code");
+        put(&mut image, 0xA0C, 0x1000);
+        put(&mut image, 0xC00, 0xE3A0_0000);
+        put(&mut image, 0xC04, 0xE12F_FF1E);
+        std::fs::write(dir.join("game.cxi"), &image).unwrap();
+        let original = image[0xC00..0x1C00].to_vec();
+        let mut patched = original.clone();
+        patched[..4].copy_from_slice(&0xE3A0_0007u32.to_le_bytes());
+
+        std::fs::write(dir.join("recomp.h"), recomp_abi::HEADER).unwrap();
+        let tables = "#include \"recomp.h\"\nRECOMP_EXPORT const uint32_t recomp_abi = RECOMP_ABI;\nRECOMP_EXPORT const uint32_t recomp_entry_count = 0;\nRECOMP_EXPORT const Entry recomp_entries[1];\nRECOMP_EXPORT const uint32_t recomp_module_count = 0;\nRECOMP_EXPORT const Module recomp_modules[1];\n";
+        std::fs::write(dir.join("entries.c"), tables).unwrap();
+        std::fs::write(dir.join("mods.c"), recomp_abi::mods::source(1, &recomp_abi::mods::diff(&original, &patched))).unwrap();
+        let built = std::process::Command::new(std::env::var("CC").unwrap_or_else(|_| "cc".to_owned()))
+            .args(["-w", "-shared", "-fPIC", "-o", "title.so", "entries.c", "mods.c"])
+            .current_dir(&dir)
+            .status()
+            .is_ok_and(|status| status.success());
+        if !built {
+            eprintln!("no C compiler to build a library with, the code mods went unchecked");
+            return;
+        }
+        let system = load(dir.join("game.cxi"), Config { recompiled: Some(dir.join("title.so")), ..Config::default() }).unwrap();
+        let mut code = [0u8; 8];
+        system.memory.read_bytes_quiet(0x0010_0000, &mut code);
+        assert_eq!(code, [0x07, 0x00, 0xA0, 0xE3, 0x1E, 0xFF, 0x2F, 0xE1]);
+        assert!(system.recompiled.is_some());
+        drop(system);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 }
