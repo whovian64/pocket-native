@@ -19,7 +19,7 @@ use recomp3ds::{abi, codegen, image, imported, module_files, static_module, veri
 
 const USAGE: &str = "\
 usage, 3dsrecomp analyze <rom>
-       3dsrecomp build <rom> [<dir>] [--overrides <file or dir>]
+       3dsrecomp build <rom> [<dir>] [--overrides <file or dir>] [--mods <game folder>]
        3dsrecomp port <rom> <dir> [--overrides <file or dir>] [--name <name>] [--zakuro <checkout>]
        3dsrecomp verify <rom> <library> [count]
        3dsrecomp shaders <rom> [<dir> [precache [<title list> [<other titles' lists>...]]]]
@@ -28,7 +28,8 @@ usage, 3dsrecomp analyze <rom>
        3dsrecomp kit <rom> <out> [--kit <dir>] [--work <dir>] [--keys <aes_keys.txt>] [--precache] [--game-only] [--prepare | --finish]
 
 build without a dir works in the cache and installs the library where
-Zakuro finds it on its own. shaders with precache also lists the shaders
+Zakuro finds it on its own, --mods puts the code mods and code cheats
+on in a built game's folder into its code. shaders with precache also lists the shaders
 the title's models need, those its title list holds and those of other
 titles' lists for shaders it has too, for the engine to build before the
 game starts. learn adds the shaders a run
@@ -42,6 +43,8 @@ from the kit's files in the kit dir, the current one when none is given.";
 struct Options {
     /// C files of functions written by hand, see docs/overrides.md.
     overrides: Option<PathBuf>,
+    /// a built game's folder, whose code mods build takes.
+    mods: Option<PathBuf>,
     /// what port calls the program.
     name: Option<String>,
     /// a Zakuro checkout for port to build against.
@@ -70,6 +73,7 @@ fn main() {
         };
         match arg.as_str() {
             "--overrides" => options.overrides = Some(value().into()),
+            "--mods" => options.mods = Some(value().into()),
             "--name" => options.name = Some(value()),
             "--zakuro" => options.zakuro = Some(value().into()),
             "--kit" => options.kit = Some(value().into()),
@@ -148,7 +152,7 @@ fn load(path: &str) -> (Title, Vec<(String, Program)>) {
 /// builds the library in dir, or when there is none in the cache, and then
 /// installs it where hosts look for it.
 fn build(path: &str, given: Option<&Path>, options: &Options) {
-    let build_options = build::Options { dir: given, overrides: options.overrides.as_deref(), cancel: None };
+    let build_options = build::Options { dir: given, overrides: options.overrides.as_deref(), mods: options.mods.as_deref(), cancel: None };
     if let Err(error) = build::build(Path::new(path), &build_options, &print_event) {
         eprintln!("{error}");
         exit(1);
@@ -205,7 +209,7 @@ fn write_plan(prepared: &kit::Prepared, work: &Path) -> Result<(), String> {
 
 /// a Cargo project at dir that builds the title into a program of its own.
 fn port(path: &str, dir: &Path, options: &Options) {
-    let generated = build::generate(Path::new(path), |_| dir.join("code"), options.overrides.as_deref(), &print_event)
+    let generated = build::generate(Path::new(path), |_| dir.join("code"), options.overrides.as_deref(), None, &print_event)
         .unwrap_or_else(|error| {
             eprintln!("{error}");
             exit(1);

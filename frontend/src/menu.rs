@@ -274,6 +274,7 @@ const WAIT: Duration = Duration::from_secs(5);
 /// what the help line says while it waits.
 const BIND_KEY: &str = "Press a button or move a stick. B to cancel.";
 const BIND_COMBO: &str = "Hold the combo, then release. B to cancel.";
+const CODE_HELP: &str = if cfg!(target_os = "android") { "Patches game code. Rebuild the game to apply." } else { "Patches game code. Rebuild on the PC to apply." };
 
 /// whether a field does anything on this handheld: touch controls where a
 /// program around the frontend gives touches, an Android app's; filling the
@@ -832,9 +833,11 @@ fn help(field: Field, profile: &Profile) -> &str {
         Field::Shortcut(index) => SHORTCUTS[index].1,
         Field::Unbind => "Restores the default shortcuts.",
         Field::Cheat(index) if crate::cheats::lock().writes_code(index) => "Patches game code, which Pocket Native can't apply.",
+        Field::Cheat(index) if crate::cheats::lock().builds_code(index) => CODE_HELP,
         Field::Cheat(_) => "Some cheats only work while a button is held.",
         Field::Import => "Adds new cheats from this file in the cheats folder.",
         Field::NoCheats => "Put Citra or Azahar cheat files here, named by title ID, then import.",
+        Field::Mod(index) if crate::mods::lock().list.get(index).is_some_and(|found| found.code) => CODE_HELP,
         Field::Mod(_) => "Applies when the game restarts.",
         Field::NoMods => "Put each mod in its own folder here, with its romfs folder inside.",
         Field::Add => "Type or paste Gateway codes.",
@@ -1826,8 +1829,9 @@ mod tests {
 
     /// the page says where cheat files go while there are none, an import
     /// adds them above it and keeps the cursor on it, a cheat switches, one
-    /// writing into the game's code says it does nothing, the help fits,
-    /// and back lands on the row that opened the page.
+    /// writing into the game's code says a build puts it there or, under a
+    /// condition, that it does nothing, the help fits, and back lands on
+    /// the row that opened the page.
     #[test]
     fn the_cheats_page_imports_switches_them_and_goes_back() {
         let _one = CHEATS.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -1835,7 +1839,7 @@ mod tests {
         let data = root.join("pocket-native").join("games").join("0004000000055D00").join("data");
         std::fs::create_dir_all(&data).unwrap();
         std::fs::create_dir_all(root.join("pocket-native").join("cheats")).unwrap();
-        std::fs::write(root.join("pocket-native").join("cheats").join("0004000000055D00.txt"), "[Max money]\n*citra_enabled\n08123456 0098967F\n[Code patch]\n00101000 E3A00001\n").unwrap();
+        std::fs::write(root.join("pocket-native").join("cheats").join("0004000000055D00.txt"), "[Max money]\n*citra_enabled\n08123456 0098967F\n[Code patch]\n00101000 E3A00001\n[Code jump]\nDD000000 00000002\n00101000 E3A00001\nD0000000 00000000\n").unwrap();
         let (cheats, _) = crate::cheats::Cheats::load(&data, 0x0004_0000_0005_5D00, 0x0010_0000..0x0020_0000, &mut Default::default());
         crate::cheats::set(cheats);
         let (mut settings, mut game, profile) = (Settings::default(), GameSettings::default(), Profile::default());
@@ -1846,15 +1850,17 @@ mod tests {
         select(&mut menu, Field::Import, &profile);
         press(&mut menu, A, &mut settings, &mut game, &profile);
         assert_eq!(fields(Page::Cheats, &profile, &settings)[menu.cursor], Field::Import);
-        assert_eq!(label(Field::Import, &settings, &game, &profile).1, "2 added");
+        assert_eq!(label(Field::Import, &settings, &game, &profile).1, "3 added");
         select(&mut menu, Field::Cheat(0), &profile);
         press(&mut menu, RIGHT, &mut settings, &mut game, &profile);
-        let labels = [Field::Cheat(0), Field::Cheat(1)].map(|field| label(field, &settings, &game, &profile));
-        assert_eq!(labels, [("Max money".to_owned(), "Off".to_owned()), ("Code patch".to_owned(), "Off, no effect".to_owned())]);
+        let labels = [Field::Cheat(0), Field::Cheat(1), Field::Cheat(2)].map(|field| label(field, &settings, &game, &profile));
+        assert_eq!(labels, [("Max money", "Off"), ("Code patch", "Off"), ("Code jump", "Off, no effect")].map(|(name, value)| (name.to_owned(), value.to_owned())));
+        assert_eq!(help(Field::Cheat(1), &profile), CODE_HELP);
+        assert_eq!(help(Field::Cheat(2), &profile), "Patches game code, which Pocket Native can't apply.");
         assert_eq!(label(Field::Open(Page::Cheats), &settings, &game, &profile).1, "→");
         let font = Font::load();
         let canvas = Canvas::new(&font, (640, 480));
-        for field in [Field::Open(Page::Cheats), Field::Cheat(0), Field::Cheat(1), Field::Import, Field::NoCheats] {
+        for field in [Field::Open(Page::Cheats), Field::Cheat(0), Field::Cheat(1), Field::Cheat(2), Field::Import, Field::NoCheats] {
             assert!(wrap(&canvas, SMALL, help(field, &profile), 400.0 - 28.0).len() <= 2, "{field:?}");
         }
         menu.back(&profile, &settings);

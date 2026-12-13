@@ -11,6 +11,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use zakuro_core::cheats::{self, Cheat, Space};
+use zakuro_core::mods::{self, CodeMods};
 
 /// what the last import did.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -29,7 +30,8 @@ pub struct Cheats {
     imports: Vec<PathBuf>,
     /// the file's bytes were not UTF-8, each kept as a character.
     latin1: bool,
-    /// the game's code, which cheats written into do nothing.
+    /// the game's code, which cheats written into do nothing but what a
+    /// build puts there.
     code: Range<u32>,
     pub list: Vec<Cheat>,
     pub imported: Option<Imported>,
@@ -218,9 +220,24 @@ impl Cheats {
         root.map_or_else(|| "cheats".into(), |root| format!("{}/cheats", root.to_string_lossy()))
     }
 
-    /// whether a cheat writes into the game's code, which does nothing.
+    /// whether a cheat writes into the game's code where a build can't put
+    /// it, under a condition or after an offset, which does nothing.
     pub fn writes_code(&self, index: usize) -> bool {
-        self.list.get(index).is_some_and(|cheat| cheats::writes_into(&cheat.lines, &self.code))
+        self.list.get(index).is_some_and(|cheat| {
+            let built: Vec<usize> = cheats::fixed_writes(&cheat.lines).into_iter().filter(|(_, address, _)| self.code.contains(address)).map(|(line, ..)| line).collect();
+            let rest: Vec<(u32, u32)> = cheat.lines.iter().enumerate().filter(|(line, _)| !built.contains(line)).map(|(_, &line)| line).collect();
+            cheats::writes_into(&rest, &self.code)
+        })
+    }
+
+    /// whether a cheat writes into the game's code where a build puts it.
+    pub fn builds_code(&self, index: usize) -> bool {
+        self.list.get(index).is_some_and(|cheat| !mods::writes(cheat, &self.code).is_empty())
+    }
+
+    /// the code mods and code cheats on in the game's folder.
+    pub fn code_mods(&self, folder: &Path) -> Result<CodeMods, String> {
+        Ok(CodeMods::new(mods::patches(folder)?, &self.list, &self.code))
     }
 
     /// a cheat on or off, in its file at once.
@@ -445,7 +462,7 @@ mod tests {
         let (loaded, _) = Cheats::load(&data, TITLE, 0x0010_0000..0x0020_0000, &mut BTreeMap::new());
         assert_eq!(loaded.list.iter().map(|cheat| (cheat.name.as_str(), cheat.enabled)).collect::<Vec<_>>(), [("Max money", true), ("Code patch", false), ("All items", true)]);
         assert_eq!(loaded.list[0].lines, [(0x0812_3456, 0x0098_967F)]);
-        assert_eq!((0..3).map(|index| loaded.writes_code(index)).collect::<Vec<_>>(), [false, true, false]);
+        assert_eq!((0..3).map(|index| (loaded.writes_code(index), loaded.builds_code(index))).collect::<Vec<_>>(), [(false, false), (false, true), (false, false)]);
         std::fs::remove_dir_all(root).unwrap();
     }
 

@@ -98,6 +98,10 @@ fn apply_power(power: Power) {
     }
 }
 
+/// what the player is told when the code mods on aren't those the game
+/// was built with.
+const MODS_NOTE: &str = if cfg!(target_os = "android") { "Code mods changed, rebuild the game" } else { "Code mods changed, rebuild on the PC" };
+
 /// runs the frontend with the program's arguments, the ROM first, or
 /// --probe, the ROM and frames. Ends the process when the game is done.
 pub fn run(mut args: Vec<String>) {
@@ -277,7 +281,23 @@ pub fn run(mut args: Vec<String>) {
     if !cheats.list.is_empty() {
         let on = cheats.list.iter().filter(|cheat| cheat.enabled).count();
         let code = (0..cheats.list.len()).filter(|&index| cheats.writes_code(index)).count();
-        log::info!("{} cheats in {}, {on} on, {code} writing into the game's code", cheats.list.len(), cheats.file_name());
+        let built = (0..cheats.list.len()).filter(|&index| cheats.builds_code(index)).count();
+        log::info!("{} cheats in {}, {on} on, {built} patching the game's code in its build, {code} writing into it with no effect", cheats.list.len(), cheats.file_name());
+    }
+    // the code mods and code cheats on, against those the code was built
+    // with, which it runs with until it is built again
+    let mut mods_note = None;
+    if let Some(library) = &system.recompiled {
+        let built = library.code_mods().map_or(0, |(stamp, _)| stamp);
+        let folder = std::path::absolute(&data).unwrap_or_else(|_| data.clone());
+        match cheats.code_mods(folder.parent().unwrap_or(&folder)) {
+            Ok(now) if now.stamp() != built => {
+                log::warn!("the code mods and code cheats on, {:016X}, aren't those the code was built with, {built:016X}: build the game again for them", now.stamp());
+                mods_note = Some(MODS_NOTE);
+            }
+            Ok(_) => {}
+            Err(error) => log::warn!("could not read the code mods, {error}"),
+        }
     }
     cheats::set(cheats);
     amiibo::load(&data);
@@ -872,6 +892,8 @@ pub fn run(mut args: Vec<String>) {
                     let crashed = (settings::crashed() == settings::Crashed::LastTime && settings.renderer.is_none()).then_some(settings::CRASHED_NOTE);
                     if let Some(said) = zakuro_gpu::vulkan_note().or(crashed).filter(|_| !vulkan_said) {
                         (note, vulkan_said) = (Some((said, Instant::now() + Duration::from_secs(4))), true);
+                    } else if let Some(said) = mods_note.filter(|_| note.is_none_or(|(_, at)| at.elapsed() >= Duration::from_secs(2))) {
+                        (note, mods_note) = (Some((said, Instant::now() + Duration::from_secs(4))), None);
                     }
                 }
                 let said = note.filter(|(_, at)| at.elapsed() < Duration::from_secs(2)).map(|(said, _)| said);

@@ -1,6 +1,11 @@
 //! the interface between the code 3dsrecomp generates and the programs that
 //! run it. recomp.h is the C side and this is the same thing in Rust, which
 //! a test holds to the header's layout. docs/interface.md describes it.
+//! mods has the code mods a library is built with and carries, and cheats
+//! the cheat files that some of them come from.
+
+pub mod cheats;
+pub mod mods;
 
 use std::ffi::{c_char, c_void, CStr};
 #[cfg(feature = "load")]
@@ -171,6 +176,9 @@ pub struct Library {
     placed: std::sync::RwLock<Vec<(u32, u32, usize)>>,
     /// built with RECOMP_FASTMEM, so the host has to give it Context::fastmem.
     fastmem: bool,
+    /// the code mods it was built with: their stamp, and the bytes they
+    /// changed as an IPS32 patch of the code.
+    mods: Option<(u64, *const u8, usize)>,
     /// the library the tables are in, none when they are linked in.
     #[cfg(feature = "load")]
     _library: Option<libloading::Library>,
@@ -200,6 +208,11 @@ impl Library {
             };
             let mut code = Library::linked(&linked)?;
             code.fastmem = symbol(b"recomp_fastmem").is_ok();
+            code.mods = symbol(b"recomp_mods_stamp").ok().map(|stamp| {
+                let size = symbol(b"recomp_mods_size").map_or(0, |size| *(size as *const u32) as usize);
+                let patch = symbol(b"recomp_mods").map_or(std::ptr::null(), |patch| patch as *const u8);
+                (*(stamp as *const u64), patch, if patch.is_null() { 0 } else { size })
+            });
             code._library = Some(library);
             Ok(code)
         }
@@ -209,6 +222,13 @@ impl Library {
     /// which the host then has to set.
     pub fn needs_fastmem(&self) -> bool {
         self.fastmem
+    }
+
+    /// the stamp of the code mods it was built with and the patch of what
+    /// they changed in the code, none for a library built with none.
+    pub fn code_mods(&self) -> Option<(u64, &[u8])> {
+        // SAFETY: the patch lives as long as the library does
+        self.mods.map(|(stamp, patch, size)| (stamp, if size == 0 { &[][..] } else { unsafe { std::slice::from_raw_parts(patch, size) } }))
     }
 
     /// the code linked into the program.
@@ -223,6 +243,7 @@ impl Library {
             module_count: linked.module_count as usize,
             placed: std::sync::RwLock::new(Vec::new()),
             fastmem: false,
+            mods: None,
             #[cfg(feature = "load")]
             _library: None,
         })
@@ -360,5 +381,32 @@ int main(void) {
             lines.push(format!("{name} {value}"));
         }
         assert_eq!(header, lines);
+    }
+
+    /// a library built with code mods gives back their stamp and patch, one
+    /// built with none gives none.
+    #[cfg(all(unix, feature = "load"))]
+    #[test]
+    fn a_library_carries_its_code_mods() {
+        let dir = std::env::temp_dir().join(format!("recomp-abi-mods-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("recomp.h"), HEADER).unwrap();
+        let tables = "#include \"recomp.h\"\nRECOMP_EXPORT const uint32_t recomp_abi = RECOMP_ABI;\nRECOMP_EXPORT const uint32_t recomp_entry_count = 0;\nRECOMP_EXPORT const Entry recomp_entries[1];\nRECOMP_EXPORT const uint32_t recomp_module_count = 0;\nRECOMP_EXPORT const Module recomp_modules[1];\n";
+        std::fs::write(dir.join("entries.c"), tables).unwrap();
+        let patch: Vec<u8> = (0..100u8).collect();
+        std::fs::write(dir.join("mods.c"), mods::source(0x0123_4567_89AB_CDEF, &patch)).unwrap();
+        let compiler = std::env::var("CC").unwrap_or_else(|_| "cc".to_owned());
+        let build = |name: &str, sources: &[&str]| {
+            Command::new(&compiler).args(["-w", "-shared", "-fPIC", "-o", name]).args(sources).current_dir(&dir).status().is_ok_and(|status| status.success())
+        };
+        if !build("with.so", &["entries.c", "mods.c"]) || !build("without.so", &["entries.c"]) {
+            eprintln!("no C compiler to build a library with, its code mods went unchecked");
+            return;
+        }
+        let with = Library::open(&dir.join("with.so")).unwrap();
+        assert_eq!(with.code_mods(), Some((0x0123_4567_89AB_CDEF, &patch[..])));
+        assert_eq!(Library::open(&dir.join("without.so")).unwrap().code_mods(), None);
+        drop(with);
+        std::fs::remove_dir_all(&dir).ok();
     }
 }

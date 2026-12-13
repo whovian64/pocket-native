@@ -326,6 +326,12 @@ impl Library {
         self.code.needs_fastmem()
     }
 
+    /// the stamp of the code mods it was built with and the patch of what
+    /// they changed, none for a library built with none.
+    pub fn code_mods(&self) -> Option<(u64, &[u8])> {
+        self.code.code_mods()
+    }
+
     fn new(code: recomp_abi::Library) -> Library {
         Library {
             code,
