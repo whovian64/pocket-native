@@ -821,12 +821,11 @@ pub(crate) fn upside_down(registers: &[u32]) -> bool {
 /// the buffer's real width and height, which the tile addressing uses. it
 /// is often padded past the viewport, and tiling at the viewport's width
 /// instead reads back as the image repeating down the screen. a viewport
-/// reaching past it makes it that much larger.
-fn buffer_size(registers: &[u32], (x, y, width, height): (f32, f32, f32, f32)) -> (u32, u32) {
+/// reaching past it is cut off there: Art of Balance draws its reflection
+/// 256 wide into a buffer of 240.
+fn buffer_size(registers: &[u32]) -> (u32, u32) {
     let dimensions = registers[REG_FRAMEBUFFER_DIMENSIONS];
-    let right = (x + width).round() as i32;
-    let top = (y + height).round() as i32;
-    ((dimensions & 0x7FF).max(right.max(1) as u32), (((dimensions >> 12) & 0x3FF) + 1).max(top.max(1) as u32))
+    ((dimensions & 0x7FF).max(1), ((dimensions >> 12) & 0x3FF) + 1)
 }
 
 fn to_screen(vertex: Vertex, viewport: (f32, f32, f32, f32)) -> Option<Screen> {
@@ -2650,7 +2649,7 @@ fn rasterize<M: GpuMemory>(registers: &[u32], memory: &mut M, resources: &mut Re
     let target_format = ColorFormat::from_color_buffer((registers[REG_COLOR_BUFFER_FORMAT] >> 16) & 7);
     let viewport_right = (viewport_x + viewport_width).round() as i32;
     let viewport_top = (viewport_y + viewport_height).round() as i32;
-    let (buffer_width, buffer_height) = buffer_size(registers, viewport);
+    let (buffer_width, buffer_height) = buffer_size(registers);
     let (target_width, target_height) = (buffer_width, buffer_height);
     // drawing stays inside the viewport, its rows turned over on a buffer
     // upside down
@@ -3144,6 +3143,28 @@ mod tests {
         assert_eq!(drawn(0, 2), turned);
         assert!(drawn(1 << 24, 1).iter().flatten().all(|&on| !on));
         assert!(drawn(0, 1).iter().flatten().all(|&on| !on));
+    }
+
+    /// a viewport wider and taller than the buffer leaves the buffer its own
+    /// rows, with what it draws past them cut off.
+    #[test]
+    fn a_viewport_past_the_buffer_is_cut_off_there() {
+        let vertex = |x: f32, y: f32| Vertex { clip: [x, y, -0.5, 1.0], color: RED, texcoords: [[0.0; 2]; 3], quaternion: [0.0, 0.0, 0.0, 1.0], view: [0.0; 4] };
+        // the lower left 8x8 of a 16x16 viewport, then the same of an 8x8 one
+        let drawn = |viewport: f32, edge: f32| {
+            let mut registers = target_registers();
+            registers[REG_VIEWPORT_WIDTH] = float24(viewport);
+            registers[REG_VIEWPORT_HEIGHT] = float24(viewport);
+            let mut memory = ConsoleMemory::default();
+            rasterize_shaded(&registers, &mut memory, &mut Resources::default(), &[vertex(-1.0, -1.0), vertex(edge, -1.0), vertex(-1.0, edge)]);
+            let mut after = [0; 4];
+            memory.read(COLOR + 8 * 8 * 4, &mut after);
+            assert_eq!(after, [0; 4], "drawn past the buffer");
+            pixels(&mut memory)
+        };
+        let alone = drawn(4.0, 0.3);
+        assert!(alone.contains(&[0; 4]) && alone.contains(&[255, 0, 0, 255]));
+        assert_eq!(drawn(8.0, -0.35), alone);
     }
 
     /// titles map depth with a scale of -1, so near is 1, and keep the
