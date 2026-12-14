@@ -853,7 +853,9 @@ pub(super) fn vulkan_glsl(gl: &str) -> String {
     let pushes = vulkan::PUSHES.load(std::sync::atomic::Ordering::Relaxed);
     let mut out = String::with_capacity(gl.len() + 1024);
     out += "#version 450\n";
-    if gl.contains("precision mediump float;") && !gl.contains("gl_Position") {
+    // lit ones stay at full: on Mali what they convert between the two costs
+    // them a sixth more than full
+    if gl.contains("precision mediump float;") && gl.contains("const uint LIGHTING = 0u;") && gl.contains("const uint DYNAMIC = 0u;") {
         let full = |line: &str| line.split_once("layout(location = ")?.1.split_once(") in highp ").map(|(location, _)| location.to_owned());
         out += &format!("// half but for {}\n", gl.lines().filter_map(full).collect::<Vec<_>>().join(" "));
     }
