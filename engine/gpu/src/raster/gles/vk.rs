@@ -354,6 +354,8 @@ pub(super) struct VkExec {
     current_at: [Option<(u64, usize)>; 16],
     nearest: vk::Sampler,
     readback: Option<Buffer>,
+    /// buffers of screens read back, for the next
+    spare: Vec<Buffer>,
     staging: VkRing,
     computes: Slab<Compute>,
     compute_layout: Option<Layout>,
@@ -803,6 +805,46 @@ pub(super) fn vk<R>(f: impl FnOnce(&mut VkExec) -> R) -> R {
     })
 }
 
+/// a screen on its way back from the GPU.
+pub(super) struct Read {
+    staging: Buffer,
+    extent: (u32, u32),
+    serial: u64,
+}
+
+/// whether the GPU is past a read, the draws held back staying so.
+pub(super) fn read_done(read: &Read) -> bool {
+    VK.with(|vk| {
+        let mut vk = vk.borrow_mut();
+        let vk = vk.as_mut().expect("the Vulkan executor, on the GL thread");
+        if vk.recorder.done < read.serial {
+            if let Err(error) = vk.recorder.retire(&vk.device, 0) {
+                log::error!("Vulkan could not look at the GPU's work, {error}");
+                return true;
+            }
+        }
+        vk.recorder.done >= read.serial
+    })
+}
+
+/// a finished read's pixels, seen where the GPU left them.
+pub(super) fn read_back<R>(read: Read, seen: impl FnOnce(&[u8], (u32, u32)) -> R) -> R {
+    let size = (read.extent.0 * read.extent.1 * 4) as usize;
+    VK.with(|vk| vk.borrow().as_ref().expect("the Vulkan executor, on the GL thread").device.seen(&read.staging));
+    // SAFETY: the buffer is mapped, made for this size and the GPU past it
+    let result = seen(unsafe { std::slice::from_raw_parts(read.staging.mapped, size) }, read.extent);
+    VK.with(|vk| {
+        let mut vk = vk.borrow_mut();
+        let vk = vk.as_mut().expect("the Vulkan executor, on the GL thread");
+        // three pictures' two screens, past that they are another size's
+        if vk.spare.len() >= 6 {
+            vk.device.destroy_buffer(&vk.spare.remove(0));
+        }
+        vk.spare.push(read.staging);
+    });
+    result
+}
+
 pub(super) fn draw(job: DrawJob) -> Result<(), String> {
     VK.with(|vk| vk.borrow_mut().as_mut().expect("the Vulkan executor, on the GL thread").draw(job))
 }
@@ -876,6 +918,7 @@ impl VkExec {
             current_at: [None; 16],
             nearest,
             readback: None,
+            spare: Vec::new(),
             staging,
             computes: Slab::default(),
             compute_layout: None,
@@ -971,7 +1014,7 @@ impl VkExec {
             .collect();
         self.device.barrier(command);
         unsafe { self.device.device.cmd_copy_image(command, old.image, vk::ImageLayout::GENERAL, image.image, vk::ImageLayout::GENERAL, &regions) };
-        self.device.barrier(command);
+        self.device.copied(command);
         // its framebuffers made before the swap, so a failure leaves none on the old image
         let mut framebuffers = Vec::new();
         for (at, target) in self.targets.items.iter().enumerate().filter_map(|(at, target)| Some((at, target.as_ref()?))).filter(|(_, target)| target.color == Some(texture)) {
@@ -1035,7 +1078,7 @@ impl VkExec {
         let command = self.recorder.command;
         self.device.barrier(command);
         unsafe { self.device.device.cmd_copy_buffer_to_image(command, buffer, image, vk::ImageLayout::GENERAL, regions) };
-        self.device.barrier(command);
+        self.device.copied(command);
         Ok(())
     }
 
@@ -1186,7 +1229,7 @@ impl VkExec {
                 }
             }
         }
-        self.device.barrier(command);
+        self.device.copied(command);
     }
 
     /// GL's flush_clears: all pending, or those of one texture.
@@ -1304,7 +1347,7 @@ impl VkExec {
             push.cmd_push_descriptor_set(command, vk::PipelineBindPoint::COMPUTE, layout.pipeline, 0, &writes);
             self.device.device.cmd_push_constants(command, layout.pipeline, vulkan::COPIES, 0, &bytes);
             self.device.device.cmd_dispatch(command, groups.0, groups.1, 1);
-            self.device.barrier(command);
+            self.device.copied(command);
         }
         Ok(())
     }
@@ -1386,7 +1429,7 @@ impl VkExec {
         unsafe {
             self.device.barrier(command);
             self.device.device.cmd_blit_image(command, from.image, vk::ImageLayout::GENERAL, to.image, vk::ImageLayout::GENERAL, &regions, vk::Filter::NEAREST);
-            self.device.barrier(command);
+            self.device.copied(command);
         }
         Ok(())
     }
@@ -1457,7 +1500,7 @@ impl VkExec {
             self.device.device.cmd_dispatch(command, across, down, 1);
             self.device.barrier(command);
             self.device.device.cmd_copy_buffer_to_image(command, scratch, to.image, vk::ImageLayout::GENERAL, &regions);
-            self.device.barrier(command);
+            self.device.copied(command);
         }
         Ok(())
     }
@@ -1483,7 +1526,7 @@ impl VkExec {
         unsafe {
             self.device.barrier(command);
             self.device.device.cmd_copy_image(command, from.image, vk::ImageLayout::GENERAL, to.image, vk::ImageLayout::GENERAL, &regions);
-            self.device.barrier(command);
+            self.device.copied(command);
         }
         Ok(())
     }
@@ -1510,7 +1553,7 @@ impl VkExec {
         unsafe {
             self.device.barrier(command);
             self.device.device.cmd_blit_image(command, from.image, vk::ImageLayout::GENERAL, to.image, vk::ImageLayout::GENERAL, &regions, vk::Filter::NEAREST);
-            self.device.barrier(command);
+            self.device.copied(command);
         }
         Ok(())
     }
@@ -1599,6 +1642,22 @@ impl VkExec {
     pub(super) fn finish(&mut self) -> Result<(), String> {
         let serial = self.recorder.serial;
         self.recorder.wait(&self.device, serial)
+    }
+
+    /// a screen's read back recorded, nothing waiting on it.
+    pub(super) fn read_later(&mut self, texture: glow::Texture) -> Result<Read, String> {
+        self.flush_clears(|pending| pending == texture.0);
+        self.recorder.end_pass(&self.device);
+        let image = self.images.get_mut(texture.0).ok_or("no such texture")?;
+        let extent = image.extent;
+        let size = (extent.0 * extent.1 * 4) as u64;
+        let staging = match self.spare.iter().position(|spare| spare.size == size) {
+            Some(at) => self.spare.swap_remove(at),
+            None => self.device.readback(size)?,
+        };
+        self.device.record_read(self.recorder.command, image, &[(vk::ImageAspectFlags::COLOR, 4)], &staging);
+        self.recorder.recorded += 1;
+        Ok(Read { staging, extent, serial: self.recorder.serial })
     }
 
     fn read_aspects(&mut self, texture: glow::Texture, aspects: &[(vk::ImageAspectFlags, u32)]) -> Result<Vec<Vec<u8>>, String> {
@@ -2342,7 +2401,7 @@ impl Drop for VkExec {
         for image in images {
             self.device.destroy_image(image);
         }
-        for buffer in [&self.vertices, &self.uniforms, &self.shading, &self.inputs, &self.indices, &self.tables, &self.staging].map(|ring| &ring.buffer).into_iter().chain(&self.readback).chain(&self.scratch) {
+        for buffer in [&self.vertices, &self.uniforms, &self.shading, &self.inputs, &self.indices, &self.tables, &self.staging].map(|ring| &ring.buffer).into_iter().chain(&self.readback).chain(&self.spare).chain(&self.scratch) {
             self.device.destroy_buffer(buffer);
         }
     }

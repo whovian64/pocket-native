@@ -608,6 +608,13 @@ impl Device {
         image.layout = to;
     }
 
+    /// after a copy into a picture, for the draws that read it: whatever else
+    /// does has a barrier before it.
+    pub(crate) fn copied(&self, command: vk::CommandBuffer) {
+        let barrier = vk::MemoryBarrier::default().src_access_mask(vk::AccessFlags::MEMORY_WRITE).dst_access_mask(vk::AccessFlags::MEMORY_READ | vk::AccessFlags::MEMORY_WRITE);
+        unsafe { self.device.cmd_pipeline_barrier(command, vk::PipelineStageFlags::ALL_COMMANDS, PICTURE_STAGES, vk::DependencyFlags::empty(), &[barrier], &[], &[]) };
+    }
+
     pub(crate) fn barrier(&self, command: vk::CommandBuffer) {
         let barrier = vk::MemoryBarrier::default().src_access_mask(vk::AccessFlags::MEMORY_WRITE).dst_access_mask(vk::AccessFlags::MEMORY_READ | vk::AccessFlags::MEMORY_WRITE);
         unsafe { self.device.cmd_pipeline_barrier(command, vk::PipelineStageFlags::ALL_COMMANDS, vk::PipelineStageFlags::ALL_COMMANDS, vk::DependencyFlags::empty(), &[barrier], &[], &[]) };
@@ -650,15 +657,20 @@ impl Device {
         sizes
     }
 
-    /// what record_read left in staging, once the GPU is past it.
-    pub(crate) fn unpack(&self, staging: &Buffer, extent: (u32, u32), aspects: &[(vk::ImageAspectFlags, u32)], sizes: &[u64]) -> Vec<Vec<u8>> {
-        let mut offset = 0;
+    /// what the GPU wrote to a buffer made to be read by the CPU.
+    pub(crate) fn seen(&self, staging: &Buffer) {
         if staging.incoherent {
             let range = vk::MappedMemoryRange::default().memory(staging.memory).size(vk::WHOLE_SIZE);
             if let Err(error) = unsafe { self.device.invalidate_mapped_memory_ranges(&[range]) } {
                 log::error!("Vulkan could not read a buffer back, {error}");
             }
         }
+    }
+
+    /// what record_read left in staging, once the GPU is past it.
+    pub(crate) fn unpack(&self, staging: &Buffer, extent: (u32, u32), aspects: &[(vk::ImageAspectFlags, u32)], sizes: &[u64]) -> Vec<Vec<u8>> {
+        let mut offset = 0;
+        self.seen(staging);
         aspects
             .iter()
             .zip(sizes)
@@ -724,6 +736,12 @@ const EQUATIONS: [vk::BlendOp; 5] = [vk::BlendOp::ADD, vk::BlendOp::SUBTRACT, vk
 
 /// the stages copies run in: compute, or drawn where the GPU draws in tiles.
 pub(crate) const COPIES: vk::ShaderStageFlags = vk::ShaderStageFlags::from_raw(vk::ShaderStageFlags::COMPUTE.as_raw() | vk::ShaderStageFlags::FRAGMENT.as_raw());
+
+/// the stages that read and write pictures in a pass, vertices made from
+/// nothing the GPU wrote.
+const PICTURE_STAGES: vk::PipelineStageFlags = vk::PipelineStageFlags::from_raw(
+    vk::PipelineStageFlags::FRAGMENT_SHADER.as_raw() | vk::PipelineStageFlags::EARLY_FRAGMENT_TESTS.as_raw() | vk::PipelineStageFlags::LATE_FRAGMENT_TESTS.as_raw() | vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT.as_raw(),
+);
 
 impl Device {
     pub(crate) fn module(&self, words: &[u32]) -> Result<vk::ShaderModule, String> {
@@ -836,10 +854,14 @@ impl Device {
             subpass = subpass.depth_stencil_attachment(&depth_reference);
         }
         let subpasses = [subpass];
+        // what came before is waited on by the stages that read it, and what
+        // comes after has its own waits: a GPU that draws in tiles then works
+        // out this pass's vertices while the one before is still being drawn
         let all = vk::AccessFlags::MEMORY_READ | vk::AccessFlags::MEMORY_WRITE;
-        let stage = |subpass| if subpass == vk::SUBPASS_EXTERNAL { vk::PipelineStageFlags::ALL_COMMANDS } else { vk::PipelineStageFlags::ALL_GRAPHICS };
-        let dependency = |src, dst| vk::SubpassDependency::default().src_subpass(src).dst_subpass(dst).src_stage_mask(stage(src)).dst_stage_mask(stage(dst)).src_access_mask(all).dst_access_mask(all);
-        let dependencies = [dependency(vk::SUBPASS_EXTERNAL, 0), dependency(0, vk::SUBPASS_EXTERNAL)];
+        let dependencies = [
+            vk::SubpassDependency::default().src_subpass(vk::SUBPASS_EXTERNAL).dst_subpass(0).src_stage_mask(vk::PipelineStageFlags::ALL_COMMANDS).dst_stage_mask(PICTURE_STAGES).src_access_mask(vk::AccessFlags::MEMORY_WRITE).dst_access_mask(all),
+            vk::SubpassDependency::default().src_subpass(0).dst_subpass(vk::SUBPASS_EXTERNAL).src_stage_mask(PICTURE_STAGES).dst_stage_mask(vk::PipelineStageFlags::BOTTOM_OF_PIPE).src_access_mask(vk::AccessFlags::MEMORY_WRITE),
+        ];
         let info = vk::RenderPassCreateInfo::default().attachments(&attachments).subpasses(&subpasses).dependencies(&dependencies);
         unsafe { self.device.create_render_pass(&info, None) }.map_err(vk_error("create a render pass"))
     }

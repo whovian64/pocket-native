@@ -1738,14 +1738,14 @@ unsafe fn through_buffer(gl: &glow::Context, texture: glow::Texture, slot: usize
     }
 }
 
-/// a Vulkan screen as a GL texture of the top or bottom panel's: shared with
-/// GL where it can be, else read back.
+/// a Vulkan screen as a GL texture of the top or bottom panel's, shared with
+/// GL where it can be.
 /// SAFETY: on the GL thread
 #[cfg(feature = "vulkan")]
-unsafe fn mirrored(gl: &glow::Context, texture: glow::Texture, slot: usize) -> Result<glow::Texture, String> {
+unsafe fn mirrored(gl: &glow::Context, texture: glow::Texture, slot: usize) -> Option<glow::Texture> {
     #[cfg(target_os = "android")]
     if let Some(shown) = through_buffer(gl, texture, slot) {
-        return Ok(shown);
+        return Some(shown);
     }
     let fns = SHARING.with(|sharing| {
         if SHARE_OFF.get() {
@@ -1767,7 +1767,7 @@ unsafe fn mirrored(gl: &glow::Context, texture: glow::Texture, slot: usize) -> R
     });
     if let Some(fns) = fns {
         match shared(gl, &*fns, texture, slot) {
-            Ok(shown) => return Ok(shown),
+            Ok(shown) => return Some(shown),
             Err(error) => {
                 // a semaphore may be left signalled with nothing waiting:
                 // both sides let go of everything and sharing stops
@@ -1785,7 +1785,13 @@ unsafe fn mirrored(gl: &glow::Context, texture: glow::Texture, slot: usize) -> R
             }
         }
     }
-    let (pixels, (width, height)) = vk(|vk| vk.picture(texture))?;
+    None
+}
+
+/// a screen read back, as the GL texture of the top or bottom panel's.
+/// SAFETY: on the GL thread, the pixels cover the size
+#[cfg(feature = "vulkan")]
+unsafe fn mirror(gl: &glow::Context, slot: usize, pixels: &[u8], (width, height): (u32, u32)) -> Result<glow::Texture, String> {
     MIRRORS.with_borrow_mut(|mirrors| {
         let mirror = match mirrors[slot] {
             Some((mirror, size)) if size == (width, height) => mirror,
@@ -1801,9 +1807,82 @@ unsafe fn mirrored(gl: &glow::Context, texture: glow::Texture, slot: usize) -> R
             }
         };
         gl.bind_texture(glow::TEXTURE_2D, Some(mirror));
-        gl.tex_sub_image_2d(glow::TEXTURE_2D, 0, 0, 0, width as i32, height as i32, glow::RGBA, glow::UNSIGNED_BYTE, glow::PixelUnpackData::Slice(Some(&pixels)));
+        gl.tex_sub_image_2d(glow::TEXTURE_2D, 0, 0, 0, width as i32, height as i32, glow::RGBA, glow::UNSIGNED_BYTE, glow::PixelUnpackData::Slice(Some(pixels)));
         Ok(mirror)
     })
+}
+
+/// a picture for the panel waiting on the GPU, and which of its parts are
+/// being read back.
+#[cfg(feature = "vulkan")]
+struct Late {
+    parts: Vec<Part>,
+    reads: Vec<(usize, vk::Read)>,
+    frames: u32,
+    presenting: Arc<std::sync::atomic::AtomicUsize>,
+}
+
+#[cfg(feature = "vulkan")]
+thread_local! {
+    static LATE: std::cell::RefCell<std::collections::VecDeque<Late>> = const { std::cell::RefCell::new(std::collections::VecDeque::new()) };
+}
+
+/// whether the oldest picture waiting on the GPU can go up, none with none
+/// waiting.
+#[cfg(feature = "vulkan")]
+fn late_done() -> Option<bool> {
+    LATE.with_borrow(|late| late.front().map(|late| late.reads.iter().all(|(_, read)| vk::read_done(read))))
+}
+
+/// the pictures the GPU is done with shown, the drawing between going on
+/// rather than waiting with the GPU each time.
+#[cfg(feature = "vulkan")]
+fn show_late(gl: GlRef) {
+    while late_done() == Some(true) {
+        let Some(mut late) = LATE.with_borrow_mut(|late| late.pop_front()) else { return };
+        for (index, read) in late.reads.drain(..) {
+            let Some(Part::Surface { texture, top, .. }) = late.parts.get_mut(index) else { continue };
+            // SAFETY: on the GL thread
+            match vk::read_back(read, |pixels, size| unsafe { mirror(&gl, !*top as usize, pixels, size) }) {
+                Ok(mirror) => *texture = mirror,
+                Err(error) => log::error!("Vulkan could not show a screen, {error}"),
+            }
+        }
+        show_counted(gl, late.parts, late.frames, &late.presenting);
+    }
+}
+
+fn show_counted(gl: GlRef, parts: Vec<Part>, frames: u32, presenting: &std::sync::atomic::AtomicUsize) {
+    // with the next picture already waiting this one goes up at
+    // once: held for even pacing, it would hold up the title, which
+    // then skips frames and stays behind, Pokémon X at 16 fps
+    let frames = if presenting.load(std::sync::atomic::Ordering::Acquire) >= 2 { 1 } else { frames };
+    match show(gl, parts, frames) {
+        Ok(()) => {
+            SHOWN.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        }
+        Err(error) => log::error!("could not show the screens, {error}"),
+    }
+    presenting.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
+}
+
+/// the GL thread's next work, pictures the GPU finishes shown while there is none.
+fn next_job(receiver: &std::sync::mpsc::Receiver<(bool, Job)>, gl: GlRef) -> Option<(bool, Job)> {
+    #[cfg(feature = "vulkan")]
+    if vulkan() {
+        loop {
+            show_late(gl);
+            if late_done().is_none() {
+                break;
+            }
+            match receiver.recv_timeout(std::time::Duration::from_millis(1)) {
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+                job => return job.ok(),
+            }
+        }
+    }
+    let _ = gl;
+    receiver.recv().ok()
 }
 
 #[derive(Clone, Copy)]
@@ -2390,7 +2469,7 @@ impl Worker {
                     GL_CONTEXT.set(Some(gl));
                     SHARE_GROUP.set(egl as *const Egl as usize);
                     let _ = ready.send(Ok((GlRef(gl), Compiler::start(egl))));
-                    for (keeps_clears, job) in receiver {
+                    while let Some((keeps_clears, job)) = next_job(&receiver, GlRef(gl)) {
                         if !keeps_clears {
                             flush_clears(None);
                         }
@@ -5397,32 +5476,35 @@ impl Gles {
             let mut parts = parts;
             // the shown screens' clears, those of pictures still being drawn
             // wait for their draws
-            for part in &mut parts {
+            #[cfg(feature = "vulkan")]
+            let mut reads = Vec::new();
+            for (_index, part) in parts.iter_mut().enumerate() {
                 if let Part::Surface { texture, .. } = part {
                     flush_clears(Some(*texture));
                 }
-                // read back into the panel's GL, which has no way into Vulkan's images yet
+                // read back for the panel's GL where that has no way into Vulkan's images
                 #[cfg(feature = "vulkan")]
                 if let (true, Part::Surface { texture, top, .. }) = (vulkan(), part) {
                     // SAFETY: on the GL thread
                     match unsafe { mirrored(&gl, *texture, !*top as usize) } {
-                        Ok(mirror) => *texture = mirror,
-                        Err(error) => log::error!("Vulkan could not show a screen, {error}"),
+                        Some(mirror) => *texture = mirror,
+                        None => match vk(|vk| vk.read_later(*texture)) {
+                            Ok(read) => reads.push((_index, read)),
+                            Err(error) => log::error!("Vulkan could not show a screen, {error}"),
+                        },
                     }
                 }
             }
             sim_present(&gl);
-            // with the next picture already waiting this one goes up at
-            // once: held for even pacing, it would hold up the title, which
-            // then skips frames and stays behind, Pokémon X at 16 fps
-            let frames = if presenting.load(std::sync::atomic::Ordering::Acquire) >= 2 { 1 } else { frames };
-            match show(gl, parts, frames) {
-                Ok(()) => {
-                    SHOWN.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+            #[cfg(feature = "vulkan")]
+            if !reads.is_empty() || late_done().is_some() {
+                if let Err(error) = vk(|vk| vk.send()) {
+                    log::error!("Vulkan could not send its work, {error}");
                 }
-                Err(error) => log::error!("could not show the screens, {error}"),
+                LATE.with_borrow_mut(|late| late.push_back(Late { parts, reads, frames, presenting }));
+                return;
             }
-            presenting.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
+            show_counted(gl, parts, frames, &presenting);
         });
     }
 
