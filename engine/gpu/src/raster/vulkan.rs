@@ -17,6 +17,8 @@ pub(crate) struct Caps {
     pub(crate) clip_control: bool,
     /// images and semaphores GL can take in through file descriptors
     pub(crate) share: bool,
+    /// images in buffers of the display's kernel driver
+    pub(crate) planes: bool,
     /// images in Android's hardware buffers, and semaphores whose signals
     /// go out and come in as sync files, which GL takes and gives through EGL
     pub(crate) buffers: bool,
@@ -158,6 +160,7 @@ impl Device {
             logic_op: features.logic_op == vk::TRUE,
             clip_control: has(ash::ext::depth_clip_control::NAME) && clip_features.depth_clip_control == vk::TRUE,
             share: has(ash::khr::external_memory_fd::NAME) && has(ash::khr::external_semaphore_fd::NAME),
+            planes: has(ash::khr::external_memory_fd::NAME) && has(ash::ext::external_memory_dma_buf::NAME),
             buffers: cfg!(target_os = "android") && has(ash::android::external_memory_android_hardware_buffer::NAME) && has(ash::khr::external_semaphore_fd::NAME) && {
                 let mut sync = vk::ExternalSemaphoreProperties::default();
                 let info = vk::PhysicalDeviceExternalSemaphoreInfo::default().handle_type(vk::ExternalSemaphoreHandleTypeFlags::SYNC_FD);
@@ -193,7 +196,8 @@ impl Device {
             (caps.push_descriptor, ash::khr::push_descriptor::NAME),
             (caps.dynamic_state, ash::ext::extended_dynamic_state::NAME),
             (caps.clip_control, ash::ext::depth_clip_control::NAME),
-            (caps.share, ash::khr::external_memory_fd::NAME),
+            (caps.share || caps.planes, ash::khr::external_memory_fd::NAME),
+            (caps.planes, ash::ext::external_memory_dma_buf::NAME),
             (caps.share || caps.buffers, ash::khr::external_semaphore_fd::NAME),
             (caps.buffers, ash::android::external_memory_android_hardware_buffer::NAME),
             (caps.buffers && has(ash::ext::queue_family_foreign::NAME), ash::ext::queue_family_foreign::NAME),
@@ -225,7 +229,7 @@ impl Device {
         let name = properties.device_name_as_c_str().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
         let push = caps.push_descriptor.then(|| ash::khr::push_descriptor::Device::new(&instance, &device));
         let dynamic = caps.dynamic_state.then(|| ash::ext::extended_dynamic_state::Device::new(&instance, &device));
-        let memory_fd = caps.share.then(|| ash::khr::external_memory_fd::Device::new(&instance, &device));
+        let memory_fd = (caps.share || caps.planes).then(|| ash::khr::external_memory_fd::Device::new(&instance, &device));
         let semaphore_fd = (caps.share || caps.buffers).then(|| ash::khr::external_semaphore_fd::Device::new(&instance, &device));
         #[cfg(target_os = "android")]
         let hardware_buffers = caps.buffers.then(|| ash::android::external_memory_android_hardware_buffer::Device::new(&instance, &device));
@@ -508,6 +512,32 @@ impl Device {
                 Err(vk_error("export shared memory")(error))
             }
         }
+    }
+
+    /// a colour image in a buffer of the display's kernel driver, its rows
+    /// `pitch` bytes long. takes the descriptor.
+    #[cfg(not(target_os = "android"))]
+    pub(crate) fn plane_image(&self, (width, height): (u32, u32), file: std::os::fd::OwnedFd, pitch: u32) -> Result<Image, String> {
+        use std::os::fd::{AsRawFd, IntoRawFd};
+        let memory_fd = self.memory_fd.as_ref().ok_or("no external memory")?;
+        let handle = vk::ExternalMemoryHandleTypeFlags::DMA_BUF_EXT;
+        let mut properties = vk::MemoryFdPropertiesKHR::default();
+        unsafe { memory_fd.get_memory_fd_properties(handle, file.as_raw_fd(), &mut properties) }.map_err(vk_error("read a display buffer's properties"))?;
+        self.external_image((width, height), None, |image| unsafe {
+            let layout = self.device.get_image_subresource_layout(image, vk::ImageSubresource::default().aspect_mask(vk::ImageAspectFlags::COLOR));
+            if layout.offset != 0 || layout.row_pitch != pitch as u64 {
+                return Err(format!("a display buffer's rows of {pitch} bytes don't fit Vulkan's of {}", layout.row_pitch));
+            }
+            let requirements = self.device.get_image_memory_requirements(image);
+            let bits = properties.memory_type_bits & requirements.memory_type_bits;
+            let kind = (0..self.memory.memory_type_count).find(|&i| bits & (1 << i) != 0).ok_or("no memory type for a display buffer")?;
+            let mut import = vk::ImportMemoryFdInfoKHR::default().handle_type(handle).fd(file.as_raw_fd());
+            let info = vk::MemoryAllocateInfo::default().allocation_size(requirements.size).memory_type_index(kind).push_next(&mut import);
+            let memory = self.device.allocate_memory(&info, None).map_err(vk_error("take in a display buffer"))?;
+            // Vulkan's from here on
+            let _ = file.into_raw_fd();
+            Ok(memory)
+        })
     }
 
     /// a colour image in a new hardware buffer, which GL takes in through an

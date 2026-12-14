@@ -807,9 +807,9 @@ pub(super) fn vk<R>(f: impl FnOnce(&mut VkExec) -> R) -> R {
     })
 }
 
-/// a screen on its way back from the GPU.
+/// a screen on its way back from the GPU, or into a display buffer.
 pub(super) struct Read {
-    staging: Buffer,
+    staging: Option<Buffer>,
     extent: (u32, u32),
     serial: u64,
 }
@@ -832,9 +832,10 @@ pub(super) fn read_done(read: &Read) -> bool {
 /// a finished read's pixels, seen where the GPU left them.
 pub(super) fn read_back<R>(read: Read, seen: impl FnOnce(&[u8], (u32, u32)) -> R) -> R {
     let size = (read.extent.0 * read.extent.1 * 4) as usize;
-    VK.with(|vk| vk.borrow().as_ref().expect("the Vulkan executor, on the GL thread").device.seen(&read.staging));
+    let staging = read.staging.expect("a screen read back");
+    VK.with(|vk| vk.borrow().as_ref().expect("the Vulkan executor, on the GL thread").device.seen(&staging));
     // SAFETY: the buffer is mapped, made for this size and the GPU past it
-    let result = seen(unsafe { std::slice::from_raw_parts(read.staging.mapped, size) }, read.extent);
+    let result = seen(unsafe { std::slice::from_raw_parts(staging.mapped, size) }, read.extent);
     VK.with(|vk| {
         let mut vk = vk.borrow_mut();
         let vk = vk.as_mut().expect("the Vulkan executor, on the GL thread");
@@ -842,7 +843,7 @@ pub(super) fn read_back<R>(read: Read, seen: impl FnOnce(&[u8], (u32, u32)) -> R
         if vk.spare.len() >= 6 {
             vk.device.destroy_buffer(&vk.spare.remove(0));
         }
-        vk.spare.push(read.staging);
+        vk.spare.push(staging);
     });
     result
 }
@@ -1661,7 +1662,44 @@ impl VkExec {
         };
         self.device.record_read(self.recorder.command, image, &[(vk::ImageAspectFlags::COLOR, 4)], &staging);
         self.recorder.recorded += 1;
-        Ok(Read { staging, extent, serial: self.recorder.serial })
+        Ok(Read { staging: Some(staging), extent, serial: self.recorder.serial })
+    }
+
+    /// an image in a display buffer GL has too.
+    #[cfg(not(target_os = "android"))]
+    pub(super) fn plane(&mut self, extent: (u32, u32), file: std::os::fd::OwnedFd, pitch: u32) -> Result<glow::Texture, String> {
+        let image = self.device.plane_image(extent, file, pitch)?;
+        Ok(glow::NativeTexture(self.images.insert(image)))
+    }
+
+    pub(super) fn can_plane(&self) -> bool {
+        self.device.caps.planes
+    }
+
+    /// a screen drawn into a display buffer's image of its size, what that
+    /// held before let go of.
+    pub(super) fn draw_plane(&mut self, texture: glow::Texture, plane: glow::Texture) -> Result<Read, String> {
+        self.flush_clears(|pending| pending == texture.0);
+        self.recorder.end_pass(&self.device);
+        let command = self.recorder.command;
+        for (texture, layout) in [(texture, None), (plane, Some(vk::ImageLayout::UNDEFINED))] {
+            let image = self.images.get_mut(texture.0).ok_or("no such texture")?;
+            image.layout = layout.unwrap_or(image.layout);
+            self.device.transition(command, image, vk::ImageLayout::GENERAL);
+        }
+        let [Some(from), Some(to)] = [texture, plane].map(|texture| self.images.get(texture.0)) else { return Err("no such texture".to_owned()) };
+        let layers = vk::ImageSubresourceLayers::default().aspect_mask(vk::ImageAspectFlags::COLOR).layer_count(1);
+        let corners = [vk::Offset3D::default(), vk::Offset3D { x: to.extent.0 as i32, y: to.extent.1 as i32, z: 1 }];
+        let region = vk::ImageBlit::default().src_subresource(layers).src_offsets(corners).dst_subresource(layers).dst_offsets(corners);
+        unsafe {
+            self.device.barrier(command);
+            self.device.device.cmd_blit_image(command, from.image, vk::ImageLayout::GENERAL, to.image, vk::ImageLayout::GENERAL, &[region], vk::Filter::NEAREST);
+            self.device.barrier(command);
+        }
+        let extent = to.extent;
+        (self.recorder.pipeline, self.recorder.cache) = (vk::Pipeline::null(), Cache::default());
+        self.recorder.recorded += 1;
+        Ok(Read { staging: None, extent, serial: self.recorder.serial })
     }
 
     fn read_aspects(&mut self, texture: glow::Texture, aspects: &[(vk::ImageAspectFlags, u32)]) -> Result<Vec<Vec<u8>>, String> {

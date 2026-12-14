@@ -1812,12 +1812,178 @@ unsafe fn mirror(gl: &glow::Context, slot: usize, pixels: &[u8], (width, height)
     })
 }
 
+/// a buffer of the display's kernel driver that Vulkan draws a screen into
+/// and GL shows it from: Vulkan's texture and GL's, whether a picture on its
+/// way holds it, and the fence of GL's last use.
+#[cfg(all(feature = "vulkan", not(target_os = "android")))]
+struct Plane {
+    drawn: glow::Texture,
+    shown: glow::Texture,
+    extent: (u32, u32),
+    held: bool,
+    fence: Option<glow::Fence>,
+}
+
+#[cfg(all(feature = "vulkan", not(target_os = "android")))]
+struct Planes {
+    egl: egl::Egl,
+    display: egl::types::EGLDisplay,
+    target_texture: unsafe extern "system" fn(u32, *const c_void),
+    card: std::os::fd::OwnedFd,
+    made: Vec<Plane>,
+    /// one could not be made, the pictures on their way keep theirs
+    failed: bool,
+}
+
+#[cfg(all(feature = "vulkan", not(target_os = "android")))]
+thread_local! {
+    static PLANES: std::cell::RefCell<Option<Result<Planes, ()>>> = const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(all(feature = "vulkan", not(target_os = "android")))]
+impl Planes {
+    /// SAFETY: on the GL thread
+    unsafe fn open() -> Result<Planes, String> {
+        if !vk(|vk| vk.can_plane()) {
+            return Err("Vulkan takes in no display buffers".to_owned());
+        }
+        let library = open(&["libEGL.so.1", "libEGL.so"])?;
+        let get = library.get::<unsafe extern "system" fn(*const std::ffi::c_char) -> *const c_void>(b"eglGetProcAddress\0").map(|get| *get).map_err(|error| error.to_string())?;
+        let find = |name: &str| match symbol(&library, name) {
+            found if found.is_null() => CString::new(name).map_or(std::ptr::null(), |name| get(name.as_ptr())),
+            found => found,
+        };
+        let target_texture = find("glEGLImageTargetTexture2DOES");
+        if target_texture.is_null() || find("eglCreateImageKHR").is_null() {
+            return Err("no EGL images".to_owned());
+        }
+        let egl = egl::Egl::load_with(find);
+        let display = egl.GetCurrentDisplay();
+        let extensions = match egl.QueryString(display, egl::EXTENSIONS as i32) {
+            none if none.is_null() => return Err("no EGL display".to_owned()),
+            extensions => std::ffi::CStr::from_ptr(extensions).to_string_lossy(),
+        };
+        if !extensions.split(' ').any(|has| has == "EGL_EXT_image_dma_buf_import") {
+            return Err("EGL takes in no display buffers".to_owned());
+        }
+        let card = std::fs::OpenOptions::new().read(true).write(true).open("/dev/dri/card0").map_err(|error| format!("could not open /dev/dri/card0, {error}"))?;
+        // EGL stays loaded with the context
+        std::mem::forget(library);
+        Ok(Planes { egl, display, target_texture: std::mem::transmute::<*const c_void, unsafe extern "system" fn(u32, *const c_void)>(target_texture), card: card.into(), made: Vec::new(), failed: false })
+    }
+
+    /// SAFETY: on the GL thread
+    unsafe fn make(&self, gl: &glow::Context, extent: (u32, u32)) -> Result<Plane, String> {
+        use std::os::fd::{AsRawFd, FromRawFd};
+        // struct drm_mode_create_dumb
+        #[repr(C)]
+        #[derive(Default)]
+        struct Create {
+            height: u32,
+            width: u32,
+            bits: u32,
+            flags: u32,
+            handle: u32,
+            pitch: u32,
+            size: u64,
+        }
+        // struct drm_prime_handle
+        #[repr(C)]
+        struct Prime {
+            handle: u32,
+            flags: u32,
+            fd: i32,
+        }
+        let card = self.card.as_raw_fd();
+        // rows that end on 64 bytes, as Mali wants them
+        let mut create = Create { width: extent.0.next_multiple_of(16), height: extent.1, bits: 32, ..Create::default() };
+        let failed = |what: &str| format!("could not {what} a display buffer, {}", std::io::Error::last_os_error());
+        if libc::ioctl(card, 0xC020_64B2u32 as _, &mut create) != 0 {
+            return Err(failed("make"));
+        }
+        let mut prime = Prime { handle: create.handle, flags: (libc::O_CLOEXEC | libc::O_RDWR) as u32, fd: -1 };
+        let shared = libc::ioctl(card, 0xC00C_642Du32 as _, &mut prime) == 0 && prime.fd >= 0;
+        let shared = if shared { Ok(std::os::fd::OwnedFd::from_raw_fd(prime.fd)) } else { Err(failed("share")) };
+        // the file keeps the buffer
+        libc::ioctl(card, 0xC004_64B4u32 as _, &mut create.handle);
+        let file = shared?;
+        // AB24, red in the first byte
+        let attributes = [egl::WIDTH as i32, extent.0 as i32, egl::HEIGHT as i32, extent.1 as i32, 0x3271, 0x3432_4241, 0x3272, file.as_raw_fd(), 0x3273, 0, 0x3274, create.pitch as i32, egl::NONE as i32];
+        let image = self.egl.CreateImageKHR(self.display, egl::NO_CONTEXT, 0x3270, std::ptr::null(), attributes.as_ptr());
+        if image.is_null() {
+            return Err(format!("EGL could not take in a display buffer, 0x{:X}", self.egl.GetError()));
+        }
+        while gl.get_error() != glow::NO_ERROR {}
+        let shown = gl.create_texture()?;
+        gl.bind_texture(glow::TEXTURE_2D, Some(shown));
+        (self.target_texture)(glow::TEXTURE_2D, image);
+        // the texture keeps it
+        self.egl.DestroyImageKHR(self.display, image);
+        let drawn = match gl.get_error() {
+            glow::NO_ERROR => vk(|vk| vk.plane(extent, file, create.pitch)),
+            error => Err(format!("GL could not take in a display buffer, 0x{error:X}")),
+        };
+        match drawn {
+            Ok(drawn) => Ok(Plane { drawn, shown, extent, held: false, fence: None }),
+            Err(error) => {
+                gl.delete_texture(shown);
+                Err(error)
+            }
+        }
+    }
+
+    /// a buffer of the size no picture holds and GL is done with.
+    /// SAFETY: on the GL thread
+    unsafe fn free(&mut self, gl: &glow::Context, extent: (u32, u32)) -> Result<usize, String> {
+        for (index, plane) in self.made.iter_mut().enumerate().filter(|(_, plane)| plane.extent == extent && !plane.held) {
+            if plane.fence.is_none_or(|fence| gl.get_sync_status(fence) == glow::SIGNALED) {
+                if let Some(fence) = plane.fence.take() {
+                    gl.delete_sync(fence);
+                }
+                return Ok(index);
+            }
+        }
+        let plane = self.make(gl, extent)?;
+        self.made.push(plane);
+        Ok(self.made.len() - 1)
+    }
+}
+
+/// a screen on its way into a display buffer, none where there is no such way.
+/// SAFETY: on the GL thread
+#[cfg(feature = "vulkan")]
+unsafe fn plane_later(gl: &glow::Context, texture: glow::Texture) -> Option<(vk::Read, usize)> {
+    #[cfg(not(target_os = "android"))]
+    return PLANES.with_borrow_mut(|planes| {
+        let open = planes.get_or_insert_with(|| {
+            Planes::open().inspect(|_| log::info!("Vulkan's screens shown from display buffers")).map_err(|error| log::info!("no display buffers for Vulkan's screens: {error}"))
+        });
+        let shared = open.as_mut().ok().filter(|shared| !shared.failed)?;
+        let drawn = vk(|vk| vk.extent(texture)).and_then(|extent| shared.free(gl, extent)).and_then(|index| {
+            let read = vk(|vk| vk.draw_plane(texture, shared.made[index].drawn))?;
+            shared.made[index].held = true;
+            Ok((read, index))
+        });
+        drawn
+            .inspect_err(|error| {
+                log::error!("reading Vulkan's screens back from now on: {error}");
+                shared.failed = true;
+            })
+            .ok()
+    });
+    #[cfg(target_os = "android")]
+    {
+        let _ = (gl, texture);
+        None
+    }
+}
+
 /// a picture for the panel waiting on the GPU, and which of its parts are
-/// being read back.
+/// being read back or drawn into which display buffer.
 #[cfg(feature = "vulkan")]
 struct Late {
     parts: Vec<Part>,
-    reads: Vec<(usize, vk::Read)>,
+    reads: Vec<(usize, vk::Read, Option<usize>)>,
     frames: u32,
     presenting: Arc<std::sync::atomic::AtomicUsize>,
 }
@@ -1831,7 +1997,7 @@ thread_local! {
 /// waiting.
 #[cfg(feature = "vulkan")]
 fn late_done() -> Option<bool> {
-    LATE.with_borrow(|late| late.front().map(|late| late.reads.iter().all(|(_, read)| vk::read_done(read))))
+    LATE.with_borrow(|late| late.front().map(|late| late.reads.iter().all(|(_, read, _)| vk::read_done(read))))
 }
 
 /// the pictures the GPU is done with shown, the drawing between going on
@@ -1840,8 +2006,15 @@ fn late_done() -> Option<bool> {
 fn show_late(gl: GlRef) {
     while late_done() == Some(true) {
         let Some(mut late) = LATE.with_borrow_mut(|late| late.pop_front()) else { return };
-        for (index, read) in late.reads.drain(..) {
+        let mut planes = Vec::new();
+        for (index, read, plane) in late.reads.drain(..) {
             let Some(Part::Surface { texture, top, .. }) = late.parts.get_mut(index) else { continue };
+            #[cfg(not(target_os = "android"))]
+            if let Some(plane) = plane {
+                planes.push(plane);
+                *texture = PLANES.with_borrow(|open| open.as_ref().and_then(|open| open.as_ref().ok()).expect("made before").made[plane].shown);
+                continue;
+            }
             // SAFETY: on the GL thread
             match vk::read_back(read, |pixels, size| unsafe { mirror(&gl, !*top as usize, pixels, size) }) {
                 Ok(mirror) => *texture = mirror,
@@ -1849,6 +2022,15 @@ fn show_late(gl: GlRef) {
             }
         }
         show_counted(gl, late.parts, late.frames, &late.presenting);
+        #[cfg(not(target_os = "android"))]
+        PLANES.with_borrow_mut(|open| {
+            let Some(Ok(open)) = open else { return };
+            for plane in planes {
+                open.made[plane].held = false;
+                // SAFETY: on the GL thread
+                open.made[plane].fence = unsafe { gl.fence_sync(glow::SYNC_GPU_COMMANDS_COMPLETE, 0) }.ok();
+            }
+        });
     }
 }
 
@@ -5488,9 +5670,12 @@ impl Gles {
                     // SAFETY: on the GL thread
                     match unsafe { mirrored(&gl, *texture, !*top as usize) } {
                         Some(mirror) => *texture = mirror,
-                        None => match vk(|vk| vk.read_later(*texture)) {
-                            Ok(read) => reads.push((_index, read)),
-                            Err(error) => log::error!("Vulkan could not show a screen, {error}"),
+                        None => match unsafe { plane_later(&gl, *texture) } {
+                            Some((read, plane)) => reads.push((_index, read, Some(plane))),
+                            None => match vk(|vk| vk.read_later(*texture)) {
+                                Ok(read) => reads.push((_index, read, None)),
+                                Err(error) => log::error!("Vulkan could not show a screen, {error}"),
+                            },
                         },
                     }
                 }
@@ -6399,7 +6584,11 @@ impl Gles {
             // SAFETY: run on the GL thread
             self.worker.run(move || unsafe { let_go_buffers(&gl) });
         }
-        self.worker.run(|| ());
+        // a picture still waiting on the GPU would go up as the process ends
+        self.worker.run(|| {
+            #[cfg(feature = "vulkan")]
+            LATE.with_borrow_mut(|late| late.clear());
+        });
     }
 
     /// the surfaces of two eyes' buffers, colour then depth, alike in kind
