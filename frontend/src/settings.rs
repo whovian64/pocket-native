@@ -923,6 +923,13 @@ pub fn load<T: for<'de> Deserialize<'de> + Default>(path: &Path) -> T {
     }
 }
 
+/// whether a game's settings name its language and its region, which the
+/// Android app's, holding only what was changed there, may not.
+pub fn told(path: &Path) -> (bool, bool) {
+    let file: toml::Table = std::fs::read_to_string(path).ok().and_then(|text| toml::from_str(&text).ok()).unwrap_or_default();
+    (file.contains_key("language"), file.contains_key("region"))
+}
+
 pub fn save<T: Serialize>(path: &Path, value: &T) {
     let written = toml::to_string(value)
         .map_err(|error| error.to_string())
@@ -949,6 +956,17 @@ mod tests {
 
     /// the layouts kept before there was a default: a game left in another
     /// than the last one used has it as its own, and both files read back.
+    #[test]
+    fn a_file_from_the_app_may_not_name_the_region() {
+        let path = std::env::temp_dir().join(format!("pocket-native-told-{}.toml", std::process::id()));
+        assert_eq!(told(&path), (false, false));
+        std::fs::write(&path, "language = 5\n[advanced]\nnew3ds = false\n").unwrap();
+        assert_eq!(told(&path), (true, false));
+        save(&path, &GameSettings::default());
+        assert_eq!(told(&path), (true, true));
+        std::fs::remove_file(&path).unwrap();
+    }
+
     #[test]
     fn layouts_from_before_a_default_stay() {
         let mut settings: Settings = toml::from_str("layout = \"SideBySide\"\nswapped = true\n").unwrap();

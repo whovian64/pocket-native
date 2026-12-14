@@ -142,7 +142,8 @@ pub fn run(mut args: Vec<String>) {
     let mut game: GameSettings = settings::load(&game_path);
     // a game made only for Europe or Australia starts on a console of its own
     // region, one only for Korea, China or Taiwan in its language too
-    if let (false, Some(regions)) = (game_path.exists(), loader::region_lockout(&path)) {
+    let told = settings::told(&game_path);
+    if let (false, Some(regions)) = (told.1, loader::region_lockout(&path)) {
         let (region, language, name) = match regions {
             _ if regions & 2 != 0 => (game.region, game.language, ""),
             _ if regions & 0xC != 0 => (zakuro_core::services::cfg::REGION_EUROPE, game.language, "Europe"),
@@ -153,7 +154,10 @@ pub fn run(mut args: Vec<String>) {
             _ => (game.region, game.language, ""),
         };
         if !name.is_empty() {
-            (game.region, game.language) = (region, language);
+            game.region = region;
+            if !told.0 {
+                game.language = language;
+            }
             log::info!("a game for {name}, it starts on a console of its region");
         }
     }
