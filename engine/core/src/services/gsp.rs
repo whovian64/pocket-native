@@ -183,11 +183,13 @@ pub fn handle(system: &mut System, buffer: &CommandBuffer, header: Header) -> bo
         }
         // the cache maintenance commands. memory is coherent for us, but a
         // flush says the title's CPU wrote there, which the GPU may have
-        // read before
+        // read before, and an invalidate that it is about to read what the GPU
+        // drew there
         FLUSH_DATA_CACHE | INVALIDATE_DATA_CACHE | STORE_DATA_CACHE => {
-            if id != INVALIDATE_DATA_CACHE {
-                let (address, size) = (buffer.get(&mut system.memory, 1), buffer.get(&mut system.memory, 2));
-                system.flushed(address, size);
+            let (address, size) = (buffer.get(&mut system.memory, 1), buffer.get(&mut system.memory, 2));
+            match id {
+                INVALIDATE_DATA_CACHE => system.sync_gpu_from(address, size, "invalidate"),
+                _ => system.flushed(address, size),
             }
             buffer.reply(&mut system.memory, id, &[]);
             true

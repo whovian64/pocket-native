@@ -3725,7 +3725,7 @@ impl Gles {
             .max_by_key(|(s, _)| (s.dirty.is_some(), s.height))
             .map(|(s, row)| (s.addr, (s.width, s.height), row, s.dirty_overlaps(t.output, output_len)))
         else {
-            return self.transfer_below_memory(memory, t);
+            return Ok(self.transfer_depth(memory, t)? || self.transfer_below_memory(memory, t)?);
         };
         let input_end = addr as u64 + (input_size.0 * input_size.1 * input_kind.bytes()) as u64;
         let output_end = t.output as u64 + output_len as u64;
@@ -3754,6 +3754,43 @@ impl Gles {
                 break (source, target);
             }
         };
+        let source = &self.surfaces[source];
+        self.run_transfer(t, (source.texture, source.height, row), target)?;
+        Ok(true)
+    }
+
+    /// a drawn depth buffer sent on as the colours its bytes make, as Ace
+    /// Combat sends its own to linear memory four times a picture: from the
+    /// copy a texture over it gets, which is the right way up.
+    fn transfer_depth<M: GpuMemory>(&mut self, memory: &mut M, t: &Transfer) -> Result<bool, String> {
+        let rows = t.copy.1 * t.scale.1;
+        let texture = DrawnTexture { addr: t.input, width: t.input_width, height: rows, format: t.input_format };
+        if t.input_linear || t.column != 0 || !crate::exact_with(crate::speedup::TILES) {
+            return Ok(false);
+        }
+        let Some((source, row)) = self.texture_source(&texture) else { return Ok(false) };
+        let s = &self.surfaces[source];
+        let (addr, size, kind, len) = (s.addr, (s.width, s.height), s.kind, s.size());
+        let output_len = t.output_width * t.output_height * Kind::Color(t.output_format).bytes();
+        if !matches!(kind, Kind::Depth(_)) || !drawn_over(s, row, rows) || (addr < t.output.saturating_add(output_len) && t.output < addr + len) {
+            return Ok(false);
+        }
+        self.current()?;
+        let target = loop {
+            let source = self.surface_rows(memory, addr, size, kind, true, Some((row, row + rows)))?;
+            let target = self.surface_rows(memory, t.output, (t.output_width, t.output_height), Kind::Color(t.output_format), t.output_tiled, None)?;
+            if self.surfaces[source].checked && self.surfaces[target].checked {
+                break target;
+            }
+        };
+        let copy = self.copy_texture(memory, &texture)?;
+        self.run_transfer(&Transfer { flip: !t.flip, ..t.clone() }, (copy, rows, 0), target)?;
+        Ok(true)
+    }
+
+    /// the transfer from a texture of so many rows, its first row read, into
+    /// a surface.
+    fn run_transfer(&mut self, t: &Transfer, (source_texture, source_height, row): (glow::Texture, u32, u32), target: usize) -> Result<(), String> {
         let program = match self.transfer {
             Some(program) => program,
             None => {
@@ -3765,7 +3802,8 @@ impl Gles {
         };
         let gl = self.gl;
         let t = t.clone();
-        let (source_texture, target_texture) = (self.surfaces[source].texture, self.surfaces[target].texture);
+        let rows = t.copy.1 * t.scale.1;
+        let target_texture = self.surfaces[target].texture;
         // in the surfaces' pixels: the copy, the rows, and where it reads
         let quarters = self.quarters;
         let up = move |length: u32| length * quarters / 4;
@@ -3783,7 +3821,7 @@ impl Gles {
                     ("source_row", &[up(row) as i32]),
                     ("source_column", &[up(t.column) as i32]),
                     ("target_row", &[0]),
-                    ("source_height", &[up(input_size.1) as i32]),
+                    ("source_height", &[up(source_height) as i32]),
                 ];
                 if let Err(error) = vk(|vk| vk.dispatch(program, [source_texture, target_texture], &values, (up(t.copy.0).div_ceil(8), up(t.copy.1).div_ceil(8)))) {
                     log::error!("Vulkan could not run a display transfer, {error}");
@@ -3809,7 +3847,7 @@ impl Gles {
             int("source_row", up(row) as i32);
             int("source_column", up(t.column) as i32);
             int("target_row", 0);
-            int("source_height", up(input_size.1) as i32);
+            int("source_height", up(source_height) as i32);
             gl.bind_image_texture(0, Some(source_texture), 0, false, 0, glow::READ_ONLY, glow::RGBA8);
             gl.bind_image_texture(1, Some(target_texture), 0, false, 0, glow::WRITE_ONLY, glow::RGBA8);
             gl.dispatch_compute(up(t.copy.0).div_ceil(8), up(t.copy.1).div_ceil(8), 1);
@@ -3819,7 +3857,7 @@ impl Gles {
         target.drew((0, target.height));
         target.screen_batch += 1;
         self.end_batch();
-        Ok(true)
+        Ok(())
     }
 
     /// a display transfer whose input starts with rows nothing drew and
@@ -7330,6 +7368,59 @@ mod tests {
             assert!(gles.surfaces.iter().any(|s| s.addr == input && !s.tiled && s.dirty.is_some()), "the picture stayed on the GPU");
             gles.flush(&mut memory).unwrap();
             assert_eq!(&memory.0[output as usize..output as usize + expected.len()], &expected[..], "flip {flip}");
+        }
+    }
+
+    #[test]
+    fn a_transfer_of_a_drawn_depth_buffer_stays_on_the_gpu_and_sends_its_bytes() {
+        let mut gles = match Gles::new() {
+            Ok(gles) => gles,
+            Err(error) => {
+                eprintln!("no OpenGL ES here, skipped: {error}");
+                return;
+            }
+        };
+        let (width, height) = (32u32, 48u32);
+        // each where nothing was drawn before
+        for (case, (flip, output_tiled, first, rows)) in [(true, false, 0, height), (false, false, 0, height), (false, true, 8, 32), (true, true, 16, 32)].into_iter().enumerate() {
+            let input = 0x1000 + case as u32 * 0x10000;
+            let output = input + 0x8000;
+            let mut memory = Flat(vec![0; 0x50000]);
+            let size = (width * height * 4) as usize;
+            for (i, byte) in memory.0[input as usize..input as usize + size].iter_mut().enumerate() {
+                *byte = (i * 37 + i / 5) as u8;
+            }
+            let start = input + first / 8 * 8 * width * 4;
+            let mut expected = vec![0u8; (width * rows * 4) as usize];
+            for y in 0..rows {
+                for x in 0..width {
+                    let from = start as usize + pixel_offset(true, x, y, width, 4);
+                    let to = pixel_offset(output_tiled, x, if flip { rows - 1 - y } else { y }, width, 4);
+                    expected[to..to + 4].copy_from_slice(&memory.0[from..from + 4]);
+                }
+            }
+            let depth = gles.surface_rows(&mut memory, input, (width, height), Kind::Depth(4), true, None).unwrap();
+            gles.surfaces[depth].drew((0, height));
+            let transfer = Transfer {
+                input: start,
+                output,
+                input_width: width,
+                input_height: rows,
+                output_width: width,
+                output_height: rows,
+                copy: (width, rows),
+                scale: (1, 1),
+                flip,
+                input_linear: false,
+                output_tiled,
+                input_format: ColorFormat::Rgba8,
+                output_format: ColorFormat::Rgba8,
+                column: 0,
+            };
+            assert!(gles.display_transfer(&mut memory, &transfer).unwrap(), "flip {flip}");
+            assert!(gles.surfaces.iter().any(|s| s.kind == Kind::Depth(4) && s.dirty.is_some()), "the depth buffer wasn't read back");
+            gles.flush(&mut memory).unwrap();
+            assert!(memory.0[output as usize..output as usize + expected.len()] == expected[..], "flip {flip} tiled {output_tiled} from {first}");
         }
     }
 

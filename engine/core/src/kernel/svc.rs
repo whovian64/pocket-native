@@ -114,8 +114,10 @@ fn run(system: &mut System, number: u32) {
         // memory is coherent for us, but a store or flush says the title's
         // CPU wrote there, which the GPU may have read before
         0x52..=0x54 => {
-            if number != 0x52 {
-                zakuro_gpu::journal::note(system.cpu.regs[1], system.cpu.regs[2]);
+            let (addr, len) = (system.cpu.regs[1], system.cpu.regs[2]);
+            match number {
+                0x52 => system.sync_gpu_from(addr, len, "invalidate"),
+                _ => zakuro_gpu::journal::note(addr, len),
             }
             system.cpu.regs[0] = 0;
         }
