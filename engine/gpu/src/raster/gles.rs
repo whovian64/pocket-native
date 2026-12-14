@@ -2792,11 +2792,10 @@ impl Gles {
         if *CPU.get_or_init(cpu) {
             return Ok(false);
         }
-        // above the console's resolution these stay with the CPU for now
-        if size == 0 || self.scaled() {
+        if size == 0 {
             return Ok(false);
         }
-        let Some((addr, width, column, copy, output_width, format)) = self.surfaces.iter().find_map(|s| {
+        let Some((addr, width, column, tile_shift, copy, output_width, format)) = self.surfaces.iter().find_map(|s| {
             let Kind::Color(format) = s.kind else { return None };
             if !s.tiled || s.dirty.is_none() {
                 return None;
@@ -2820,10 +2819,22 @@ impl Gles {
                 return None;
             }
             let start = offset % tile_row;
-            if !line.is_multiple_of(tile) || !size.is_multiple_of(line) || start + line > tile_row || (line == tile_row && start != 0) {
+            if !line.is_multiple_of(tile) || !size.is_multiple_of(line) {
                 return None;
             }
-            let (row, column) = (offset / tile_row * 8, start / tile * 8);
+            let (column, tile_shift) = if line == tile_row && start != 0 {
+                // contiguous tile-aligned copy starting mid-row (e.g. MK7 screen-copy)
+                if offset + size > s.size() || s.width % 8 != 0 || s.height % 8 != 0 {
+                    return None;
+                }
+                (0, start / tile)
+            } else {
+                if start + line > tile_row {
+                    return None;
+                }
+                (start / tile * 8, 0)
+            };
+            let row = offset / tile_row * 8;
             // the output one run of bytes, a texture just as wide, or lines
             // as long as the input's with whole tiles between them, the
             // left of a wider texture's rows of tiles
@@ -2832,9 +2843,12 @@ impl Gles {
                 (bytes, skip) if bytes == line && skip.is_multiple_of(tile) => (bytes + skip) / bpp / 8,
                 _ => return None,
             };
-            Some((s.addr + row / 8 * tile_row, s.width, column, (line / bpp / 8, size / line * 8), output_width, format))
+            if tile_shift != 0 && output_width != s.width {
+                return None;
+            }
+            Some((s.addr + row / 8 * tile_row, s.width, column, tile_shift, (line / bpp / 8, size / line * 8), output_width, format))
         }) else {
-            return Ok(false);
+            return self.texture_copy_depth_tiles(memory, input, output, size, input_lines, output_lines);
         };
         let transfer = Transfer {
             input: addr,
@@ -2852,7 +2866,107 @@ impl Gles {
             output_format: format,
             column,
         };
-        self.display_transfer_on_gpu(memory, &transfer)
+        self.display_transfer_on_gpu_shifted(memory, &transfer, tile_shift)
+    }
+
+    /// small contiguous tile readback from a depth surface (e.g. MK7's 256-byte
+    /// sun lens-flare occlusion probe): reads only the requested 8x8 tile(s)
+    /// instead of downsampling and Morton-encoding the entire depth buffer.
+    fn texture_copy_depth_tiles<M: GpuMemory>(&mut self, memory: &mut M, input: u32, output: u32, size: u32, input_lines: (u32, u32), output_lines: (u32, u32)) -> Result<bool, String> {
+        if size == 0 || size > 4096 {
+            return Ok(false);
+        }
+        let contiguous = |lines: (u32, u32)| lines.0 == 0 || lines.1 == 0;
+        if !contiguous(input_lines) || !contiguous(output_lines) {
+            return Ok(false);
+        }
+        if self.surfaces.iter().any(|s| s.dirty_overlaps(output, size)) {
+            return Ok(false);
+        }
+        let Some((index, sample, tile, tiles, col, gl_y)) = self.surfaces.iter().enumerate().find_map(|(index, s)| {
+            let Kind::Depth(sample) = s.kind else { return None };
+            if !s.tiled || s.width % 8 != 0 || s.height % 8 != 0 {
+                return None;
+            }
+            let (first, last) = s.dirty?;
+            let tile = 64 * sample;
+            let tile_row = 8 * s.row_bytes();
+            let offset = input.checked_sub(s.addr)?;
+            if offset >= s.size() || offset + size > s.size() || !offset.is_multiple_of(tile) || !size.is_multiple_of(tile) {
+                return None;
+            }
+            let start = offset % tile_row;
+            if start + size > tile_row {
+                return None;
+            }
+            let row = offset / tile_row * 8;
+            if row < first || row + 8 > last {
+                return None;
+            }
+            let col = start / tile * 8;
+            let tiles = size / tile;
+            let gl_y = s.height - (row + 8);
+            Some((index, sample, tile, tiles, col, gl_y))
+        }) else {
+            return Ok(false);
+        };
+        if !self.worker.here() {
+            let worker = self.worker.clone();
+            return worker.run(|| self.texture_copy_depth_tiles(memory, input, output, size, input_lines, output_lines));
+        }
+        let _timed = timed(4);
+        let rect_w = tiles * 8;
+        let rect_h = 8u32;
+        flush_clears(Some(self.surfaces[index].texture));
+        self.current()?;
+        let native_tex = if self.scaled() {
+            // SAFETY: on the GL thread; col, gl_y, rect_w, rect_h are multiples of 8
+            let (width, height) = (self.surfaces[index].width, self.surfaces[index].height);
+            let native = unsafe { self.native(true, width, height)? };
+            let surface_fb = self.framebuffer(None, Some(index))?;
+            let (sx0, sy0, sx1, sy1) = (self.up(col) as i32, self.up(gl_y) as i32, self.up(col + rect_w) as i32, self.up(gl_y + rect_h) as i32);
+            let (dx0, dy0, dx1, dy1) = (col as i32, gl_y as i32, (col + rect_w) as i32, (gl_y + rect_h) as i32);
+            disturb();
+            let gl = &self.gl;
+            unsafe {
+                gl.bind_framebuffer(glow::READ_FRAMEBUFFER, Some(surface_fb));
+                gl.bind_framebuffer(glow::DRAW_FRAMEBUFFER, Some(native.1));
+                gl.disable(glow::SCISSOR_TEST);
+                gl.depth_mask(true);
+                gl.stencil_mask(0xFF);
+                gl.blit_framebuffer(sx0, sy0, sx1, sy1, dx0, dy0, dx1, dy1, glow::DEPTH_BUFFER_BIT | glow::STENCIL_BUFFER_BIT, glow::NEAREST);
+                gl.bind_framebuffer(glow::FRAMEBUFFER, None);
+            }
+            Some(native.0)
+        } else {
+            None
+        };
+        let mut data = vec![0u8; (rect_w * rect_h * 4) as usize];
+        self.read_depth_rect(index, native_tex, (col as i32, gl_y as i32, rect_w as i32, rect_h as i32), &mut data)?;
+        let mut bytes = vec![0u8; size as usize];
+        for t in 0..tiles {
+            let tile_base = (t * tile) as usize;
+            for ly in 0..8u32 {
+                for lx in 0..8u32 {
+                    let gx = (t * 8 + lx) as usize;
+                    let gy = (7 - ly) as usize;
+                    let at = (gy * rect_w as usize + gx) * 4;
+                    let out = tile_base + morton_offset(lx, ly, 8, sample) as usize;
+                    let d24 = u32::from_le_bytes([data[at], data[at + 1], data[at + 2], 0]);
+                    match sample {
+                        2 => {
+                            let d16 = ((d24 as u64 * 0xFFFF + 0x7F_FFFF) / 0xFF_FFFF) as u16;
+                            bytes[out..out + 2].copy_from_slice(&d16.to_le_bytes());
+                        }
+                        3 => bytes[out..out + 3].copy_from_slice(&d24.to_le_bytes()[..3]),
+                        _ => bytes[out..out + 4].copy_from_slice(&(d24 | (data[at + 3] as u32) << 24).to_le_bytes()),
+                    }
+                }
+            }
+        }
+        memory.write(output, &bytes);
+        self.surfaces[index].used = self.flushes;
+        Ok(true)
     }
 
     pub(crate) fn display_transfer<M: GpuMemory>(&mut self, memory: &mut M, transfer: &Transfer) -> Result<bool, String> {
@@ -2881,6 +2995,10 @@ impl Gles {
     }
 
     fn display_transfer_on_gpu<M: GpuMemory>(&mut self, memory: &mut M, transfer: &Transfer) -> Result<bool, String> {
+        self.display_transfer_on_gpu_shifted(memory, transfer, 0)
+    }
+
+    fn display_transfer_on_gpu_shifted<M: GpuMemory>(&mut self, memory: &mut M, transfer: &Transfer, tile_shift: u32) -> Result<bool, String> {
         let _timed = timed(0);
         self.pictures += 1;
         let t = transfer;
@@ -2893,8 +3011,8 @@ impl Gles {
         if t.copy.0 == 0 || t.copy.1 == 0 || short || *CPU.get_or_init(|| crate::switch("ZAKURO_CPU_TRANSFERS", "display transfers on the CPU")) {
             return Ok(false);
         }
-        // the input rows read, from the first
-        let rows = t.copy.1 * t.scale.1;
+        // the input rows read, from the first (an extra tile row if tile_shift != 0)
+        let rows = t.copy.1 * t.scale.1 + if tile_shift != 0 { 8 } else { 0 };
         // a linear input is a picture an earlier transfer left linear, as
         // Paper Mario's, read the same way, row by row rather than eight
         let tiled = !t.input_linear;
@@ -2913,6 +3031,9 @@ impl Gles {
             .max_by_key(|(s, _)| (s.dirty.is_some(), s.height))
             .map(|(s, row)| (s.addr, (s.width, s.height), row, s.dirty_overlaps(t.output, output_len)))
         else {
+            if tile_shift != 0 {
+                return Ok(false);
+            }
             return self.transfer_below_memory(memory, t);
         };
         let input_end = addr as u64 + (input_size.0 * input_size.1 * input_kind.bytes()) as u64;
@@ -2978,6 +3099,9 @@ impl Gles {
             int("source_column", up(t.column) as i32);
             int("target_row", 0);
             int("source_height", up(input_size.1) as i32);
+            int("tile_shift", tile_shift as i32);
+            int("tile_px", up(8) as i32);
+            int("tiles_across", (input_size.0 / 8) as i32);
             gl.bind_image_texture(0, Some(source_texture), 0, false, 0, glow::READ_ONLY, glow::RGBA8);
             gl.bind_image_texture(1, Some(target_texture), 0, false, 0, glow::WRITE_ONLY, glow::RGBA8);
             gl.dispatch_compute(up(t.copy.0).div_ceil(8), up(t.copy.1).div_ceil(8), 1);
@@ -3078,6 +3202,7 @@ impl Gles {
             int("output_format", format_index(t.output_format));
             int("source_row", 0);
             int("source_column", 0);
+            int("tile_shift", 0);
             gl.bind_image_texture(1, Some(target_texture), 0, false, 0, glow::WRITE_ONLY, glow::RGBA8);
             for (source, height, first, count) in parts {
                 if count == 0 {
@@ -4285,6 +4410,11 @@ impl Gles {
     /// a depth surface's depth and stencil packed into color and read, from
     /// its console-size twin when it is drawn bigger.
     fn read_depth(&mut self, index: usize, native: Option<glow::Texture>, data: &mut [u8]) -> Result<(), String> {
+        let (width, height) = (self.surfaces[index].width as i32, self.surfaces[index].height as i32);
+        self.read_depth_rect(index, native, (0, 0, width, height), data)
+    }
+
+    fn read_depth_rect(&mut self, index: usize, native: Option<glow::Texture>, rect: (i32, i32, i32, i32), data: &mut [u8]) -> Result<(), String> {
         let _timed = timed(4);
         disturb();
         let (depth, stencil, empty) = match self.packers {
@@ -4302,8 +4432,10 @@ impl Gles {
         let surface = &mut self.surfaces[index];
         let (width, height, texture) = (surface.width as i32, surface.height as i32, native.unwrap_or(surface.texture));
         let with_stencil = surface.kind == Kind::Depth(4);
+        let (rx, ry, rw, rh) = rect;
+        let partial = (rx, ry, rw, rh) != (0, 0, width, height);
         // SAFETY: the context is current, the packed texture is the size of
-        // the surface and the buffer covers it
+        // the surface and the buffer covers rect
         unsafe {
             let (_, framebuffer) = match surface.packed {
                 Some(made) => made,
@@ -4320,7 +4452,12 @@ impl Gles {
             };
             gl.bind_framebuffer(glow::FRAMEBUFFER, Some(framebuffer));
             gl.viewport(0, 0, width, height);
-            gl.disable(glow::SCISSOR_TEST);
+            if partial {
+                gl.enable(glow::SCISSOR_TEST);
+                gl.scissor(rx, ry, rw, rh);
+            } else {
+                gl.disable(glow::SCISSOR_TEST);
+            }
             gl.disable(glow::BLEND);
             gl.disable(glow::DEPTH_TEST);
             gl.disable(glow::STENCIL_TEST);
@@ -4331,32 +4468,26 @@ impl Gles {
             gl.color_mask(true, true, true, true);
             gl.clear_buffer_f32_slice(glow::COLOR, 0, &[0.0; 4]);
             gl.tex_parameter_i32(glow::TEXTURE_2D, glow::DEPTH_STENCIL_TEXTURE_MODE, glow::DEPTH_COMPONENT as i32);
-            let pending = timed(15);
-            gl.finish();
-            drop(pending);
-            let pass = timed(12);
             gl.use_program(Some(depth));
             gl.uniform_1_i32(gl.get_uniform_location(depth, "depth").as_ref(), 0);
             gl.color_mask(true, true, true, false);
             gl.draw_arrays(glow::TRIANGLES, 0, 3);
-            gl.finish();
-            drop(pass);
             if with_stencil {
                 gl.tex_parameter_i32(glow::TEXTURE_2D, glow::DEPTH_STENCIL_TEXTURE_MODE, glow::STENCIL_INDEX as i32);
-                let pass = timed(13);
                 gl.use_program(Some(stencil));
                 gl.uniform_1_i32(gl.get_uniform_location(stencil, "stencil").as_ref(), 0);
                 gl.color_mask(false, false, false, true);
                 gl.draw_arrays(glow::TRIANGLES, 0, 3);
                 gl.tex_parameter_i32(glow::TEXTURE_2D, glow::DEPTH_STENCIL_TEXTURE_MODE, glow::DEPTH_COMPONENT as i32);
-                gl.finish();
-                drop(pass);
+            }
+            if partial {
+                gl.disable(glow::SCISSOR_TEST);
             }
             let _pass = timed(14);
             gl.color_mask(true, true, true, true);
             gl.bind_framebuffer(glow::READ_FRAMEBUFFER, Some(framebuffer));
             gl.read_buffer(glow::COLOR_ATTACHMENT0);
-            gl.read_pixels(0, 0, width, height, glow::RGBA, glow::UNSIGNED_BYTE, glow::PixelPackData::Slice(Some(data)));
+            gl.read_pixels(rx, ry, rw, rh, glow::RGBA, glow::UNSIGNED_BYTE, glow::PixelPackData::Slice(Some(data)));
             gl.bind_framebuffer(glow::READ_FRAMEBUFFER, None);
         }
         Ok(())

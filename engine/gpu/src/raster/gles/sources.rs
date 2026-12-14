@@ -79,6 +79,9 @@ uniform int source_row;
 uniform int source_column;
 uniform int target_row;
 uniform int source_height;
+uniform int tile_shift;
+uniform int tile_px;
+uniform int tiles_across;
 
 uint expand(uint value, uint bits) {
     return (value << (8u - bits)) | (value >> (2u * bits - 8u));
@@ -102,6 +105,20 @@ uvec4 quantize(uvec4 c, int format) {
 void main() {
     ivec2 at = ivec2(gl_GlobalInvocationID.xy);
     if (at.x >= size.x || at.y >= size.y) {
+        return;
+    }
+    if (tile_shift != 0) {
+        int tx = at.x / tile_px;
+        int ix = at.x - tx * tile_px;
+        int ty = at.y / tile_px;
+        int iy = at.y - ty * tile_px;
+        int linear = ty * tiles_across + tx + tile_shift;
+        int sx = (linear % tiles_across) * tile_px + ix;
+        int sy = (linear / tiles_across) * tile_px + iy;
+        int row = source_height - 1 - (source_row + sy);
+        vec4 texel = imageLoad(source, ivec2(sx, row));
+        uvec4 pixel = quantize(quantize(uvec4(round(texel * 255.0)), input_format), output_format);
+        imageStore(target, ivec2(at.x, output_height - 1 - (target_row + at.y)), vec4(pixel) / 255.0);
         return;
     }
     uvec4 sum = uvec4(0u);
