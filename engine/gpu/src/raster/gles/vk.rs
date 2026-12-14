@@ -32,6 +32,14 @@ const TRIANGLES: [u8; 16] = [0xFF; 16];
 /// draws some 160 a frame in two or three passes
 const SUBMIT_DRAWS: u32 = 64;
 
+/// TRACE
+pub(super) fn trace(line: impl FnOnce() -> String) {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if *ON.get_or_init(|| std::env::var_os("ZAKURO_VK_TRACE").is_some()) {
+        eprintln!("vkt {}", line());
+    }
+}
+
 fn vk_error(what: &'static str) -> impl Fn(vk::Result) -> String {
     move |error| format!("could not {what}, {error}")
 }
@@ -193,7 +201,8 @@ impl Recorder {
     }
 
     fn end_pass(&mut self, device: &Device) {
-        if self.pass.take().is_some() {
+        if let Some(pass) = self.pass.take() {
+            trace(|| format!("end pass {pass}"));
             unsafe { device.device.cmd_end_render_pass(self.command) };
         }
     }
@@ -339,6 +348,11 @@ pub(super) struct VkExec {
     staging: VkRing,
     computes: Slab<Compute>,
     compute_layout: Option<Layout>,
+    /// what copies are drawn with: the vertex shader, and a pass that does
+    /// not load what the target held where they go
+    painter: Option<(vk::ShaderModule, vk::RenderPass)>,
+    /// display transfers' shaders by scale, flip and formats
+    transfers: HashMap<[i32; 5], glow::Program>,
     /// float depth packed into bytes on the GPU, and where, by size
     depth_reader: Option<(glow::Program, HashMap<(u32, u32), glow::Texture>)>,
     /// the top and bottom screens' images GL shows, and the semaphores
@@ -369,7 +383,51 @@ struct Compute {
     pipeline: vk::Pipeline,
     /// each push constant's name, offset and ints
     constants: Vec<(String, usize, usize)>,
+    /// the same drawn
+    paint: Option<Paint>,
 }
+
+struct Paint {
+    fragment: vk::ShaderModule,
+    pipeline: vk::Pipeline,
+    constants: Vec<(String, usize, usize)>,
+}
+
+const PAINT_VERTEX_SOURCE: &str = "#version 450
+void main() {
+    gl_Position = vec4(gl_VertexIndex == 1 ? 3.0 : -1.0, gl_VertexIndex == 2 ? 3.0 : -1.0, 0.0, 1.0);
+}
+";
+
+/// TRANSFER_SOURCE for a picture whose pixels go over as they are.
+const FLAT_TRANSFER_SOURCE: &str = r#"#version 310 es
+precision highp float;
+precision highp int;
+precision highp image2D;
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(binding = 0, rgba8) uniform readonly image2D source;
+layout(binding = 1, rgba8) uniform writeonly image2D target;
+uniform ivec2 size;
+uniform int input_height;
+uniform int output_height;
+uniform int flip;
+uniform int input_format;
+uniform int output_format;
+uniform int source_row;
+uniform int source_column;
+uniform int target_row;
+uniform int source_height;
+void main() {
+    ivec2 at = ivec2(gl_GlobalInvocationID.xy);
+    if (at.x >= size.x || at.y >= size.y) {
+        return;
+    }
+    int y = flip != 0 ? input_height - 1 - at.y : at.y;
+    vec4 texel = imageLoad(source, ivec2(source_column + at.x, source_height - 1 - (source_row + y)));
+    texel.a = input_format + output_format != 0 ? 1.0 : texel.a;
+    imageStore(target, ivec2(at.x, output_height - 1 - (target_row + at.y)), texel);
+}
+"#;
 
 /// COPY_COLOR_SOURCE as a compute shader, for a drawn texture's copy.
 pub(super) const COPY_COMPUTE_SOURCE: &str = r#"#version 310 es
@@ -524,16 +582,58 @@ fn vulkan_compute(gl: &str) -> (String, Vec<(String, usize, usize)>) {
         out += &line.replace("layout(binding = ", "layout(set = 0, binding = ");
         out.push('\n');
     }
-    let at = out.find("layout(local_size").and_then(|at| Some(at + out[at..].find('\n')? + 1)).unwrap_or(0);
+    let at = out.find("layout(local_size").or_else(|| out.find("layout(location = 0) out")).and_then(|at| Some(at + out[at..].find('\n')? + 1)).unwrap_or(0);
     out.insert_str(at, &format!("layout(push_constant) uniform Push {{\n{block}}};\n"));
     (out, constants)
 }
 
+/// a compute shader that writes each pixel of its target once as a fragment
+/// shader, none where it writes anything else.
+fn painted(gl: &str) -> Option<String> {
+    // a call's start, its arguments' and its end past the bracket
+    let call = |text: &str, name: &str| {
+        let start = text.find(name)?;
+        let (mut depth, mut at, mut commas) = (1, start + name.len(), Vec::new());
+        while depth > 0 {
+            match text.as_bytes().get(at)? {
+                b'(' => depth += 1,
+                b')' => depth -= 1,
+                b',' if depth == 1 => commas.push(at),
+                _ => {}
+            }
+            at += 1;
+        }
+        Some((start, commas, at))
+    };
+    let target = "layout(binding = 1, rgba8) uniform writeonly image2D target;\n";
+    let group = "layout(local_size_x = 8, local_size_y = 8) in;";
+    if !gl.contains(target) || !gl.contains(group) || gl.contains(" buffer ") || gl.matches("imageStore(target, ").count() != 1 {
+        return None;
+    }
+    let mut out = gl
+        .replace(target, "")
+        .replace(group, "layout(location = 0) out vec4 painted;\nuniform int paint_first;")
+        .replace("layout(binding = 0, rgba8) uniform readonly image2D source;", "layout(binding = 2) uniform highp texture2D source;\nlayout(binding = 4) uniform sampler nearest;")
+        .replace("imageSize(source)", "textureSize(sampler2D(source, nearest), 0)");
+    let (start, commas, end) = call(&out, "imageStore(")?;
+    let (place, value) = (out[commas[0]..*commas.get(1)?].to_owned(), out[commas[1] + 1..end - 1].to_owned());
+    out.replace_range(start..end, &format!("painted ={value}"));
+    // the target's rows upside down, its first at the bottom
+    let at = if place.contains(" - ") { "ivec2(int(gl_FragCoord.x), paint_first - int(gl_FragCoord.y))" } else { "ivec2(gl_FragCoord.xy)" };
+    out = out.replace("ivec2(gl_GlobalInvocationID.xy)", at);
+    while let Some((start, commas, end)) = call(&out, "imageLoad(") {
+        let place = out[commas[0] + 1..end - 1].to_owned();
+        out.replace_range(start..end, &format!("texelFetch(sampler2D(source, nearest),{place}, 0)"));
+    }
+    Some(out)
+}
+
 /// a compute shader's push constants, its ints by name.
-fn push_constants(compute: &Compute, values: &[(&str, &[i32])]) -> Result<Vec<u8>, String> {
+fn push_constants(constants: &[(String, usize, usize)], values: &[(&str, &[i32])]) -> Result<Vec<u8>, String> {
     let mut words = [0i32; 32];
     for &(name, value) in values {
-        let (_, offset, ints) = compute.constants.iter().find(|(known, ..)| known == name).ok_or_else(|| format!("no constant {name}"))?;
+        // a transfer's filled in are gone from its constants
+        let Some((_, offset, ints)) = constants.iter().find(|(known, ..)| known == name) else { continue };
         let ints = value.len().min(*ints);
         words[offset / 4..offset / 4 + ints].copy_from_slice(&value[..ints]);
     }
@@ -754,6 +854,8 @@ impl VkExec {
             staging,
             computes: Slab::default(),
             compute_layout: None,
+            painter: None,
+            transfers: HashMap::new(),
             depth_reader: None,
             shared: [None, None],
             #[cfg(target_os = "android")]
@@ -1049,6 +1151,7 @@ impl VkExec {
             }
             let (texture, kind, pixel) = self.clears.swap_remove(i);
             let Some(image) = self.images.get(texture) else { continue };
+            trace(|| format!("clear image {texture} {:?}", image.extent));
             let (aspect, value) = clear_value(kind, &pixel);
             let range = vk::ImageSubresourceRange::default().aspect_mask(aspect).level_count(1).layer_count(1);
             unsafe {
@@ -1079,20 +1182,71 @@ impl VkExec {
                 return Err(error);
             }
         };
-        Ok(glow::NativeProgram(self.computes.insert(Compute { module, pipeline, constants })))
+        let paint = match painted(source).filter(|_| self.device.paints) {
+            Some(fragment) => match self.paint(&fragment) {
+                Ok(paint) => Some(paint),
+                Err(error) => {
+                    log::warn!("Vulkan copies by compute shader, {error}");
+                    None
+                }
+            },
+            None => None,
+        };
+        Ok(glow::NativeProgram(self.computes.insert(Compute { module, pipeline, constants, paint })))
     }
 
-    /// a compute shader run over groups, reading images[0] and writing images[1].
-    pub(super) fn dispatch(&mut self, program: glow::Program, images: [glow::Texture; 2], values: &[(&str, &[i32])], groups: (u32, u32)) -> Result<(), String> {
+    fn paint(&mut self, source: &str) -> Result<Paint, String> {
+        let (vertex, pass) = match self.painter {
+            Some(painter) => painter,
+            None => {
+                let vertex = self.device.module(&vulkan::spirv(naga::ShaderStage::Vertex, PAINT_VERTEX_SOURCE)?)?;
+                let painter = (vertex, self.device.pass_loading(Some(vk::Format::R8G8B8A8_UNORM), None, vk::AttachmentLoadOp::DONT_CARE)?);
+                self.painter = Some(painter);
+                painter
+            }
+        };
+        let (glsl, constants) = vulkan_compute(source);
+        let fragment = self.device.module(&vulkan::spirv(naga::ShaderStage::Fragment, &glsl)?)?;
+        let layout = self.compute_layout.as_ref().ok_or("no compute layout")?;
+        Ok(Paint { fragment, pipeline: self.device.paint_pipeline(layout, pass, vertex, fragment)?, constants })
+    }
+
+    /// the display transfer shader with what does not change within one
+    /// filled in: working out formats and scales pixel by pixel took Mali
+    /// four times as long as the copy.
+    fn transfer(&mut self, values: &[(&str, &[i32])]) -> Result<glow::Program, String> {
+        let value = |name: &str| values.iter().find(|(known, _)| *known == name).map_or(&[0, 0][..], |(_, value)| value);
+        let (scale, [flip, input, output]) = (value("scale"), ["flip", "input_format", "output_format"].map(|name| value(name)[0]));
+        let key = [scale[0], scale[1], flip, input, output];
+        if let Some(&program) = self.transfers.get(&key) {
+            return Ok(program);
+        }
+        let flat = scale == [1, 1] && input <= 1 && output <= 1;
+        let mut source = if flat { FLAT_TRANSFER_SOURCE } else { super::sources::TRANSFER_SOURCE }.replace("uniform ivec2 scale;", &format!("const ivec2 scale = ivec2({}, {});", scale[0], scale[1]));
+        for (name, value) in [("flip", flip), ("input_format", input), ("output_format", output)] {
+            source = source.replace(&format!("uniform int {name};"), &format!("const int {name} = {value};"));
+        }
+        let program = self.compute(&source)?;
+        self.transfers.insert(key, program);
+        Ok(program)
+    }
+
+    /// a compute shader run over groups, reading images[0] and writing area,
+    /// x, y, width and height, of images[1].
+    pub(super) fn dispatch(&mut self, program: glow::Program, images: [glow::Texture; 2], values: &[(&str, &[i32])], groups: (u32, u32), area: [i32; 4]) -> Result<(), String> {
         self.recorder.recorded += 1;
         for texture in images {
             self.flush_clears(|pending| pending == texture.0);
         }
         self.recorder.end_pass(&self.device);
+        let program = if values.iter().any(|(name, _)| *name == "input_format") { self.transfer(values)? } else { program };
         let compute = self.computes.get(program.0).ok_or("no such compute shader")?;
         let layout = self.compute_layout.as_ref().ok_or("no compute layout")?;
         let push = self.device.push.as_ref().ok_or("no push descriptors")?;
-        let bytes = push_constants(compute, values)?;
+        if let (Some(paint), Some((_, pass))) = (&compute.paint, self.painter) {
+            return Self::draw_copy(&self.device, &mut self.recorder, &mut self.images, (paint, pass, layout.pipeline, self.nearest), images, values, area);
+        }
+        let bytes = push_constants(&compute.constants, values)?;
         let [Some(source), Some(target)] = images.map(|texture| self.images.get(texture.0)) else { return Err("no such image".to_owned()) };
         let command = self.recorder.command;
         let info = |view| [vk::DescriptorImageInfo::default().image_view(view).image_layout(vk::ImageLayout::GENERAL)];
@@ -1101,14 +1255,52 @@ impl VkExec {
         // a depth image is read through a sampler, depth and stencil apart
         let used: &[usize] = if source.sampled != source.view { &[1, 2, 3, 4] } else { &[0, 1] };
         let writes: Vec<_> = used.iter().map(|&binding| vk::WriteDescriptorSet::default().dst_binding(binding as u32).descriptor_type(types[binding]).image_info(&infos[binding])).collect();
+        trace(|| format!("dispatch {} -> {} {values:?}", images[0].0, images[1].0));
         unsafe {
             self.device.barrier(command);
             self.device.device.cmd_bind_pipeline(command, vk::PipelineBindPoint::COMPUTE, compute.pipeline);
             push.cmd_push_descriptor_set(command, vk::PipelineBindPoint::COMPUTE, layout.pipeline, 0, &writes);
-            self.device.device.cmd_push_constants(command, layout.pipeline, vk::ShaderStageFlags::COMPUTE, 0, &bytes);
+            self.device.device.cmd_push_constants(command, layout.pipeline, vulkan::COPIES, 0, &bytes);
             self.device.device.cmd_dispatch(command, groups.0, groups.1, 1);
             self.device.barrier(command);
         }
+        Ok(())
+    }
+
+    /// dispatch's copy drawn.
+    fn draw_copy(device: &Device, recorder: &mut Recorder, all: &mut Slab<Image>, (paint, pass, layout, nearest): (&Paint, vk::RenderPass, vk::PipelineLayout, vk::Sampler), images: [glow::Texture; 2], values: &[(&str, &[i32])], [x, y, width, height]: [i32; 4]) -> Result<(), String> {
+        let push = device.push.as_ref().ok_or("no push descriptors")?;
+        let mut bytes = push_constants(&paint.constants, values)?;
+        if let Some((_, offset, _)) = paint.constants.iter().find(|(name, ..)| name == "paint_first") {
+            bytes[*offset..offset + 4].copy_from_slice(&(y + height - 1).to_le_bytes());
+        }
+        let target = all.get_mut(images[1].0).ok_or("no such image")?;
+        if target.framebuffer == vk::Framebuffer::null() {
+            target.framebuffer = device.framebuffer(pass, &[target.view], target.extent)?;
+        }
+        let (framebuffer, extent) = (target.framebuffer, target.extent);
+        let source = all.get(images[0].0).ok_or("no such image")?;
+        let area = vk::Rect2D { offset: vk::Offset2D { x, y }, extent: vk::Extent2D { width: width as u32, height: height as u32 } };
+        let info = |view| [vk::DescriptorImageInfo::default().image_view(view).image_layout(vk::ImageLayout::GENERAL)];
+        let infos = [info(source.sampled), info(source.stencil), [vk::DescriptorImageInfo::default().sampler(nearest)]];
+        let types = [vk::DescriptorType::SAMPLED_IMAGE, vk::DescriptorType::SAMPLED_IMAGE, vk::DescriptorType::SAMPLER];
+        let used: &[usize] = if source.sampled != source.view { &[0, 1, 2] } else { &[0, 2] };
+        let writes: Vec<_> = used.iter().map(|&n| vk::WriteDescriptorSet::default().dst_binding(n as u32 + 2).descriptor_type(types[n]).image_info(&infos[n])).collect();
+        let begin = vk::RenderPassBeginInfo::default().render_pass(pass).framebuffer(framebuffer).render_area(area);
+        let command = recorder.command;
+        trace(|| format!("painted {} -> {} {:?}", images[0].0, images[1].0, [x, y, width, height]));
+        unsafe {
+            let d = &device.device;
+            d.cmd_begin_render_pass(command, &begin, vk::SubpassContents::INLINE);
+            d.cmd_bind_pipeline(command, vk::PipelineBindPoint::GRAPHICS, paint.pipeline);
+            d.cmd_set_viewport(command, 0, &[vk::Viewport { x: 0.0, y: 0.0, width: extent.0 as f32, height: extent.1 as f32, min_depth: 0.0, max_depth: 1.0 }]);
+            d.cmd_set_scissor(command, 0, &[area]);
+            push.cmd_push_descriptor_set(command, vk::PipelineBindPoint::GRAPHICS, layout, 0, &writes);
+            d.cmd_push_constants(command, layout, vulkan::COPIES, 0, &bytes);
+            d.cmd_draw(command, 3, 1, 0, 0);
+            d.cmd_end_render_pass(command);
+        }
+        (recorder.pipeline, recorder.cache) = (vk::Pipeline::null(), Cache::default());
         Ok(())
     }
 
@@ -1189,7 +1381,7 @@ impl VkExec {
         let push = self.device.push.as_ref().ok_or("no push descriptors")?;
         let floats = (format == vk::Format::D32_SFLOAT_S8_UINT) as i32;
         let values: [(&str, &[i32]); 4] = [("source", &[x0, y0, x1 - x0, y1 - y0]), ("size", &[width as i32, height as i32]), ("across", &[across as i32 * 64]), ("float_depth", &[floats])];
-        let bytes = push_constants(compute, &values[..3 + depth as usize])?;
+        let bytes = push_constants(&compute.constants, &values[..3 + depth as usize])?;
         let [Some(from), Some(to)] = [source, target].map(|texture| self.images.get(texture.0)) else { return Err("no such texture".to_owned()) };
         let scratch = self.scratch.as_ref().expect("made above").buffer;
         let image = |view| [vk::DescriptorImageInfo::default().image_view(view).image_layout(vk::ImageLayout::GENERAL)];
@@ -1219,7 +1411,7 @@ impl VkExec {
             self.device.barrier(command);
             self.device.device.cmd_bind_pipeline(command, vk::PipelineBindPoint::COMPUTE, compute.pipeline);
             push.cmd_push_descriptor_set(command, vk::PipelineBindPoint::COMPUTE, layout.pipeline, 0, &writes);
-            self.device.device.cmd_push_constants(command, layout.pipeline, vk::ShaderStageFlags::COMPUTE, 0, &bytes);
+            self.device.device.cmd_push_constants(command, layout.pipeline, vulkan::COPIES, 0, &bytes);
             self.device.device.cmd_dispatch(command, across, down, 1);
             self.device.barrier(command);
             self.device.device.cmd_copy_buffer_to_image(command, scratch, to.image, vk::ImageLayout::GENERAL, &regions);
@@ -1380,6 +1572,7 @@ impl VkExec {
             }
         }
         let staging = self.readback.as_ref().expect("made above");
+        trace(|| format!("read back {}", texture.0));
         let sizes = self.device.record_read(self.recorder.command, image, aspects, staging);
         self.finish()?;
         Ok(self.device.unpack(self.readback.as_ref().expect("made above"), extent, aspects, &sizes))
@@ -1571,7 +1764,7 @@ impl VkExec {
                     packed
                 }
             };
-            self.dispatch(program, [texture, packed], &[("size", &[extent.0 as i32, extent.1 as i32])], (extent.0.div_ceil(8), extent.1.div_ceil(8)))?;
+            self.dispatch(program, [texture, packed], &[("size", &[extent.0 as i32, extent.1 as i32])], (extent.0.div_ceil(8), extent.1.div_ceil(8)), [0, 0, extent.0 as i32, extent.1 as i32])?;
             return self.read(packed, 4);
         }
         let parts = self.read_aspects(texture, &[(vk::ImageAspectFlags::DEPTH, 4), (vk::ImageAspectFlags::STENCIL, 1)])?;
@@ -1760,12 +1953,14 @@ impl VkExec {
         self.recorder.recorded += 1;
         let device = &self.device;
         let dynamic = device.dynamic.as_ref().ok_or("no extended dynamic state")?;
+        trace(|| format!("draw into {target_id}, sampling {:?}", job.bound.iter().map(|(t, _)| t.0).collect::<Vec<_>>()));
         let push = device.push.as_ref().ok_or("no push descriptors")?;
         let command = self.recorder.command;
         let whole = vk::Rect2D { offset: vk::Offset2D::default(), extent: vk::Extent2D { width: extent.0, height: extent.1 } };
         if self.recorder.pass.is_none() {
             let info = vk::RenderPassBeginInfo::default().render_pass(pass).framebuffer(framebuffer).render_area(whole);
             unsafe { device.device.cmd_begin_render_pass(command, &info, vk::SubpassContents::INLINE) };
+            trace(|| format!("begin pass {target_id} color {color:?} depth {depth:?} {extent:?}"));
             self.recorder.pass = Some(target_id);
         }
         let mut i = 0;
@@ -1778,6 +1973,7 @@ impl VkExec {
             let (aspect, value) = clear_value(*kind, pixel);
             let attachment = vk::ClearAttachment::default().aspect_mask(aspect).color_attachment(0).clear_value(value);
             let rect = vk::ClearRect { rect: whole, base_array_layer: 0, layer_count: 1 };
+            trace(|| format!("clear attachment {texture}"));
             unsafe { device.device.cmd_clear_attachments(command, &[attachment], &[rect]) };
             self.clears.swap_remove(i);
         }
@@ -1985,6 +2181,14 @@ impl Drop for VkExec {
             for compute in self.computes.drain() {
                 device.device.destroy_pipeline(compute.pipeline, None);
                 device.device.destroy_shader_module(compute.module, None);
+                if let Some(paint) = compute.paint {
+                    device.device.destroy_pipeline(paint.pipeline, None);
+                    device.device.destroy_shader_module(paint.fragment, None);
+                }
+            }
+            if let Some((vertex, pass)) = self.painter.take() {
+                device.device.destroy_shader_module(vertex, None);
+                device.device.destroy_render_pass(pass, None);
             }
             if let Some(layout) = self.compute_layout.take() {
                 device.device.destroy_pipeline_layout(layout.pipeline, None);

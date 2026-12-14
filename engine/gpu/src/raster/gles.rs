@@ -3350,9 +3350,9 @@ impl Gles {
                 let copied = match kind {
                     Kind::Color(_) => {
                         let values: [(&str, &[i32]); 5] = [("size", &[width, height]), ("base", &[base]), ("opaque", &[opaque]), ("levels_rg", &l[..2]), ("levels_ba", &l[2..])];
-                        vk(|vk| vk.dispatch(color, [image, copy], &values, groups))
+                        vk(|vk| vk.dispatch(color, [image, copy], &values, groups, [0, 0, width, height]))
                     }
-                    Kind::Depth(bytes) => vk(|vk| vk.dispatch(depth, [image, copy], &[("size", &[width, height]), ("base", &[base]), ("with_stencil", &[(bytes == 4) as i32])], groups)),
+                    Kind::Depth(bytes) => vk(|vk| vk.dispatch(depth, [image, copy], &[("size", &[width, height]), ("base", &[base]), ("with_stencil", &[(bytes == 4) as i32])], groups, [0, 0, width, height])),
                 };
                 if let Err(error) = copied {
                     log::error!("Vulkan could not copy a drawn texture, {error}");
@@ -3572,7 +3572,7 @@ impl Gles {
             if vulkan() {
                 let l = levels.map(|level| level as i32);
                 let values: [(&str, &[i32]); 5] = [("size", &[width as i32, height as i32]), ("base", &[base]), ("opaque", &[opaque]), ("levels_rg", &l[..2]), ("levels_ba", &l[2..])];
-                let done = vk(|vk| vk.dispatch(color, [image, copy], &values, (width.div_ceil(8), height.div_ceil(8))));
+                let done = vk(|vk| vk.dispatch(color, [image, copy], &values, (width.div_ceil(8), height.div_ceil(8)), [0, 0, width as i32, height as i32]));
                 let rows = rows.unwrap_or_default();
                 if let Err(error) = done.and_then(|_| vk(|vk| vk.upload_to(copy, 0, 0, (0, 0, width, lead), &rows))) {
                     log::error!("Vulkan could not copy a texture over a drawing, {error}");
@@ -3817,7 +3817,9 @@ impl Gles {
                     ("target_row", &[0]),
                     ("source_height", &[up(input_size.1) as i32]),
                 ];
-                if let Err(error) = vk(|vk| vk.dispatch(program, [source_texture, target_texture], &values, (up(t.copy.0).div_ceil(8), up(t.copy.1).div_ceil(8)))) {
+                let (width, height) = (up(t.copy.0), up(t.copy.1));
+                let area = [0, up(t.output_height) as i32 - height as i32, width as i32, height as i32];
+                if let Err(error) = vk(|vk| vk.dispatch(program, [source_texture, target_texture], &values, (width.div_ceil(8), height.div_ceil(8)), area)) {
                     log::error!("Vulkan could not run a display transfer, {error}");
                 }
                 return;
@@ -3924,6 +3926,32 @@ impl Gles {
         let parts = [(a, a_height, 0, split), (b, b_height, split, t.copy.1 - split)];
         let target_texture = self.surfaces[target].texture;
         self.worker.post_keeping(move || unsafe {
+            #[cfg(feature = "vulkan")]
+            if vulkan() {
+                for (source, height, first, count) in parts {
+                    if count == 0 {
+                        continue;
+                    }
+                    let values: [(&str, &[i32]); 11] = [
+                        ("size", &[t.copy.0 as i32, count as i32]),
+                        ("scale", &[t.scale.0 as i32, t.scale.1 as i32]),
+                        ("input_height", &[t.input_height as i32]),
+                        ("output_height", &[t.output_height as i32]),
+                        ("flip", &[0]),
+                        ("input_format", &[format_index(t.input_format)]),
+                        ("output_format", &[format_index(t.output_format)]),
+                        ("source_row", &[0]),
+                        ("source_column", &[0]),
+                        ("target_row", &[first as i32]),
+                        ("source_height", &[height as i32]),
+                    ];
+                    let area = [0, (t.output_height - first - count) as i32, t.copy.0 as i32, count as i32];
+                    if let Err(error) = vk(|vk| vk.dispatch(program, [source, target_texture], &values, (t.copy.0.div_ceil(8), count.div_ceil(8)), area)) {
+                        log::error!("Vulkan could not run a display transfer, {error}");
+                    }
+                }
+                return;
+            }
             for (source, ..) in parts {
                 flush_clears(Some(source));
             }
@@ -4830,7 +4858,7 @@ impl Gles {
             #[cfg(feature = "vulkan")]
             if vulkan() {
                 let values: [(&str, &[i32]); 5] = [("target_shape", &target_shape), ("source_shape", &source_shape), ("tiled", &[target_tiled, source_tiled]), ("rows", &[from as i32, (to - from) as i32]), ("delta", &[delta])];
-                if let Err(error) = vk(|vk| vk.dispatch(program, [source, target], &values, ((target_shape[0] as u32).div_ceil(8), (to - from).div_ceil(8)))) {
+                if let Err(error) = vk(|vk| vk.dispatch(program, [source, target], &values, ((target_shape[0] as u32).div_ceil(8), (to - from).div_ceil(8)), [0, target_shape[1] - to as i32, target_shape[0], (to - from) as i32])) {
                     log::error!("Vulkan could not reinterpret a drawing, {error}");
                 }
                 return;

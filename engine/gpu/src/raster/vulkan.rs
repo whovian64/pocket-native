@@ -36,6 +36,9 @@ pub(crate) struct Device {
     pub(crate) name: String,
     /// the driver's name and version, as it gives them
     pub(crate) driver: String,
+    /// Mali, by ARM's driver or PanVK: it draws in tiles, and a picture's
+    /// copy by compute shader takes it twice what drawing the picture does
+    pub(crate) paints: bool,
     /// Turnip, which can't always tell how a hardware buffer is laid out
     #[cfg(target_os = "android")]
     pub(crate) turnip: bool,
@@ -73,6 +76,8 @@ pub(crate) struct Image {
     pub(crate) stencil: vk::ImageView,
     /// level 0 as r32ui, for a shadow map's atomics
     pub(crate) atomic: vk::ImageView,
+    /// the image alone as a target, made the first time a copy is drawn into it
+    pub(crate) framebuffer: vk::Framebuffer,
     pub(crate) format: vk::Format,
     pub(crate) extent: (u32, u32),
     pub(crate) layout: vk::ImageLayout,
@@ -232,6 +237,7 @@ impl Device {
             name,
             #[cfg(target_os = "android")]
             turnip: driver.contains("(driver id 18)"),
+            paints: driver.contains("(driver id 20)") || driver.contains("(driver id 9)") || std::env::var_os("ZAKURO_VK_PAINT").is_some(),
             driver,
             largest,
             pool,
@@ -381,7 +387,7 @@ impl Device {
                     return Err(vk_error("create an image view")(error));
                 }
             };
-            Ok(Image { image, memory, view, sampled, stencil, atomic, format, extent: (width, height), layout: vk::ImageLayout::UNDEFINED, levels, layers })
+            Ok(Image { image, memory, view, sampled, stencil, atomic, framebuffer: vk::Framebuffer::null(), format, extent: (width, height), layout: vk::ImageLayout::UNDEFINED, levels, layers })
         }
     }
 
@@ -398,6 +404,9 @@ impl Device {
                 if extra != image.view && extra != vk::ImageView::null() {
                     self.device.destroy_image_view(extra, None);
                 }
+            }
+            if image.framebuffer != vk::Framebuffer::null() {
+                self.device.destroy_framebuffer(image.framebuffer, None);
             }
             self.device.destroy_image_view(image.view, None);
             self.device.destroy_image(image.image, None);
@@ -459,7 +468,7 @@ impl Device {
                 self.device.create_image_view(&info, None).map_err(vk_error("create a shared image's view"))
             });
             match view {
-                Ok(view) => Ok(Image { image, memory, view, sampled: view, stencil: view, atomic: vk::ImageView::null(), format, extent: (width, height), layout: vk::ImageLayout::UNDEFINED, levels: 1, layers: 1 }),
+                Ok(view) => Ok(Image { image, memory, view, sampled: view, stencil: view, atomic: vk::ImageView::null(), framebuffer: vk::Framebuffer::null(), format, extent: (width, height), layout: vk::ImageLayout::UNDEFINED, levels: 1, layers: 1 }),
                 Err(error) => {
                     self.device.destroy_image(image, None);
                     self.device.free_memory(memory, None);
@@ -713,6 +722,9 @@ const FACTORS: [vk::BlendFactor; 15] = [
 
 const EQUATIONS: [vk::BlendOp; 5] = [vk::BlendOp::ADD, vk::BlendOp::SUBTRACT, vk::BlendOp::REVERSE_SUBTRACT, vk::BlendOp::MIN, vk::BlendOp::MAX];
 
+/// the stages copies run in: compute, or drawn where the GPU draws in tiles.
+pub(crate) const COPIES: vk::ShaderStageFlags = vk::ShaderStageFlags::from_raw(vk::ShaderStageFlags::COMPUTE.as_raw() | vk::ShaderStageFlags::FRAGMENT.as_raw());
+
 impl Device {
     pub(crate) fn module(&self, words: &[u32]) -> Result<vk::ShaderModule, String> {
         unsafe { self.device.create_shader_module(&vk::ShaderModuleCreateInfo::default().code(words), None) }.map_err(vk_error("create a shader module"))
@@ -749,9 +761,9 @@ impl Device {
         // two storage images, or a depth image's depth and stencil read
         // through a sampler, and a buffer written for an image to copy in
         let types = [vk::DescriptorType::STORAGE_IMAGE, vk::DescriptorType::STORAGE_IMAGE, vk::DescriptorType::SAMPLED_IMAGE, vk::DescriptorType::SAMPLED_IMAGE, vk::DescriptorType::SAMPLER, vk::DescriptorType::STORAGE_BUFFER];
-        let bindings: Vec<_> = (0..).zip(types).map(|(binding, kind)| vk::DescriptorSetLayoutBinding::default().binding(binding).descriptor_type(kind).descriptor_count(1).stage_flags(vk::ShaderStageFlags::COMPUTE)).collect();
+        let bindings: Vec<_> = (0..).zip(types).map(|(binding, kind)| vk::DescriptorSetLayoutBinding::default().binding(binding).descriptor_type(kind).descriptor_count(1).stage_flags(COPIES)).collect();
         let flags = if self.push.is_some() { vk::DescriptorSetLayoutCreateFlags::PUSH_DESCRIPTOR_KHR } else { vk::DescriptorSetLayoutCreateFlags::empty() };
-        let ranges = [vk::PushConstantRange::default().stage_flags(vk::ShaderStageFlags::COMPUTE).size(128)];
+        let ranges = [vk::PushConstantRange::default().stage_flags(COPIES).size(128)];
         unsafe {
             let set = self.device.create_descriptor_set_layout(&vk::DescriptorSetLayoutCreateInfo::default().flags(flags).bindings(&bindings), None).map_err(vk_error("create a descriptor set layout"))?;
             let sets = [set];
@@ -771,15 +783,46 @@ impl Device {
         unsafe { self.device.create_compute_pipelines(vk::PipelineCache::null(), &[info], None) }.map(|pipelines| pipelines[0]).map_err(|(_, error)| vk_error("create a compute pipeline")(error))
     }
 
+    /// a triangle over the whole target, no state but the viewport and scissor.
+    pub(crate) fn paint_pipeline(&self, layout: &Layout, pass: vk::RenderPass, vertex: vk::ShaderModule, fragment: vk::ShaderModule) -> Result<vk::Pipeline, String> {
+        let stages = [(vk::ShaderStageFlags::VERTEX, vertex), (vk::ShaderStageFlags::FRAGMENT, fragment)].map(|(stage, module)| vk::PipelineShaderStageCreateInfo::default().stage(stage).module(module).name(c"main"));
+        let input = vk::PipelineVertexInputStateCreateInfo::default();
+        let assembly = vk::PipelineInputAssemblyStateCreateInfo::default().topology(vk::PrimitiveTopology::TRIANGLE_LIST);
+        let viewport = vk::PipelineViewportStateCreateInfo::default().viewport_count(1).scissor_count(1);
+        let raster = vk::PipelineRasterizationStateCreateInfo::default().polygon_mode(vk::PolygonMode::FILL).line_width(1.0);
+        let multisample = vk::PipelineMultisampleStateCreateInfo::default().rasterization_samples(vk::SampleCountFlags::TYPE_1);
+        let depth = vk::PipelineDepthStencilStateCreateInfo::default();
+        let attachments = [vk::PipelineColorBlendAttachmentState::default().color_write_mask(vk::ColorComponentFlags::RGBA)];
+        let blend = vk::PipelineColorBlendStateCreateInfo::default().attachments(&attachments);
+        let dynamic = vk::PipelineDynamicStateCreateInfo::default().dynamic_states(&[vk::DynamicState::VIEWPORT, vk::DynamicState::SCISSOR]);
+        let info = vk::GraphicsPipelineCreateInfo::default()
+            .stages(&stages)
+            .vertex_input_state(&input)
+            .input_assembly_state(&assembly)
+            .viewport_state(&viewport)
+            .rasterization_state(&raster)
+            .multisample_state(&multisample)
+            .depth_stencil_state(&depth)
+            .color_blend_state(&blend)
+            .dynamic_state(&dynamic)
+            .layout(layout.pipeline)
+            .render_pass(pass);
+        unsafe { self.device.create_graphics_pipelines(vk::PipelineCache::null(), &[info], None) }.map(|pipelines| pipelines[0]).map_err(|(_, error)| vk_error("create a pipeline")(error))
+    }
+
     pub(crate) fn pass(&self, color: Option<vk::Format>, depth: Option<vk::Format>) -> Result<vk::RenderPass, String> {
+        self.pass_loading(color, depth, vk::AttachmentLoadOp::LOAD)
+    }
+
+    pub(crate) fn pass_loading(&self, color: Option<vk::Format>, depth: Option<vk::Format>, load: vk::AttachmentLoadOp) -> Result<vk::RenderPass, String> {
         let layout = vk::ImageLayout::GENERAL;
         let attachment = |format, layout| {
             vk::AttachmentDescription::default()
                 .format(format)
                 .samples(vk::SampleCountFlags::TYPE_1)
-                .load_op(vk::AttachmentLoadOp::LOAD)
+                .load_op(load)
                 .store_op(vk::AttachmentStoreOp::STORE)
-                .stencil_load_op(vk::AttachmentLoadOp::LOAD)
+                .stencil_load_op(load)
                 .stencil_store_op(vk::AttachmentStoreOp::STORE)
                 .initial_layout(layout)
                 .final_layout(layout)
