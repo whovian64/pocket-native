@@ -142,6 +142,9 @@ pub struct System {
     /// with the GPU on its own thread and the title paced to real time,
     /// time goes on while the GPU works instead of waiting for it.
     pub realtime_gpu: bool,
+    /// when the frame about to run was due, none when nothing holds it to
+    /// real time.
+    pub frame_due: Option<std::time::Instant>,
     /// the scaled picture each screen had at the last presentation, which
     /// goes up at the next, once the GPU had a frame's time to draw it.
     showing: [Option<zakuro_gpu::ScreenRef>; 2],
@@ -176,8 +179,8 @@ pub struct System {
     pub(crate) boot_clock: u64,
     /// cycle count at which the next end-of-frame work is due.
     next_frame_boundary: u64,
-    /// when the frame being run began, in real time and the console's.
-    frame_began: (std::time::Instant, u64),
+    /// cycle count at which the frame being run began.
+    frame_began: u64,
     /// cycle count at which the DSP next finishes an audio frame.
     next_audio_frame: u64,
     /// cycle count at which the scheduler is next forced to run.
@@ -281,7 +284,8 @@ impl System {
             frames: 0,
             boot_clock,
             next_frame_boundary: CYCLES_PER_FRAME,
-            frame_began: (std::time::Instant::now(), 0),
+            frame_began: 0,
+            frame_due: None,
             next_audio_frame: CYCLES_PER_AUDIO_FRAME,
             next_preempt: PREEMPT_INTERVAL,
             core1_cycles: 0,
@@ -337,7 +341,7 @@ impl System {
         // here, once, instead of again when the next frame's first step
         // finds the boundary passed
         let deadline = self.next_frame_boundary;
-        self.frame_began = (std::time::Instant::now(), self.cpu.cycles);
+        self.frame_began = self.cpu.cycles;
         while self.cpu.cycles < deadline {
             match self.step(Some(deadline)) {
                 StepOutcome::Ran => {}
@@ -1084,17 +1088,18 @@ impl System {
     }
 
     /// waits for GPU work with an interrupt to finish while the console's
-    /// time is ahead of real time, counted from where the frame began: done
-    /// by then, time goes on from where it was, else it skips to target as
-    /// before. none when there is no work or real time has caught up.
+    /// time is ahead of real time, counted from when the frame was due, so a
+    /// game running late catches up instead: done by then, time goes on from
+    /// where it was, else it skips to target as before. none when there is no
+    /// work or real time has caught up.
     fn wait_gpu_until(&mut self, target: u64) -> Option<u64> {
         let queue = self.gpu_queue.as_ref()?;
         if queue.pending.load(Ordering::Acquire) == 0 {
             return None;
         }
-        let ((began, at), cycles) = (self.frame_began, self.cpu.cycles);
-        let ahead = (cycles - at) as u128 * 1_000_000_000 / kernel::thread::CPU_CLOCK_HZ as u128;
-        let until = began + std::time::Duration::from_nanos(ahead as u64);
+        let (due, cycles) = (self.frame_due?, self.cpu.cycles);
+        let ahead = (cycles - self.frame_began) as u128 * 1_000_000_000 / kernel::thread::CPU_CLOCK_HZ as u128;
+        let until = due + std::time::Duration::from_nanos(ahead as u64);
         if std::time::Instant::now() >= until {
             return None;
         }
