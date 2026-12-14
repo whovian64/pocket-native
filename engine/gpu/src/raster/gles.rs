@@ -2997,7 +2997,7 @@ impl Gles {
         let tile_rows = 8 * texture.width * Kind::Color(texture.format).bytes();
         let end = texture.addr as u64 + (texture.height / 8 * tile_rows) as u64;
         static FROM_MEMORY: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        let past = !vulkan() && !*FROM_MEMORY.get_or_init(|| crate::switch("ZAKURO_NO_PAST_DRAWING", "textures past a drawing read from memory"));
+        let past = !*FROM_MEMORY.get_or_init(|| crate::switch("ZAKURO_NO_PAST_DRAWING", "textures past a drawing read from memory"));
         (0..self.surfaces.len())
             .filter(|&i| {
                 let s = &self.surfaces[i];
@@ -3036,7 +3036,7 @@ impl Gles {
             return None;
         }
         static FROM_MEMORY: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        if vulkan() || *FROM_MEMORY.get_or_init(|| std::env::var_os("ZAKURO_NO_PAST_DRAWING").is_some()) {
+        if *FROM_MEMORY.get_or_init(|| std::env::var_os("ZAKURO_NO_PAST_DRAWING").is_some()) {
             return None;
         }
         let kind = Kind::Color(texture.format);
@@ -3140,9 +3140,6 @@ impl Gles {
         static FROM_MEMORY: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         if *FROM_MEMORY.get_or_init(|| crate::switch("ZAKURO_NO_GPU_TEXTURES", "drawn textures read from memory")) {
             return false;
-        }
-        if vulkan() {
-            return self.texture_source(texture).is_some_and(|(index, row)| drawn_over(&self.surfaces[index], row, texture.height));
         }
         self.texture_source(texture).is_some_and(|(index, row)| drawn_over(&self.surfaces[index], row, texture.height)) || self.texture_over_drawing(texture).is_some() || crate::exact_with(crate::speedup::TILES) && self.retiled_sources(texture).is_some()
     }
@@ -3461,6 +3458,29 @@ impl Gles {
         self.over_drawing.insert(*texture, bytes);
         let (quarters, gl) = (self.quarters as i64, self.gl);
         self.worker.post_keeping(move || {
+            #[cfg(feature = "vulkan")]
+            if vulkan() {
+                let up = |length: i64| (length * quarters / 4) as i32;
+                let mut done = Ok(());
+                for &(_, source, _, other_across, height, offset, from, to) in &runs {
+                    let run = across.min(other_across);
+                    let rects: Vec<[i32; 6]> = (from..to)
+                        .step_by(run as usize)
+                        .map(|at| {
+                            let (x, y) = ((at - offset) % other_across * 8, (at - offset) / other_across * 8);
+                            [up(x), up(height - y - 8), up(at % across * 8), up(at / across * 8), up(run * 8), up(8)]
+                        })
+                        .collect();
+                    done = done.and_then(|_| vk(|vk| vk.flip_rects(source, copy, &rects)));
+                }
+                for (first, last, out) in &decoded {
+                    done = done.and_then(|_| vk(|vk| vk.upload_to(copy, 0, 0, (0, *first, width, last - first), out)));
+                }
+                if let Err(error) = done {
+                    log::error!("Vulkan could not copy a texture's drawings, {error}");
+                }
+                return;
+            }
             for run in &runs {
                 flush_clears(Some(run.1));
             }
@@ -3533,7 +3553,8 @@ impl Gles {
             ColorFormat::Rgb5A1 => [31.0, 31.0, 31.0, 1.0],
             ColorFormat::Rgba4 => [15.0; 4],
         };
-        let rows = (!unchanged).then(|| {
+        // Vulkan's copy goes over the whole texture, these rows too
+        let rows = (!unchanged || vulkan()).then(|| {
             let mut rows = vec![0u8; (lead * width * 4) as usize];
             for y in 0..lead {
                 for x in 0..width {
@@ -3547,6 +3568,17 @@ impl Gles {
         self.over_drawing.insert(*texture, bytes);
         let gl = self.gl;
         self.worker.post_keeping(move || {
+            #[cfg(feature = "vulkan")]
+            if vulkan() {
+                let l = levels.map(|level| level as i32);
+                let values: [(&str, &[i32]); 5] = [("size", &[width as i32, height as i32]), ("base", &[base]), ("opaque", &[opaque]), ("levels_rg", &l[..2]), ("levels_ba", &l[2..])];
+                let done = vk(|vk| vk.dispatch(color, [image, copy], &values, (width.div_ceil(8), height.div_ceil(8))));
+                let rows = rows.unwrap_or_default();
+                if let Err(error) = done.and_then(|_| vk(|vk| vk.upload_to(copy, 0, 0, (0, 0, width, lead), &rows))) {
+                    log::error!("Vulkan could not copy a texture over a drawing, {error}");
+                }
+                return;
+            }
             flush_clears(Some(image));
             disturb();
             // SAFETY: on the GL thread, the copy is the texture's size, the
@@ -3601,7 +3633,7 @@ impl Gles {
         // Drawn texture copies set to Memory in the menu leaves these to the
         // CPU too, the way out if one goes wrong
         let cpu = || std::env::var_os("ZAKURO_NO_GPU_TEXTURES").is_some() || crate::switch("ZAKURO_CPU_TEXTURE_COPIES", "texture copies on the CPU");
-        if vulkan() || *CPU.get_or_init(cpu) {
+        if *CPU.get_or_init(cpu) {
             return Ok(false);
         }
         // above the console's resolution these stay with the CPU for now

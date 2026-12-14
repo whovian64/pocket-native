@@ -796,6 +796,7 @@ pub fn run(mut args: Vec<String>) {
         // every frame need not draw
         let unshown = shown_only && as_played && (!settings.interpolation || fast.is_some()) && frame_number + 1 < presented + every;
         system.skip_frames(skip, unshown, most_skipped);
+        system.frame_due = if fast.is_some() { None } else if paced { Some(next) } else { Some(Instant::now()) };
         // FN or L3 held keeps every key from the game, as do the keys of a
         // combo that went off until they are let go
         let game_keys = hotkeys.for_game(&keys);

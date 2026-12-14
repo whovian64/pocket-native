@@ -61,6 +61,8 @@ pub(crate) struct Buffer {
     memory: vk::DeviceMemory,
     pub(crate) size: u64,
     pub(crate) mapped: *mut u8,
+    /// cached memory the GPU does not see into, nor the other way round.
+    incoherent: bool,
 }
 
 pub(crate) struct Image {
@@ -262,7 +264,17 @@ impl Device {
     /// there is some: write-combined or the card's own, reads crawl.
     pub(crate) fn readback(&self, size: u64) -> Result<Buffer, String> {
         let cached = vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT | vk::MemoryPropertyFlags::HOST_CACHED;
-        self.buffer_in(size, vk::BufferUsageFlags::TRANSFER_DST, cached).or_else(|_| self.buffer(size, vk::BufferUsageFlags::TRANSFER_DST))
+        self.buffer_in(size, vk::BufferUsageFlags::TRANSFER_DST, cached)
+            .or_else(|_| {
+                // cached but not coherent, as Mali has it: what the CPU holds
+                // of it is let go of before each read
+                let mut buffer = self.buffer_in(size, vk::BufferUsageFlags::TRANSFER_DST, cached & !vk::MemoryPropertyFlags::HOST_COHERENT)?;
+                buffer.incoherent = true;
+                let range = vk::MappedMemoryRange::default().memory(buffer.memory).size(vk::WHOLE_SIZE);
+                unsafe { self.device.flush_mapped_memory_ranges(&[range]) }.map_err(vk_error("flush a buffer"))?;
+                Ok::<_, String>(buffer)
+            })
+            .or_else(|_| self.buffer(size, vk::BufferUsageFlags::TRANSFER_DST))
     }
 
     fn memory_type(&self, bits: u32, wanted: vk::MemoryPropertyFlags) -> Result<u32, String> {
@@ -313,7 +325,7 @@ impl Device {
             self.device.bind_buffer_memory(buffer, memory, 0).map_err(vk_error("bind a buffer's memory"))?;
             let mapped = self.device.map_memory(memory, 0, size, vk::MemoryMapFlags::empty()).map_err(vk_error("map a buffer"))? as *mut u8;
             std::ptr::write_bytes(mapped, 0, size as usize);
-            Ok(Buffer { buffer, memory, size, mapped })
+            Ok(Buffer { buffer, memory, size, mapped, incoherent: false })
         }
     }
 
@@ -632,6 +644,12 @@ impl Device {
     /// what record_read left in staging, once the GPU is past it.
     pub(crate) fn unpack(&self, staging: &Buffer, extent: (u32, u32), aspects: &[(vk::ImageAspectFlags, u32)], sizes: &[u64]) -> Vec<Vec<u8>> {
         let mut offset = 0;
+        if staging.incoherent {
+            let range = vk::MappedMemoryRange::default().memory(staging.memory).size(vk::WHOLE_SIZE);
+            if let Err(error) = unsafe { self.device.invalidate_mapped_memory_ranges(&[range]) } {
+                log::error!("Vulkan could not read a buffer back, {error}");
+            }
+        }
         aspects
             .iter()
             .zip(sizes)

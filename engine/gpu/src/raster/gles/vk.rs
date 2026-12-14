@@ -390,7 +390,7 @@ void main() {
         return;
     }
     vec4 levels = vec4(ivec4(levels_rg, levels_ba));
-    vec4 texel = imageLoad(source, ivec2(at.x, max(base - at.y, 0)));
+    vec4 texel = imageLoad(source, ivec2(at.x, clamp(base - at.y, 0, imageSize(source).y - 1)));
     texel = floor(round(texel * 255.0) * (levels + 1.0) / 256.0) / levels;
     imageStore(target, at, opaque != 0 ? vec4(texel.rgb, 1.0) : texel);
 }
@@ -1249,6 +1249,33 @@ impl VkExec {
         unsafe {
             self.device.barrier(command);
             self.device.device.cmd_copy_image(command, from.image, vk::ImageLayout::GENERAL, to.image, vk::ImageLayout::GENERAL, &regions);
+            self.device.barrier(command);
+        }
+        Ok(())
+    }
+
+    /// rectangles of a colour image copied upside down into another, each
+    /// from x, y, to x, y, width, height.
+    pub(super) fn flip_rects(&mut self, source: glow::Texture, target: glow::Texture, rects: &[[i32; 6]]) -> Result<(), String> {
+        self.flush_clears(|pending| pending == source.0 || pending == target.0);
+        self.recorder.end_pass(&self.device);
+        let [Some(from), Some(to)] = [source, target].map(|texture| self.images.get(texture.0)) else { return Err("no such texture".to_owned()) };
+        let layers = vk::ImageSubresourceLayers::default().aspect_mask(vk::ImageAspectFlags::COLOR).layer_count(1);
+        let corners = |x0, y0, x1, y1| [vk::Offset3D { x: x0, y: y0, z: 0 }, vk::Offset3D { x: x1, y: y1, z: 1 }];
+        let regions: Vec<_> = rects
+            .iter()
+            .map(|&[x, y, to_x, to_y, width, height]| {
+                vk::ImageBlit::default()
+                    .src_subresource(layers)
+                    .src_offsets(corners(x, y + height, x + width, y))
+                    .dst_subresource(layers)
+                    .dst_offsets(corners(to_x, to_y, to_x + width, to_y + height))
+            })
+            .collect();
+        let command = self.recorder.command;
+        unsafe {
+            self.device.barrier(command);
+            self.device.device.cmd_blit_image(command, from.image, vk::ImageLayout::GENERAL, to.image, vk::ImageLayout::GENERAL, &regions, vk::Filter::NEAREST);
             self.device.barrier(command);
         }
         Ok(())
