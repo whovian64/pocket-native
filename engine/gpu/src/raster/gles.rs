@@ -970,7 +970,7 @@ impl DrawJob {
     fn submit_logged(self, gl: GlRef) {
         #[cfg(feature = "vulkan")]
         if vulkan() {
-            if let Err(error) = vk(|vk| vk.submit(self)) {
+            if let Err(error) = vk::draw(self) {
                 if super::first_time(&error) {
                     log::error!("Vulkan could not draw, {error}");
                 }

@@ -811,12 +811,12 @@ impl Device {
     }
 
     pub(crate) fn pass(&self, color: Option<vk::Format>, depth: Option<vk::Format>) -> Result<vk::RenderPass, String> {
-        self.pass_loading(color, depth, vk::AttachmentLoadOp::LOAD)
+        self.pass_loading(color, depth, [vk::AttachmentLoadOp::LOAD; 2])
     }
 
-    pub(crate) fn pass_loading(&self, color: Option<vk::Format>, depth: Option<vk::Format>, load: vk::AttachmentLoadOp) -> Result<vk::RenderPass, String> {
+    pub(crate) fn pass_loading(&self, color: Option<vk::Format>, depth: Option<vk::Format>, loads: [vk::AttachmentLoadOp; 2]) -> Result<vk::RenderPass, String> {
         let layout = vk::ImageLayout::GENERAL;
-        let attachment = |format, layout| {
+        let attachment = |format, layout, load| {
             vk::AttachmentDescription::default()
                 .format(format)
                 .samples(vk::SampleCountFlags::TYPE_1)
@@ -827,12 +827,12 @@ impl Device {
                 .initial_layout(layout)
                 .final_layout(layout)
         };
-        let mut attachments: Vec<_> = color.map(|color| attachment(color, layout)).into_iter().collect();
+        let mut attachments: Vec<_> = color.map(|color| attachment(color, layout, loads[0])).into_iter().collect();
         let colors = [vk::AttachmentReference::default().attachment(0).layout(layout)];
         let depth_reference = vk::AttachmentReference::default().attachment(attachments.len() as u32).layout(layout);
         let mut subpass = vk::SubpassDescription::default().pipeline_bind_point(vk::PipelineBindPoint::GRAPHICS).color_attachments(&colors[..attachments.len()]);
         if let Some(depth) = depth {
-            attachments.push(attachment(depth, layout));
+            attachments.push(attachment(depth, layout, loads[1]));
             subpass = subpass.depth_stencil_attachment(&depth_reference);
         }
         let subpasses = [subpass];

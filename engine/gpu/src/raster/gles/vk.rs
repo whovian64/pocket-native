@@ -31,6 +31,8 @@ const TRIANGLES: [u8; 16] = [0xFF; 16];
 /// draws recorded before the next pass starts in a new submit: Mario Kart 7
 /// draws some 160 a frame in two or three passes
 const SUBMIT_DRAWS: u32 = 64;
+/// the most draws held back for the open pass to end.
+const HELD_MOST: usize = 64;
 
 /// TRACE
 pub(super) fn trace(line: impl FnOnce() -> String) {
@@ -330,6 +332,13 @@ pub(super) struct VkExec {
     /// a stage's module and the programs using it, by its source
     modules: HashMap<u64, (vk::ShaderModule, u32)>,
     passes: HashMap<(Option<vk::Format>, Option<vk::Format>), vk::RenderPass>,
+    /// the same passes starting with the colour or depth cleared
+    clearing: HashMap<(vk::RenderPass, [bool; 2]), vk::RenderPass>,
+    /// draws into other targets than the open pass's, waiting for it to end,
+    /// with the textures they draw into and those they sample by target
+    held: Vec<DrawJob>,
+    held_targets: Vec<(NonZeroU32, NonZeroU32)>,
+    held_sources: Vec<(NonZeroU32, NonZeroU32)>,
     vertices: VkRing,
     uniforms: VkRing,
     shading: VkRing,
@@ -782,8 +791,20 @@ fn fnv_bytes(bytes: &[u8]) -> u64 {
     bytes.iter().fold(0xcbf2_9ce4_8422_2325, |hash, &byte| (hash ^ byte as u64).wrapping_mul(0x0100_0000_01b3))
 }
 
+/// everything but draws, after the draws held back.
 pub(super) fn vk<R>(f: impl FnOnce(&mut VkExec) -> R) -> R {
-    VK.with(|vk| f(vk.borrow_mut().as_mut().expect("the Vulkan executor, on the GL thread")))
+    VK.with(|vk| {
+        let mut vk = vk.borrow_mut();
+        let vk = vk.as_mut().expect("the Vulkan executor, on the GL thread");
+        if let Err(error) = vk.release() {
+            log::error!("Vulkan could not draw what it held back, {error}");
+        }
+        f(vk)
+    })
+}
+
+pub(super) fn draw(job: DrawJob) -> Result<(), String> {
+    VK.with(|vk| vk.borrow_mut().as_mut().expect("the Vulkan executor, on the GL thread").draw(job))
 }
 
 pub(super) fn start() -> Result<(), String> {
@@ -836,6 +857,10 @@ impl VkExec {
             programs: Slab::default(),
             modules: HashMap::new(),
             passes: HashMap::new(),
+            clearing: HashMap::new(),
+            held: Vec::new(),
+            held_targets: Vec::new(),
+            held_sources: Vec::new(),
             vertices,
             uniforms,
             shading,
@@ -1200,7 +1225,7 @@ impl VkExec {
             Some(painter) => painter,
             None => {
                 let vertex = self.device.module(&vulkan::spirv(naga::ShaderStage::Vertex, PAINT_VERTEX_SOURCE)?)?;
-                let painter = (vertex, self.device.pass_loading(Some(vk::Format::R8G8B8A8_UNORM), None, vk::AttachmentLoadOp::DONT_CARE)?);
+                let painter = (vertex, self.device.pass_loading(Some(vk::Format::R8G8B8A8_UNORM), None, [vk::AttachmentLoadOp::DONT_CARE; 2])?);
                 self.painter = Some(painter);
                 painter
             }
@@ -1214,6 +1239,23 @@ impl VkExec {
     /// the display transfer shader with what does not change within one
     /// filled in: working out formats and scales pixel by pixel took Mali
     /// four times as long as the copy.
+    fn made_for(&mut self, program: glow::Program, values: &[(&str, &[i32])]) -> Result<glow::Program, String> {
+        let value = |name: &str| values.iter().find(|(known, _)| *known == name).map(|(_, value)| *value);
+        if value("input_format").is_some() {
+            return self.transfer(values);
+        }
+        if value("levels_rg") != Some(&[255, 255]) || value("levels_ba") != Some(&[255, 255]) {
+            return Ok(program);
+        }
+        if let Some(&program) = self.transfers.get(&[0; 5]) {
+            return Ok(program);
+        }
+        let quantized = "    texel = floor(round(texel * 255.0) * (levels + 1.0) / 256.0) / levels;\n";
+        let program = self.compute(&COPY_COMPUTE_SOURCE.replace(quantized, "").replace("    vec4 levels = vec4(ivec4(levels_rg, levels_ba));\n", ""))?;
+        self.transfers.insert([0; 5], program);
+        Ok(program)
+    }
+
     fn transfer(&mut self, values: &[(&str, &[i32])]) -> Result<glow::Program, String> {
         let value = |name: &str| values.iter().find(|(known, _)| *known == name).map_or(&[0, 0][..], |(_, value)| value);
         let (scale, [flip, input, output]) = (value("scale"), ["flip", "input_format", "output_format"].map(|name| value(name)[0]));
@@ -1239,7 +1281,7 @@ impl VkExec {
             self.flush_clears(|pending| pending == texture.0);
         }
         self.recorder.end_pass(&self.device);
-        let program = if values.iter().any(|(name, _)| *name == "input_format") { self.transfer(values)? } else { program };
+        let program = self.made_for(program, values)?;
         let compute = self.computes.get(program.0).ok_or("no such compute shader")?;
         let layout = self.compute_layout.as_ref().ok_or("no compute layout")?;
         let push = self.device.push.as_ref().ok_or("no push descriptors")?;
@@ -1788,7 +1830,74 @@ impl VkExec {
         Ok(pipeline)
     }
 
-    pub(super) fn submit(&mut self, job: DrawJob) -> Result<(), String> {
+    /// a draw, held back while a pass into another target is open that it has
+    /// nothing to do with: games draw into one eye's picture and the other's
+    /// in turns, and each pass is loaded and stored whole by GPUs that draw
+    /// in tiles. anything that depends on the order has those held drawn first.
+    fn draw(&mut self, job: DrawJob) -> Result<(), String> {
+        let target = job.framebuffer.0;
+        let attachments = |exec: &VkExec, target| exec.targets.get(target).map_or([None; 2], |target| [target.color, target.depth]);
+        let mine = attachments(self, target);
+        let mut sampled = [None; 7];
+        for (slot, (texture, _)) in sampled.iter_mut().zip(job.bound.iter().copied().chain(job.cube.map(|(texture, sampler)| (texture, Some(sampler))))) {
+            *slot = Some(texture.0);
+        }
+        let samples = |texture: NonZeroU32| sampled.contains(&Some(texture));
+        let apart = job.shadow.is_none() && !mine.into_iter().flatten().any(samples);
+        let free = apart
+            && !self.held_targets.iter().any(|&(of, texture)| samples(texture) || of != target && mine.contains(&Some(texture)))
+            && !self.held_sources.iter().any(|&(of, texture)| of != target && mine.contains(&Some(texture)));
+        if !free {
+            self.release()?;
+            return self.submit(job);
+        }
+        let Some(open) = self.recorder.pass.filter(|&open| open != target) else {
+            return self.submit(job);
+        };
+        let theirs = attachments(self, open);
+        if theirs.into_iter().flatten().any(|texture| samples(texture) || mine.contains(&Some(texture))) || self.held.len() >= HELD_MOST {
+            self.release()?;
+            return self.submit(job);
+        }
+        for texture in mine.into_iter().flatten() {
+            if !self.held_targets.contains(&(target, texture)) {
+                self.held_targets.push((target, texture));
+            }
+        }
+        for texture in sampled.into_iter().flatten() {
+            if !self.held_sources.contains(&(target, texture)) {
+                self.held_sources.push((target, texture));
+            }
+        }
+        self.held.push(job);
+        Ok(())
+    }
+
+    /// the draws held back, one target's after another's.
+    fn release(&mut self) -> Result<(), String> {
+        if self.held.is_empty() {
+            return Ok(());
+        }
+        self.held_targets.clear();
+        self.held_sources.clear();
+        let mut held = std::mem::take(&mut self.held);
+        let mut order: Vec<NonZeroU32> = Vec::new();
+        for job in &held {
+            if !order.contains(&job.framebuffer.0) {
+                order.push(job.framebuffer.0);
+            }
+        }
+        held.sort_by_key(|job| order.iter().position(|&target| target == job.framebuffer.0));
+        let mut done = Ok(());
+        for job in held.drain(..) {
+            let drawn = self.submit(job);
+            done = done.and(drawn);
+        }
+        self.held = held;
+        done
+    }
+
+    fn submit(&mut self, job: DrawJob) -> Result<(), String> {
         let viewport = match &job.geometry {
             Submit::Triangles { viewport, .. } | Submit::Shaded { viewport, .. } => *viewport,
         };
@@ -1958,9 +2067,29 @@ impl VkExec {
         let command = self.recorder.command;
         let whole = vk::Rect2D { offset: vk::Offset2D::default(), extent: vk::Extent2D { width: extent.0, height: extent.1 } };
         if self.recorder.pass.is_none() {
-            let info = vk::RenderPassBeginInfo::default().render_pass(pass).framebuffer(framebuffer).render_area(whole);
+            // what is cleared first need not be loaded
+            let mut values = [vk::ClearValue::default(); 2];
+            let mut cleared = [false; 2];
+            let clears = &mut self.clears;
+            clears.retain(|(texture, kind, pixel)| {
+                let Some(n) = [color, depth].iter().position(|attachment| *attachment == Some(*texture)) else { return true };
+                (values[n], cleared[n]) = (clear_value(*kind, pixel).1, true);
+                false
+            });
+            let pass = match (cleared, self.clearing.get(&(pass, cleared))) {
+                ([false, false], _) => pass,
+                (_, Some(&pass)) => pass,
+                _ => {
+                    let formats = self.passes.iter().find(|(_, known)| **known == pass).map(|(formats, _)| *formats).ok_or("a pass of no formats")?;
+                    let made = device.pass_loading(formats.0, formats.1, cleared.map(|cleared| if cleared { vk::AttachmentLoadOp::CLEAR } else { vk::AttachmentLoadOp::LOAD }))?;
+                    self.clearing.insert((pass, cleared), made);
+                    made
+                }
+            };
+            let values = if color.is_none() { &values[1..] } else { &values[..] };
+            let info = vk::RenderPassBeginInfo::default().render_pass(pass).framebuffer(framebuffer).render_area(whole).clear_values(values);
             unsafe { device.device.cmd_begin_render_pass(command, &info, vk::SubpassContents::INLINE) };
-            trace(|| format!("begin pass {target_id} color {color:?} depth {depth:?} {extent:?}"));
+            trace(|| format!("begin pass {target_id} color {color:?} depth {depth:?} {extent:?} cleared {cleared:?}"));
             self.recorder.pass = Some(target_id);
         }
         let mut i = 0;
@@ -2171,6 +2300,9 @@ impl Drop for VkExec {
             }
             for target in self.targets.drain() {
                 device.device.destroy_framebuffer(target.framebuffer, None);
+            }
+            for (_, pass) in self.clearing.drain() {
+                device.device.destroy_render_pass(pass, None);
             }
             for (_, pass) in self.passes.drain() {
                 device.device.destroy_render_pass(pass, None);
