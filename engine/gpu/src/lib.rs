@@ -1501,6 +1501,8 @@ impl Gpu {
         }
         if self.right_eye_seen < 60 {
             self.right_eye_short += 1;
+        } else {
+            self.right_eye_short = 0;
         }
         if self.right_eye_short < 3 {
             log::info!("right eye skipping paused after {} pictures, {why}", self.right_eye_seen);
@@ -2205,5 +2207,25 @@ mod tests {
         gpu.right_eye_seen = 5;
         gpu.right_eye_off("a short run broke");
         assert!(gpu.right_eye_wrong, "the third short run turns it off for good");
+    }
+
+    #[test]
+    fn a_long_right_eye_run_clears_earlier_short_misses() {
+        let mut gpu = Gpu::new();
+        for _ in 0..2 {
+            gpu.right_eye_seen = 5;
+            gpu.right_eye_off("a short run broke");
+        }
+        assert!(!gpu.right_eye_wrong);
+        // a normal scene runs cleanly, resetting the consecutive short-miss count
+        gpu.right_eye_seen = 200;
+        gpu.right_eye_off("scene transition after a long run");
+        assert!(!gpu.right_eye_wrong);
+        // another brief transition later must not trip the permanent cutoff
+        for _ in 0..2 {
+            gpu.right_eye_seen = 0;
+            gpu.right_eye_off("save screen transition");
+        }
+        assert!(!gpu.right_eye_wrong, "short misses separated by a long run only pause skipping");
     }
 }
