@@ -410,7 +410,7 @@ pub struct Gpu {
     /// time that comes soon after it took up again turns it off for the title.
     pub skip_right_eye: bool,
     right_buffers: Vec<u32>,
-    left_buffers: Vec<u32>,
+    shown_buffers: Vec<u32>,
     twins: Twins,
     stereo: bool,
     left_eye: Option<u32>,
@@ -512,7 +512,7 @@ impl Gpu {
             skip_bottom: true,
             skip_right_eye: true,
             right_buffers: Vec::new(),
-            left_buffers: Vec::new(),
+            shown_buffers: Vec::new(),
             twins: Twins::default(),
             stereo: false,
             left_eye: None,
@@ -571,15 +571,16 @@ impl Gpu {
                 log::debug!("screen {screen} given buffer 0x{value:08X}");
             }
             // one buffer given to both eyes, or to each in turn, is never the
-            // right eye's own: Resident Evil Revelations turns three that way
-            if screen == 0 && matches!(relative, LCD_FB_A_LEFT | LCD_FB_B_LEFT) && value != 0 && !self.left_buffers.contains(&value) {
-                if self.left_buffers.len() == 8 {
-                    self.left_buffers.remove(0);
+            // right eye's own: Resident Evil Revelations turns three that way.
+            // nor is one the bottom screen shows
+            if matches!(relative, LCD_FB_A_LEFT | LCD_FB_B_LEFT) && value != 0 && !self.shown_buffers.contains(&value) {
+                if self.shown_buffers.len() == 16 {
+                    self.shown_buffers.remove(0);
                 }
-                self.left_buffers.push(value);
+                self.shown_buffers.push(value);
                 self.right_buffers.retain(|&buffer| buffer != value);
             }
-            if screen == 0 && matches!(relative, LCD_FB_A_RIGHT | LCD_FB_B_RIGHT) && value != 0 && !self.left_buffers.contains(&value) && !self.right_buffers.contains(&value) {
+            if screen == 0 && matches!(relative, LCD_FB_A_RIGHT | LCD_FB_B_RIGHT) && value != 0 && !self.shown_buffers.contains(&value) && !self.right_buffers.contains(&value) {
                 if self.right_buffers.len() == 4 {
                     self.right_buffers.remove(0);
                 }
@@ -647,6 +648,12 @@ impl Gpu {
     ) {
         if end <= start {
             return;
+        }
+        // cleared before a picture that is then skipped, the bottom screen
+        // would go black
+        if fast() && self.skip_bottom && !self.both_screens && self.bottom_shown.is_some() && self.on_screen(memory, start, end - start).is_some_and(|(screen, _)| screen == 1) {
+            log::info!("switch: bottom screen skipping off, the title clears the buffers it shows");
+            self.both_screens = true;
         }
         // a skipped frame leaves the screens as they are, where a fill over
         // one would clear it for draws that never come
@@ -2308,6 +2315,9 @@ mod tests {
         assert_eq!(gpu.right_buffers, [0x4000]);
         gpu.set_framebuffer(0, 1, 0x4000, 0x5000, 0, 0);
         assert_eq!(gpu.right_buffers, [0x5000]);
+        // the bottom screen's own named as the right eye's
+        gpu.set_framebuffer(1, 0, 0x5000, 0, 0, 0);
+        assert!(gpu.right_buffers.is_empty());
     }
 
     #[test]
