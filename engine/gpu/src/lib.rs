@@ -785,20 +785,9 @@ impl Gpu {
                 self.resources.redrawn_bottom = (self.bottom_redraws >= 8).then_some((input, input_end as u32));
             }
         }
-        let from_skipped = self.skipped_targets.iter().any(|&(start, end)| {
-            let start_at = memory.translate(start) as u64;
-            (input as u64) < start_at + (end - start) as u64 && start_at < input_end
-        });
-        if self.skipped_bottom && from_skipped && shown_on == Some(0) && !self.both_screens && !self.bottom_held {
-            let soon = self.misfires > 0 && self.transfers - self.misfired_at < 60;
-            (self.misfires, self.misfired_at) = (if soon { self.misfires + 1 } else { 1 }, self.transfers);
-            if self.misfires == 3 {
-                log::info!("switch: bottom screen skipping off, skipped pictures kept going to the top screen");
-                self.both_screens = true;
-            } else {
-                log::info!("switch: bottom screen skipping held, a skipped picture went to the top screen");
-                self.bottom_held = true;
-            }
+        let from_skipped = self.from_skipped(memory, input, input_end);
+        if from_skipped && shown_on != Some(1) {
+            self.bottom_missed(if shown_on == Some(0) { "the top screen" } else { "a texture" });
         }
         if let Some((0, buffer)) = reached {
             let right = self.right_buffers.contains(&buffer);
@@ -959,6 +948,15 @@ impl Gpu {
                     continue;
                 }
 
+                // the same pixels as they are, far quicker than through colours
+                if input_format == output_format && (scale_x, scale_y) == (1, 1) && !trace_pixels {
+                    let src = if input_linear { (y * input_width + x) as usize * input_bpp } else { morton(x, y, input_width, input_bpp) };
+                    if let Some(pixel) = input.get(src..src + input_bpp) {
+                        output[dst..dst + output_bpp].copy_from_slice(pixel);
+                    }
+                    continue;
+                }
+
                 // a downscale averages each 2x1 or 2x2 block
                 let mut sum = [0u32; 4];
                 let mut count = 0u32;
@@ -1003,6 +1001,32 @@ impl Gpu {
         self.transfers += 1;
     }
 
+    /// whether a range is part of a picture that was skipped.
+    fn from_skipped<M: GpuMemory>(&self, memory: &M, start: u32, end: u64) -> bool {
+        self.skipped_targets.iter().any(|&(from, to)| {
+            let at = memory.translate(from) as u64;
+            (start as u64) < at + (to - from) as u64 && at < end
+        })
+    }
+
+    /// a picture skipped as the bottom screen's went elsewhere, as Art of
+    /// Balance's reflection, drawn where its bottom screen is and copied to a
+    /// texture.
+    fn bottom_missed(&mut self, to: &str) {
+        if !self.skipped_bottom || self.both_screens || self.bottom_held {
+            return;
+        }
+        let soon = self.misfires > 0 && self.transfers - self.misfired_at < 60;
+        (self.misfires, self.misfired_at) = (if soon { self.misfires + 1 } else { 1 }, self.transfers);
+        if self.misfires == 3 {
+            log::info!("switch: bottom screen skipping off, skipped pictures kept going to {to}");
+            self.both_screens = true;
+        } else {
+            log::info!("switch: bottom screen skipping held, a skipped picture went to {to}");
+            self.bottom_held = true;
+        }
+    }
+
     /// TextureCopy, a raw byte copy with a stride, no format conversion.
     pub fn texture_copy<M: GpuMemory>(
         &mut self,
@@ -1021,6 +1045,12 @@ impl Gpu {
         let (input, output) = (memory.translate(input_paddr), memory.translate(output_paddr));
         let output_width = (output_gap & 0xFFFF) * 16;
         let output_skip = (output_gap >> 16) * 16;
+        // nothing new to copy, what is there would be read back for it
+        if self.skipping && self.from_skipped(memory, input, input as u64 + span(input_width, input_skip) as u64) {
+            self.bottom_missed("a texture");
+            self.transfers += 1;
+            return;
+        }
         // a copy of what the host GPU drew it does itself, without reading
         // the picture back
         #[cfg(feature = "gles")]
@@ -2277,6 +2307,17 @@ mod tests {
         gpu.display_transfer(&mut memory, 0x100, 0x180, 4 | (2 << 16), 4 | (2 << 16), flags);
         let red_at = |i: usize| ColorFormat::Rgba8.decode(&memory.0[0x180 + i * 4..0x184 + i * 4])[0];
         assert_eq!([red_at(0), red_at(1)], [50, 100]);
+    }
+
+    #[test]
+    fn a_pixel_decoded_and_encoded_again_is_the_same_bytes() {
+        for format in [ColorFormat::Rgb565, ColorFormat::Rgb5A1, ColorFormat::Rgba4] {
+            for pixel in 0..=u16::MAX {
+                let mut bytes = [0; 2];
+                format.encode(format.decode(&pixel.to_le_bytes()), &mut bytes);
+                assert_eq!(bytes, pixel.to_le_bytes(), "{format:?}");
+            }
+        }
     }
 
     /// a flipped transfer cropping its input's lines writes its output as
