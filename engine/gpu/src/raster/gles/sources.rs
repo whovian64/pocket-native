@@ -850,8 +850,13 @@ use super::super::vulkan;
 
 #[cfg(feature = "vulkan")]
 pub(super) fn vulkan_glsl(gl: &str) -> String {
+    let pushes = vulkan::PUSHES.load(std::sync::atomic::Ordering::Relaxed);
     let mut out = String::with_capacity(gl.len() + 1024);
     out += "#version 450\n";
+    if gl.contains("precision mediump float;") && !gl.contains("gl_Position") {
+        let full = |line: &str| line.split_once("layout(location = ")?.1.split_once(") in highp ").map(|(location, _)| location.to_owned());
+        out += &format!("// half but for {}\n", gl.lines().filter_map(full).collect::<Vec<_>>().join(" "));
+    }
     // naga drops calls after a return in the same block and then fails them
     let gl = gl.replace("shadow_write(uint(color.g));\n    return;", "shadow_write(uint(color.g));\n    if (gl_FragCoord.x >= 0.0) {\n        return;\n    }");
     for line in gl.lines().skip(1) {
@@ -876,6 +881,11 @@ pub(super) fn vulkan_glsl(gl: &str) -> String {
         }
         if line == "layout(binding = 6) uniform samplerCube cube0;" {
             line = "layout(set = 0, binding = 6) uniform textureCube cube0_t;\nlayout(set = 0, binding = 22) uniform sampler cube0_s;\n#define cube0 samplerCube(cube0_t, cube0_s)".into();
+        }
+        if pushes {
+            line = line
+                .replace("layout(std140, binding = 3) uniform Draw {", &format!("layout(push_constant) uniform Draw {{\n    uvec4 vertex_program[{}];", vulkan::DRAW_AT / 16))
+                .replace("layout(std140, binding = 6) uniform Shading {", "layout(push_constant) uniform Shading {");
         }
         line = line
             .replace("layout(std140, binding = 3) uniform Draw", "layout(std140, set = 0, binding = 8) uniform Draw")

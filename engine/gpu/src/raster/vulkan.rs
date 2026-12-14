@@ -39,6 +39,10 @@ pub(crate) struct Device {
     /// Mali, by ARM's driver or PanVK: it draws in tiles, and a picture's
     /// copy by compute shader takes it twice what drawing the picture does
     pub(crate) paints: bool,
+    /// the driver takes enough push constants for a draw's constants and its
+    /// vertex program's: Mali keeps those used the most in registers, where
+    /// each read of a buffer is a load, half the time of a vertex
+    pub(crate) pushes: bool,
     /// Turnip, which can't always tell how a hardware buffer is laid out
     #[cfg(target_os = "android")]
     pub(crate) turnip: bool,
@@ -163,6 +167,8 @@ impl Device {
             budget: has(ash::ext::memory_budget::NAME),
         };
         let limits = properties.limits;
+        let pushes = limits.max_push_constants_size >= PUSHED;
+        PUSHES.store(pushes, std::sync::atomic::Ordering::Relaxed);
         let largest = [limits.max_image_dimension2_d, limits.max_framebuffer_width, limits.max_framebuffer_height, limits.max_viewport_dimensions[0], limits.max_viewport_dimensions[1]].into_iter().min().unwrap_or(0);
         let (uuids, driver) = {
             let named = properties.api_version >= vk::API_VERSION_1_2 || has(ash::khr::driver_properties::NAME);
@@ -237,6 +243,7 @@ impl Device {
             name,
             #[cfg(target_os = "android")]
             turnip: driver.contains("(driver id 18)"),
+            pushes,
             paints: driver.contains("(driver id 20)") || driver.contains("(driver id 9)") || std::env::var_os("ZAKURO_VK_PAINT").is_some(),
             driver,
             largest,
@@ -734,6 +741,13 @@ const FACTORS: [vk::BlendFactor; 15] = [
 
 const EQUATIONS: [vk::BlendOp; 5] = [vk::BlendOp::ADD, vk::BlendOp::SUBTRACT, vk::BlendOp::REVERSE_SUBTRACT, vk::BlendOp::MIN, vk::BlendOp::MAX];
 
+/// whether the shaders' constants are push constants, as Device::pushes.
+pub(crate) static PUSHES: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// the push constants: the vertex program's, then from here the draw's.
+pub(crate) const DRAW_AT: u32 = 1664;
+const PUSHED: u32 = 4096;
+
 /// the stages copies run in: compute, or drawn where the GPU draws in tiles.
 pub(crate) const COPIES: vk::ShaderStageFlags = vk::ShaderStageFlags::from_raw(vk::ShaderStageFlags::COMPUTE.as_raw() | vk::ShaderStageFlags::FRAGMENT.as_raw());
 
@@ -764,7 +778,11 @@ impl Device {
         unsafe {
             let set = self.device.create_descriptor_set_layout(&vk::DescriptorSetLayoutCreateInfo::default().flags(flags).bindings(&bindings), None).map_err(vk_error("create a descriptor set layout"))?;
             let sets = [set];
-            match self.device.create_pipeline_layout(&vk::PipelineLayoutCreateInfo::default().set_layouts(&sets), None) {
+            let ranges = [
+                vk::PushConstantRange::default().stage_flags(vk::ShaderStageFlags::VERTEX).size(DRAW_AT),
+                vk::PushConstantRange::default().stage_flags(fragment).offset(DRAW_AT).size(PUSHED - DRAW_AT),
+            ];
+            match self.device.create_pipeline_layout(&vk::PipelineLayoutCreateInfo::default().set_layouts(&sets).push_constant_ranges(if self.pushes { &ranges } else { &[] }), None) {
                 Ok(pipeline) => Ok(Layout { set, pipeline }),
                 Err(error) => {
                     self.device.destroy_descriptor_set_layout(set, None);
@@ -966,7 +984,9 @@ pub(crate) fn spirv(stage: naga::ShaderStage, source: &str) -> Result<Vec<u32>, 
         spv::write_vec(&module, &info, &options, Some(&pipeline)).map_err(|error| error.to_string())
     };
     let words = std::panic::catch_unwind(run).unwrap_or_else(|_| Err("naga panicked".to_owned()))?;
-    if swaps { swapped(words) } else { Ok(words) }
+    let words = if swaps { swapped(words)? } else { words };
+    let Some(full) = source.lines().find_map(|line| line.strip_prefix("// half but for")) else { return Ok(words) };
+    Ok(relaxed(words, &full.split_whitespace().filter_map(|location| location.parse().ok()).collect::<Vec<_>>()))
 }
 
 /// SPIR-V's instructions: where each starts, its opcode and its words.
@@ -987,6 +1007,82 @@ fn named(words: &[u32], name: &str) -> Option<u32> {
         let bytes: Vec<u8> = w.get(2..)?.iter().flat_map(|word| word.to_le_bytes()).collect();
         (op == 5 && bytes.split(|&b| b == 0).next() == Some(name.as_bytes())).then_some(w[1])
     })
+}
+
+/// a fragment shader's colors marked to be worked out at half precision, as
+/// GL's `mediump` has them, which naga leaves out: all but what comes from
+/// the inputs at `full`'s locations and the pixel's place, until a texture
+/// is read with it.
+pub(crate) fn relaxed(words: Vec<u32>, full: &[u32]) -> Vec<u32> {
+    use std::collections::{HashMap, HashSet};
+    let list = instructions(&words);
+    let mut floats = HashSet::new();
+    let mut tainted = HashSet::new();
+    let mut builtins = HashSet::new();
+    for &(_, op, w) in &list {
+        match op {
+            22 if w[2] == 32 => drop(floats.insert(w[1])),
+            23 if floats.contains(&w[2]) => drop(floats.insert(w[1])),
+            71 if w[2] == 11 => drop((builtins.insert(w[1]), tainted.insert(w[1]))),
+            71 if w[2] == 30 && full.contains(&w[3]) => drop(tainted.insert(w[1])),
+            _ => {}
+        }
+    }
+    let outputs: Vec<u32> = list.iter().filter(|(_, op, w)| *op == 59 && w[3] == 3 && !builtins.contains(&w[2])).map(|(_, _, w)| w[2]).collect();
+    // a location is an output's as well as an input's
+    outputs.iter().for_each(|output| drop(tainted.remove(output)));
+    let mut parameters: HashMap<u32, Vec<u32>> = HashMap::new();
+    let mut function = 0;
+    for &(_, op, w) in &list {
+        match op {
+            54 => function = w[2],
+            55 => parameters.entry(function).or_default().push(w[2]),
+            _ => {}
+        }
+    }
+    // what a pointer into a variable points into
+    let bases: HashMap<u32, u32> = list.iter().filter(|(_, op, _)| matches!(op, 65 | 66)).map(|(_, _, w)| (w[2], w[3])).collect();
+    let mut before = usize::MAX;
+    while before != tainted.len() {
+        before = tainted.len();
+        for &(_, op, w) in &list {
+            match op {
+                54 => function = w[2],
+                62 if tainted.contains(&w[2]) => {
+                    let mut pointer = w[1];
+                    while let Some(&base) = bases.get(&pointer) {
+                        pointer = base;
+                    }
+                    if !outputs.contains(&pointer) {
+                        tainted.insert(pointer);
+                    }
+                }
+                57 => {
+                    for (&argument, &parameter) in w[4..].iter().zip(parameters.get(&w[3]).map_or(&[][..], Vec::as_slice)) {
+                        if tainted.contains(&argument) {
+                            tainted.insert(parameter);
+                        }
+                    }
+                    if tainted.contains(&w[3]) {
+                        tainted.insert(w[2]);
+                    }
+                }
+                254 if tainted.contains(&w[1]) => drop(tainted.insert(function)),
+                12 | 61 | 65 | 66 | 77..=84 | 109..=191 | 194..=215 | 245 if w[3..].iter().any(|id| tainted.contains(id)) => drop(tainted.insert(w[2])),
+                _ => {}
+            }
+        }
+    }
+    let half = list.iter().filter(|&&(_, op, w)| {
+        let packs = op == 12 && (54..=64).contains(&w[4]);
+        matches!(op, 12 | 57 | 61 | 77..=84 | 87..=98 | 111 | 112 | 127 | 129 | 131 | 133 | 136 | 140..=148 | 169 | 245) && !packs && floats.contains(&w[1]) && !tainted.contains(&w[2])
+    });
+    let marks = half.map(|(_, _, w)| w[2]).chain(outputs.iter().copied()).flat_map(|id| [3 << 16 | 71, id, 0]);
+    let at = list.iter().find(|(_, op, _)| matches!(op, 19..=39 | 71 | 72)).map_or(words.len(), |&(at, ..)| at);
+    let mut out = words[..at].to_vec();
+    out.extend(marks);
+    out.extend_from_slice(&words[at..]);
+    out
 }
 
 /// shadow_swap's stand-in body swapped for an atomic compare and exchange on

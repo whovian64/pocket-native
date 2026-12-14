@@ -175,6 +175,8 @@ struct Cache {
     buffers: [Option<(vk::Buffer, u64, u64)>; 3],
     vertices: [Option<(vk::Buffer, u64, u64)>; 16],
     index: Option<(vk::Buffer, bool)>,
+    /// the vertex program's and the draw's constants pushed last, by hash
+    pushed: [Option<u64>; 2],
 }
 
 impl Recorder {
@@ -744,7 +746,7 @@ fn spirv_dir() -> Option<&'static std::path::Path> {
     static DIR: std::sync::OnceLock<Option<std::path::PathBuf>> = std::sync::OnceLock::new();
     DIR.get_or_init(|| {
         let parent = programs::cache_dir()?.join("spirv");
-        let name = format!("{TRANSLATOR:016x}");
+        let name = format!("{:016x}", TRANSLATOR ^ vulkan::PUSHES.load(std::sync::atomic::Ordering::Relaxed) as u64);
         for entry in std::fs::read_dir(&parent).into_iter().flatten().flatten() {
             let old = entry.file_name();
             if old.len() == 16 && old != name.as_str() && old.to_str().is_some_and(|old| old.bytes().all(|b| b.is_ascii_hexdigit())) {
@@ -1347,6 +1349,7 @@ impl VkExec {
             push.cmd_push_descriptor_set(command, vk::PipelineBindPoint::COMPUTE, layout.pipeline, 0, &writes);
             self.device.device.cmd_push_constants(command, layout.pipeline, vulkan::COPIES, 0, &bytes);
             self.device.device.cmd_dispatch(command, groups.0, groups.1, 1);
+            self.recorder.cache.pushed = [None; 2];
             self.device.copied(command);
         }
         Ok(())
@@ -1498,6 +1501,7 @@ impl VkExec {
             push.cmd_push_descriptor_set(command, vk::PipelineBindPoint::COMPUTE, layout.pipeline, 0, &writes);
             self.device.device.cmd_push_constants(command, layout.pipeline, vulkan::COPIES, 0, &bytes);
             self.device.device.cmd_dispatch(command, across, down, 1);
+            self.recorder.cache.pushed = [None; 2];
             self.device.barrier(command);
             self.device.device.cmd_copy_buffer_to_image(command, scratch, to.image, vk::ImageLayout::GENERAL, &regions);
             self.device.copied(command);
@@ -1982,6 +1986,7 @@ impl VkExec {
         }
         let draw_at = match self.last_uniforms.filter(|&(hash, laps, at)| hash == job.uniforms_hash && self.uniforms.holds(laps, at)) {
             Some((.., at)) => at,
+            None if device.pushes => 0,
             None => {
                 let at = self.uniforms.push(device, &mut self.recorder, word_bytes(&job.uniforms), 0)?;
                 self.last_uniforms = Some((job.uniforms_hash, self.uniforms.laps, at));
@@ -2007,6 +2012,7 @@ impl VkExec {
             Submit::Shaded { uniforms, uniforms_hash, attributes, indices, count, resident_indices, .. } => {
                 let shading_at = match self.last_shading.filter(|&(hash, laps, at)| hash == *uniforms_hash && self.shading.holds(laps, at)) {
                     Some((.., at)) => at,
+                    None if device.pushes => 0,
                     None => {
                         let at = self.shading.push(device, &mut self.recorder, word_bytes(uniforms), 0)?;
                         self.last_shading = Some((*uniforms_hash, self.shading.laps, at));
@@ -2206,7 +2212,10 @@ impl VkExec {
         ];
         let mut buffer_info = [[vk::DescriptorBufferInfo::default()]; 3];
         let mut buffer_changed = [false; 3];
-        for (i, &(_, _, buffer, range)) in buffer_infos.iter().enumerate() {
+        for (i, &(binding, _, buffer, range)) in buffer_infos.iter().enumerate() {
+            if device.pushes && binding != vulkan::TABLES {
+                continue;
+            }
             if let Some((offset, size)) = range.filter(|&(offset, size)| cache.buffers[i] != Some((buffer, offset, size))) {
                 cache.buffers[i] = Some((buffer, offset, size));
                 buffer_changed[i] = true;
@@ -2285,6 +2294,18 @@ impl VkExec {
                 });
                 dynamic.cmd_set_front_face(command, if cull & 4 != 0 { vk::FrontFace::COUNTER_CLOCKWISE } else { vk::FrontFace::CLOCKWISE });
                 cache.cull = Some(cull);
+            }
+            if device.pushes {
+                if let Submit::Shaded { uniforms, uniforms_hash, .. } = &job.geometry {
+                    if cache.pushed[0] != Some(*uniforms_hash) {
+                        cache.pushed[0] = Some(*uniforms_hash);
+                        device.device.cmd_push_constants(command, self.layout.pipeline, vk::ShaderStageFlags::VERTEX, 0, word_bytes(uniforms));
+                    }
+                }
+                if cache.pushed[1] != Some(job.uniforms_hash) {
+                    cache.pushed[1] = Some(job.uniforms_hash);
+                    device.device.cmd_push_constants(command, self.layout.pipeline, vk::ShaderStageFlags::FRAGMENT, vulkan::DRAW_AT, word_bytes(&job.uniforms));
+                }
             }
             if count > 0 {
                 push.cmd_push_descriptor_set(command, vk::PipelineBindPoint::GRAPHICS, self.layout.pipeline, 0, &writes[..count]);
