@@ -3601,7 +3601,7 @@ impl Gles {
         // Drawn texture copies set to Memory in the menu leaves these to the
         // CPU too, the way out if one goes wrong
         let cpu = || std::env::var_os("ZAKURO_NO_GPU_TEXTURES").is_some() || crate::switch("ZAKURO_CPU_TEXTURE_COPIES", "texture copies on the CPU");
-        if vulkan() || *CPU.get_or_init(cpu) {
+        if *CPU.get_or_init(cpu) {
             return Ok(false);
         }
         // above the console's resolution these stay with the CPU for now
@@ -3755,7 +3755,7 @@ impl Gles {
             }
         };
         let source = &self.surfaces[source];
-        self.run_transfer(t, (source.texture, source.height, row), target)?;
+        self.run_transfer(t, vec![(source.texture, source.height, row, 0, t.copy.1)], target)?;
         Ok(true)
     }
 
@@ -3784,13 +3784,14 @@ impl Gles {
             }
         };
         let copy = self.copy_texture(memory, &texture)?;
-        self.run_transfer(&Transfer { flip: !t.flip, ..t.clone() }, (copy, rows, 0), target)?;
+        self.run_transfer(&Transfer { flip: !t.flip, ..t.clone() }, vec![(copy, rows, 0, 0, t.copy.1)], target)?;
         Ok(true)
     }
 
-    /// the transfer from a texture of so many rows, its first row read, into
-    /// a surface.
-    fn run_transfer(&mut self, t: &Transfer, (source_texture, source_height, row): (glow::Texture, u32, u32), target: usize) -> Result<(), String> {
+    /// the transfer into a surface, from each part's texture, how many rows
+    /// it has, the first one read, and the output rows it fills, from and
+    /// how many.
+    fn run_transfer(&mut self, t: &Transfer, parts: Vec<(glow::Texture, u32, u32, u32, u32)>, target: usize) -> Result<(), String> {
         let program = match self.transfer {
             Some(program) => program,
             None => {
@@ -3807,51 +3808,52 @@ impl Gles {
         // in the surfaces' pixels: the copy, the rows, and where it reads
         let quarters = self.quarters;
         let up = move |length: u32| length * quarters / 4;
-        self.worker.post_keeping(move || unsafe {
-            #[cfg(feature = "vulkan")]
-            if vulkan() {
-                let values: [(&str, &[i32]); 11] = [
-                    ("size", &[up(t.copy.0) as i32, up(t.copy.1) as i32]),
-                    ("scale", &[t.scale.0 as i32, t.scale.1 as i32]),
-                    ("input_height", &[up(rows) as i32]),
-                    ("output_height", &[up(t.output_height) as i32]),
-                    ("flip", &[t.flip as i32]),
-                    ("input_format", &[format_index(t.input_format)]),
-                    ("output_format", &[format_index(t.output_format)]),
-                    ("source_row", &[up(row) as i32]),
-                    ("source_column", &[up(t.column) as i32]),
-                    ("target_row", &[0]),
-                    ("source_height", &[up(source_height) as i32]),
-                ];
-                if let Err(error) = vk(|vk| vk.dispatch(program, [source_texture, target_texture], &values, (up(t.copy.0).div_ceil(8), up(t.copy.1).div_ceil(8)))) {
-                    log::error!("Vulkan could not run a display transfer, {error}");
+        self.worker.post_keeping(move || {
+            for (source, source_height, source_row, target_row, count) in parts {
+                if count == 0 {
+                    continue;
                 }
-                return;
+                let groups = (up(t.copy.0).div_ceil(8), up(count).div_ceil(8));
+                let pairs = [("size", [up(t.copy.0) as i32, up(count) as i32]), ("scale", [t.scale.0 as i32, t.scale.1 as i32])];
+                let values = [
+                    // a flip turns the rows read over, not the whole input
+                    ("input_height", up(rows) as i32),
+                    ("output_height", up(t.output_height) as i32),
+                    ("flip", t.flip as i32),
+                    ("input_format", format_index(t.input_format)),
+                    ("output_format", format_index(t.output_format)),
+                    ("source_row", up(source_row) as i32),
+                    ("source_column", up(t.column) as i32),
+                    ("target_row", up(target_row) as i32),
+                    ("source_height", up(source_height) as i32),
+                ];
+                #[cfg(feature = "vulkan")]
+                if vulkan() {
+                    let values: Vec<(&str, &[i32])> = pairs.iter().map(|(name, pair)| (*name, &pair[..])).chain(values.iter().map(|(name, value)| (*name, std::slice::from_ref(value)))).collect();
+                    if let Err(error) = vk(|vk| vk.dispatch(program, [source, target_texture], &values, groups)) {
+                        log::error!("Vulkan could not run a display transfer, {error}");
+                    }
+                    continue;
+                }
+                flush_clears(Some(source));
+                flush_clears(Some(target_texture));
+                disturb();
+                // SAFETY: on the GL thread, both textures have immutable rgba8
+                // storage and the dispatch stays inside them
+                unsafe {
+                    gl.use_program(Some(program));
+                    for (name, [x, y]) in pairs {
+                        gl.uniform_2_i32(gl.get_uniform_location(program, name).as_ref(), x, y);
+                    }
+                    for (name, value) in values {
+                        gl.uniform_1_i32(gl.get_uniform_location(program, name).as_ref(), value);
+                    }
+                    gl.bind_image_texture(0, Some(source), 0, false, 0, glow::READ_ONLY, glow::RGBA8);
+                    gl.bind_image_texture(1, Some(target_texture), 0, false, 0, glow::WRITE_ONLY, glow::RGBA8);
+                    gl.dispatch_compute(groups.0, groups.1, 1);
+                    gl.memory_barrier(glow::ALL_BARRIER_BITS);
+                }
             }
-            flush_clears(Some(source_texture));
-            flush_clears(Some(target_texture));
-            disturb();
-            // SAFETY: on the GL thread, both textures have immutable rgba8
-            // storage and the dispatch stays inside them
-            gl.use_program(Some(program));
-            let int = |name: &str, value: i32| gl.uniform_1_i32(gl.get_uniform_location(program, name).as_ref(), value);
-            let pair = |name: &str, x: u32, y: u32| gl.uniform_2_i32(gl.get_uniform_location(program, name).as_ref(), x as i32, y as i32);
-            pair("size", up(t.copy.0), up(t.copy.1));
-            pair("scale", t.scale.0, t.scale.1);
-            // a flip turns the rows read over, not the whole input
-            int("input_height", up(rows) as i32);
-            int("output_height", up(t.output_height) as i32);
-            int("flip", t.flip as i32);
-            int("input_format", format_index(t.input_format));
-            int("output_format", format_index(t.output_format));
-            int("source_row", up(row) as i32);
-            int("source_column", up(t.column) as i32);
-            int("target_row", 0);
-            int("source_height", up(source_height) as i32);
-            gl.bind_image_texture(0, Some(source_texture), 0, false, 0, glow::READ_ONLY, glow::RGBA8);
-            gl.bind_image_texture(1, Some(target_texture), 0, false, 0, glow::WRITE_ONLY, glow::RGBA8);
-            gl.dispatch_compute(up(t.copy.0).div_ceil(8), up(t.copy.1).div_ceil(8), 1);
-            gl.memory_barrier(glow::ALL_BARRIER_BITS);
         });
         let target = &mut self.surfaces[target];
         target.drew((0, target.height));
@@ -3911,60 +3913,10 @@ impl Gles {
                 break (memory_rows, drawing, target);
             }
         };
-        let program = match self.transfer {
-            Some(program) => program,
-            None => {
-                let worker = self.worker.clone();
-                let program = worker.run(|| self.compute(TRANSFER_SOURCE))?;
-                self.transfer = Some(program);
-                program
-            }
-        };
-        let gl = self.gl;
-        let t = t.clone();
-        // each part: its source, the source's height, and the output rows
-        // it fills, from and how many
         let (memory_rows, drawing) = ((self.surfaces[memory_rows].texture, lead), (self.surfaces[drawing].texture, size.1));
         let [(a, a_height), (b, b_height)] = if before { [memory_rows, drawing] } else { [drawing, memory_rows] };
         let split = a_height / t.scale.1;
-        let parts = [(a, a_height, 0, split), (b, b_height, split, t.copy.1 - split)];
-        let target_texture = self.surfaces[target].texture;
-        self.worker.post_keeping(move || unsafe {
-            for (source, ..) in parts {
-                flush_clears(Some(source));
-            }
-            flush_clears(Some(target_texture));
-            disturb();
-            // SAFETY: on the GL thread, every texture has immutable rgba8
-            // storage and each dispatch stays inside them
-            gl.use_program(Some(program));
-            let int = |name: &str, value: i32| gl.uniform_1_i32(gl.get_uniform_location(program, name).as_ref(), value);
-            let pair = |name: &str, x: u32, y: u32| gl.uniform_2_i32(gl.get_uniform_location(program, name).as_ref(), x as i32, y as i32);
-            pair("scale", t.scale.0, t.scale.1);
-            int("input_height", t.input_height as i32);
-            int("output_height", t.output_height as i32);
-            int("flip", 0);
-            int("input_format", format_index(t.input_format));
-            int("output_format", format_index(t.output_format));
-            int("source_row", 0);
-            int("source_column", 0);
-            gl.bind_image_texture(1, Some(target_texture), 0, false, 0, glow::WRITE_ONLY, glow::RGBA8);
-            for (source, height, first, count) in parts {
-                if count == 0 {
-                    continue;
-                }
-                pair("size", t.copy.0, count);
-                int("source_height", height as i32);
-                int("target_row", first as i32);
-                gl.bind_image_texture(0, Some(source), 0, false, 0, glow::READ_ONLY, glow::RGBA8);
-                gl.dispatch_compute(t.copy.0.div_ceil(8), count.div_ceil(8), 1);
-                gl.memory_barrier(glow::ALL_BARRIER_BITS);
-            }
-        });
-        let target = &mut self.surfaces[target];
-        target.drew((0, target.height));
-        target.screen_batch += 1;
-        self.end_batch();
+        self.run_transfer(t, vec![(a, a_height, 0, 0, split), (b, b_height, 0, split, t.copy.1 - split)], target)?;
         Ok(true)
     }
 
