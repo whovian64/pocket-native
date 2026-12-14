@@ -48,8 +48,9 @@ an RX6H. From 0.5.0 such a crash names the shader in the game's
 | Andro Dunos II | Starts | Reported: H700 (muOS), 0.4.6 | Full speed for the half minute its log covers, European version |
 | The Angry Video Game Nerd Adventures | Plays well | Reported: H700 (knulli), 0.6 test | 30 fps with no problems |
 | Animal Crossing: New Leaf | Playable | R36S, PC, reported: RG DS (Android), 0.4.6 | Tuned on the US version. A steady 30 fps on the RG DS, where its own bottom screen used to show the game's bottom screen at half the rate, fixed now. The first visit to town takes a few minutes building shaders. One report of things no longer drawing after a long session on a Mali-G31 handheld is being looked into. A rock solid 30 fps on an H700 under knulli on the 0.6 test |
-| Apollo Justice: Ace Attorney | Slow | Reported: H700 (knulli), 0.6 test | The intro videos, which can't be skipped, at about 5 fps with choppy sound, then over 20 fps in the game |
-| Art of Balance TOUCH! | Slow | Reported: H700 (knulli), 0.6 test | 10 to 15 fps in play, with choppy sound |
+| Ace Combat: Assault Horizon Legacy | Slow | Reported: RG CubeXX (knulli), 0.6.7 test | About 8 fps in play on the test. It should be faster in 0.6.7, which hasn't been tried yet |
+| Apollo Justice: Ace Attorney | Playable | Reported: H700 (knulli), 0.6 test, RG CubeXX (knulli), 0.6.7 test | Close to 30 fps on the 0.6.7 test, its intro videos too, which ran at about 5 before. Some transitions still flash white |
+| Art of Balance TOUCH! | Slow | Reported: H700 (knulli), 0.6 test, RG CubeXX (knulli), 0.6.7 test | 10 to 15 fps in play, with choppy sound. Its reflection showed the top of the screen on the 0.6.7 test, which should be fixed in 0.6.7 |
 | Attack of the Friday Monsters! A Tokyo Tale | Plays well | Reported: RG CubeXX (knulli), 0.6 tests | 60 fps. The splash video runs at about 15 fps with its sound fine. A train in the distance came and went with **Hide scenery out of view** on |
 | Azure Striker Gunvolt: Striker Pack | Plays well | Reported: RX6H, 0.2, H700 (knulli), 0.6 test | Full speed on an H700 on the 0.6 test through the first game's first level and its boss, menus included. Skipped frames in the game select menu on 0.2 |
 | Banana Bliss: Jungle Puzzles | Plays well | Reported: H700 (knulli), 0.6 test | Full speed |
