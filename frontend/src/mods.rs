@@ -1,17 +1,17 @@
 //! mods in games/<title id>/mods/, a folder each: its romfs folder laid over
-//! the game's, its code.ips patched in when the kit builds the game. A file
-//! named off in a mod's folder turns it off.
+//! the game's, its code.ips or code.bps put in the code. A file named off
+//! in a mod's folder turns it off.
 
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
-use zakuro_core::mods::{child, code_ips, root};
+use zakuro_core::mods::{child, code_patch, root};
 
 pub struct Mod {
     pub name: String,
     pub path: PathBuf,
     pub on: bool,
-    /// it has a code.ips, which a build puts in the code.
+    /// it has a code.ips or code.bps, which goes in the game's code.
     pub code: bool,
 }
 
@@ -29,8 +29,9 @@ impl Mods {
             .flatten()
             .flatten()
             .map(|entry| entry.path())
-            .filter(|path| path.is_dir() && !path.file_name().is_some_and(|name| name.to_string_lossy().starts_with('.')) && root(path).is_some())
-            .map(|path| Mod { name: path.file_name().unwrap_or_default().to_string_lossy().into_owned(), on: !path.join("off").exists(), code: root(&path).and_then(|root| code_ips(&root)).is_some(), path })
+            .filter(|path| path.is_dir() && !path.file_name().is_some_and(|name| name.to_string_lossy().starts_with('.')))
+            .filter(|path| root(path).is_some() || { log::warn!("mods: {} left out, there is no romfs folder, code.ips or code.bps in it", path.display()); false })
+            .map(|path| Mod { name: path.file_name().unwrap_or_default().to_string_lossy().into_owned(), on: !path.join("off").exists(), code: root(&path).and_then(|root| code_patch(&root)).is_some(), path })
             .collect();
         list.sort_by(|a, b| a.name.cmp(&b.name));
         Mods { folder: folder.to_string_lossy().into_owned(), list }

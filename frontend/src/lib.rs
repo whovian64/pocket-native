@@ -200,11 +200,13 @@ pub fn run(mut args: Vec<String>) {
         std::env::set_var("ZAKURO_PANEL_ROTATE", rotate);
     }
     // the mods that are on, laid over the game's RomFS
-    let mods = mods::Mods::load(&data.parent().unwrap_or(std::path::Path::new(".")).join("mods"));
-    let romfs_mods = mods.romfs();
+    let folder = data.parent().unwrap_or(std::path::Path::new("."));
+    let mods = mods::Mods::load(&folder.join("mods"));
+    let (romfs_mods, exheader) = (mods.romfs(), zakuro_core::mods::exheader(folder));
     mods::set(mods);
     let config = Config {
         romfs_mods,
+        exheader,
         recompiled: std::env::var("ZAKURO_RECOMPILED").ok().filter(|_| advanced.recompiled).map(Into::into),
         hardware_renderer: true,
         software_draws: !advanced.gpu_drawing,

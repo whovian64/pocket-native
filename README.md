@@ -296,16 +296,21 @@ other in name order, a later one's files over an earlier one's. **This
 game > Mods** turns each one on or off, from the next start of the game.
 On Android, Import mod on the game's page picks the mod's folder.
 
-A mod's `code.ips` (beside its `romfs`, or in `exefs/`) changes the
-game's code. It goes in when the game starts, with no rebuild: the parts
-it changes run interpreted and the rest stays recompiled. That's slower
-for those parts, so if a mod that changes a lot of code slows your game
-down, rebuild the game with the mod on and its code gets recompiled too,
-and so do a mod's own modules, `.cro` files in its `romfs`. Games built
-with 0.6.6 or before need one rebuild first, and say so at the start. A
-`code.ips` that doesn't fit the game, one made for another version of it
-say, is left out, and the build and `log.txt` say why, so you can send us
-that line.
+A mod's `code.ips` or `code.bps` (beside its `romfs`, or in `exefs/`)
+changes the game's code. It goes in when the game starts, with no
+rebuild: the parts it changes run interpreted and the rest stays
+recompiled. That's slower for those parts, so if a mod that changes a lot
+of code slows your game down, rebuild the game with the mod on and its
+code gets recompiled too, and so do a mod's own modules, `.cro` files in
+its `romfs`. Games built with 0.6.6 or before need one rebuild first, and
+say so at the start. A patch that doesn't fit the game, one made for
+another version of it say, is left out, and the build and `log.txt` say
+why, so you can send us that line.
+
+Mods that add a lot of code of their own come with an `exheader.bin`.
+Keep it beside the patch, the mod needs it. Their code always runs
+interpreted, a rebuild doesn't change that. If a mod comes in a folder
+per version of the game, copy only the one for yours.
 
 **amiibo.** Dumps of your own amiibo, the `.bin` files, go in an `amiibo`
 folder beside `games` (`pocket-native/amiibo/`), or Import amiibo on the

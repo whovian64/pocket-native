@@ -237,10 +237,16 @@ impl System {
         }
         drop(built);
         let mut old = vec![0; PAGE_SIZE as usize];
-        for (name, address, bytes) in segments.iter().filter_map(|segment| Some((segment.name, segment.info.address, now.get(segment.bytes(now.len()))?))) {
+        for segment in &segments {
+            let (name, address, mut place) = (segment.name, segment.info.address, segment.bytes(now.len()));
             if name == ".data" && !starting {
                 continue;
             }
+            // a mod's own code is after .data, in what its exheader calls .bss
+            if name == ".data" && title.laid_out() {
+                place.end = now.len();
+            }
+            let Some(bytes) = now.get(place) else { continue };
             for (index, page) in bytes.chunks(old.len()).enumerate() {
                 let at = address + (index * old.len()) as u32;
                 self.memory.read_bytes_quiet(at, &mut old[..page.len()]);

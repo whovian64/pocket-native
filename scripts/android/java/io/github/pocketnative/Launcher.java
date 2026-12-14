@@ -819,7 +819,7 @@ public final class Launcher extends Activity {
             prefs().edit().putString("mod_for", game.getPath()).apply();
             startActivityForResult(new Intent(Intent.ACTION_OPEN_DOCUMENT_TREE), IMPORT_MOD);
         }), across());
-        page.addView(help("A mod folder with a romfs folder or code.ips inside."));
+        page.addView(help("A mod folder with a romfs folder, code.ips or code.bps inside."));
         page.addView(button("Import save", v -> {
             if (gameProcess() != 0) {
                 Toast.makeText(this, "Close the game first", Toast.LENGTH_LONG).show();
@@ -1432,7 +1432,7 @@ public final class Launcher extends Activity {
             String last = path.substring(path.lastIndexOf('/') + 1);
             pack |= last.matches("tex1_[0-9]+x[0-9]+_.*\\.png");
             boolean romfs = path.startsWith("romfs/") || path.contains("/romfs/");
-            mod |= romfs || last.equals("code.ips");
+            mod |= romfs || last.equals("code.ips") || last.equals("code.bps");
             if (!romfs && last.matches(".*\\.(exe|dll|bat|cmd|ps1|vbs|com|scr|msi|jar|sh)")) {
                 continue;
             }
@@ -1440,7 +1440,7 @@ public final class Launcher extends Activity {
             total += Math.max(file.size, 0);
         }
         if (!mod) {
-            return pack ? "That's a texture pack, use Import texture pack" : "No romfs folder or code.ips in that folder";
+            return pack ? "That's a texture pack, use Import texture pack" : "No romfs folder, code.ips or code.bps in that folder";
         }
         String id = DocumentsContract.getTreeDocumentId(tree);
         String name = id.substring(Math.max(id.lastIndexOf('/'), id.lastIndexOf(':')) + 1);
