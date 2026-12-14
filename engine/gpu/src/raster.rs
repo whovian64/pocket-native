@@ -1661,7 +1661,8 @@ fn drawn_texture<M: GpuMemory>(registers: &[u32], memory: &M, unit: usize) -> Op
     (width != 0 && height != 0 && address != 0).then(|| DrawnTexture { addr: memory.translate(address), width, height, format })
 }
 
-/// the guest memory a texture unit reads, when it is on.
+/// the guest memory a texture unit reads, when it is on, the smaller sizes
+/// of its texture with it: Fire Emblem Awakening draws those too.
 #[cfg(feature = "gles")]
 fn texture_range<M: GpuMemory>(registers: &[u32], memory: &M, unit: usize) -> Option<(u32, u32)> {
     if registers[REG_TEXTURE_CONFIG] & (1 << unit) == 0 {
@@ -1676,8 +1677,9 @@ fn texture_range<M: GpuMemory>(registers: &[u32], memory: &M, unit: usize) -> Op
     if width == 0 || height == 0 || address == 0 {
         return None;
     }
-    let bits = width as u64 * height as u64 * format.bits_per_pixel() as u64;
-    Some((memory.translate(address), bits.div_ceil(8) as u32))
+    let levels = level_count(registers, base, width, height);
+    let (.., len) = texture_levels(format, width, height, levels + 1).last()?;
+    Some((memory.translate(address), len as u32))
 }
 
 /// where and how depth testing reads/writes, or None when disabled.
