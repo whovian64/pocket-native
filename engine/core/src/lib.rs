@@ -75,6 +75,9 @@ pub struct Config {
     pub exheader: Option<(String, std::path::PathBuf)>,
     /// local wireless and where it goes, switched off when none.
     pub wireless: Option<wireless::Settings>,
+    /// the address this console keeps, what tells it from other consoles,
+    /// the one fixed console when none.
+    pub identity: Option<wireless::Mac>,
 }
 
 impl Default for Config {
@@ -98,6 +101,7 @@ impl Default for Config {
             romfs_mods: Vec::new(),
             exheader: None,
             wireless: None,
+            identity: None,
         }
     }
 }

@@ -246,6 +246,7 @@ pub fn run(mut args: Vec<String>) {
         clock: std::env::var("ZAKURO_CLOCK").ok().and_then(|v| v.parse().ok()),
         play_coins: settings.play_coins.unwrap_or(zakuro_core::services::fs::FIRST_PLAY_COINS),
         wireless: wireless(&mut settings, &settings_path),
+        identity: settings.wireless_mac.as_deref().and_then(zakuro_core::wireless::parse_mac),
         ..Config::default()
     };
     // the play coins every game shares once the menu set them
