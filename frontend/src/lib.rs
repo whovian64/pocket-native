@@ -934,7 +934,10 @@ pub fn run(mut args: Vec<String>) {
             // then on can differ, as hung Dragon Quest VII
             let faults = zakuro_core::memory::fastmem::FAULTS.load(std::sync::atomic::Ordering::Relaxed);
             if faults != counted_faults {
-                log::warn!("the game touched {faults} pages with nothing mapped so far, each given a blank page");
+                let faulted = &zakuro_core::memory::fastmem::FAULTED;
+                let pages = &faulted[counted_faults.min(faulted.len())..faults.min(faulted.len())];
+                let pages: Vec<String> = pages.iter().map(|page| format!("{:08X}", page.load(std::sync::atomic::Ordering::Relaxed))).collect();
+                log::warn!("the game touched {faults} pages with nothing mapped so far, each given a blank page{}", if pages.is_empty() { String::new() } else { format!(": {}", pages.join(" ")) });
                 counted_faults = faults;
             }
             (counted, rendered, since) = (0, 0, Instant::now());
