@@ -284,6 +284,22 @@ impl Cheats {
         (std::mem::take(&mut self.changed) && self.live).then(|| CodeMods::new(self.patches.clone(), &self.list, &self.code))
     }
 
+    /// the cheats that are on, run once. what they put in the code is left
+    /// to the build where the engine can't change it: the game started with
+    /// what its build has, and the rest would go in half, its words read as
+    /// data and not as code.
+    fn run(&self, space: &mut dyn Space, pad: u32) {
+        for cheat in self.list.iter().filter(|cheat| cheat.enabled) {
+            if self.live {
+                cheats::run(&cheat.lines, space, pad);
+                continue;
+            }
+            let built: Vec<usize> = cheats::fixed_writes(&cheat.lines).into_iter().filter(|(_, address, _)| self.code.contains(address)).map(|(line, ..)| line).collect();
+            let rest: Vec<(u32, u32)> = cheat.lines.iter().enumerate().filter(|(line, _)| !built.contains(line)).map(|(_, &line)| line).collect();
+            cheats::run(&rest, space, pad);
+        }
+    }
+
     /// a cheat on or off, in its file at once.
     pub fn switch(&mut self, index: usize) {
         let Some(cheat) = self.list.get_mut(index) else { return };
@@ -427,9 +443,7 @@ pub fn set(cheats: Cheats) {
 
 /// the cheats that are on, run once, pad the buttons held as HID gives them.
 pub fn run(space: &mut dyn Space, pad: u32) {
-    for cheat in lock().list.iter().filter(|cheat| cheat.enabled) {
-        cheats::run(&cheat.lines, space, pad);
-    }
+    lock().run(space, pad);
 }
 
 #[cfg(test)]
@@ -475,6 +489,30 @@ mod tests {
         other.found(&[], &[], &code[4..]);
         assert_eq!(other.list.iter().map(|cheat| cheat.name.as_str()).collect::<Vec<_>>(), ["Mine"]);
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    /// a build the engine can't change the code of keeps what the build put
+    /// in it, the cheat's other writes still go in; one it can takes both.
+    #[test]
+    fn code_writes_are_left_to_the_build_unless_the_code_changes_live() {
+        struct Flat(Vec<u8>);
+        impl Space for Flat {
+            fn read(&mut self, addr: u32, out: &mut [u8]) {
+                let at = addr as usize - 0x0010_0000;
+                out.copy_from_slice(&self.0[at..at + out.len()]);
+            }
+            fn write(&mut self, addr: u32, data: &[u8]) {
+                let at = addr as usize - 0x0010_0000;
+                self.0[at..at + data.len()].copy_from_slice(data);
+            }
+        }
+        let cheat = Cheat { name: "both".into(), enabled: true, lines: vec![(0x0010_0000, 1), (0x0010_1000, 2)], ..Cheat::default() };
+        for live in [false, true] {
+            let cheats = Cheats { live, code: 0x0010_0000..0x0010_1000, list: vec![cheat.clone()], ..Cheats::NONE };
+            let mut space = Flat(vec![0; 0x2000]);
+            cheats.run(&mut space, 0);
+            assert_eq!((space.0[0], space.0[0x1000]), (live as u8, 2));
+        }
     }
 
     /// cheats.txt and the switches in the game's settings go into the
