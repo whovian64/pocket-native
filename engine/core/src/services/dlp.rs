@@ -125,7 +125,10 @@ pub struct DlpState {
 }
 
 pub fn handle(system: &mut System, buffer: &CommandBuffer, header: Header, service: &str) -> bool {
-    if !uds::open_link(system) {
+    // whether the title is a child and whether an update is due need no
+    // radio, the console answers them with wireless off too
+    let radio = service != "dlp:SRVR" || !matches!(header.command_id(), 0x000E | 0x0010);
+    if radio && !uds::open_link(system) {
         // wireless switched off, which the offline reply says
         return false;
     }
@@ -982,6 +985,15 @@ mod tests {
         assert_eq!(guest.request(0x000C, &[], 0)[1] >> 24, COMPLETE);
         assert_eq!(guest.request(0x000F, &[], 0)[1..4], [0x6867_6665, 0x6C6B_6A69, 0x6D]);
         assert_eq!(host.request(0x000B, &[16, 0, 0], 0)[1], 0, "the clients went on to the title's network");
+    }
+
+    #[test]
+    fn a_title_learns_it_is_no_child_with_wireless_off() {
+        let (mut system, buffer) = system_with_thread();
+        system.kernel.program_id = TITLE;
+        buffer.set(&mut system.memory, 0, Header::new(0x000E, 0, 0).0);
+        handle_request(&mut system, Target::service("dlp:SRVR".into(), 0));
+        assert_eq!((buffer.get(&mut system.memory, 1), buffer.get(&mut system.memory, 2)), (0, 0));
     }
 
     #[test]
