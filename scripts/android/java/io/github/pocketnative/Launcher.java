@@ -3068,7 +3068,7 @@ public final class Launcher extends Activity {
     /** Settings, the list of its pages, or the one named. */
     private void showSettings(String name) {
         int y = tab == SETTINGS && name != null && name.equals(category) ? settingsPage.getScrollY() : 0;
-        Category shown = null;
+        Category shown = KEYBOARD.equals(name) ? new Category(KEYBOARD, "", this::keyboard) : null;
         for (Category each : categories()) {
             if (each.name.equals(name)) {
                 shown = each;
@@ -3083,7 +3083,7 @@ public final class Launcher extends Activity {
                 page.addView(row(each.name, each.about, v -> showSettings(each.name)));
             }
         } else {
-            page.addView(title(shown.name, v -> showSettings(null)));
+            page.addView(title(shown.name, v -> showSettings(KEYBOARD.equals(name) ? "Device" : null)));
             shown.fill.fill(page);
         }
         settingsPage.removeAllViews();
@@ -3160,6 +3160,7 @@ public final class Launcher extends Activity {
                 new String[] {"On", "Off"}, "false".equals(setting("touch_controls", "true")) ? 1 : 0, true,
                 which -> putSetting("touch_controls", which == 0 ? "true" : "false")));
         page.addView(help("To move and size them, Edit touch controls is in the menu in game, the Menu button or Back, for the way the phone is held then."));
+        page.addView(button(KEYBOARD, v -> showSettings(KEYBOARD)), across());
         page.addView(heading("Graphics"));
         boolean turnip = turnip();
         boolean vulkan = Drivers.vulkan(this, turnip);
@@ -3198,6 +3199,149 @@ public final class Launcher extends Activity {
             page.addView(help(added ? "Remove a driver you added." : "No drivers added yet."));
         }
         page.addView(note("Changes take effect the next time a game starts. More settings are in the menu in game."));
+    }
+
+    private static final String KEYBOARD = "Keyboard keys";
+
+    /** the inputs a keyboard's keys press, by keyboard.txt's names and the page's. */
+    private static final String[] INPUTS = {"A", "B", "X", "Y", "L", "R", "ZL", "ZR", "Start", "Select",
+            "Up", "Down", "Left", "Right", "CircleUp", "CircleDown", "CircleLeft", "CircleRight", "Menu"};
+    private static final String[] INPUT_NAMES = {"A", "B", "X", "Y", "L", "R", "ZL", "ZR", "Start", "Select",
+            "D-pad up", "D-pad down", "D-pad left", "D-pad right",
+            "Circle Pad up", "Circle Pad down", "Circle Pad left", "Circle Pad right", "Menu"};
+
+    /** keycode and input without the file, as the game takes them then. */
+    private static final int[][] KEYBOARD_DEFAULTS = {
+            {android.view.KeyEvent.KEYCODE_A, 0}, {android.view.KeyEvent.KEYCODE_S, 1},
+            {android.view.KeyEvent.KEYCODE_Z, 2}, {android.view.KeyEvent.KEYCODE_X, 3},
+            {android.view.KeyEvent.KEYCODE_Q, 4}, {android.view.KeyEvent.KEYCODE_W, 5},
+            {android.view.KeyEvent.KEYCODE_1, 6}, {android.view.KeyEvent.KEYCODE_2, 7},
+            {android.view.KeyEvent.KEYCODE_M, 8}, {android.view.KeyEvent.KEYCODE_ENTER, 8},
+            {android.view.KeyEvent.KEYCODE_N, 9},
+            {android.view.KeyEvent.KEYCODE_DPAD_UP, 10}, {android.view.KeyEvent.KEYCODE_DPAD_DOWN, 11},
+            {android.view.KeyEvent.KEYCODE_DPAD_LEFT, 12}, {android.view.KeyEvent.KEYCODE_DPAD_RIGHT, 13}};
+
+    private File keyboardFile() {
+        return new File(new File(getFilesDir(), "config"), "keyboard.txt");
+    }
+
+    /** keycode to input, the file's or the defaults. */
+    private java.util.TreeMap<Integer, Integer> keyboardKeys() {
+        java.util.TreeMap<Integer, Integer> keys = new java.util.TreeMap<>();
+        File file = keyboardFile();
+        if (!file.exists()) {
+            for (int[] pair : KEYBOARD_DEFAULTS) {
+                keys.put(pair[0], pair[1]);
+            }
+            return keys;
+        }
+        try {
+            for (String line : new String(java.nio.file.Files.readAllBytes(file.toPath()), StandardCharsets.UTF_8).split("\n")) {
+                String[] parts = line.split("=", 2);
+                int input = parts.length == 2 ? java.util.Arrays.asList(INPUTS).indexOf(parts[1].trim()) : -1;
+                if (input >= 0 && parts[0].trim().matches("\\d{1,9}")) {
+                    keys.put(Integer.parseInt(parts[0].trim()), input);
+                }
+            }
+        } catch (IOException ignored) {
+        }
+        return keys;
+    }
+
+    private void saveKeyboard(java.util.TreeMap<Integer, Integer> keys) {
+        StringBuilder text = new StringBuilder();
+        for (int input = 0; input < INPUTS.length; input++) {
+            for (java.util.Map.Entry<Integer, Integer> key : keys.entrySet()) {
+                if (key.getValue() == input) {
+                    text.append(key.getKey()).append('=').append(INPUTS[input]).append('\n');
+                }
+            }
+        }
+        File file = keyboardFile();
+        file.getParentFile().mkdirs();
+        try (FileOutputStream out = new FileOutputStream(file)) {
+            out.write(text.toString().getBytes(StandardCharsets.UTF_8));
+        } catch (IOException error) {
+            Toast.makeText(this, "Could not save the setting: " + error.getMessage(), Toast.LENGTH_LONG).show();
+        }
+    }
+
+    private static String keyName(int code) {
+        switch (code) {
+            case android.view.KeyEvent.KEYCODE_DPAD_UP:
+                return "Up arrow";
+            case android.view.KeyEvent.KEYCODE_DPAD_DOWN:
+                return "Down arrow";
+            case android.view.KeyEvent.KEYCODE_DPAD_LEFT:
+                return "Left arrow";
+            case android.view.KeyEvent.KEYCODE_DPAD_RIGHT:
+                return "Right arrow";
+            case android.view.KeyEvent.KEYCODE_ESCAPE:
+                return "Esc";
+            default:
+                String words = android.view.KeyEvent.keyCodeToString(code).replaceFirst("^KEYCODE_", "").replace('_', ' ').toLowerCase(java.util.Locale.ROOT);
+                return words.isEmpty() ? "?" : Character.toUpperCase(words.charAt(0)) + words.substring(1);
+        }
+    }
+
+    /** from a keyboard, not a gamepad, whose keys come with the keyboard's bit too. */
+    private static boolean typed(android.view.KeyEvent event) {
+        int source = event.getSource();
+        return (source & 0x100) != 0 && (source & 0x400) == 0;
+    }
+
+    private void keyboard(LinearLayout page) {
+        java.util.TreeMap<Integer, Integer> keys = keyboardKeys();
+        for (int i = 0; i < INPUTS.length; i++) {
+            int input = i;
+            List<String> names = new ArrayList<>();
+            for (java.util.Map.Entry<Integer, Integer> key : keys.entrySet()) {
+                if (key.getValue() == input) {
+                    names.add(keyName(key.getKey()));
+                }
+            }
+            if (INPUTS[i].equals("Menu")) {
+                names.add(keyName(android.view.KeyEvent.KEYCODE_ESCAPE));
+            }
+            LinearLayout line = new LinearLayout(this);
+            line.setOrientation(LinearLayout.HORIZONTAL);
+            line.setGravity(Gravity.CENTER_VERTICAL);
+            line.setPadding(dp(16), dp(12), dp(16), 0);
+            line.addView(text(INPUT_NAMES[i], 17, Color.WHITE), new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1));
+            line.addView(button(names.isEmpty() ? "None" : String.join(", ", names), v -> pressKey(keys, input)), new LinearLayout.LayoutParams(dp(160), dp(48)));
+            page.addView(line);
+        }
+        page.addView(button("Reset to defaults", v -> {
+            keyboardFile().delete();
+            showSettings(KEYBOARD);
+        }), across());
+        page.addView(note("Changes take effect the next time a game starts."));
+    }
+
+    /** the next key from a keyboard onto the input, taken off any other; Back or Esc cancels. */
+    private void pressKey(java.util.TreeMap<Integer, Integer> keys, int input) {
+        AlertDialog dialog = new AlertDialog.Builder(this).setTitle("Press a key").setMessage(INPUT_NAMES[input])
+                .setNegativeButton("Cancel", null).create();
+        dialog.setOnKeyListener((shown, code, event) -> {
+            if (code == android.view.KeyEvent.KEYCODE_ESCAPE) {
+                if (event.getAction() == android.view.KeyEvent.ACTION_UP) {
+                    dialog.cancel();
+                }
+                return true;
+            }
+            if (!typed(event) || event.isSystem() || android.view.KeyEvent.isGamepadButton(code) || code == android.view.KeyEvent.KEYCODE_UNKNOWN) {
+                return false;
+            }
+            if (event.getAction() == android.view.KeyEvent.ACTION_DOWN && event.getRepeatCount() == 0) {
+                keys.values().removeIf(each -> each == input);
+                keys.put(code, input);
+                saveKeyboard(keys);
+                dialog.dismiss();
+                showSettings(KEYBOARD);
+            }
+            return true;
+        });
+        dialog.show();
     }
 
     /** an added driver gone, picked from a list and asked about first; the built-in one stays. */
@@ -3582,7 +3726,7 @@ public final class Launcher extends Activity {
         if (tab == GAMES && shownGame != null && gamePart != null) {
             showGame(shownGame, null);
         } else if (tab == SETTINGS && category != null) {
-            showSettings(null);
+            showSettings(KEYBOARD.equals(category) ? "Device" : null);
         } else if (tab != GAMES || shownGame != null) {
             shownGame = null;
             showTab(GAMES);

@@ -18,10 +18,13 @@
 #![cfg(target_os = "android")]
 
 mod builder;
+mod keys;
 
+use std::collections::HashMap;
 use std::ffi::c_void;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU8, Ordering};
+use std::sync::OnceLock;
 use std::time::Duration;
 
 use android_activity::input::{Axis, InputEvent, KeyAction, Keycode, MotionAction};
@@ -49,6 +52,7 @@ fn android_main(app: AndroidApp) {
     let data = folder.join("data");
     let _ = std::fs::create_dir_all(&data);
     let _ = std::fs::create_dir_all(own.join("config"));
+    let _ = KEYBOARD.set(keys::read(&own.join("config").join("keyboard.txt")));
     set_up(&own, &folder, &data);
     unpack_drivers(&app, &own);
     std::panic::set_hook(Box::new(|info| {
@@ -284,10 +288,23 @@ fn unpack(app: &AndroidApp, dir: &str, names: &[&str], to: &Path) -> Result<(), 
 fn handle(event: &InputEvent, pad: &std::sync::Mutex<Pad>, size: (i32, i32)) -> InputStatus {
     match event {
         InputEvent::KeyEvent(key) => {
-            let Some(code) = button(key.key_code()) else { return InputStatus::Unhandled };
+            let Some(code) = button(key.key_code(), key.source().into()) else { return InputStatus::Unhandled };
             let mut pad = pad.lock().unwrap();
             // a phone's own back and menu keys leave the touch controls up
             pad.pad_used |= !matches!(key.key_code(), Keycode::Back | Keycode::Menu);
+            // the circle pad's keys push the left stick all the way
+            if let Some(way) = input::LEFT_STICK.iter().position(|&stick| stick == code) {
+                let bit = 1 << way;
+                let held = match key.action() {
+                    KeyAction::Down => KEY_STICK.fetch_or(bit, Ordering::Relaxed) | bit,
+                    KeyAction::Up => KEY_STICK.fetch_and(!bit, Ordering::Relaxed) & !bit,
+                    _ => KEY_STICK.load(Ordering::Relaxed),
+                };
+                let push = |less: u8, more: u8| (i32::from(held & more != 0) - i32::from(held & less != 0)) * STICK as i32;
+                pad.axes[0] = push(4, 8);
+                pad.axes[1] = push(1, 2);
+                return InputStatus::Handled;
+            }
             match key.action() {
                 KeyAction::Down => {
                     pad.keys.insert(code);
@@ -333,8 +350,10 @@ fn handle(event: &InputEvent, pad: &std::sync::Mutex<Pad>, size: (i32, i32)) -> 
                     (axis(Axis::Z), axis(Axis::Rz))
                 };
                 pad.pad_used |= [Axis::X, Axis::Y, Axis::HatX, Axis::HatY].iter().any(|&moved| axis(moved).abs() > 0.5);
-                pad.axes[0] = (axis(Axis::X) * STICK) as i32;
-                pad.axes[1] = (axis(Axis::Y) * STICK) as i32;
+                if KEY_STICK.load(Ordering::Relaxed) == 0 {
+                    pad.axes[0] = (axis(Axis::X) * STICK) as i32;
+                    pad.axes[1] = (axis(Axis::Y) * STICK) as i32;
+                }
                 pad.axes[3] = (right_x * STICK) as i32;
                 pad.axes[4] = (right_y * STICK) as i32;
                 // triggers and a d-pad that come as axes, as buttons
@@ -366,8 +385,26 @@ fn handle(event: &InputEvent, pad: &std::sync::Mutex<Pad>, size: (i32, i32)) -> 
 /// longer let go of keys the d-pad holds.
 static HATS_AS_KEYS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
-/// an Android key as the R36S numbers it, which the frontend goes by.
-fn button(key: Keycode) -> Option<u16> {
+/// the circle pad's keys held, up, down, left and right's bits.
+static KEY_STICK: AtomicU8 = AtomicU8::new(0);
+
+/// a keyboard's keys, keycode and input, read as the game starts.
+static KEYBOARD: OnceLock<HashMap<u32, usize>> = OnceLock::new();
+
+/// what each of keys::INPUTS presses.
+const PRESSES: [u16; 19] = [A, B, X, Y, L1, R1, L2, R2, START, SELECT, UP, DOWN, LEFT, RIGHT, input::LEFT_STICK[0], input::LEFT_STICK[1], input::LEFT_STICK[2], input::LEFT_STICK[3], FN];
+
+/// AINPUT_SOURCE_KEYBOARD's and AINPUT_SOURCE_GAMEPAD's own bits.
+const KEYBOARD_SOURCE: u32 = 0x100;
+const GAMEPAD_SOURCE: u32 = 0x400;
+
+/// an Android key as the R36S numbers it, which the frontend goes by: a
+/// gamepad's as it is, a keyboard's as the Keyboard keys page has it.
+fn button(key: Keycode, source: u32) -> Option<u16> {
+    let typed = source & KEYBOARD_SOURCE != 0 && source & GAMEPAD_SOURCE == 0;
+    if matches!(key, Keycode::DpadUp | Keycode::DpadDown | Keycode::DpadLeft | Keycode::DpadRight) {
+        HATS_AS_KEYS.store(true, Ordering::Relaxed);
+    }
     let code = match key {
         Keycode::ButtonA => A,
         Keycode::ButtonB => B,
@@ -383,27 +420,11 @@ fn button(key: Keycode) -> Option<u16> {
         Keycode::ButtonStart => START,
         // Back too, which a phone has in place of FN
         Keycode::ButtonMode | Keycode::Menu | Keycode::Back | Keycode::Escape => FN,
-        // a keyboard's, laid out as Citra's and Azahar's, its arrows coming as the d-pad
-        Keycode::A => A,
-        Keycode::S => B,
-        Keycode::Z => X,
-        Keycode::X => Y,
-        Keycode::Q => L1,
-        Keycode::W => R1,
-        Keycode::Keycode1 => L2,
-        Keycode::Keycode2 => R2,
-        Keycode::M | Keycode::Enter => START,
-        Keycode::N => SELECT,
-        Keycode::DpadUp | Keycode::DpadDown | Keycode::DpadLeft | Keycode::DpadRight => {
-            HATS_AS_KEYS.store(true, Ordering::Relaxed);
-            match key {
-                Keycode::DpadUp => UP,
-                Keycode::DpadDown => DOWN,
-                Keycode::DpadLeft => LEFT,
-                _ => RIGHT,
-            }
-        }
-        _ => return None,
+        Keycode::DpadUp if !typed => UP,
+        Keycode::DpadDown if !typed => DOWN,
+        Keycode::DpadLeft if !typed => LEFT,
+        Keycode::DpadRight if !typed => RIGHT,
+        _ => return KEYBOARD.get_or_init(keys::defaults).get(&u32::from(key)).map(|&input| PRESSES[input]),
     };
     Some(code)
 }
