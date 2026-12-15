@@ -164,6 +164,38 @@ pub fn beacon_wlan_comm_id(beacon: &[u8]) -> Option<u32> {
     None
 }
 
+/// the network a beacon is of, as a scan finds it, and the nodes in it.
+pub fn beacon_network(from: Mac, channel: u8, beacon: &[u8]) -> Option<(Vec<u8>, Vec<NodeInfo>)> {
+    let mut network = vec![0u8; NETWORK_INFO_SIZE];
+    network[network::HOST_MAC..network::HOST_MAC + 6].copy_from_slice(&from);
+    network[network::CHANNEL] = channel;
+    let (mut found, mut first, mut second) = (false, Vec::new(), Vec::new());
+    let mut at = 12;
+    while at + 2 <= beacon.len() {
+        let (tag, length) = (beacon[at], beacon[at + 1] as usize);
+        let body = beacon.get(at + 2..at + 2 + length)?;
+        if tag == TAG_VENDOR && body.len() >= 4 && body[..3] == NINTENDO_OUI {
+            match body[3] {
+                OUI_NETWORK_INFO if body.len() > 0x33 => {
+                    network[network::OUI..network::OUI + 0x1F].copy_from_slice(&body[..0x1F]);
+                    let size = (body[0x33] as usize).min(APPLICATION_DATA_SIZE).min(body.len() - 0x34);
+                    network[network::APPLICATION_DATA_SIZE] = size as u8;
+                    network[network::APPLICATION_DATA..network::APPLICATION_DATA + size].copy_from_slice(&body[0x34..0x34 + size]);
+                    found = true;
+                }
+                OUI_ENCRYPTED_0 => first = body.to_vec(),
+                OUI_ENCRYPTED_1 => second = body.to_vec(),
+                _ => {}
+            }
+        }
+        at += 2 + length;
+    }
+    found.then(|| {
+        let nodes = beacon_nodes(&network, &first, &second);
+        (network, nodes)
+    })
+}
+
 /// the nodes in the encrypted tags of a beacon, each from the tag's OUI
 /// on, of the network a title found.
 pub fn beacon_nodes(network: &[u8], first: &[u8], second: &[u8]) -> Vec<NodeInfo> {

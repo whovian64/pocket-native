@@ -15,17 +15,17 @@ use crate::System;
 use zakuro_common::result::{Level, Module, ResultCode, Summary};
 
 const NOT_CONNECTED: u32 = 3;
-const HOST: u32 = 6;
-const CONNECTING: u32 = 7;
-const CLIENT: u32 = 9;
+pub(crate) const HOST: u32 = 6;
+pub(crate) const CONNECTING: u32 = 7;
+pub(crate) const CLIENT: u32 = 9;
 const SPECTATOR: u32 = 10;
 const ESTABLISHED: u32 = 1;
 const LOST: u32 = 4;
 
-const CLIENT_CONNECTION: u8 = 1;
+pub(crate) const CLIENT_CONNECTION: u8 = 1;
 const SPECTATOR_CONNECTION: u8 = 2;
-const HOST_NODE: u16 = 1;
-const EVERY_NODE: u16 = 0xFFFF;
+pub(crate) const HOST_NODE: u16 = 1;
+pub(crate) const EVERY_NODE: u16 = 0xFFFF;
 const DEFAULT_CHANNEL: u8 = 11;
 const MAX_SEND: usize = 0x5C6;
 const MAX_BEACONS: usize = 15;
@@ -121,6 +121,9 @@ pub struct UdsState {
     /// data frames sent and taken in, told every so often.
     traffic: (u64, u64),
     next_report: u64,
+    /// the data Download Play takes in for itself, by who sent it, on any
+    /// channel, a host's broadcasts heard before joining as well.
+    pub(crate) tap: Option<VecDeque<(Mac, u8, u16, Vec<u8>)>>,
 }
 
 impl UdsState {
@@ -192,7 +195,7 @@ pub fn configure(system: &mut System, wireless: Option<wireless::Settings>) {
 
 /// opens the link the first time a title asks for local wireless, none
 /// with it off or when the device has no network to open one on.
-fn open_link(system: &mut System) -> bool {
+pub(crate) fn open_link(system: &mut System) -> bool {
     if system.services.uds.link.is_some() {
         return true;
     }
@@ -238,12 +241,7 @@ pub fn handle(system: &mut System, buffer: &CommandBuffer, header: Header) -> bo
         }
         // Shutdown
         0x0003 => {
-            leave(system, false);
-            let uds = &mut system.services.uds;
-            uds.initialized = false;
-            uds.status = ConnectionStatus::default();
-            uds.memory = None;
-            uds.beacons.clear();
+            shutdown(system);
             buffer.reply(&mut system.memory, command, &[]);
         }
         // BeginHostingNetwork(passphrase size, network, passphrase) and the
@@ -504,7 +502,7 @@ fn signal_status(system: &mut System) {
     }
 }
 
-fn initialize_state(system: &mut System, mut me: NodeInfo, memory: u32) {
+pub(crate) fn initialize_state(system: &mut System, mut me: NodeInfo, memory: u32) {
     // a console that never set up friends has no seed, and titles that
     // tell their players apart by it would take two such for one. its
     // address stands in, as Azahar does for Luigi's Mansion
@@ -524,7 +522,16 @@ fn initialize_state(system: &mut System, mut me: NodeInfo, memory: u32) {
     log::info!("nwm::UDS: local wireless on as {}", wireless::mac_string(&mac));
 }
 
-fn begin_hosting(system: &mut System, info: &[u8]) {
+pub(crate) fn shutdown(system: &mut System) {
+    leave(system, false);
+    let uds = &mut system.services.uds;
+    uds.initialized = false;
+    uds.status = ConnectionStatus::default();
+    uds.memory = None;
+    uds.beacons.clear();
+}
+
+pub(crate) fn begin_hosting(system: &mut System, info: &[u8]) {
     let mac = system.services.uds.mac();
     let now = system.cpu.cycles;
     let uds = &mut system.services.uds;
@@ -556,7 +563,7 @@ fn begin_hosting(system: &mut System, info: &[u8]) {
     beacon(system);
 }
 
-fn connect(system: &mut System, buffer: &CommandBuffer, command: u16, info: &[u8], connection: u8) {
+pub(crate) fn connect(system: &mut System, buffer: &CommandBuffer, command: u16, info: &[u8], connection: u8) {
     let now = system.cpu.cycles;
     let uds = &mut system.services.uds;
     let mut network = vec![0u8; frames::NETWORK_INFO_SIZE];
@@ -594,7 +601,7 @@ fn finish_connecting(system: &mut System, result: u32) {
 
 /// leaves the network, a client telling its host, a host its clients;
 /// lost for one whose host went away.
-fn leave(system: &mut System, lost: bool) {
+pub(crate) fn leave(system: &mut System, lost: bool) {
     let uds = &mut system.services.uds;
     let was = uds.status.status;
     match was {
@@ -639,7 +646,7 @@ fn unbind(system: &mut System, id: u32) {
     }
 }
 
-fn eject(system: &mut System, node: u16) -> u32 {
+pub(crate) fn eject(system: &mut System, node: u16) -> u32 {
     let uds = &mut system.services.uds;
     let Some((&mac, _)) = uds.stations.iter().find(|(_, station)| station.connected && station.id == node && !station.spectator) else {
         return NOT_FOUND;
@@ -649,7 +656,7 @@ fn eject(system: &mut System, node: u16) -> u32 {
     0
 }
 
-fn send_to(system: &mut System, dest: u16, channel: u8, data: &[u8], size: usize, flags: u8) -> u32 {
+pub(crate) fn send_to(system: &mut System, dest: u16, channel: u8, data: &[u8], size: usize, flags: u8) -> u32 {
     let uds = &mut system.services.uds;
     if !matches!(uds.status.status, HOST | CLIENT) {
         return NOT_AUTHORIZED;
@@ -714,6 +721,23 @@ fn scan(system: &mut System, size: usize, only: Mac, comm: u32) -> Vec<u8> {
     out[4..8].copy_from_slice(&total.to_le_bytes());
     out[8..12].copy_from_slice(&count.to_le_bytes());
     out
+}
+
+/// the beacons heard since the last look, for Download Play's own scan.
+pub(crate) fn take_beacons(system: &mut System) -> Vec<Frame> {
+    poll(system);
+    system.services.uds.beacons.drain(..).collect()
+}
+
+/// the status, this console's node and the nodes in the network, a bit
+/// each.
+pub(crate) fn membership(system: &System) -> (u32, u16, u16) {
+    let status = &system.services.uds.status;
+    (status.status, status.node_id, status.bitmask)
+}
+
+pub(crate) fn node(system: &System, id: u16) -> Option<NodeInfo> {
+    system.services.uds.nodes.iter().find(|node| node.id == id && id != 0).copied()
 }
 
 fn beacon(system: &mut System) {
@@ -936,6 +960,16 @@ fn station_left(system: &mut System, mac: Mac) {
 
 fn secure_data(system: &mut System, frame: &Frame) {
     let uds = &mut system.services.uds;
+    if let (Some(tap), Some((header, payload))) = (&mut uds.tap, frames::parse_data(&frame.data)) {
+        let me = uds.status.node_id;
+        let connected = matches!(uds.status.status, HOST | CLIENT | SPECTATOR);
+        if !header.management && (header.dest == EVERY_NODE || connected && header.dest == me) && (!connected || header.src != me) {
+            tap.push_back((frame.from, header.channel, header.src, payload.to_vec()));
+            if tap.len() > 256 {
+                tap.pop_front();
+            }
+        }
+    }
     if !uds.connected() {
         return;
     }
