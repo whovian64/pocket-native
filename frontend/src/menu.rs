@@ -8,6 +8,7 @@ use std::time::{Duration, Instant};
 use crate::font::{rgba, Canvas};
 use crate::input::{self, Shortcut, A, B, DOWN, FN, LEFT, MAPPED, RIGHT, UP, X};
 use crate::profile::Profile;
+use zakuro_core::services::dlp::{Download, Session};
 use zakuro_core::wireless::{mac_string, parse_mac, Found, Mac};
 use crate::settings::{defaults, Advanced, Aspect, Buttons, Corner, Crashed, Cursor, Dpad, GameSettings, Invert, Key, Layout, Power, Renderer, RightStick, Rotation, Settings, Speed, Stick, Stretch, CRASHED_NOTE};
 
@@ -65,6 +66,10 @@ enum Field {
     Favorited,
     Kick,
     Block,
+    Session(usize),
+    NoSessions,
+    Joining,
+    Leave,
     Identity,
     Rotation,
     FrameCap,
@@ -200,6 +205,7 @@ enum Page {
     Mods,
     Filters,
     Player,
+    DownloadPlay,
 }
 
 impl Page {
@@ -212,6 +218,7 @@ impl Page {
             Page::Adding => Page::Cheats,
             Page::Filters => Page::Settings,
             Page::Player => Page::Multiplayer,
+            Page::DownloadPlay => Page::DownloadPlay,
             _ => Page::Main,
         }
     }
@@ -239,6 +246,7 @@ impl Page {
             Page::Mods => ("Mods", "This game"),
             Page::Filters => ("Filter", "Settings"),
             Page::Player => ("Player", "Multiplayer"),
+            Page::DownloadPlay => ("Download Play", ""),
         }
     }
 }
@@ -246,7 +254,7 @@ impl Page {
 impl Field {
     /// picked with A rather than changed with left and right.
     fn action(self) -> bool {
-        matches!(self, Field::Resume | Field::Reset | Field::Quit | Field::Restart | Field::Compatible | Field::Defaults | Field::Back | Field::EditControls | Field::EditLayout | Field::BuiltIn(_) | Field::Filter(_) | Field::AboveFilters | Field::NoFilters | Field::SetDefault | Field::Name | Field::Open(_) | Field::Unmap | Field::Import | Field::NoCheats | Field::Shortcut(_) | Field::Unbind | Field::Add | Field::Adding(_) | Field::NotCode(_) | Field::Save | Field::Edit | Field::ImportDriver | Field::WirelessStatus | Field::Peer(_) | Field::AddPeer | Field::Identity | Field::Found(_) | Field::NoPlayers | Field::Favorite(_) | Field::Blocked(_) | Field::Player | Field::Invite | Field::Favorited | Field::Kick | Field::Block)
+        matches!(self, Field::Resume | Field::Reset | Field::Quit | Field::Restart | Field::Compatible | Field::Defaults | Field::Back | Field::EditControls | Field::EditLayout | Field::BuiltIn(_) | Field::Filter(_) | Field::AboveFilters | Field::NoFilters | Field::SetDefault | Field::Name | Field::Open(_) | Field::Unmap | Field::Import | Field::NoCheats | Field::Shortcut(_) | Field::Unbind | Field::Add | Field::Adding(_) | Field::NotCode(_) | Field::Save | Field::Edit | Field::ImportDriver | Field::WirelessStatus | Field::Peer(_) | Field::AddPeer | Field::Identity | Field::Found(_) | Field::NoPlayers | Field::Favorite(_) | Field::Blocked(_) | Field::Player | Field::Invite | Field::Favorited | Field::Kick | Field::Block | Field::Session(_) | Field::NoSessions | Field::Joining | Field::Leave)
     }
 }
 
@@ -269,6 +277,9 @@ pub enum Action {
     TypeCheats,
     /// a player asked to play this game, or sent out of its network.
     Invite(Mac),
+    /// a Download Play session to join, by its host.
+    Join(Mac),
+    Leave,
     Kick(Mac),
 }
 
@@ -457,6 +468,16 @@ fn every(page: Page, profile: &Profile, settings: &Settings) -> Vec<(&'static st
             let in_room = picked.as_ref().is_some_and(|(mac, _)| WIRELESS.lock().unwrap_or_else(PoisonError::into_inner).room.contains(mac));
             let fields = [Some(Field::Player), near.then_some(Field::Invite), Some(Field::Favorited), (hosting && in_room).then_some(Field::Kick), Some(Field::Block)];
             vec![("", fields.into_iter().flatten().collect()), back]
+        }
+        Page::DownloadPlay => {
+            let download = DOWNLOAD.lock().unwrap_or_else(PoisonError::into_inner);
+            match download.state {
+                Download::Searching | Download::Lost => {
+                    let sessions: Vec<Field> = (0..download.sessions.len()).map(Field::Session).collect();
+                    vec![("Nearby", if sessions.is_empty() { vec![Field::NoSessions] } else { sessions }), ("", vec![Field::Quit])]
+                }
+                _ => vec![("", vec![Field::Joining, Field::Leave]), ("", vec![Field::Quit])],
+            }
         }
         Page::Controls => vec![
             ("", vec![Field::Open(Page::Buttons), Field::Open(Page::Sticks), Field::Open(Page::Shortcuts), Field::Buttons]),
@@ -720,6 +741,24 @@ fn label(field: Field, settings: &Settings, game: &GameSettings, profile: &Profi
         Field::Invite => ("Invite", String::new()),
         Field::Favorited => ("Favorite", if chosen().is_some_and(|(mac, _)| settings.favorites.iter().any(|player| player.id == mac_string(&mac))) { "Yes" } else { "No" }.into()),
         Field::Kick => ("Kick", String::new()),
+        Field::Session(index) => {
+            return match DOWNLOAD.lock().unwrap_or_else(PoisonError::into_inner).sessions.get(index) {
+                Some((session, true)) => (session.title.clone(), session.player.clone()),
+                Some((session, false)) => (session.title.clone(), "Not built".into()),
+                None => Default::default(),
+            };
+        }
+        Field::NoSessions => ("Nobody is hosting", String::new()),
+        Field::Joining => {
+            let download = DOWNLOAD.lock().unwrap_or_else(PoisonError::into_inner);
+            let state = match download.state {
+                Download::Joining => "Joining",
+                Download::Joined => "Waiting for the host",
+                _ => "Starting",
+            };
+            return (download.joined.clone(), state.into());
+        }
+        Field::Leave => ("Leave", String::new()),
         Field::Block => ("Block", String::new()),
         Field::AddPeer => ("Add player", String::new()),
         Field::Identity => ("This device", settings.wireless_mac.as_deref().map_or("", |mac| mac.get(9..).unwrap_or(mac)).into()),
@@ -939,7 +978,7 @@ fn change(field: Field, by: isize, settings: &mut Settings, game: &mut GameSetti
             crate::cheats::lock().import();
         }
         Field::NoCheats | Field::NoMods | Field::Add | Field::Adding(_) | Field::NotCode(_) | Field::Save | Field::Edit | Field::ImportDriver | Field::WirelessStatus | Field::Peer(_) | Field::AddPeer => {}
-        Field::Found(_) | Field::NoPlayers | Field::Favorite(_) | Field::Blocked(_) | Field::Player | Field::Invite | Field::Kick => {}
+        Field::Found(_) | Field::NoPlayers | Field::Favorite(_) | Field::Blocked(_) | Field::Player | Field::Invite | Field::Kick | Field::Session(_) | Field::NoSessions | Field::Joining | Field::Leave => {}
         Field::Resume | Field::Reset | Field::Quit | Field::Restart | Field::Back | Field::EditControls | Field::EditLayout | Field::AboveFilters | Field::NoFilters | Field::Name | Field::Open(_) | Field::Layer | Field::Shortcut(_) => {}
     }
     settings.keep_screens(game);
@@ -1009,6 +1048,10 @@ fn help(field: Field, profile: &Profile) -> &str {
         Field::Invite => "Asks them to play this game.",
         Field::Favorited => "Keeps them in Favorites.",
         Field::Kick => "Sends them out of your game.",
+        Field::Session(_) => "Hosting Download Play. A to join.",
+        Field::NoSessions => "Games hosting Download Play show up here.",
+        Field::Joining => "The game starts when the host starts it.",
+        Field::Leave => "Back to the list.",
         Field::Block => "They can't see or join your games.",
         Field::AddPeer => "An address broadcasts don't reach, like 192.168.1.20.",
         Field::Identity => "This device's address in local play. A makes a new one.",
@@ -1038,7 +1081,7 @@ fn help(field: Field, profile: &Profile) -> &str {
             Page::Sticks => "Stick assignment, invert and dead zone.",
             Page::Shortcuts => "Shortcuts for the menu, quitting, screens, sticks and fast forward.",
             Page::Cheats => "Turn cheats on or off, or import more.",
-            Page::Adding | Page::Player => "",
+            Page::Adding | Page::Player | Page::DownloadPlay => "",
             Page::Mods => "Turn mods on or off.",
             Page::Filters => "A look for the screens, or one of your own.",
         },
@@ -1183,6 +1226,26 @@ pub fn set_wireless(activity: zakuro_core::services::uds::Activity, mut found: V
     changed
 }
 
+static DOWNLOAD: Mutex<DownloadPlay> = Mutex::new(DownloadPlay { state: Download::Searching, sessions: Vec::new(), joined: String::new() });
+
+#[derive(PartialEq)]
+struct DownloadPlay {
+    state: Download,
+    /// the sessions found, each with whether its child is built here.
+    sessions: Vec<(Session, bool)>,
+    joined: String,
+}
+
+/// where Download Play is and what it found; true when it changed, for the
+/// menu to be drawn again.
+pub fn set_download(state: Download, sessions: Vec<(Session, bool)>, joined: &str) -> bool {
+    let now = DownloadPlay { state, sessions, joined: joined.to_owned() };
+    let mut download = DOWNLOAD.lock().unwrap_or_else(PoisonError::into_inner);
+    let changed = *download != now;
+    *download = now;
+    changed
+}
+
 /// the player the player page is about, by address and name.
 static PLAYER: Mutex<Option<(Mac, String)>> = Mutex::new(None);
 
@@ -1240,6 +1303,11 @@ fn play_coins(settings: &Settings) -> u16 {
 
 impl Menu {
     /// opens on the paused page, on Resume unless it was closed there.
+    /// Download Play's own page, the app's only one.
+    pub fn download_play(&mut self) {
+        (self.open, self.page, self.cursor, self.confirm, self.said) = (true, Page::DownloadPlay, 0, None, None);
+    }
+
     pub fn show(&mut self) {
         if self.page != Page::Main {
             self.cursor = 0;
@@ -1371,7 +1439,7 @@ impl Menu {
                 self.open = false;
                 Action::EditLayout
             }
-            Field::Reset | Field::Quit | Field::Restart | Field::Peer(_) | Field::Identity if self.confirm != Some(self.cursor) => {
+            Field::Reset | Field::Quit | Field::Restart | Field::Peer(_) | Field::Identity if self.confirm != Some(self.cursor) && self.page != Page::DownloadPlay => {
                 self.confirm = Some(self.cursor);
                 Action::Redraw
             }
@@ -1426,6 +1494,15 @@ impl Menu {
                 Action::Changed
             }
             Field::Quit => Action::Quit,
+            Field::Session(index) => match DOWNLOAD.lock().unwrap_or_else(PoisonError::into_inner).sessions.get(index) {
+                Some((session, true)) => Action::Join(session.host),
+                Some(_) => {
+                    self.said = Some("Build this game to play it here");
+                    Action::Redraw
+                }
+                None => Action::None,
+            },
+            Field::Leave => Action::Leave,
             // the cheats added go above, the cursor stays on the import
             Field::Import => {
                 change(field, 1, settings, game, profile);
@@ -1584,14 +1661,16 @@ impl Menu {
         let state = if self.page == Page::Buttons && self.all_games { "All games" } else { state };
         canvas.text(BIG, heading, x0 + 14.0, y0 + 7.0, rgba(TEXT, 255), false);
         let mut left = x0 + 14.0 + canvas.measure(BIG, heading) + 16.0;
-        if self.page == Page::Main {
+        if matches!(self.page, Page::Main | Page::DownloadPlay) {
             let version = concat!("v", env!("CARGO_PKG_VERSION"));
             canvas.text(SMALL, version, left - 8.0, y0 + 9.0, rgba(DIM, 255), false);
             left += canvas.measure(SMALL, version);
         }
         let state = format!(" · {state}");
         let title = shortened(canvas, SMALL, title, x1 - 14.0 - left - canvas.measure(SMALL, &state));
-        canvas.text(SMALL, &format!("{title}{state}"), x1 - 14.0, y0 + 9.0, rgba(DIM, 255), true);
+        if self.page != Page::DownloadPlay {
+            canvas.text(SMALL, &format!("{title}{state}"), x1 - 14.0, y0 + 9.0, rgba(DIM, 255), true);
+        }
 
         // the headings and fields from the top of the list, scrolled to keep
         // the selected field in view
@@ -1978,6 +2057,31 @@ mod tests {
         press(&mut menu, A, &mut settings, &mut game, &profile);
         assert!(settings.blocked.is_empty());
         set_wireless(zakuro_core::services::uds::Activity::Off, Vec::new(), Vec::new(), &settings);
+    }
+
+    /// Download Play's page: a session whose game is built joined, one not
+    /// built only said, and Leave once joined.
+    #[test]
+    fn download_play_joins_a_built_game_and_leaves() {
+        let (mut settings, mut game, profile) = (Settings::default(), GameSettings::default(), Profile::default());
+        let host = [0x40, 0xF4, 0x07, 1, 2, 3];
+        let session = |child| Session { host, child, title: "MARIO KART 7".into(), player: "Stephen".into() };
+        set_download(Download::Searching, vec![(session(0x0004_0001_0003_0800), true), (session(0x0004_0001_0003_0900), false)], "");
+        let mut menu = Menu::default();
+        menu.download_play();
+        assert_eq!(menu.page, Page::DownloadPlay);
+        assert_eq!(label(Field::Session(1), &settings, &game, &profile), ("MARIO KART 7".into(), "Not built".into()));
+        menu.cursor = 1;
+        assert!(!matches!(press(&mut menu, A, &mut settings, &mut game, &profile), Action::Join(_)));
+        assert_eq!(menu.said, Some("Build this game to play it here"));
+        menu.cursor = 0;
+        assert!(matches!(press(&mut menu, A, &mut settings, &mut game, &profile), Action::Join(mac) if mac == host));
+        set_download(Download::Joined, Vec::new(), "MARIO KART 7");
+        assert_eq!(fields(menu.page, &profile, &settings)[..2], [Field::Joining, Field::Leave]);
+        assert_eq!(label(Field::Joining, &settings, &game, &profile), ("MARIO KART 7".into(), "Waiting for the host".into()));
+        menu.cursor = 1;
+        assert!(matches!(press(&mut menu, A, &mut settings, &mut game, &profile), Action::Leave));
+        set_download(Download::Searching, Vec::new(), "");
     }
 
     /// a layout or filter picked is the game's own, a new default leaves

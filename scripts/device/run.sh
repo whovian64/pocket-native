@@ -6,6 +6,8 @@
 dir="$(cd "$(dirname "$0")" && pwd)"
 game="$dir/games/$1"
 rom="${2:-$game/game.3ds}"
+# Download Play's folder has no game of its own, its children are in it
+[ -e "$rom" ] || rom="$game"
 data="$game/data"
 mkdir -p "$data" "$dir/config"
 
@@ -50,6 +52,16 @@ cd "$game"
 while true; do
     "$dir/pocket-native" "$rom" > "$data/log.txt" 2>&1
     status=$?
+    # Download Play started a child, which plays from its own folder
+    if [ $status -eq 4 ] && [ -f "$game/next" ]; then
+        next="$game/$(cat "$game/next")"
+        rm -f "$game/next"
+        game="$next" rom="$next/game.3ds" data="$next/data"
+        mkdir -p "$data"
+        export ZAKURO_DATA="$data" ZAKURO_RECOMPILED="$game/title.so" ZAKURO_SHADER_MANIFEST="$data/shaders.txt" ZAKURO_VERTEX_LIST="$game/vertex/vertex.txt"
+        cd "$game"
+        continue
+    fi
     [ $status -eq 3 ] || break
 done
 if [ $status -ne 0 ]; then

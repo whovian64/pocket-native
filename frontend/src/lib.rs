@@ -53,6 +53,12 @@ use crate::settings::{Advanced, Cursor, Dpad, GameSettings, Layout, Power, Right
 
 /// the exit code that asks the launcher to start the game again.
 const RESET: i32 = 3;
+/// Download Play started a child, which its folder's next names.
+const NEXT: i32 = 4;
+
+/// Download Play, which has local wireless on for itself.
+const DOWNLOAD_PLAY_NAME: &str = "Download Play";
+static DOWNLOAD_PLAY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 const PANEL: (u32, u32) = (640, 480);
 
 /// takes up the game's options: the draws they leave out, on top of
@@ -112,7 +118,7 @@ fn tailnet() -> Option<Vec<std::net::IpAddr>> {
 /// ZAKURO_WIRELESS_PORT and ZAKURO_WIRELESS_PEERS for tests. the device's
 /// address is made once and kept with the settings.
 fn wireless(settings: &mut Settings, path: &std::path::Path, game: &str) -> Option<zakuro_core::wireless::Settings> {
-    let on = std::env::var("ZAKURO_WIRELESS").map_or(settings.local_wireless, |value| value != "0");
+    let on = std::env::var("ZAKURO_WIRELESS").map_or(settings.local_wireless, |value| value != "0") || DOWNLOAD_PLAY.load(std::sync::atomic::Ordering::Relaxed);
     if let Some(wireless) = WIRELESS.get() {
         wireless(on);
     }
@@ -206,7 +212,13 @@ pub fn run(mut args: Vec<String>) {
         eprintln!("usage: pocket-native <rom>, or pocket-native --probe <rom> [frames]");
         std::process::exit(2);
     };
+    // Download Play's folder in place of a game, the children it can start in it
+    let download_play = std::path::Path::new(&path).is_dir();
     let data = PathBuf::from(std::env::var_os("ZAKURO_DATA").unwrap_or_else(|| ".".into()));
+    // a child Download Play started, where its host is
+    let rebooted: Option<[u8; 16]> = std::fs::read(data.join("wireless-reboot")).ok().and_then(|info| info.try_into().ok());
+    let _ = std::fs::remove_file(data.join("wireless-reboot"));
+    DOWNLOAD_PLAY.store(download_play || rebooted.is_some(), std::sync::atomic::Ordering::Relaxed);
     let game_path = data.join("settings.toml");
     let mut game: GameSettings = settings::load(&game_path);
     // a game made only for Europe or Australia starts on a console of its own
@@ -290,7 +302,7 @@ pub fn run(mut args: Vec<String>) {
         // takes it, so that a scripted run meets the same encounters
         clock: std::env::var("ZAKURO_CLOCK").ok().and_then(|v| v.parse().ok()),
         play_coins: settings.play_coins.unwrap_or(zakuro_core::services::fs::FIRST_PLAY_COINS),
-        wireless: wireless(&mut settings, &settings_path, &game_name(&profile, title_id_of(&path))),
+        wireless: wireless(&mut settings, &settings_path, &if download_play { DOWNLOAD_PLAY_NAME.to_owned() } else { game_name(&profile, title_id_of(&path)) }),
         identity: settings.wireless_mac.as_deref().and_then(zakuro_core::wireless::parse_mac),
         ..Config::default()
     };
@@ -299,13 +311,21 @@ pub fn run(mut args: Vec<String>) {
         Some(coins) => zakuro_core::services::fs::set_play_coins(&data, coins),
         None => menu::set_play_coins(zakuro_core::services::fs::play_coins(&data)),
     }
-    let mut system = match loader::load(&path, config) {
-        Ok(system) => system,
-        Err(error) => {
-            eprintln!("failed to load {path}: {error}");
-            std::process::exit(1);
+    let mut system = if download_play {
+        loader::empty(config)
+    } else {
+        match loader::load(&path, config) {
+            Ok(system) => system,
+            Err(error) => {
+                eprintln!("failed to load {path}: {error}");
+                std::process::exit(1);
+            }
         }
     };
+
+    if let Some(info) = rebooted {
+        system.services.apt.wireless_reboot = info;
+    }
 
     // a Citra or Azahar texture pack in the game's data folder, what the pack
     // puts in load/textures/<title id>/
@@ -319,7 +339,7 @@ pub fn run(mut args: Vec<String>) {
     }
 
     let title_id = system.title.as_ref().map_or(0, |title| title.program_id());
-    let title = game_name(&profile, title_id);
+    let title = if download_play { DOWNLOAD_PLAY_NAME.to_owned() } else { game_name(&profile, title_id) };
     log::info!("Pocket Native {}, {title}, {} options", env!("CARGO_PKG_VERSION"), profile.options.len());
     let base_drops = std::env::var("ZAKURO_DROP_DRAWS").unwrap_or_default();
     apply_options(&mut system, &game, &profile, &base_drops);
@@ -404,6 +424,11 @@ pub fn run(mut args: Vec<String>) {
 
     let font = Font::load();
     let mut menu = Menu::default();
+    let mut joined: Option<zakuro_core::services::dlp::Session> = None;
+    if download_play {
+        zakuro_core::services::dlp::search(&mut system);
+        menu.download_play();
+    }
     let mut overlay: Option<Arc<Overlay>> = None;
     let mut controls = touch::Controls::load();
     let mut arranging: Option<layout::Editor> = None;
@@ -724,9 +749,13 @@ pub fn run(mut args: Vec<String>) {
 
         if menu.open || tapped {
             let action = if !menu.open {
-                menu.show();
+                if download_play {
+                    menu.download_play();
+                } else {
+                    menu.show();
+                }
                 Action::Redraw
-            } else if tapped {
+            } else if tapped && !download_play {
                 menu.open = false;
                 Action::Resume
             } else {
@@ -742,6 +771,16 @@ pub fn run(mut args: Vec<String>) {
                 }
                 Action::Kick(mac) => {
                     zakuro_core::services::uds::kick(&mut system, mac);
+                    menu_drawn = false;
+                }
+                Action::Join(host) => {
+                    joined = zakuro_core::services::dlp::sessions(&system).into_iter().find(|session| session.host == host);
+                    zakuro_core::services::dlp::join(&mut system, host);
+                    menu_drawn = false;
+                }
+                Action::Leave => {
+                    joined = None;
+                    zakuro_core::services::dlp::search(&mut system);
                     menu_drawn = false;
                 }
                 Action::Changed => {
@@ -815,6 +854,35 @@ pub fn run(mut args: Vec<String>) {
                     continue;
                 }
                 Action::Quit => break,
+            }
+            // Download Play's session goes on under its page, and once the host
+            // begins, the child it joined for starts
+            if download_play {
+                use zakuro_core::services::dlp::{self, Download};
+                system.run_frame();
+                let folder = std::path::Path::new(&path);
+                let state = dlp::download(&system);
+                let child = |id: u64| folder.join(format!("{id:016X}"));
+                if let (Download::Begun(info), Some(session)) = (state, &joined) {
+                    let (data, next) = (child(session.child).join("data"), format!("{:016X}", session.child));
+                    match std::fs::create_dir_all(&data).and_then(|()| std::fs::write(data.join("wireless-reboot"), info)).and_then(|()| std::fs::write(folder.join("next"), next)) {
+                        Ok(()) => {
+                            log::info!("Download Play starts the child of {}", session.title);
+                            exit_code = NEXT;
+                            break;
+                        }
+                        Err(error) => log::warn!("Download Play can't start the child: {error}"),
+                    }
+                }
+                if state == Download::Lost {
+                    joined = None;
+                    dlp::search(&mut system);
+                }
+                let sessions = dlp::sessions(&system).into_iter().map(|session| {
+                    let built = child(session.child).join("game.3ds").is_file();
+                    (session, built)
+                });
+                menu_drawn &= !menu::set_download(state, sessions.collect(), joined.as_ref().map_or("", |session| session.title.as_str()));
             }
             if menu.open && wireless_checked.elapsed() >= Duration::from_secs(1) {
                 wireless_checked = Instant::now();
@@ -1222,7 +1290,7 @@ pub fn run(mut args: Vec<String>) {
     if let Some(probe) = probe {
         let code = probe.report(&mut system, &path, title_id, !profile.name.is_empty(), frame_number, stopped);
         system.stop_gpu();
-        std::process::exit(code);
+        std::process::exit(if exit_code == NEXT { NEXT } else { code });
     }
     // what the game did with the play coins, for the next one
     if settings.play_coins.is_some() {
