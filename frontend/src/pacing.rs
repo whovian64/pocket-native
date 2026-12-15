@@ -44,10 +44,39 @@ pub fn fast_speed(setting: u32) -> Option<f64> {
     (setting != UNLIMITED).then_some(setting.clamp(2, 4) as f64)
 }
 
-/// the game's speed with frame interpolation off and the cap at 60 or more,
-/// fast enough that a 30 fps game makes as many pictures as the cap shows.
-pub fn to_cap(cap: u32, interpolation: bool) -> Option<f64> {
-    (!interpolation && (60..=120).contains(&cap)).then_some(cap as f64 / 30.0)
+/// whether the game goes as fast as the cap: frame interpolation off and the
+/// cap at 60 or more.
+pub fn to_cap(cap: u32, interpolation: bool) -> bool {
+    !interpolation && (60..=120).contains(&cap)
+}
+
+/// the game's speed for its pictures to come as often as the cap shows them,
+/// from the vblanks it takes a picture, counted every so many frames: a 30
+/// fps game twice as fast at 60, a 60 fps one as it is. it goes faster only
+/// from its own speed, where what it takes a picture is its own.
+pub struct ToCap {
+    pub speed: f64,
+    from: (u64, u64),
+}
+
+impl Default for ToCap {
+    fn default() -> Self {
+        ToCap { speed: 1.0, from: (0, 0) }
+    }
+}
+
+impl ToCap {
+    pub fn window(&mut self, frame: u64, pictures: u64, cap: u32) {
+        let (frames, made) = (frame.saturating_sub(self.from.0), pictures.saturating_sub(self.from.1));
+        self.from = (frame, pictures);
+        if made == 0 || frames == 0 {
+            return;
+        }
+        let speed = (cap as f64 * (frames as f64 / made as f64).round().max(1.0) / 60.0).clamp(1.0, 4.0);
+        if speed < self.speed || self.speed == 1.0 {
+            self.speed = speed;
+        }
+    }
 }
 
 /// the speeds the menu steps through.
@@ -91,6 +120,23 @@ impl Skipping {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_game_goes_as_fast_as_the_cap_shows_its_pictures() {
+        let mut to_cap = ToCap::default();
+        to_cap.window(60, 30, 60);
+        assert_eq!(to_cap.speed, 2.0);
+        // a loading screen going faster doesn't make it faster still
+        to_cap.window(120, 33, 60);
+        assert_eq!(to_cap.speed, 2.0);
+        // a menu at 60 fps at its own speed
+        to_cap.window(180, 93, 60);
+        assert_eq!(to_cap.speed, 1.0);
+        to_cap.window(240, 113, 60);
+        assert_eq!(to_cap.speed, 3.0);
+        to_cap.window(300, 143, 120);
+        assert_eq!(to_cap.speed, 3.0);
+    }
 
     #[test]
     fn caps_above_60_need_the_display() {

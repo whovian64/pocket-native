@@ -404,7 +404,7 @@ pub fn run(mut args: Vec<String>) {
     if let Some(on) = &to_cap_on {
         log::info!("switch: the game goes as fast as the frame cap with interpolation off ({})", on.to_string_lossy());
     }
-    let (mut pinned, mut vblank_rate) = (false, 1.0);
+    let (mut pinned, mut vblank_rate, mut to_cap_speed, mut console) = (None, 1.0, pacing::ToCap::default(), 0.0f64);
     let (mut ran, mut last_speed) = (0u32, 100u32);
     // the seconds a frame takes going as fast as it goes
     let mut fast_frame = 1.0 / 60.0;
@@ -777,9 +777,16 @@ pub fn run(mut args: Vec<String>) {
         held = keys.clone();
 
         // fast forward makes the frames that much shorter, or none at all
-        let to_cap = pacing::to_cap(game.frame_cap(&settings), settings.interpolation).filter(|_| to_cap_on.is_some());
-        if to_cap.is_some() != pinned {
-            (fast, pinned) = (to_cap.map(|_| (Instant::now(), pacing::Skipping::default())), to_cap.is_some());
+        let wanted = to_cap_on.is_some() && pacing::to_cap(game.frame_cap(&settings), settings.interpolation);
+        if wanted && frame_number.is_multiple_of(60) {
+            to_cap_speed.window(frame_number, system.top_pictures(), game.frame_cap(&settings));
+        }
+        let to_cap = Some(to_cap_speed.speed).filter(|&speed| wanted && speed > 1.0);
+        if to_cap != pinned {
+            if to_cap.is_some() != pinned.is_some() {
+                fast = to_cap.map(|_| (Instant::now(), pacing::Skipping::default()));
+            }
+            pinned = to_cap;
             if vblanks_only {
                 vblank_rate = to_cap.unwrap_or(1.0);
                 system.set_vblanks(60.0 * vblank_rate);
@@ -863,13 +870,14 @@ pub fn run(mut args: Vec<String>) {
             }
         }
         let input = if probe.is_some() && script.is_empty() {
-            InputState { buttons: probe::Probe::buttons((frame_number as f64 / vblank_rate) as u64), ..Default::default() }
+            InputState { buttons: probe::Probe::buttons(console as u64), ..Default::default() }
         } else if script.is_empty() {
             InputState { buttons, circle_x, circle_y, c_stick_x, c_stick_y, touch: touching.then_some((cursor.0 as u16, cursor.1 as u16)), tilt, motion: motion.filter(|_| tilt == (0.0, 0.0)), blow: !hotkeys.holding() && input::blowing(&game_keys, &settings, &game.buttons) }
         } else {
-            scripted_input(&script, (frame_number as f64 / vblank_rate) as u64)
+            scripted_input(&script, console as u64)
         };
         let pad = input.buttons.bits();
+        console += 1.0 / vblank_rate;
         system.set_input(input);
         // a cheat that writes into the code switched in the menu
         let switched = cheats::lock().changed_code();
@@ -927,7 +935,7 @@ pub fn run(mut args: Vec<String>) {
         let audio = system.take_audio();
         // going fast, runs of frames' sound go out and the frames between are
         // left out, the sound as long as the time that went
-        let kept = pinned && vblanks_only || fast.as_mut().is_none_or(|(since, skipping)| skipping.keep(since.elapsed().as_secs_f64()));
+        let kept = pinned.is_some() && vblanks_only || fast.as_mut().is_none_or(|(since, skipping)| skipping.keep(since.elapsed().as_secs_f64()));
         if !audio.is_empty() && probe.is_none() && kept {
             let _ = sound.send(audio);
         }
