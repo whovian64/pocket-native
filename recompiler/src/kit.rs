@@ -10,6 +10,10 @@ use crate::decrypt::{self, Keys};
 
 /// where the system font and the Mii placeholder come from, Azahar's
 /// open-source archives as C headers.
+/// Download Play's folder among the games, the children it hands out built
+/// in it.
+pub const DOWNLOAD_PLAY: &str = "download-play";
+
 const FONT_URL: &str = "https://raw.githubusercontent.com/azahar-emu/azahar/c9e1e946a0b5d30a58ae14dee83c1f203a49622d/externals/open_source_archives/include/shared_font.app.romfs.h";
 const MII_URL: &str = "https://raw.githubusercontent.com/azahar-emu/azahar/c9e1e946a0b5d30a58ae14dee83c1f203a49622d/externals/open_source_archives/include/mii.app.romfs.h";
 
@@ -68,7 +72,81 @@ pub fn run(kit: &Kit, events: &(dyn Fn(Event) + Sync)) -> Result<(), String> {
     let (most, gave_way) = (crate::compile::MOST_AT_ONCE.load(std::sync::atomic::Ordering::Relaxed), crate::compile::GAVE_WAY.load(std::sync::atomic::Ordering::Relaxed));
     events(Event::Note(format!("compiled in {} s, at most {most} at once, {gave_way} gave way for memory", start.elapsed().as_secs())));
     events(Event::Built { library: prepared.library.clone(), took: start.elapsed() });
-    finish(kit, &prepared, events)
+    // what the game hands out through Download Play, built after it as a
+    // game of its own
+    let keys = kit.keys.map(decrypt::load_keys).transpose()?;
+    let child = if is_child(&prepared.id) { Ok(None) } else { child_of(&prepared.game, kit.work, keys.as_ref()) };
+    finish(kit, &prepared, events)?;
+    match child {
+        Ok(Some(child)) => {
+            let built = run(&Kit { rom: &child, game_only: true, ..*kit }, events);
+            let _ = std::fs::remove_file(&child);
+            if let Err(error) = built {
+                events(Event::Note(format!("== its Download Play child didn't build: {error}")));
+            }
+        }
+        Ok(None) => {}
+        Err(error) => events(Event::Note(format!("== its Download Play child is left out: {error}"))),
+    }
+    Ok(())
+}
+
+/// a title Download Play hands out.
+fn is_child(id: &str) -> bool {
+    id.starts_with("00040001")
+}
+
+/// where a game goes, a Download Play child in Download Play's own folder.
+fn folder(kit: &Kit, id: &str) -> PathBuf {
+    let games = kit.out.join("Pocket Native").join("pocket-native").join("games");
+    if is_child(id) {
+        games.join(DOWNLOAD_PLAY).join(id)
+    } else {
+        games.join(id)
+    }
+}
+
+/// the child a card hands out through Download Play, decrypted into the
+/// work folder.
+fn child_of(game: &Path, work: &Path, keys: Option<&Keys>) -> Result<Option<PathBuf>, String> {
+    let Some(cia) = child_cia(game)? else { return Ok(None) };
+    let (packed, child) = (work.join("child.cia"), work.join("child.cci"));
+    std::fs::write(&packed, cia).map_err(|e| format!("{}, {e}", packed.display()))?;
+    let decrypted = decrypt::decrypt(&packed, &child, keys);
+    let _ = std::fs::remove_file(&packed);
+    decrypted.map(|()| Some(child))
+}
+
+/// the .cia in the RomFS of a card's third partition, Download Play's child.
+fn child_cia(game: &Path) -> Result<Option<Vec<u8>>, String> {
+    use std::io::{Read, Seek, SeekFrom};
+    let at = |error: std::io::Error| format!("{}, {error}", game.display());
+    let mut file = std::fs::File::open(game).map_err(at)?;
+    let mut read = |offset: u64, size: usize| -> Result<Vec<u8>, String> {
+        let mut bytes = vec![0u8; size];
+        file.seek(SeekFrom::Start(offset)).and_then(|_| file.read_exact(&mut bytes)).map_err(at)?;
+        Ok(bytes)
+    };
+    let word = |bytes: &[u8], at: usize| u32::from_le_bytes(bytes[at..at + 4].try_into().unwrap()) as u64;
+    let card = read(0, 0x200)?;
+    if &card[0x100..0x104] != b"NCSD" || word(&card, 0x134) == 0 {
+        return Ok(None);
+    }
+    let unit = 0x200u64 << card[0x18E];
+    let partition = word(&card, 0x130) * unit;
+    let ncch = read(partition, 0x200)?;
+    if &ncch[0x100..0x104] != b"NCCH" || ncch[0x18F] & 4 == 0 {
+        return Err("its Download Play child is still encrypted".to_owned());
+    }
+    let (romfs, size) = (partition + word(&ncch, 0x1B0) * unit, (word(&ncch, 0x1B4) * unit) as usize);
+    let ivfc = read(romfs, 0x60)?;
+    if &ivfc[..4] != b"IVFC" {
+        return Ok(None);
+    }
+    let block = 1u64 << word(&ivfc, 0x4C);
+    let level3 = (0x60 + word(&ivfc, 8)).div_ceil(block) * block;
+    let data = read(romfs + level3, size.saturating_sub(level3 as usize))?;
+    Ok(romfs_files(&data).into_iter().find(|(name, _)| name.to_ascii_lowercase().ends_with(".cia")).map(|(_, cia)| cia.to_vec()))
 }
 
 /// what prepare leaves for the compile and finish: the game unpacked, its
@@ -126,12 +204,13 @@ pub fn prepare(kit: &Kit, events: &(dyn Fn(Event) + Sync)) -> Result<Prepared, S
     let name = std::fs::read_to_string(kit.kit.join("titles").join(&id).join("profile.toml"))
         .ok()
         .and_then(|profile| profile.lines().find_map(|line| line.strip_prefix("name = \"")?.strip_suffix('"').map(str::to_owned)));
-    say(format!("== {id} {}", name.as_deref().unwrap_or("(no profile yet)")));
+    let unnamed = if is_child(&id) { "Download Play" } else { "(no profile yet)" };
+    say(format!("== {id} {}", name.as_deref().unwrap_or(unnamed)));
 
     say("== recompiling the game for the handheld".to_owned());
     // the places the handheld ran the interpreter at, for the build to take,
     // and none of this PC's own
-    let folder = kit.out.join("Pocket Native").join("pocket-native").join("games").join(&id);
+    let folder = folder(kit, &id);
     let played = folder.join("title.hints");
     std::env::set_var("RECOMP_HINTS", &played);
     if std::fs::metadata(&played).is_ok_and(|meta| meta.len() > 0) {
@@ -159,7 +238,7 @@ pub fn finish(kit: &Kit, prepared: &Prepared, events: &(dyn Fn(Event) + Sync)) -
     let keys = kit.keys.map(decrypt::load_keys).transpose()?;
     let top = kit.out.join("Pocket Native");
     let pn = top.join("pocket-native");
-    let games = pn.join("games").join(id);
+    let games = folder(kit, id);
 
     say("== finding the game's shaders".to_owned());
     // the title's own list first, with what the handheld built while it
@@ -169,7 +248,7 @@ pub fn finish(kit: &Kit, prepared: &Prepared, events: &(dyn Fn(Event) + Sync)) -
     let mut lists = Vec::new();
     if kit.precache {
         let mut own = titles.join(&id).join("shaders.txt");
-        let played = pn.join("games").join(&id).join("data").join("shaders.txt");
+        let played = games.join("data").join("shaders.txt");
         let learned = kit.work.join(format!("played-{id}.txt"));
         let _ = std::fs::remove_file(&learned);
         let learning = played.is_file().then(|| std::panic::catch_unwind(|| crate::precache::learn_into(&game, &played, &learned)));
@@ -239,11 +318,19 @@ pub fn finish(kit: &Kit, prepared: &Prepared, events: &(dyn Fn(Event) + Sync)) -
         .unwrap_or_default();
     let named: String = name.replace(": ", " - ").chars().filter(|c| !"\\/:*?\"<>|'!$`".contains(*c)).collect();
     let named = if named.trim().is_empty() { id.clone() } else { named.trim().to_owned() };
-    let script = format!("#!/bin/bash\nexec \"$(dirname \"$0\")/pocket-native/run.sh\" {id}\n");
+    // a child has no launcher of its own, Download Play starts it
+    let (named, target) = if is_child(id) {
+        let shown = pn.join("games").join(DOWNLOAD_PLAY).join("name.txt");
+        std::fs::write(&shown, "Download Play\n").map_err(|e| at(&shown, e))?;
+        ("Download Play".to_owned(), DOWNLOAD_PLAY.to_owned())
+    } else {
+        (named, id.clone())
+    };
+    let script = format!("#!/bin/bash\nexec \"$(dirname \"$0\")/pocket-native/run.sh\" {target}\n");
     // two games of one name, a USA and a European copy, each keep their own
     let mut launcher = top.join(format!("{named}.sh"));
-    if std::fs::read(&launcher).is_ok_and(|other| !String::from_utf8_lossy(&other).contains(&format!("run.sh\" {id}\n"))) {
-        launcher = top.join(format!("{named} ({id}).sh"));
+    if std::fs::read(&launcher).is_ok_and(|other| !String::from_utf8_lossy(&other).contains(&format!("run.sh\" {target}\n"))) {
+        launcher = top.join(format!("{named} ({target}).sh"));
     }
     std::fs::write(&launcher, &script).map_err(|e| at(&launcher, e))?;
     // the one an earlier build named by the title id
@@ -838,6 +925,39 @@ mod tests {
         let kit = Kit { rom: none, out: none, kit: none, work: none, precache: false, keys: None, game_only: true, fetch: Some(&fetch) };
         assert_eq!(kit.get(FONT_URL).unwrap(), b"font");
         assert_eq!(asked.lock().unwrap()[1], "https://cdn.jsdelivr.net/gh/azahar-emu/azahar@c9e1e946a0b5d30a58ae14dee83c1f203a49622d/externals/open_source_archives/include/shared_font.app.romfs.h");
+    }
+
+    /// a card's Download Play child is the .cia in its third partition's
+    /// RomFS, and a child goes in Download Play's folder.
+    #[test]
+    fn a_cards_child_comes_out_of_its_third_partition() {
+        let dir = std::env::temp_dir().join(format!("child-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let put = |image: &mut Vec<u8>, at: usize, bytes: &[u8]| image[at..at + bytes.len()].copy_from_slice(bytes);
+        let mut image = vec![0u8; 0x3000];
+        put(&mut image, 0x100, b"NCSD");
+        put(&mut image, 0x130, &[2, 0, 0, 0, 0x16, 0, 0, 0]);
+        put(&mut image, 0x500, b"NCCH");
+        image[0x58F] = 4;
+        put(&mut image, 0x5B0, &[1, 0, 0, 0, 0x14, 0, 0, 0]);
+        put(&mut image, 0x600, b"IVFC");
+        put(&mut image, 0x608, &0x20u32.to_le_bytes());
+        put(&mut image, 0x64C, &12u32.to_le_bytes());
+        let level3 = 0x1600;
+        put(&mut image, level3, &0x28u32.to_le_bytes());
+        put(&mut image, level3 + 0x1C, &[0x28, 0, 0, 0, 0x48, 0, 0, 0, 0x70, 0, 0, 0]);
+        let name: Vec<u8> = "0004000100012300.cia".encode_utf16().flat_map(u16::to_le_bytes).collect();
+        put(&mut image, level3 + 0x28 + 16, &4u64.to_le_bytes());
+        put(&mut image, level3 + 0x28 + 0x1C, &(name.len() as u32).to_le_bytes());
+        put(&mut image, level3 + 0x48, &name);
+        put(&mut image, level3 + 0x70, b"cia!");
+        std::fs::write(dir.join("game.3ds"), &image).unwrap();
+        assert_eq!(child_cia(&dir.join("game.3ds")).unwrap().as_deref(), Some(&b"cia!"[..]));
+        std::fs::remove_dir_all(&dir).unwrap();
+        let none = Path::new("/out");
+        let kit = Kit { rom: none, out: none, kit: none, work: none, precache: false, keys: None, game_only: true, fetch: None };
+        assert_eq!(folder(&kit, "0004000100012300"), Path::new("/out/Pocket Native/pocket-native/games/download-play/0004000100012300"));
+        assert_eq!(folder(&kit, "0004000000012300"), Path::new("/out/Pocket Native/pocket-native/games/0004000000012300"));
     }
 
     #[test]
