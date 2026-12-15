@@ -38,6 +38,8 @@ const WAITING: usize = 64;
 /// five for a host to take it in, and a host unheard that long is gone.
 const BEACON_TICKS: u64 = nanos_to_ticks(102_400_000);
 const SCAN_TICKS: u64 = nanos_to_ticks(300_000_000);
+/// how often the link is heard while no title uses it.
+const IDLE_TICKS: u64 = nanos_to_ticks(50_000_000);
 const CONNECT_TICKS: u64 = nanos_to_ticks(5_000_000_000);
 const LOST_TICKS: u64 = nanos_to_ticks(5_000_000_000);
 const REPORT_TICKS: u64 = nanos_to_ticks(10_000_000_000);
@@ -169,6 +171,48 @@ pub enum Activity {
     Connected(u8),
 }
 
+/// hellos out and in while the game is paused.
+pub fn listen(system: &mut System) {
+    if let Some(link) = &mut system.services.uds.link {
+        link.listen();
+    }
+}
+
+/// asks a device's owner to play this game.
+pub fn invite(system: &mut System, to: Mac) {
+    if let Some(link) = &mut system.services.uds.link {
+        link.invite(to);
+    }
+}
+
+/// the invitations that came since the last call.
+pub fn invites(system: &mut System) -> Vec<wireless::Invite> {
+    system.services.uds.link.as_mut().map(|link| link.invites()).unwrap_or_default()
+}
+
+/// the consoles in this one's network: the ones it hosts, or its host.
+pub fn room(system: &System) -> Vec<Mac> {
+    let uds = &system.services.uds;
+    match uds.status.status {
+        HOST => uds.stations.iter().filter(|(_, station)| station.connected).map(|(&mac, _)| mac).collect(),
+        CLIENT | SPECTATOR => vec![uds.host_mac()],
+        _ => Vec::new(),
+    }
+}
+
+/// sends a console out of the network this one hosts.
+pub fn kick(system: &mut System, mac: Mac) {
+    let station = system.services.uds.stations.get(&mac).filter(|station| station.connected && !station.spectator).map(|station| station.id);
+    if let (HOST, Some(node)) = (system.services.uds.status.status, station) {
+        eject(system, node);
+    }
+}
+
+/// the devices local wireless heard from lately.
+pub fn found(system: &System) -> Vec<wireless::Found> {
+    system.services.uds.link.as_ref().map(|link| link.found()).unwrap_or_default()
+}
+
 pub fn activity(system: &System) -> Activity {
     let uds = &system.services.uds;
     if system.config.wireless.is_none() {
@@ -190,6 +234,18 @@ pub fn activity(system: &System) -> Activity {
 pub fn configure(system: &mut System, wireless: Option<wireless::Settings>) {
     if system.config.wireless == wireless {
         return;
+    }
+    // names, players and blocks change with the link up, the network kept
+    if let (Some(old), Some(new), Some(link)) = (&system.config.wireless, &wireless, &mut system.services.uds.link) {
+        if (old.port, old.mac) == (new.port, new.mac) {
+            link.update(new);
+            let blocked = new.blocked.clone();
+            system.config.wireless = wireless;
+            for mac in blocked {
+                kick(system, mac);
+            }
+            return;
+        }
     }
     system.config.wireless = wireless;
     if system.services.uds.link.is_some() {
@@ -762,11 +818,22 @@ fn beacon(system: &mut System) {
 
 /// the frames that came in, and a beacon when one is due, every audio frame.
 pub fn tick(system: &mut System) {
-    let uds = &system.services.uds;
-    if !uds.initialized || uds.link.is_none() {
+    // the link is up while wireless is on, for the devices nearby to be
+    // found before a title opens local play
+    if system.config.wireless.is_none() || !open_link(system) {
         return;
     }
     let now = system.cpu.cycles;
+    let uds = &mut system.services.uds;
+    if !uds.initialized {
+        if now >= uds.next_beacon {
+            uds.next_beacon = now + IDLE_TICKS;
+            if let Some(link) = &mut uds.link {
+                link.receive();
+            }
+        }
+        return;
+    }
     if uds.status.status == HOST && now >= uds.next_beacon {
         system.services.uds.next_beacon = now + BEACON_TICKS;
         beacon(system);
@@ -1243,6 +1310,29 @@ mod tests {
             assert_eq!(pull(&mut b, 1), (1, data.clone()));
         }
         assert_eq!(pull(&mut b, 1), (0, Vec::new()));
+    }
+
+    /// a host kicks a guest out from the menu, the way EjectClient does.
+    #[test]
+    fn a_host_kicks_a_guest() {
+        let air = Air::default();
+        let mut a = Console::new(&air, 1, "Host");
+        let mut b = Console::new(&air, 2, "Guest");
+        host(&mut a, 4);
+        b.tick();
+        let network = scan_for(&mut b);
+        join(&mut b, &network);
+        for _ in 0..4 {
+            a.tick();
+            b.tick();
+        }
+        b.wake();
+        let guest = b.system.services.uds.link.as_ref().unwrap().mac();
+        assert_eq!(room(&a.system), [guest]);
+        kick(&mut a.system, guest);
+        assert!(room(&a.system).is_empty());
+        b.tick();
+        assert_eq!(b.system.services.uds.status.status, NOT_CONNECTED);
     }
 
     /// with no host answering, ConnectToNetwork times out, and a guest
