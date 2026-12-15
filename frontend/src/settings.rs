@@ -255,6 +255,17 @@ impl Default for Screens {
     }
 }
 
+/// a player kept in a list, by their device's address in local play.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Player {
+    pub id: String,
+    pub name: String,
+    /// where they were last heard, for a favorite found again over a VPN.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub address: String,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
@@ -337,6 +348,11 @@ pub struct Settings {
     /// with a port.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub wireless_peers: Vec<String>,
+    /// players kept, and players nothing is taken from or sent to.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub favorites: Vec<Player>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub blocked: Vec<Player>,
     /// the first port local play listens on.
     pub wireless_port: u16,
     /// this device's address in local play, made the first time it's on.
@@ -393,6 +409,8 @@ impl Default for Settings {
             name: "Player".into(),
             local_wireless: false,
             wireless_peers: Vec::new(),
+            favorites: Vec::new(),
+            blocked: Vec::new(),
             wireless_port: zakuro_core::wireless::DEFAULT_PORT,
             wireless_mac: None,
             play_coins: None,

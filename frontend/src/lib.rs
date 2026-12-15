@@ -75,14 +75,48 @@ fn apply_options(system: &mut System, game: &GameSettings, profile: &Profile, ba
     system.set_skip_right_eye(advanced.skip_right_eye);
 }
 
+/// Tailscale's devices that are on, every 15 s while local wireless is, for
+/// hellos to find the ones playing over it; the watch ends without Tailscale.
+fn watch_tailnet(on: bool) {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    static ON: AtomicBool = AtomicBool::new(false);
+    static STARTED: std::sync::Once = std::sync::Once::new();
+    ON.store(on, Ordering::Relaxed);
+    if on && !cfg!(target_os = "android") {
+        STARTED.call_once(|| {
+            std::thread::spawn(|| loop {
+                if ON.load(Ordering::Relaxed) {
+                    let Some(addresses) = tailnet() else { return };
+                    zakuro_core::wireless::set_tailnet(addresses);
+                }
+                std::thread::sleep(Duration::from_secs(15));
+            });
+        });
+    }
+}
+
+/// the addresses of the Tailscale devices that are on, none when Tailscale
+/// isn't installed.
+fn tailnet() -> Option<Vec<std::net::IpAddr>> {
+    let mut command = std::process::Command::new("tailscale");
+    command.args(["status", "--json"]).stdin(std::process::Stdio::null()).stderr(std::process::Stdio::null());
+    #[cfg(windows)]
+    std::os::windows::process::CommandExt::creation_flags(&mut command, 0x0800_0000);
+    let output = command.output().ok()?;
+    let status: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap_or_default();
+    let online = status["Peer"].as_object().into_iter().flat_map(|peers| peers.values()).filter(|peer| peer["Online"] == true);
+    Some(online.flat_map(|peer| peer["TailscaleIPs"].as_array().cloned().unwrap_or_default()).filter_map(|ip| ip.as_str()?.parse().ok()).collect())
+}
+
 /// local wireless from the settings, ZAKURO_WIRELESS=0 or 1 over them, and
 /// ZAKURO_WIRELESS_PORT and ZAKURO_WIRELESS_PEERS for tests. the device's
 /// address is made once and kept with the settings.
-fn wireless(settings: &mut Settings, path: &std::path::Path) -> Option<zakuro_core::wireless::Settings> {
+fn wireless(settings: &mut Settings, path: &std::path::Path, game: &str) -> Option<zakuro_core::wireless::Settings> {
     let on = std::env::var("ZAKURO_WIRELESS").map_or(settings.local_wireless, |value| value != "0");
     if let Some(wireless) = WIRELESS.get() {
         wireless(on);
     }
+    watch_tailnet(on);
     if !on {
         return None;
     }
@@ -93,16 +127,24 @@ fn wireless(settings: &mut Settings, path: &std::path::Path) -> Option<zakuro_co
         settings::save(path, settings);
         mac
     });
-    (wireless.mac, wireless.port) = (Some(mac), settings.wireless_port);
+    (wireless.mac, wireless.port, wireless.name, wireless.game) = (Some(mac), settings.wireless_port, settings.name.clone(), game.to_owned());
+    wireless.blocked = settings.blocked.iter().filter_map(|player| zakuro_core::wireless::parse_mac(&player.id)).collect();
     if let Some(port) = std::env::var("ZAKURO_WIRELESS_PORT").ok().and_then(|port| port.parse().ok()) {
         wireless.port = port;
     }
     wireless.parse_peers(&settings.wireless_peers.join(","));
+    // a favorite found again where it was last, on a VPN too
+    wireless.parse_peers(&settings.favorites.iter().map(|player| player.address.as_str()).collect::<Vec<_>>().join(","));
     wireless.parse_peers(&std::env::var("ZAKURO_WIRELESS_PEERS").unwrap_or_default());
     Some(wireless)
 }
 
 /// a .3ds/.cci image's title id from its header, 0 for anything else.
+/// the game's name, its profile's, else its title ID.
+fn game_name(profile: &profile::Profile, title_id: u64) -> String {
+    if profile.name.is_empty() { format!("{title_id:016X}") } else { profile.name.clone() }
+}
+
 fn title_id_of(path: &str) -> u64 {
     let mut header = [0u8; 0x110];
     let read = std::fs::File::open(path).and_then(|mut file| std::io::Read::read_exact(&mut file, &mut header));
@@ -248,7 +290,7 @@ pub fn run(mut args: Vec<String>) {
         // takes it, so that a scripted run meets the same encounters
         clock: std::env::var("ZAKURO_CLOCK").ok().and_then(|v| v.parse().ok()),
         play_coins: settings.play_coins.unwrap_or(zakuro_core::services::fs::FIRST_PLAY_COINS),
-        wireless: wireless(&mut settings, &settings_path),
+        wireless: wireless(&mut settings, &settings_path, &game_name(&profile, title_id_of(&path))),
         identity: settings.wireless_mac.as_deref().and_then(zakuro_core::wireless::parse_mac),
         ..Config::default()
     };
@@ -277,7 +319,7 @@ pub fn run(mut args: Vec<String>) {
     }
 
     let title_id = system.title.as_ref().map_or(0, |title| title.program_id());
-    let title = if profile.name.is_empty() { format!("{title_id:016X}") } else { profile.name.clone() };
+    let title = game_name(&profile, title_id);
     log::info!("Pocket Native {}, {title}, {} options", env!("CARGO_PKG_VERSION"), profile.options.len());
     let base_drops = std::env::var("ZAKURO_DROP_DRAWS").unwrap_or_default();
     apply_options(&mut system, &game, &profile, &base_drops);
@@ -381,7 +423,7 @@ pub fn run(mut args: Vec<String>) {
     }
     filters::apply(&settings.screens.filter);
     // whether the menu went up, and with which of the touch controls' overlays
-    let (mut menu_drawn, mut menu_controls) = (false, None);
+    let (mut menu_drawn, mut menu_controls, mut wireless_checked) = (false, None, Instant::now());
     // the software keyboard a title or the menu has open, whether it went
     // up, and what for
     let (mut typing, mut typing_drawn, mut purpose): (Option<keyboard::Keyboard>, bool, Typing) = (None, false, Typing::Game);
@@ -389,6 +431,7 @@ pub fn run(mut args: Vec<String>) {
     // since when shaders have been building, said on screen after a second
     let mut building_since: Option<Instant> = None;
     // what the screen says for a moment after a hotkey, and since when
+    let mut invited: Option<(String, Instant)> = None;
     let mut note: Option<(&str, Instant)> = hung.map(|_| ("Filter off, the last start crashed", Instant::now() + Duration::from_secs(4)));
     // the shortcuts, and what they go by
     let mut hotkeys = input::Hotkeys::default();
@@ -693,6 +736,14 @@ pub fn run(mut args: Vec<String>) {
             match action {
                 Action::None => {}
                 Action::Redraw => menu_drawn = false,
+                Action::Invite(mac) => {
+                    zakuro_core::services::uds::invite(&mut system, mac);
+                    menu_drawn = false;
+                }
+                Action::Kick(mac) => {
+                    zakuro_core::services::uds::kick(&mut system, mac);
+                    menu_drawn = false;
+                }
                 Action::Changed => {
                     filters::apply(&settings.screens.filter);
                     apply_options(&mut system, &game, &profile, &base_drops);
@@ -714,7 +765,7 @@ pub fn run(mut args: Vec<String>) {
                     menu_drawn = false;
                 }
                 Action::Resume => {
-                    zakuro_core::services::uds::configure(&mut system, wireless(&mut settings, &settings_path));
+                    zakuro_core::services::uds::configure(&mut system, wireless(&mut settings, &settings_path, &title));
                     settings::save(&settings_path, &settings);
                     settings.keep_screens(&mut game);
                     settings::save(&game_path, &game);
@@ -765,12 +816,17 @@ pub fn run(mut args: Vec<String>) {
                 }
                 Action::Quit => break,
             }
+            if menu.open && wireless_checked.elapsed() >= Duration::from_secs(1) {
+                wireless_checked = Instant::now();
+                zakuro_core::services::uds::listen(&mut system);
+                menu_drawn &= !menu::set_wireless(zakuro_core::services::uds::activity(&system), zakuro_core::services::uds::found(&system), zakuro_core::services::uds::room(&system), &settings);
+            }
             if menu.open {
                 let drawn_controls = controls_overlay.as_ref().map(|overlay| Arc::as_ptr(overlay) as usize);
                 if !menu_drawn || drawn_controls != menu_controls {
                     if !menu_drawn {
                         let mut canvas = Canvas::new(&font, PANEL);
-                        menu::set_wireless(zakuro_core::services::uds::activity(&system));
+                        menu::set_wireless(zakuro_core::services::uds::activity(&system), zakuro_core::services::uds::found(&system), zakuro_core::services::uds::room(&system), &settings);
                         menu.draw(&mut canvas, &settings, &game, &profile, &title);
                         overlay = Some(Arc::new(canvas.finish()));
                     }
@@ -1069,8 +1125,15 @@ pub fn run(mut args: Vec<String>) {
                         (note, mods_note) = (Some((said, Instant::now() + Duration::from_secs(4))), None);
                     }
                 }
-                let said = note.filter(|(_, at)| at.elapsed() < Duration::from_secs(2)).map(|(said, _)| said);
-                if second || said != status.as_ref().and_then(|status: &Status| status.note) || saving != status.as_ref().is_some_and(|status| status.saving) {
+                if second {
+                    for invite in zakuro_core::services::uds::invites(&mut system) {
+                        let name = if invite.name.is_empty() { "A player" } else { &invite.name };
+                        invited = Some((format!("{name} has invited you to play {}", invite.game), Instant::now() + Duration::from_secs(6)));
+                    }
+                }
+                let said = invited.as_ref().filter(|(_, at)| at.elapsed() < Duration::from_secs(2)).map(|(said, _)| said.as_str());
+                let said = said.or(note.filter(|(_, at)| at.elapsed() < Duration::from_secs(2)).map(|(said, _)| said));
+                if second || said != status.as_ref().and_then(|status: &Status| status.note.as_deref()) || saving != status.as_ref().is_some_and(|status| status.saving) {
                     let building = zakuro_gpu::compiling();
                     building_since = if building > 0 { building_since.or(Some(Instant::now())) } else { None };
                     let building = building_since.filter(|since| since.elapsed() >= Duration::from_secs(1)).map(|_| (building, zakuro_gpu::compiling_stand_ins()));

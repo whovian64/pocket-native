@@ -8,6 +8,7 @@ use std::time::{Duration, Instant};
 use crate::font::{rgba, Canvas};
 use crate::input::{self, Shortcut, A, B, DOWN, FN, LEFT, MAPPED, RIGHT, UP, X};
 use crate::profile::Profile;
+use zakuro_core::wireless::{mac_string, parse_mac, Found, Mac};
 use crate::settings::{defaults, Advanced, Aspect, Buttons, Corner, Crashed, Cursor, Dpad, GameSettings, Invert, Key, Layout, Power, Renderer, RightStick, Rotation, Settings, Speed, Stick, Stretch, CRASHED_NOTE};
 
 const PANEL: [u8; 3] = [13, 20, 32];
@@ -53,6 +54,17 @@ enum Field {
     Port,
     Peer(usize),
     AddPeer,
+    /// a player nearby, one kept but not nearby, one blocked.
+    Found(usize),
+    NoPlayers,
+    Favorite(usize),
+    Blocked(usize),
+    /// the player picked, then what to do with them.
+    Player,
+    Invite,
+    Favorited,
+    Kick,
+    Block,
     Identity,
     Rotation,
     FrameCap,
@@ -187,6 +199,7 @@ enum Page {
     Adding,
     Mods,
     Filters,
+    Player,
 }
 
 impl Page {
@@ -198,6 +211,7 @@ impl Page {
             Page::Cheats | Page::Mods => Page::Game,
             Page::Adding => Page::Cheats,
             Page::Filters => Page::Settings,
+            Page::Player => Page::Multiplayer,
             _ => Page::Main,
         }
     }
@@ -224,6 +238,7 @@ impl Page {
             Page::Adding => ("Add cheats", "This game"),
             Page::Mods => ("Mods", "This game"),
             Page::Filters => ("Filter", "Settings"),
+            Page::Player => ("Player", "Multiplayer"),
         }
     }
 }
@@ -231,7 +246,7 @@ impl Page {
 impl Field {
     /// picked with A rather than changed with left and right.
     fn action(self) -> bool {
-        matches!(self, Field::Resume | Field::Reset | Field::Quit | Field::Restart | Field::Compatible | Field::Defaults | Field::Back | Field::EditControls | Field::EditLayout | Field::BuiltIn(_) | Field::Filter(_) | Field::AboveFilters | Field::NoFilters | Field::SetDefault | Field::Name | Field::Open(_) | Field::Unmap | Field::Import | Field::NoCheats | Field::Shortcut(_) | Field::Unbind | Field::Add | Field::Adding(_) | Field::NotCode(_) | Field::Save | Field::Edit | Field::ImportDriver | Field::WirelessStatus | Field::Peer(_) | Field::AddPeer | Field::Identity)
+        matches!(self, Field::Resume | Field::Reset | Field::Quit | Field::Restart | Field::Compatible | Field::Defaults | Field::Back | Field::EditControls | Field::EditLayout | Field::BuiltIn(_) | Field::Filter(_) | Field::AboveFilters | Field::NoFilters | Field::SetDefault | Field::Name | Field::Open(_) | Field::Unmap | Field::Import | Field::NoCheats | Field::Shortcut(_) | Field::Unbind | Field::Add | Field::Adding(_) | Field::NotCode(_) | Field::Save | Field::Edit | Field::ImportDriver | Field::WirelessStatus | Field::Peer(_) | Field::AddPeer | Field::Identity | Field::Found(_) | Field::NoPlayers | Field::Favorite(_) | Field::Blocked(_) | Field::Player | Field::Invite | Field::Favorited | Field::Kick | Field::Block)
     }
 }
 
@@ -252,6 +267,9 @@ pub enum Action {
     AddPlayer,
     /// cheats to type in.
     TypeCheats,
+    /// a player asked to play this game, or sent out of its network.
+    Invite(Mac),
+    Kick(Mac),
 }
 
 /// the layouts the menu goes through, with the screens swapped or not.
@@ -416,8 +434,29 @@ fn every(page: Page, profile: &Profile, settings: &Settings) -> Vec<(&'static st
         ],
         Page::Multiplayer => {
             let peers = (0..settings.wireless_peers.len()).map(Field::Peer);
-            let local = [Field::Wireless, Field::WirelessStatus, Field::Port].into_iter().chain(peers).chain([Field::AddPeer, Field::Identity]).collect();
-            vec![("Local", local), back]
+            let mut sections = vec![("Local", vec![Field::Wireless, Field::WirelessStatus])];
+            if settings.local_wireless {
+                let nearby: Vec<Field> = (0..WIRELESS.lock().unwrap_or_else(PoisonError::into_inner).found.len()).map(Field::Found).collect();
+                sections.push(("Nearby", if nearby.is_empty() { vec![Field::NoPlayers] } else { nearby }));
+                let away: Vec<Field> = away(settings).into_iter().map(Field::Favorite).collect();
+                if !away.is_empty() {
+                    sections.push(("Favorites", away));
+                }
+            }
+            if !settings.blocked.is_empty() {
+                sections.push(("Blocked", (0..settings.blocked.len()).map(Field::Blocked).collect()));
+            }
+            sections.push(("Connection", [Field::Port].into_iter().chain(peers).chain([Field::AddPeer, Field::Identity]).collect()));
+            sections.push(back);
+            sections
+        }
+        Page::Player => {
+            let picked = chosen();
+            let near = picked.as_ref().and_then(|(mac, _)| nearby(*mac)).is_some();
+            let hosting = matches!(WIRELESS.lock().unwrap_or_else(PoisonError::into_inner).activity, zakuro_core::services::uds::Activity::Hosting(_));
+            let in_room = picked.as_ref().is_some_and(|(mac, _)| WIRELESS.lock().unwrap_or_else(PoisonError::into_inner).room.contains(mac));
+            let fields = [Some(Field::Player), near.then_some(Field::Invite), Some(Field::Favorited), (hosting && in_room).then_some(Field::Kick), Some(Field::Block)];
+            vec![("", fields.into_iter().flatten().collect()), back]
         }
         Page::Controls => vec![
             ("", vec![Field::Open(Page::Buttons), Field::Open(Page::Sticks), Field::Open(Page::Shortcuts), Field::Buttons]),
@@ -667,6 +706,21 @@ fn label(field: Field, settings: &Settings, game: &GameSettings, profile: &Profi
         Field::WirelessStatus => ("Status", wireless_status(settings)),
         Field::Port => ("Port", settings.wireless_port.to_string()),
         Field::Peer(index) => return (settings.wireless_peers.get(index).cloned().unwrap_or_default(), String::new()),
+        Field::Found(index) => {
+            let player = WIRELESS.lock().unwrap_or_else(PoisonError::into_inner).found.get(index).cloned();
+            return player.map(|player| (shown_name(&player.name), player.game)).unwrap_or_default();
+        }
+        Field::NoPlayers => ("Nobody nearby", String::new()),
+        Field::Favorite(index) => return (settings.favorites.get(index).map(|player| shown_name(&player.name)).unwrap_or_default(), "Not nearby".into()),
+        Field::Blocked(index) => return (settings.blocked.get(index).map(|player| shown_name(&player.name)).unwrap_or_default(), String::new()),
+        Field::Player => {
+            let (mac, name) = chosen().unwrap_or_default();
+            return (shown_name(&name), nearby(mac).map_or("Not nearby".into(), |player| player.game));
+        }
+        Field::Invite => ("Invite", String::new()),
+        Field::Favorited => ("Favorite", if chosen().is_some_and(|(mac, _)| settings.favorites.iter().any(|player| player.id == mac_string(&mac))) { "Yes" } else { "No" }.into()),
+        Field::Kick => ("Kick", String::new()),
+        Field::Block => ("Block", String::new()),
         Field::AddPeer => ("Add player", String::new()),
         Field::Identity => ("This device", settings.wireless_mac.as_deref().map_or("", |mac| mac.get(9..).unwrap_or(mac)).into()),
         Field::Amiibo => ("amiibo", crate::amiibo::label()),
@@ -812,6 +866,19 @@ fn change(field: Field, by: isize, settings: &mut Settings, game: &mut GameSetti
         }
         Field::Port => settings.wireless_port = (settings.wireless_port as isize + by).clamp(1024, 65528) as u16,
         Field::Peer(index) if index < settings.wireless_peers.len() => _ = settings.wireless_peers.remove(index),
+        Field::Favorited => {
+            if let Some(picked) = chosen() {
+                let kept = !settings.favorites.iter().any(|player| player.id == mac_string(&picked.0));
+                keep(&mut settings.favorites, &picked, kept);
+            }
+        }
+        Field::Block => {
+            if let Some(picked) = chosen() {
+                keep(&mut settings.favorites, &picked, false);
+                keep(&mut settings.blocked, &picked, true);
+            }
+        }
+        Field::Blocked(index) if index < settings.blocked.len() => _ = settings.blocked.remove(index),
         Field::Identity => settings.wireless_mac = Some(zakuro_core::wireless::mac_string(&zakuro_core::wireless::new_mac())),
         Field::Rotation => settings.rotation = step(&[Rotation::Auto, Rotation::Clockwise, Rotation::CounterClockwise, Rotation::UpsideDown, Rotation::Off], settings.rotation, by),
         Field::FrameCap => game.frame_cap = Some(step(&crate::pacing::caps(zakuro_gpu::refresh_rate()), frame_cap(game, settings), by)),
@@ -872,6 +939,7 @@ fn change(field: Field, by: isize, settings: &mut Settings, game: &mut GameSetti
             crate::cheats::lock().import();
         }
         Field::NoCheats | Field::NoMods | Field::Add | Field::Adding(_) | Field::NotCode(_) | Field::Save | Field::Edit | Field::ImportDriver | Field::WirelessStatus | Field::Peer(_) | Field::AddPeer => {}
+        Field::Found(_) | Field::NoPlayers | Field::Favorite(_) | Field::Blocked(_) | Field::Player | Field::Invite | Field::Kick => {}
         Field::Resume | Field::Reset | Field::Quit | Field::Restart | Field::Back | Field::EditControls | Field::EditLayout | Field::AboveFilters | Field::NoFilters | Field::Name | Field::Open(_) | Field::Layer | Field::Shortcut(_) => {}
     }
     settings.keep_screens(game);
@@ -933,6 +1001,15 @@ fn help(field: Field, profile: &Profile) -> &str {
         Field::WirelessStatus => "What local wireless is doing now.",
         Field::Port => "Devices that play together use the same port.",
         Field::Peer(_) => "A player broadcasts don't reach. A removes it.",
+        Field::Found(_) => "Playing now. A to invite, favorite or block.",
+        Field::NoPlayers => "Players with multiplayer on show up here.",
+        Field::Favorite(_) => "A favorite who isn't nearby now.",
+        Field::Blocked(_) => "Can't see or join your games. A unblocks.",
+        Field::Player => "The game they're playing.",
+        Field::Invite => "Asks them to play this game.",
+        Field::Favorited => "Keeps them in Favorites.",
+        Field::Kick => "Sends them out of your game.",
+        Field::Block => "They can't see or join your games.",
         Field::AddPeer => "An address broadcasts don't reach, like 192.168.1.20.",
         Field::Identity => "This device's address in local play. A makes a new one.",
         Field::Amiibo => "Puts an amiibo on the reader. Add .bin dumps to the amiibo folder.",
@@ -961,7 +1038,7 @@ fn help(field: Field, profile: &Profile) -> &str {
             Page::Sticks => "Stick assignment, invert and dead zone.",
             Page::Shortcuts => "Shortcuts for the menu, quitting, screens, sticks and fast forward.",
             Page::Cheats => "Turn cheats on or off, or import more.",
-            Page::Adding => "",
+            Page::Adding | Page::Player => "",
             Page::Mods => "Turn mods on or off.",
             Page::Filters => "A look for the screens, or one of your own.",
         },
@@ -1084,17 +1161,63 @@ fn wrap(canvas: &Canvas, face: usize, text: &str, width: f32) -> Vec<String> {
     lines
 }
 
-/// what local wireless was doing when the menu opened.
-static WIRELESS: Mutex<zakuro_core::services::uds::Activity> = Mutex::new(zakuro_core::services::uds::Activity::Off);
+/// what local wireless is doing and the devices it found, while the menu
+/// is open.
+static WIRELESS: Mutex<Wireless> = Mutex::new(Wireless { activity: zakuro_core::services::uds::Activity::Off, found: Vec::new(), room: Vec::new() });
 
-pub fn set_wireless(activity: zakuro_core::services::uds::Activity) {
-    *WIRELESS.lock().unwrap_or_else(PoisonError::into_inner) = activity;
+#[derive(PartialEq)]
+struct Wireless {
+    activity: zakuro_core::services::uds::Activity,
+    found: Vec<Found>,
+    room: Vec<Mac>,
+}
+
+/// the players nearby, favorites first, and the consoles in this one's
+/// network; true when it changed, for the menu to be drawn again.
+pub fn set_wireless(activity: zakuro_core::services::uds::Activity, mut found: Vec<Found>, room: Vec<Mac>, settings: &Settings) -> bool {
+    found.sort_by_key(|player| !settings.favorites.iter().any(|favorite| favorite.id == mac_string(&player.mac)));
+    let now = Wireless { activity, found, room };
+    let mut wireless = WIRELESS.lock().unwrap_or_else(PoisonError::into_inner);
+    let changed = *wireless != now;
+    *wireless = now;
+    changed
+}
+
+/// the player the player page is about, by address and name.
+static PLAYER: Mutex<Option<(Mac, String)>> = Mutex::new(None);
+
+fn chosen() -> Option<(Mac, String)> {
+    PLAYER.lock().unwrap_or_else(PoisonError::into_inner).clone()
+}
+
+fn nearby(mac: Mac) -> Option<Found> {
+    WIRELESS.lock().unwrap_or_else(PoisonError::into_inner).found.iter().find(|player| player.mac == mac).cloned()
+}
+
+fn shown_name(name: &str) -> String {
+    if name.is_empty() { "Player".into() } else { name.into() }
+}
+
+/// the favorites not nearby, by their place in the list.
+fn away(settings: &Settings) -> Vec<usize> {
+    let wireless = WIRELESS.lock().unwrap_or_else(PoisonError::into_inner);
+    (0..settings.favorites.len()).filter(|&index| !wireless.found.iter().any(|player| mac_string(&player.mac) == settings.favorites[index].id)).collect()
+}
+
+/// the picked player kept in, or taken out of, a list.
+fn keep(list: &mut Vec<crate::settings::Player>, (mac, name): &(Mac, String), kept: bool) {
+    let id = mac_string(mac);
+    list.retain(|player| player.id != id);
+    if kept {
+        let address = nearby(*mac).map(|player| player.address.to_string()).unwrap_or_default();
+        list.push(crate::settings::Player { id, name: name.clone(), address });
+    }
 }
 
 fn wireless_status(settings: &Settings) -> String {
     use zakuro_core::services::uds::Activity;
     let players = |count: u8| if count == 1 { "1 player".to_owned() } else { format!("{count} players") };
-    match *WIRELESS.lock().unwrap_or_else(PoisonError::into_inner) {
+    match WIRELESS.lock().unwrap_or_else(PoisonError::into_inner).activity {
         _ if !settings.local_wireless => "Off".into(),
         Activity::Off | Activity::Idle => "Idle".into(),
         Activity::Searching => "Searching".into(),
@@ -1255,6 +1378,48 @@ impl Menu {
             Field::Reset | Field::Restart => Action::Reset,
             Field::Name => Action::EditName,
             Field::AddPeer => Action::AddPlayer,
+            Field::Found(index) | Field::Favorite(index) => {
+                let player = match field {
+                    Field::Found(_) => WIRELESS.lock().unwrap_or_else(PoisonError::into_inner).found.get(index).map(|player| (player.mac, player.name.clone())),
+                    _ => settings.favorites.get(index).and_then(|player| Some((parse_mac(&player.id)?, player.name.clone()))),
+                };
+                *PLAYER.lock().unwrap_or_else(PoisonError::into_inner) = player;
+                (self.page, self.cursor, self.confirm) = (Page::Player, 0, None);
+                Action::Redraw
+            }
+            Field::Invite => match chosen() {
+                Some((mac, _)) => {
+                    self.said = Some("Invite sent");
+                    Action::Invite(mac)
+                }
+                None => Action::None,
+            },
+            Field::Kick => match chosen() {
+                Some((mac, _)) => {
+                    self.back(profile, settings);
+                    Action::Kick(mac)
+                }
+                None => Action::None,
+            },
+            Field::Favorited => {
+                self.change(field, 1, settings, game, profile);
+                Action::Changed
+            }
+            Field::Block | Field::Blocked(_) if self.confirm != Some(self.cursor) => {
+                self.confirm = Some(self.cursor);
+                Action::Redraw
+            }
+            Field::Block => {
+                self.change(field, 1, settings, game, profile);
+                self.back(profile, settings);
+                Action::Changed
+            }
+            Field::Blocked(_) => {
+                self.confirm = None;
+                self.change(field, 1, settings, game, profile);
+                self.cursor = self.cursor.min(crate::menu::fields(self.page, profile, settings).len().saturating_sub(1));
+                Action::Changed
+            }
             Field::Peer(_) | Field::Identity => {
                 self.confirm = None;
                 self.change(field, 1, settings, game, profile);
@@ -1485,6 +1650,8 @@ impl Menu {
                     Field::Quit => "Quit? Unsaved progress is lost",
                     Field::Restart => "Restart? Unsaved progress is lost",
                     Field::Peer(_) => "Remove this player?",
+                    Field::Block => "Block this player?",
+                    Field::Blocked(_) => "Unblock this player?",
                     Field::Identity => "Make a new address?",
                     _ => "Reset? Unsaved progress is lost",
                 };
@@ -1507,8 +1674,20 @@ impl Menu {
                     (false, true) => DIM,
                     (false, false) => ACCENT,
                 };
-                let value = shortened(canvas, BIG, &value, x1 - 18.0 - (x0 + 22.0) - canvas.measure(BIG, &name) - 16.0);
-                canvas.text(BIG, &value, x1 - 18.0, y, rgba(color, 255), true);
+                // a player's connection, three bars at the right
+                let right = match field {
+                    Field::Found(index) => {
+                        let bars = WIRELESS.lock().unwrap_or_else(PoisonError::into_inner).found.get(index).map_or(0, |player| player.bars);
+                        for bar in 0..3u8 {
+                            let (left, tall) = (x1 - 34.0 + f32::from(bar) * 6.0, 6.0 + f32::from(bar) * 4.0);
+                            canvas.fill([left, y + 14.0 - tall, left + 4.0, y + 14.0], rgba(if bar < bars { color } else { DIM }, 255));
+                        }
+                        x1 - 42.0
+                    }
+                    _ => x1 - 18.0,
+                };
+                let value = shortened(canvas, BIG, &value, right - (x0 + 22.0) - canvas.measure(BIG, &name) - 16.0);
+                canvas.text(BIG, &value, right, y, rgba(color, 255), true);
             }
         }
         canvas.fill([x0 + 10.0, help_top, x1 - 10.0, help_top + 1.0], rgba([32, 48, 72], 255));
@@ -1568,7 +1747,7 @@ pub struct Status {
     battery: Option<i64>,
     clock: Option<String>,
     /// what a hotkey just did, at the top.
-    pub note: Option<&'static str>,
+    pub note: Option<String>,
     /// how many shaders are still building, at the top left, and how many
     /// of the generic stand-ins of how many, a first run's long build.
     building: Option<(usize, (usize, usize))>,
@@ -1580,7 +1759,7 @@ pub struct Status {
 impl Status {
     /// none when the settings show nothing.
     /// the speed, in percent, beside the fps when given.
-    pub fn now(settings: &Settings, fps: u32, speed: Option<u32>, note: Option<&'static str>, building: Option<(usize, (usize, usize))>, saving: bool) -> Option<Status> {
+    pub fn now(settings: &Settings, fps: u32, speed: Option<u32>, note: Option<&str>, building: Option<(usize, (usize, usize))>, saving: bool) -> Option<Status> {
         let read = |path: &str| std::fs::read_to_string(path).ok().and_then(|text| text.trim().parse::<i64>().ok());
         let status = Status {
             fps: settings.show_fps.then(|| {
@@ -1595,7 +1774,7 @@ impl Status {
             }),
             battery: settings.show_clock.then(battery).flatten(),
             clock: settings.show_clock.then(clock),
-            note,
+            note: note.map(str::to_owned),
             building: building.filter(|_| settings.show_building),
             saving: saving && settings.show_saving,
         };
@@ -1606,7 +1785,7 @@ impl Status {
         let (width, height) = (width as f32, height as f32);
         let (top, bottom) = (height - 32.0, height - 8.0);
         let backing = rgba([0, 0, 0], 160);
-        if let Some(note) = self.note {
+        if let Some(note) = &self.note {
             let half = canvas.measure(BIG, note) / 2.0 + 6.0;
             canvas.fill([width / 2.0 - half, 8.0, width / 2.0 + half, 32.0], backing);
             canvas.text(BIG, note, width / 2.0 - half + 6.0, 11.0, rgba(TEXT, 255), false);
@@ -1766,6 +1945,39 @@ mod tests {
         settings.wireless_port = 65528;
         change(Field::Port, 1, &mut settings, &mut game, &profile);
         assert_eq!(settings.wireless_port, 65528);
+    }
+
+    /// a player nearby picked: an invite goes to them, a favorite is kept
+    /// with where they are, a block, A twice, takes them out of the
+    /// favorites, and an unblock, A twice, lets them back.
+    #[test]
+    fn a_player_nearby_invited_kept_and_blocked() {
+        let (mut settings, mut game, profile) = (Settings { local_wireless: true, ..Settings::default() }, GameSettings::default(), Profile::default());
+        let guest = Found { mac: [0x40, 0xF4, 0x07, 1, 2, 3], name: "Guest".into(), game: "Mario Kart 7".into(), address: "100.64.0.5:24880".parse().unwrap(), bars: 2 };
+        set_wireless(zakuro_core::services::uds::Activity::Idle, vec![guest.clone()], Vec::new(), &settings);
+        let at = |menu: &mut Menu, field: Field, settings: &Settings| menu.cursor = fields(menu.page, &profile, settings).iter().position(|&at| at == field).unwrap();
+        let mut menu = Menu { page: Page::Multiplayer, ..Menu::default() };
+        at(&mut menu, Field::Found(0), &settings);
+        press(&mut menu, A, &mut settings, &mut game, &profile);
+        assert_eq!(menu.page, Page::Player);
+        assert_eq!(label(Field::Player, &settings, &game, &profile), ("Guest".into(), "Mario Kart 7".into()));
+        assert!(!fields(menu.page, &profile, &settings).contains(&Field::Kick));
+        at(&mut menu, Field::Invite, &settings);
+        assert!(matches!(press(&mut menu, A, &mut settings, &mut game, &profile), Action::Invite(mac) if mac == guest.mac));
+        at(&mut menu, Field::Favorited, &settings);
+        press(&mut menu, A, &mut settings, &mut game, &profile);
+        let kept = crate::settings::Player { id: mac_string(&guest.mac), name: "Guest".into(), address: "100.64.0.5:24880".into() };
+        assert_eq!(settings.favorites, [kept.clone()]);
+        at(&mut menu, Field::Block, &settings);
+        press(&mut menu, A, &mut settings, &mut game, &profile);
+        assert!(settings.blocked.is_empty());
+        press(&mut menu, A, &mut settings, &mut game, &profile);
+        assert_eq!((settings.blocked.len(), settings.favorites.len(), menu.page), (1, 0, Page::Multiplayer));
+        at(&mut menu, Field::Blocked(0), &settings);
+        press(&mut menu, A, &mut settings, &mut game, &profile);
+        press(&mut menu, A, &mut settings, &mut game, &profile);
+        assert!(settings.blocked.is_empty());
+        set_wireless(zakuro_core::services::uds::Activity::Off, Vec::new(), Vec::new(), &settings);
     }
 
     /// a layout or filter picked is the game's own, a new default leaves
