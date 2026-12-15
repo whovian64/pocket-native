@@ -10,7 +10,8 @@ use crate::rom::Title;
 use crate::shaders::{self, Shbin};
 
 /// a title's list: setups a run of the game used, each with its vertex
-/// shader by the binary's key and where the shader starts in it.
+/// shader by the binary's key and where the shader starts in it, and the
+/// on/off uniforms it was built with when it was built with them.
 pub const TITLE_HEADER: &str = "pocket-native title shaders 1";
 
 /// what goes through a title's files, each with where it came from.
@@ -30,13 +31,7 @@ pub(super) fn add(title: &Title, found: &[Shbin], dir: &Path, lists: &[&Path], l
         let mut known = 0;
         for line in text.lines().skip(1) {
             let Some((vertex, setup)) = line.split_once(' ') else { continue };
-            let at = match vertex.split_once(':') {
-                None if vertex == "0" && own => Some("0".to_owned()),
-                Some((key, rest)) if key.starts_with('r') => raw.get(key).map(|n| format!("{n}:{rest}")),
-                Some((key, entry)) => files.get(key).map(|n| format!("{n}:{entry}")),
-                None => None,
-            };
-            if let Some(line) = at.map(|at| format!("{at} {setup}")).filter(|line| listed.insert(line.clone())) {
+            if let Some(line) = numbered(vertex, own, &files, &raw).map(|at| format!("{at} {setup}")).filter(|line| listed.insert(line.clone())) {
                 known += 1;
                 let rank = lines.entry(line).or_default();
                 *rank = (*rank).max(if own { usize::MAX } else { usize::MAX - 1 });
@@ -47,6 +42,19 @@ pub(super) fn add(title: &Title, found: &[Shbin], dir: &Path, lists: &[&Path], l
         }
     }
     Ok(())
+}
+
+/// a list line's vertex program by the number of its file, as the vertex
+/// list has them: a binary's by its key, then its entry, one with no DVLB
+/// by where its words are, then its entry and output map. the on/off
+/// uniforms it was built with, last, go along.
+pub(super) fn numbered(vertex: &str, own: bool, files: &HashMap<String, usize>, raw: &HashMap<String, usize>) -> Option<String> {
+    match vertex.split_once(':') {
+        None if vertex == "0" && own => Some("0".to_owned()),
+        Some((key, rest)) if key.starts_with('r') => raw.get(key).map(|n| format!("{n}:{rest}")),
+        Some((key, entry)) => files.get(key).map(|n| format!("{n}:{entry}")),
+        None => None,
+    }
 }
 
 /// the lists' programs the title holds with no DVLB, each read from where
@@ -119,11 +127,19 @@ pub fn learn(files: &Files, found: &[Shbin], recorded: &Path) -> std::io::Result
             lines.insert(line.to_owned());
             continue;
         }
+        // the on/off uniforms it was built with, last, kept last
+        let (vertex, switches) = match vertex.rsplit_once(":s") {
+            Some((vertex, switches)) => match u16::from_str_radix(switches, 16) {
+                Ok(switches) => (vertex, format!(":s{switches:x}")),
+                Err(_) => continue,
+            },
+            None => (vertex, String::new()),
+        };
         let mut parts = vertex.split(':');
         let (Some(fingerprint), Some(entry)) = (parts.next(), parts.next()) else { continue };
         // the key of the binary the title uploaded, after the output map's 24
         if let Some(key) = parts.nth(24).and_then(|key| u64::from_str_radix(key, 16).ok()).filter(|key| uploaded.contains(key)) {
-            lines.insert(format!("{key:016x}:{entry} {setup}"));
+            lines.insert(format!("{key:016x}:{entry}{switches} {setup}"));
             continue;
         }
         // the program memory the run saw: the binary at its start, and what
@@ -140,8 +156,8 @@ pub fn learn(files: &Files, found: &[Shbin], recorded: &Path) -> std::io::Result
             key
         });
         match key {
-            Some(key) => _ = lines.insert(format!("{key:016x}:{entry} {setup}")),
-            None if memories.contains_key(fingerprint) => raw.push((fingerprint.to_owned(), vertex.split(':').skip(1).take(25).collect::<Vec<_>>().join(":"), setup.to_owned())),
+            Some(key) => _ = lines.insert(format!("{key:016x}:{entry}{switches} {setup}")),
+            None if memories.contains_key(fingerprint) => raw.push((fingerprint.to_owned(), vertex.split(':').skip(1).take(25).collect::<Vec<_>>().join(":") + &switches, setup.to_owned())),
             None => unknown += 1,
         }
     }

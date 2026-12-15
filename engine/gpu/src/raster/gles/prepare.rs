@@ -10,12 +10,42 @@ use super::*;
 pub(super) struct Precache {
     dir: std::path::PathBuf,
     listed: HashMap<String, Vec<String>>,
+    /// the programs the list has with on/off uniforms, by file:entry and
+    /// output map.
+    folded: std::collections::HashSet<String>,
     units: HashMap<String, Option<ShaderUnit>>,
     stages: HashMap<String, Option<u64>>,
     lines: std::collections::VecDeque<String>,
     stamp: Option<std::path::PathBuf>,
     count: usize,
     started: std::time::Instant,
+}
+
+impl Precache {
+    /// the list's lines, the vertex list's shaders by file:entry and the
+    /// programs the list has with on/off uniforms.
+    fn new(dir: std::path::PathBuf, text: &str, vertices: &str, stamp: Option<std::path::PathBuf>) -> Precache {
+        let listed = vertices
+            .lines()
+            .skip(1)
+            .filter_map(|line| {
+                let fields: Vec<String> = line.split_whitespace().map(str::to_owned).collect();
+                Some((format!("{}:{}", fields.first()?, fields.get(1)?), fields))
+            })
+            .collect();
+        let lines: std::collections::VecDeque<String> = text.lines().skip(1).map(str::to_owned).collect();
+        let folded = lines.iter().filter_map(|line| switched(line.split_whitespace().next()?)).filter(|(_, switches)| switches.is_some()).map(|(program, _)| program.to_owned()).collect();
+        Precache { dir, listed, folded, units: HashMap::new(), stages: HashMap::new(), lines, stamp, count: 0, started: std::time::Instant::now() }
+    }
+}
+
+/// a vertex program as the manifest and precache list name it, and the
+/// on/off uniforms it was built with, last, none for one built whole.
+fn switched(field: &str) -> Option<(&str, Option<u16>)> {
+    match field.rsplit_once(":s") {
+        Some((field, switches)) => Some((field, Some(u16::from_str_radix(switches, 16).ok()?))),
+        None => Some((field, None)),
+    }
 }
 
 /// a setup as the manifest keeps it, flags and the registers its program
@@ -74,14 +104,7 @@ impl Gles {
             let vertex = match fields.next() {
                 Some("0") => 0,
                 Some(field) => {
-                    // the on/off uniforms it was built with, last
-                    let (field, switches) = match field.rsplit_once(":s") {
-                        Some((field, switches)) => match u16::from_str_radix(switches, 16) {
-                            Ok(switches) => (field, Some(switches)),
-                            Err(_) => continue,
-                        },
-                        None => (field, None),
-                    };
+                    let Some((field, switches)) = switched(field) else { continue };
                     let Ok(parts) = field.split(':').map(|part| u64::from_str_radix(part, 16)).collect::<Result<Vec<u64>, _>>() else { continue };
                     let Some((&[fingerprint, entry], rest)) = parts.split_first_chunk::<2>() else { continue };
                     // the key of the binary the title uploaded may follow, for the kit
@@ -163,7 +186,7 @@ impl Gles {
         self.preloading = true;
         for line in text.lines().skip(1) {
             let fields: Vec<&str> = line.split_whitespace().collect();
-            let Some((vertex, lit)) = self.listed_vertex(&dir, &mut units, &fields) else { continue };
+            let Some((vertex, lit)) = self.listed_vertex(&dir, &mut units, &fields, None) else { continue };
             shaders += 1;
             for writes_depth in [false, true] {
                 for unbordered in [0, 0x400] {
@@ -203,17 +226,9 @@ impl Gles {
             log::info!("the precache list was built at an earlier start, its shaders load as the game needs them");
             return;
         }
-        let listed = vertices
-            .lines()
-            .skip(1)
-            .filter_map(|line| {
-                let fields: Vec<String> = line.split_whitespace().map(str::to_owned).collect();
-                Some((format!("{}:{}", fields.first()?, fields.get(1)?), fields))
-            })
-            .collect();
-        let lines: std::collections::VecDeque<String> = text.lines().skip(1).map(str::to_owned).collect();
-        PRECACHE_LEFT.store(lines.len(), std::sync::atomic::Ordering::Relaxed);
-        self.precache = Some(Precache { dir, listed, units: HashMap::new(), stages: HashMap::new(), lines, stamp, count: 0, started: std::time::Instant::now() });
+        let precache = Precache::new(dir, &text, &vertices, stamp);
+        PRECACHE_LEFT.store(precache.lines.len(), std::sync::atomic::Ordering::Relaxed);
+        self.precache = Some(precache);
     }
 
     /// hands out the precache list's lines for a while, each one of the
@@ -238,25 +253,7 @@ impl Gles {
                 _ if at == "0" => Some(0),
                 Some(&stage) => stage,
                 None => {
-                    // a program the kit read from the game's words, with the
-                    // output map the run that found it saw
-                    let parts: Vec<&str> = at.split(':').collect();
-                    let stage = if let [file, entry, semantics @ ..] = &parts[..] {
-                        let semantics: Option<Vec<u32>> = semantics.iter().map(|value| u32::from_str_radix(value, 16).ok()).collect();
-                        match (u32::from_str_radix(entry, 16), semantics.and_then(|semantics| <[u32; SEMANTICS]>::try_from(semantics).ok())) {
-                            (Ok(entry), Some(semantics)) => Self::listed_unit(&precache.dir, &mut precache.units, file).and_then(|unit| {
-                                unit.entry_point = entry;
-                                self.vertex_stage(unit, semantics, None).ok()
-                            }),
-                            _ => None,
-                        }
-                    } else {
-                        None
-                    };
-                    let stage = stage.or_else(|| {
-                        let found = precache.listed.get(at).map(|fields| fields.iter().map(String::as_str).collect::<Vec<&str>>());
-                        found.and_then(|fields| self.listed_vertex(&precache.dir, &mut precache.units, &fields)).map(|(vertex, _)| vertex)
-                    });
+                    let stage = self.precache_stage(&mut precache, at);
                     precache.stages.insert(at.to_owned(), stage);
                     stage
                 }
@@ -295,6 +292,38 @@ impl Gles {
         }
     }
 
+    /// a precache line's vertex program, built with the on/off uniforms the
+    /// line has, else whole.
+    fn precache_stage(&mut self, precache: &mut Precache, at: &str) -> Option<u64> {
+        let (at, switches) = switched(at)?;
+        let kept = switches_kept();
+        let switches = switches.filter(|_| !kept);
+        // built whole, every draw of it would be too: a whole line of one the
+        // list has with them, a model's or an older list's, is left out
+        if switches.is_none() && !kept && precache.folded.contains(at) {
+            return None;
+        }
+        // a program the kit read from the game's words, with the output map
+        // the run that found it saw
+        let parts: Vec<&str> = at.split(':').collect();
+        let stage = if let [file, entry, semantics @ ..] = &parts[..] {
+            let semantics: Option<Vec<u32>> = semantics.iter().map(|value| u32::from_str_radix(value, 16).ok()).collect();
+            match (u32::from_str_radix(entry, 16), semantics.and_then(|semantics| <[u32; SEMANTICS]>::try_from(semantics).ok())) {
+                (Ok(entry), Some(semantics)) => Self::listed_unit(&precache.dir, &mut precache.units, file).and_then(|unit| {
+                    unit.entry_point = entry;
+                    self.vertex_stage(unit, semantics, switches).ok()
+                }),
+                _ => None,
+            }
+        } else {
+            None
+        };
+        stage.or_else(|| {
+            let found = precache.listed.get(at).map(|fields| fields.iter().map(String::as_str).collect::<Vec<&str>>());
+            found.and_then(|fields| self.listed_vertex(&precache.dir, &mut precache.units, &fields, switches)).map(|(vertex, _)| vertex)
+        })
+    }
+
     /// a program of the kit's vertex list by its file, read once.
     fn listed_unit<'a>(dir: &std::path::Path, units: &'a mut HashMap<String, Option<ShaderUnit>>, file: &str) -> Option<&'a mut ShaderUnit> {
         units
@@ -314,7 +343,7 @@ impl Gles {
     /// a shader of the kit's vertex list, its file, entry, output mask, total
     /// and map, and whether it hands out the surface's orientation, which lit
     /// draws need.
-    fn listed_vertex(&mut self, dir: &std::path::Path, units: &mut HashMap<String, Option<ShaderUnit>>, fields: &[&str]) -> Option<(u64, bool)> {
+    fn listed_vertex(&mut self, dir: &std::path::Path, units: &mut HashMap<String, Option<ShaderUnit>>, fields: &[&str], switches: Option<u16>) -> Option<(u64, bool)> {
         let [file, entry, mask, total, map @ ..] = fields else { return None };
         let hex = |field: &str| u32::from_str_radix(field, 16).ok();
         let (Some(entry), Some(mask), Ok(total)) = (hex(entry), hex(mask), total.parse::<u32>()) else { return None };
@@ -329,8 +358,96 @@ impl Gles {
         for (register, word) in map.iter().enumerate() {
             registers[crate::registers::REG_SHADER_OUTPUT_MAP + register] = hex(word).unwrap_or(0x1F1F_1F1F);
         }
-        let vertex = self.vertex_stage(unit, crate::raster::output_semantics(&registers), None).ok()?;
+        let vertex = self.vertex_stage(unit, crate::raster::output_semantics(&registers), switches).ok()?;
         let lit = map.iter().filter_map(|word| hex(word)).any(|word| word.to_le_bytes().iter().any(|&semantic| (4..=7).contains(&(semantic & 0x1F))));
         Some((vertex, lit))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_vertex_program_s_switches_come_last() {
+        assert_eq!(switched("3:1c:s5"), Some(("3:1c", Some(5))));
+        assert_eq!(switched("3:1c:0:1:s1f"), Some(("3:1c:0:1", Some(0x1F))));
+        assert_eq!(switched("3:1c"), Some(("3:1c", None)));
+        assert_eq!(switched("3:1c:sz"), None);
+    }
+
+    /// what the precache builds the draws take: a program the list has with
+    /// sets of on/off uniforms is built with those, its whole lines left
+    /// out, and drawn with them and its own, eight in all, then whole; one
+    /// it has only whole is built and drawn whole.
+    #[test]
+    fn the_precache_builds_the_vertex_programs_draws_take() {
+        let mut gles = match Gles::new() {
+            Ok(gles) => gles,
+            Err(error) => {
+                eprintln!("no OpenGL ES here, skipped: {error}");
+                return;
+            }
+        };
+        let dir = std::env::temp_dir().join(format!("pn-precache-switches-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        // four ifs on switches 0-3, each moving another input to o0, and a
+        // word past the end that tells the three files apart
+        let units: Vec<ShaderUnit> = (0..3)
+            .map(|n| {
+                let mut unit = ShaderUnit::new();
+                for k in 0..4u32 {
+                    let at = 3 * k as usize;
+                    unit.program[at] = 0x27 << 26 | k << 22 | (at as u32 + 2) << 10 | 1;
+                    unit.program[at + 1] = 0x13 << 26 | k << 12;
+                    unit.program[at + 2] = 0x13 << 26 | (k + 4) << 12;
+                }
+                unit.program[12] = 0x22 << 26;
+                unit.program[13 + n] = 0x21 << 26;
+                unit.descriptors[0] = 0xF | 0x1B << 5;
+                let bytes: Vec<u8> = unit.program.iter().chain(unit.descriptors.iter()).flat_map(|word| word.to_le_bytes()).collect();
+                std::fs::write(dir.join(format!("{n}.pica")), bytes).unwrap();
+                unit.prepare();
+                unit
+            })
+            .collect();
+        let map = ["3020100"].into_iter().chain(["1f1f1f1f"; 6]).collect::<Vec<_>>().join(" ");
+        let vertices = (0..3).map(|n| format!("{n} 0 1 1 {map}\n")).collect::<String>();
+        let mut registers = [0u32; 0x300];
+        registers[crate::registers::REG_SHADER_OUTPUT_TOTAL] = 1;
+        registers[crate::registers::REG_VS_OUTPUT_MASK] = 1;
+        registers[crate::registers::REG_SHADER_OUTPUT_MAP] = 0x0302_0100;
+        for register in 1..7 {
+            registers[crate::registers::REG_SHADER_OUTPUT_MAP + register] = 0x1F1F_1F1F;
+        }
+        let semantics = crate::raster::output_semantics(&registers);
+        // 0 with two sets and whole, 1 whole only, 2 with eight sets and whole
+        let mut text = "pocket-native precache 1\n0:0 0\n0:0:s1 0\n0:0:s2 0\n1:0 0\n2:0 0\n".to_owned();
+        text.extend((0..8).map(|set| format!("2:0:s{set:x} 0\n")));
+        gles.precache = Some(Precache::new(dir.clone(), &text, &format!("pocket-native vertex 1\n{vertices}"), None));
+        gles.precache_some(std::time::Duration::from_secs(600));
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(gles.precache.is_none());
+        let program = |n: usize| (units[n].fingerprint(), 0, semantics);
+        assert!(!gles.translated.contains_key(&(program(0), None)));
+        assert!(gles.translated.contains_key(&(program(1), None)));
+        assert!(!gles.translated.contains_key(&(program(2), None)));
+        let listed = [1, 2].map(|set| gles.translated[&(program(0), Some(set))].expect("translated"));
+        let drawn = |gles: &mut Gles, n: usize, bools: u16| {
+            let mut unit = units[n].clone();
+            unit.bool_uniforms = bools;
+            gles.drawn_vertex_stage(&unit, semantics).expect("translated")
+        };
+        assert_eq!([1, 2].map(|bools| drawn(&mut gles, 0, bools)), listed);
+        // six sets more, then whole
+        let folded: std::collections::HashSet<u64> = (0..8).map(|bools| drawn(&mut gles, 0, bools)).collect();
+        assert_eq!(folded.len(), 8);
+        let whole = gles.vertex_stage(&units[0], semantics, None).expect("translated");
+        assert!((8..16).all(|bools| drawn(&mut gles, 0, bools) == whole));
+        let whole = gles.translated[&(program(1), None)].expect("translated");
+        assert!((0..4).all(|bools| drawn(&mut gles, 1, bools) == whole));
+        assert_eq!(drawn(&mut gles, 2, 3), gles.translated[&(program(2), Some(3))].expect("translated"));
+        let whole = gles.vertex_stage(&units[2], semantics, None).expect("translated");
+        assert!((8..12).all(|bools| drawn(&mut gles, 2, bools) == whole));
     }
 }

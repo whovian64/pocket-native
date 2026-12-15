@@ -469,6 +469,34 @@ mod tests {
     }
 
     #[test]
+    fn a_run_s_switches_stay_with_its_lines() {
+        let shbin = |code: Vec<u32>| Shbin { source: String::new(), code, descriptors: vec![7], entries: Vec::new() };
+        let found = [shbin(vec![1, 2]), shbin(vec![1, 2, 3])];
+        let dir = std::env::temp_dir().join(format!("pn-learn-switches-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("shaders.txt.vertex")).unwrap();
+        let pica = |code: &[u32], descriptors: &[u32]| {
+            let mut words = vec![0u32; 4096 + 128];
+            words[..code.len()].copy_from_slice(code);
+            words[4096..4096 + descriptors.len()].copy_from_slice(descriptors);
+            words.iter().flat_map(|w| w.to_le_bytes()).collect::<Vec<u8>>()
+        };
+        std::fs::write(dir.join("shaders.txt.vertex").join("00000000000000ab.pica"), pica(&[1, 2, 3], &[7])).unwrap();
+        std::fs::write(dir.join("shaders.txt.vertex").join("00000000000000ef.pica"), pica(&[11, 12, 13, 14, 15, 16, 17, 18, 19], &[21, 22, 23, 24])).unwrap();
+        // by the binary in memory, by the one the title uploaded, by where
+        // its words are, and one whose switches are no number
+        let uploaded = format!("12:3:{}:{:x}:s2", ["0"; 24].join(":"), found[0].key());
+        std::fs::write(dir.join("shaders.txt"), format!("zakuro-gles 5\nab:1c:0:1:s5 1 c0=a\n{uploaded} 1 c0=9\nef:4:5:6:s1F 3 c0=b\nab:1c:0:1:sz 1 c0=8\n")).unwrap();
+        let file: Vec<u8> = [0u32, 0, 11, 12, 13, 14, 15, 16, 17, 18, 19, 99, 21, 22, 23, 24, 98].iter().flat_map(|w| w.to_le_bytes()).collect();
+        let (lines, unknown) = crate::precache::learn(&|walk| walk(&file, "code"), &found, &dir.join("shaders.txt")).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(unknown, 0);
+        let raw = crate::precache::raw_key(&[11, 12, 13, 14, 15, 16, 17, 18, 19], &[21, 22, 23, 24]);
+        let mut expected = vec![format!("{:016x}:1c:s5 1 c0=a", found[1].key()), format!("{:016x}:3:s2 1 c0=9", found[0].key()), format!("r{raw:016x}@code@8+9@30+4:4:5:6:s1f 3 c0=b")];
+        expected.sort();
+        assert_eq!(lines.into_iter().collect::<Vec<_>>(), expected);
+    }
+
+    #[test]
     fn a_narc_gives_its_files() {
         // two files, "ab" and "cde", after a name table with nothing in it
         let mut data = b"NARC\xFE\xFF\x00\x01\0\0\0\0\x10\0\x03\0".to_vec();

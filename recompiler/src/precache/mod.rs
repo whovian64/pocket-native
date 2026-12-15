@@ -137,6 +137,18 @@ mod tests {
         assert_eq!(regs[&0x107], 0x1F41);
         assert_eq!(regs[&0x126], 0x0300_0000);
     }
+
+    #[test]
+    fn a_list_line_s_switches_go_into_the_precache() {
+        let files = HashMap::from([("00000000000000ab".to_owned(), 3)]);
+        let raw = HashMap::from([("r12@code@8+9@30+4".to_owned(), 5)]);
+        let numbered = |vertex: &str| lists::numbered(vertex, true, &files, &raw);
+        assert_eq!(numbered("00000000000000ab:1c:s5").as_deref(), Some("3:1c:s5"));
+        assert_eq!(numbered("r12@code@8+9@30+4:4:5:6:s1f").as_deref(), Some("5:4:5:6:s1f"));
+        assert_eq!(numbered("00000000000000ab:1c").as_deref(), Some("3:1c"));
+        assert_eq!(numbered("00000000000000cd:1c:s5"), None);
+        assert_eq!(numbered("0").as_deref(), Some("0"));
+    }
 }
 
 /// a run's shaders as a title list, added to what the list had, and what
