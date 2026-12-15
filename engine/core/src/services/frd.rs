@@ -5,7 +5,7 @@
 
 use zakuro_common::result::errors;
 
-use crate::kernel::ipc::{CommandBuffer, Header};
+use crate::kernel::ipc::{CommandBuffer, Descriptor, Header};
 use crate::services::cfg::REGION_USA;
 use crate::System;
 
@@ -16,6 +16,7 @@ pub fn handle(system: &mut System, buffer: &CommandBuffer, header: Header) -> bo
     let command = header.command_id();
     let (region, language) = (system.config.region, system.config.language);
     let user_name = system.config.user_name.clone();
+    let tls = system.kernel.current().map_or(0, |thread| thread.tls);
     let memory = &mut system.memory;
     match command {
         // HasLoggedIn and IsOnline, neither
@@ -62,6 +63,21 @@ pub fn handle(system: &mut System, buffer: &CommandBuffer, header: Header) -> bo
         0x0012..=0x001A => buffer.reply(memory, command, &[]),
         // IsIncludedInFriendList
         0x001B => buffer.reply(memory, command, &[0]),
+        // UnscrambleLocalFriendCode(count, codes), each code of a player met
+        // in local play, or zero for one not on the list, which is all
+        0x001C => {
+            let count = buffer.get(memory, 1).min(0x100);
+            let (destination, capacity) = buffer.static_buffer(memory, tls, 0);
+            let size = (count * 8).min(capacity);
+            memory.write_bytes(destination, &vec![0; size as usize]);
+            buffer.set(memory, 0, Header::new(command, 1, 2).0);
+            buffer.set(memory, 1, 0);
+            buffer.set(memory, 2, Descriptor::static_buffer(size, 0));
+            buffer.set(memory, 3, destination);
+        }
+        // UpdateGameModeDescription and UpdateGameMode, presence that goes
+        // nowhere offline
+        0x001D | 0x001E => buffer.reply(memory, command, &[]),
         // GetLastResponseResult, what the last request to the servers got
         0x0023 => buffer.reply(memory, command, &[errors::NOT_CONNECTED.0]),
         // ResultToErrorCode, no code to show

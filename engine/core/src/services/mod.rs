@@ -314,6 +314,28 @@ pub(crate) mod tests {
         assert_eq!(buffer.get(&mut system.memory, 2), 0);
     }
 
+    /// players met in local play are looked up among friends, none of them.
+    #[test]
+    fn local_friend_codes_are_strangers() {
+        use crate::kernel::ipc::Descriptor;
+        let (mut system, buffer) = system_with_thread();
+        let tls = system.kernel.current().unwrap().tls;
+        buffer.set(&mut system.memory, 0x40, Descriptor::static_buffer(16, 0));
+        buffer.set(&mut system.memory, 0x41, tls + 0x400);
+        system.memory.write_bytes(tls + 0x400, &[0xFF; 16]);
+        // frd:u UnscrambleLocalFriendCode
+        buffer.set(&mut system.memory, 0, Header::new(0x001C, 1, 2).0);
+        buffer.set(&mut system.memory, 1, 2);
+
+        handle_request(&mut system, Target::service("frd:u".into(), 0));
+
+        assert_eq!(buffer.get(&mut system.memory, 1), 0);
+        assert_eq!(buffer.get(&mut system.memory, 2), Descriptor::static_buffer(16, 0));
+        let mut codes = [0xFFu8; 16];
+        system.memory.read_bytes(tls + 0x400, &mut codes);
+        assert_eq!(codes, [0; 16]);
+    }
+
     /// titles wait on the infrared link's events, which have to be real
     /// ones even with nothing to link to.
     #[test]
