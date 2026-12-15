@@ -382,6 +382,7 @@ pub fn run(mut args: Vec<String>) {
     let fixed_skip: Option<u32> = std::env::var("ZAKURO_FRAMESKIP").ok().and_then(|value| value.parse().ok());
     let mut most_skipped = fixed_skip.unwrap_or(advanced.frame_skip);
     let mut shown_only = advanced.shown_only;
+    let mut unlock = advanced.unlock_frame_rate;
     // a probe timing as a player plays leaves out the unshown frames too
     let as_played = !probing || std::env::var_os("ZAKURO_PROBE_NO_WATCH").is_some();
     let mut skipped = 0;
@@ -400,7 +401,7 @@ pub fn run(mut args: Vec<String>) {
     // in the second the fps counter counts, and how fast they went
     let mut fast: Option<(Instant, pacing::Skipping)> = None;
     let to_cap_on = std::env::var_os("ZAKURO_SPEED_TO_CAP");
-    let vblanks_only = to_cap_on.as_ref().is_some_and(|on| on == "vblank");
+    let vblanks_only = to_cap_on.as_ref().is_none_or(|on| on != "1");
     if let Some(on) = &to_cap_on {
         log::info!("switch: the game goes as fast as the frame cap with interpolation off ({})", on.to_string_lossy());
     }
@@ -659,7 +660,7 @@ pub fn run(mut args: Vec<String>) {
                     filters::apply(&settings.screens.filter);
                     apply_options(&mut system, &game, &profile, &base_drops);
                     let advanced = Advanced::of(&game, &profile);
-                    (most_skipped, shown_only) = (fixed_skip.unwrap_or(advanced.frame_skip), advanced.shown_only);
+                    (most_skipped, shown_only, unlock) = (fixed_skip.unwrap_or(advanced.frame_skip), advanced.shown_only, advanced.unlock_frame_rate);
                     apply_power(game.power(&settings));
                     if let Some(coins) = settings.play_coins {
                         system.config.play_coins = coins;
@@ -777,7 +778,7 @@ pub fn run(mut args: Vec<String>) {
         held = keys.clone();
 
         // fast forward makes the frames that much shorter, or none at all
-        let wanted = to_cap_on.is_some() && pacing::to_cap(game.frame_cap(&settings), settings.interpolation);
+        let wanted = (unlock || to_cap_on.is_some()) && pacing::to_cap(game.frame_cap(&settings), settings.interpolation);
         if wanted && frame_number.is_multiple_of(60) {
             to_cap_speed.window(frame_number, system.top_pictures(), game.frame_cap(&settings));
         }

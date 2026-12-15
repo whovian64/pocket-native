@@ -719,6 +719,8 @@ pub struct Advanced {
     /// the console's second core so too, slower for most games: what runs
     /// there is mostly what the first waits for.
     pub second_core: bool,
+    /// the vblanks coming as fast as the frame cap shows the game's pictures.
+    pub unlock_frame_rate: bool,
 }
 
 impl Default for Advanced {
@@ -765,6 +767,7 @@ impl Default for Advanced {
             new3ds: false,
             third_core: false,
             second_core: false,
+            unlock_frame_rate: false,
         }
     }
 }

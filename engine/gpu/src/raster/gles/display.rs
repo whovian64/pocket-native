@@ -1436,8 +1436,9 @@ pub(super) fn show(gl: GlRef, parts: Vec<Part>, frames: u32) -> Result<(), Strin
                     static SHOTS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
                     let shot = SHOTS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                     let from: u32 = std::env::var("ZAKURO_PANEL_SHOT_FROM").ok().and_then(|from| from.parse().ok()).unwrap_or(0);
+                    let numbered = path.to_string_lossy().contains('%');
                     let path = path.to_string_lossy().replace('%', &format!("{shot:05}"));
-                    if (from..from + 40).contains(&shot) {
+                    if !numbered || (from..from + 40).contains(&shot) {
                         let _ = std::fs::write(path, ppm);
                     }
                 }
