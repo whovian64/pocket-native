@@ -488,15 +488,9 @@ public final class Launcher extends Activity {
     /** Download Play's folder among the games, the children it hands out in it. */
     static final String DOWNLOAD_PLAY = "download-play";
 
-    /** Download Play's folder, shown once a game built a child for it. */
+    /** Download Play's folder: a host hands a game to one with none, as a 3DS does. */
     private static boolean downloadPlay(File folder) {
-        File[] children = DOWNLOAD_PLAY.equals(folder.getName()) ? folder.listFiles() : null;
-        for (File child : children == null ? new File[0] : children) {
-            if (new File(child, "game.3ds").isFile()) {
-                return true;
-            }
-        }
-        return false;
+        return DOWNLOAD_PLAY.equals(folder.getName());
     }
 
     private File codeFor(String id) {
@@ -515,7 +509,7 @@ public final class Launcher extends Activity {
             }
             for (File folder : folders) {
                 // not one still coming in, or left half copied
-                if (!folder.getName().startsWith(".") && (new File(folder, "game.3ds").isFile() || downloadPlay(folder))) {
+                if (!folder.getName().startsWith(".") && new File(folder, "game.3ds").isFile()) {
                     games.add(folder);
                 }
             }
@@ -525,6 +519,17 @@ public final class Launcher extends Activity {
                 ? "Your games are in the PocketNative folder. To see them again, let Pocket Native manage all files: Settings, Games and storage, Keep games in a PocketNative folder."
                 : "No games yet. Build makes one on this phone from your own ROM, Add game adds a folder or pack file that Pocket Native's kit built on a PC.");
         empty.setVisibility(games.isEmpty() ? View.VISIBLE : View.GONE);
+        // Download Play, always there after the games, on the storage new games go on
+        if (!volumes().isEmpty()) {
+            File shown = new File(new File(volumes().get(0), "games"), DOWNLOAD_PLAY);
+            shown.mkdirs();
+            try (OutputStream out = new FileOutputStream(new File(shown, "name.txt"))) {
+                out.write("Download Play\n".getBytes(StandardCharsets.UTF_8));
+                games.add(shown);
+            } catch (IOException ignored) {
+                // no Download Play where nothing can be written
+            }
+        }
         list.notifyDataSetChanged();
         // the games as the app's shortcuts too, for launchers that list them
         ShortcutManager shortcuts = getSystemService(ShortcutManager.class);
@@ -3413,7 +3418,7 @@ public final class Launcher extends Activity {
                     }
                 }
             }
-            for (String name : new String[] {"data/panic.txt", "data/log.prev.txt", "data/log.txt"}) {
+            for (String name : new String[] {"data/panic.txt", "data/log.prev.txt", "data/log.txt", "data/child-log.txt"}) {
                 File file = last == null ? null : new File(last, name);
                 if (file == null || !file.isFile()) {
                     continue;
