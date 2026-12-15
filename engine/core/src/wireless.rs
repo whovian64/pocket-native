@@ -60,6 +60,10 @@ pub trait Link: Send {
     }
     /// hellos out and in while the game is paused, its frames kept for it.
     fn listen(&mut self) {}
+    /// the port it is on, 0 for none.
+    fn port(&self) -> u16 {
+        0
+    }
 }
 
 /// a device heard from, by its owner's name, with the game it plays and
@@ -425,6 +429,10 @@ impl Lan {
 impl Link for Lan {
     fn mac(&self) -> Mac {
         self.mac
+    }
+
+    fn port(&self) -> u16 {
+        self.port
     }
 
     fn send(&mut self, frame: &Frame) {

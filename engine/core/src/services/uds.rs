@@ -213,6 +213,11 @@ pub fn found(system: &System) -> Vec<wireless::Found> {
     system.services.uds.link.as_ref().map(|link| link.found()).unwrap_or_default()
 }
 
+/// the port local wireless is on, where a host hands its Download Play child out too.
+pub fn port(system: &System) -> Option<u16> {
+    system.services.uds.link.as_ref().map(|link| link.port()).filter(|&port| port != 0)
+}
+
 pub fn activity(system: &System) -> Activity {
     let uds = &system.services.uds;
     if system.config.wireless.is_none() {

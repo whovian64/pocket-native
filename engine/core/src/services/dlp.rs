@@ -620,6 +620,11 @@ pub fn sessions(system: &System) -> Vec<Session> {
         .collect()
 }
 
+/// the child of the title hosting Download Play, while it hosts.
+pub fn hosting(system: &System) -> Option<u64> {
+    system.services.dlp.server.then_some(system.kernel.program_id & 0xFFFF_FFFF | CHILD_HIGH)
+}
+
 /// joins a session found, as one that has the child already.
 pub fn join(system: &mut System, host: Mac) -> bool {
     let Some(network) = system.services.dlp.found.iter().find(|found| found.mac == host && found.title.is_some()).map(|found| found.network.clone()) else {
