@@ -76,6 +76,22 @@ fn apply_options(system: &mut System, game: &GameSettings, profile: &Profile, ba
 }
 
 /// a .3ds/.cci image's title id from its header, 0 for anything else.
+/// local wireless from the settings, ZAKURO_WIRELESS=0 or 1 over them, and
+/// ZAKURO_WIRELESS_PORT and ZAKURO_WIRELESS_PEERS for tests.
+fn wireless(settings: &Settings) -> Option<zakuro_core::wireless::Settings> {
+    let on = std::env::var("ZAKURO_WIRELESS").map_or(settings.local_wireless, |value| value != "0");
+    if !on {
+        return None;
+    }
+    let mut wireless = zakuro_core::wireless::Settings::default();
+    if let Some(port) = std::env::var("ZAKURO_WIRELESS_PORT").ok().and_then(|port| port.parse().ok()) {
+        wireless.port = port;
+    }
+    wireless.parse_peers(&settings.wireless_peers.join(","));
+    wireless.parse_peers(&std::env::var("ZAKURO_WIRELESS_PEERS").unwrap_or_default());
+    Some(wireless)
+}
+
 fn title_id_of(path: &str) -> u64 {
     let mut header = [0u8; 0x110];
     let read = std::fs::File::open(path).and_then(|mut file| std::io::Read::read_exact(&mut file, &mut header));
@@ -221,6 +237,7 @@ pub fn run(mut args: Vec<String>) {
         // takes it, so that a scripted run meets the same encounters
         clock: std::env::var("ZAKURO_CLOCK").ok().and_then(|v| v.parse().ok()),
         play_coins: settings.play_coins.unwrap_or(zakuro_core::services::fs::FIRST_PLAY_COINS),
+        wireless: wireless(&settings),
         ..Config::default()
     };
     // the play coins every game shares once the menu set them

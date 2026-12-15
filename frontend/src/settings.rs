@@ -331,6 +331,12 @@ pub struct Settings {
     pub touch_controls: bool,
     /// the owner's name games are told.
     pub name: String,
+    /// local play with other devices on the network.
+    pub local_wireless: bool,
+    /// devices to play with that broadcasts don't reach, "192.168.1.20" or
+    /// with a port.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub wireless_peers: Vec<String>,
     /// the play coins every game is told once set, each game's own until
     /// then.
     pub play_coins: Option<u16>,
@@ -380,6 +386,8 @@ impl Default for Settings {
             shortcuts: BTreeMap::new(),
             touch_controls: cfg!(target_os = "android"),
             name: "Player".into(),
+            local_wireless: true,
+            wireless_peers: Vec::new(),
             play_coins: None,
             renderer: None,
             gpu_driver: None,

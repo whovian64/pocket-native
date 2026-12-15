@@ -46,6 +46,7 @@ enum Field {
     ShowClock,
     ShowBuilding,
     ShowSaving,
+    Wireless,
     Rotation,
     FrameCap,
     FastForward,
@@ -397,7 +398,7 @@ fn every(page: Page, profile: &Profile) -> Vec<(&'static str, Vec<Field>)> {
         ],
         Page::Device => vec![
             ("Touch", vec![Field::TouchControls, Field::EditControls, Field::TouchSpeed, Field::Cursor]),
-            ("Console", vec![Field::PlayCoins]),
+            ("Console", vec![Field::PlayCoins, Field::Wireless]),
             ("Graphics", vec![Field::Renderer, Field::GpuDriver, Field::ImportDriver]),
             back,
         ],
@@ -645,6 +646,7 @@ fn label(field: Field, settings: &Settings, game: &GameSettings, profile: &Profi
         Field::Region => ("Region", REGIONS.get(game.region as usize).copied().unwrap_or("?").into()),
         Field::Name => ("Your name", settings.name.clone()),
         Field::PlayCoins => ("Play Coins", play_coins(settings).to_string()),
+        Field::Wireless => ("Local wireless", if settings.local_wireless { "On" } else { "Off" }.into()),
         Field::Amiibo => ("amiibo", crate::amiibo::label()),
         Field::Renderer => ("Graphics API", if settings.renderer(defaults()) == Renderer::Vulkan { "Vulkan" } else { "OpenGL ES" }.into()),
         Field::GpuDriver => {
@@ -780,6 +782,7 @@ fn change(field: Field, by: isize, settings: &mut Settings, game: &mut GameSetti
         Field::ShowClock => settings.show_clock = !settings.show_clock,
         Field::ShowBuilding => settings.show_building = !settings.show_building,
         Field::ShowSaving => settings.show_saving = !settings.show_saving,
+        Field::Wireless => settings.local_wireless = !settings.local_wireless,
         Field::Rotation => settings.rotation = step(&[Rotation::Auto, Rotation::Clockwise, Rotation::CounterClockwise, Rotation::UpsideDown, Rotation::Off], settings.rotation, by),
         Field::FrameCap => game.frame_cap = Some(step(&crate::pacing::caps(zakuro_gpu::refresh_rate()), frame_cap(game, settings), by)),
         Field::FastForward => settings.fast_forward = step(&crate::pacing::FAST_SPEEDS, settings.fast_forward, by),
@@ -896,6 +899,7 @@ fn help(field: Field, profile: &Profile) -> &str {
         Field::Region => "System region reported to the game.",
         Field::Name => "Console and Mii name for all games. Existing saves keep theirs.",
         Field::PlayCoins => "Play Coins for all games, 0 to 300. Some games need a restart.",
+        Field::Wireless => "Local play with devices on the same network. Needs a restart.",
         Field::Amiibo => "Puts an amiibo on the reader. Add .bin dumps to the amiibo folder.",
         Field::Renderer => "Vulkan may be faster on some devices. Needs a restart.",
         Field::GpuDriver => "Vulkan driver to use. Needs a restart.",
@@ -1672,7 +1676,7 @@ mod tests {
         let settings = [
             Field::Layout, Field::Aspect, Field::Resolution, Field::Smooth, Field::OwnScreens, Field::SetDefault, Field::SmallCorner, Field::SmallSize, Field::SmallSolid, Field::EditLayout, Field::Stretch, Field::Interpolate, Field::ShowFps, Field::ShowClock, Field::ShowBuilding, Field::ShowSaving, Field::Rotation,
             Field::FrameCap, Field::FastForward, Field::Power, Field::FrameSkip, Field::TouchSpeed, Field::Cursor, Field::Buttons, Field::LeftStick, Field::Dpad, Field::RightStick, Field::ReverseTiltX, Field::ReverseTiltY,
-            Field::TouchControls, Field::EditControls, Field::Language, Field::Region, Field::Name, Field::PlayCoins, Field::Amiibo, Field::Renderer, Field::GpuDriver, Field::ImportDriver, Field::Resume, Field::Reset, Field::Quit, Field::Restart, Field::Compatible, Field::Defaults, Field::Unmap,
+            Field::TouchControls, Field::EditControls, Field::Language, Field::Region, Field::Name, Field::PlayCoins, Field::Wireless, Field::Amiibo, Field::Renderer, Field::GpuDriver, Field::ImportDriver, Field::Resume, Field::Reset, Field::Quit, Field::Restart, Field::Compatible, Field::Defaults, Field::Unmap,
         ];
         for setting in settings {
             assert_eq!(fields.iter().filter(|&&field| field == setting).count(), 1, "{setting:?}");
