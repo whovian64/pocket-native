@@ -28,6 +28,7 @@ pub mod shared_font;
 pub mod host_archive;
 pub mod srv;
 pub mod system_archives;
+pub mod dlp;
 pub mod uds;
 pub mod uds_frames;
 pub mod y2r;
@@ -81,6 +82,7 @@ pub struct ServiceState {
     pub boss: boss::BossState,
     pub cam: cam::CamState,
     pub uds: uds::UdsState,
+    pub dlp: dlp::DlpState,
     /// commands we logged as unimplemented, so the log stays readable and the
     /// diagnostics overlay can show what a title is actually asking for.
     pub unimplemented: BTreeMap<(String, u16), u32>,
@@ -123,6 +125,7 @@ pub fn handle_request(system: &mut System, target: Target) {
         "cam:u" => cam::handle(system, &buffer, header),
         "nwm::UDS" => uds::handle(system, &buffer, header),
         "ac:u" | "ac:i" => ac::handle(system, &buffer, header),
+        "dlp:SRVR" | "dlp:FKCL" => dlp::handle(system, &buffer, header, &name),
         _ => misc::handle(system, &buffer, header, &name),
     };
 
@@ -163,6 +166,7 @@ fn is_network_service(name: &str) -> bool {
         name,
         "frd:u" | "frd:a"
             | "nwm::UDS"
+            | "dlp:SRVR" | "dlp:FKCL"
             | "http:C"
             | "ssl:C"
             | "nim:aoc" | "nim:s" | "nim:u"
@@ -181,7 +185,7 @@ fn offline(system: &mut System, buffer: &CommandBuffer, header: Header, service:
         // a player can switch wireless off at any time, so a title knows
         // exactly what local wireless says then, a code from another module
         // is just a failure it never expected.
-        "nwm::UDS" => ("WIRELESS_OFF", errors::UDS_WIRELESS_OFF),
+        "nwm::UDS" | "dlp:SRVR" | "dlp:FKCL" => ("WIRELESS_OFF", errors::UDS_WIRELESS_OFF),
         _ => ("NOT_CONNECTED", errors::NOT_CONNECTED),
     };
     let count = system

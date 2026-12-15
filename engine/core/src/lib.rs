@@ -1001,6 +1001,7 @@ impl System {
         services::ir_rst::tick(self);
         services::ir::tick(self);
         services::uds::tick(self);
+        services::dlp::tick(self);
     }
 
     /// the stereo samples the console played since the last call, at

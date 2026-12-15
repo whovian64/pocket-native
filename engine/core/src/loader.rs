@@ -64,6 +64,7 @@ pub fn load(path: impl AsRef<std::path::Path>, mut config: Config) -> Result<Sys
     };
 
     let mut system = System::new(config);
+    system.services.dlp.smdh = title.exefs_file("icon").map(<[u8]>::to_vec).unwrap_or_default();
     system.memory = memory::Memory::new(system.config.new3ds, app_bytes).with_linear_base(linear_heap_base(system.config.new3ds));
     system.kernel = crate::kernel::Kernel::new(
         title.program_id(),
