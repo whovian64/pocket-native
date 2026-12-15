@@ -340,6 +340,20 @@ pub(crate) mod tests {
         assert_eq!(codes, [0; 16]);
     }
 
+    /// the console's own Mii is the user's, sent along in local play.
+    #[test]
+    fn my_mii_is_the_consoles() {
+        let (mut system, buffer) = system_with_thread();
+        // frd:u GetMyMii
+        buffer.set(&mut system.memory, 0, Header::new(0x000A, 0, 0).0);
+
+        handle_request(&mut system, Target::service("frd:u".into(), 0));
+
+        assert_eq!(buffer.header(&mut system.memory), Header::new(0x000A, 25, 0));
+        let mii: Vec<u8> = (2..26).flat_map(|i| buffer.get(&mut system.memory, i).to_le_bytes()).collect();
+        assert_eq!(mii, super::mii_selector::console_mii(&system.config.user_name));
+    }
+
     /// titles wait on the infrared link's events, which have to be real
     /// ones even with nothing to link to.
     #[test]

@@ -46,8 +46,12 @@ pub fn handle(system: &mut System, buffer: &CommandBuffer, header: Header) -> bo
             let words: Vec<u32> = name.as_chunks::<4>().0.iter().map(|&w| u32::from_le_bytes(w)).collect();
             buffer.reply(memory, command, &words);
         }
-        // GetMyMii
-        0x000A => buffer.reply(memory, command, &[0; 24]),
+        // GetMyMii, the console's own Mii, the one the Mii selector picks
+        0x000A => {
+            let mii = crate::services::mii_selector::console_mii(&user_name);
+            let words: Vec<u32> = mii.as_chunks::<4>().0.iter().map(|&w| u32::from_le_bytes(w)).collect();
+            buffer.reply(memory, command, &words);
+        }
         // GetMyLocalAccountId
         0x000B => buffer.reply(memory, command, &[1]),
         // GetMyPlayingGame and GetMyFavoriteGame, a title id, its version
