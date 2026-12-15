@@ -51,17 +51,24 @@ pub fn to_cap(cap: u32, interpolation: bool) -> bool {
 }
 
 /// the game's speed for its pictures to come as often as the cap shows them,
-/// from the vblanks it takes a picture, counted every so many frames: a 30
-/// fps game twice as fast at 60, a 60 fps one as it is. it goes faster only
-/// from its own speed, where what it takes a picture is its own.
+/// counted every so many frames. it goes faster once the game takes the same
+/// 2 to 4 vblanks a picture twice in a row, a 30 fps game twice as fast at
+/// 60, and back to its own speed as soon as that changes: a loading screen,
+/// a menu at 60, or a game timing its frames by the clock. one that changes
+/// at once is left at its own speed longer each time.
 pub struct ToCap {
     pub speed: f64,
     from: (u64, u64),
+    own: u32,
+    seen: u32,
+    since: u32,
+    hold: u32,
+    backoff: u32,
 }
 
 impl Default for ToCap {
     fn default() -> Self {
-        ToCap { speed: 1.0, from: (0, 0) }
+        ToCap { speed: 1.0, from: (0, 0), own: 0, seen: 0, since: 0, hold: 0, backoff: 2 }
     }
 }
 
@@ -72,9 +79,30 @@ impl ToCap {
         if made == 0 || frames == 0 {
             return;
         }
-        let speed = (cap as f64 * (frames as f64 / made as f64).round().max(1.0) / 60.0).clamp(1.0, 4.0);
-        if speed < self.speed || self.speed == 1.0 {
-            self.speed = speed;
+        let per = frames as f64 / made as f64;
+        let whole = (per.round() as u32).max(1);
+        let even = (per - whole as f64).abs() < 0.15;
+        self.since += 1;
+        if self.speed > 1.0 {
+            if !even || whole != self.own {
+                if self.since <= 1 {
+                    self.backoff = (self.backoff * 2).min(64);
+                    self.hold = self.backoff;
+                } else if self.since > 10 {
+                    self.backoff = 2;
+                }
+                (self.speed, self.seen) = (1.0, 0);
+            }
+            return;
+        }
+        if self.hold > 0 {
+            self.hold -= 1;
+            return;
+        }
+        self.seen = if even && whole == self.own { self.seen + 1 } else { 1 };
+        self.own = whole;
+        if even && (2..=4).contains(&whole) && self.seen >= 2 {
+            (self.speed, self.since) = ((cap as f64 * whole as f64 / 60.0).clamp(1.0, 4.0), 0);
         }
     }
 }
@@ -124,19 +152,37 @@ mod tests {
     #[test]
     fn a_game_goes_as_fast_as_the_cap_shows_its_pictures() {
         let mut to_cap = ToCap::default();
+        // a 30 fps game, twice in a row
         to_cap.window(60, 30, 60);
-        assert_eq!(to_cap.speed, 2.0);
-        // a loading screen going faster doesn't make it faster still
-        to_cap.window(120, 33, 60);
-        assert_eq!(to_cap.speed, 2.0);
-        // a menu at 60 fps at its own speed
-        to_cap.window(180, 93, 60);
         assert_eq!(to_cap.speed, 1.0);
-        to_cap.window(240, 113, 60);
-        assert_eq!(to_cap.speed, 3.0);
-        to_cap.window(300, 143, 120);
-        assert_eq!(to_cap.speed, 3.0);
+        to_cap.window(120, 60, 60);
+        assert_eq!(to_cap.speed, 2.0);
+        to_cap.window(180, 90, 60);
+        assert_eq!(to_cap.speed, 2.0);
+        // a loading screen, then a menu at 60: its own speed
+        to_cap.window(240, 95, 60);
+        assert_eq!(to_cap.speed, 1.0);
+        to_cap.window(300, 155, 60);
+        to_cap.window(360, 215, 60);
+        assert_eq!(to_cap.speed, 1.0);
+        // a game timing its frames by the clock makes no more pictures going faster
+        let mut clock = ToCap::default();
+        clock.window(60, 30, 60);
+        clock.window(120, 60, 60);
+        assert_eq!(clock.speed, 2.0);
+        clock.window(180, 75, 60);
+        assert_eq!(clock.speed, 1.0);
+        clock.window(240, 105, 60);
+        clock.window(300, 135, 60);
+        clock.window(360, 165, 60);
+        assert_eq!(clock.speed, 1.0);
+        // at 120 a 30 fps game four times as fast
+        let mut fast = ToCap::default();
+        fast.window(60, 30, 120);
+        fast.window(120, 60, 120);
+        assert_eq!(fast.speed, 4.0);
     }
+
 
     #[test]
     fn caps_above_60_need_the_display() {
