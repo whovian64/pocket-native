@@ -318,30 +318,32 @@ pub fn finish(kit: &Kit, prepared: &Prepared, events: &(dyn Fn(Event) + Sync)) -
         .unwrap_or_default();
     let named: String = name.replace(": ", " - ").chars().filter(|c| !"\\/:*?\"<>|'!$`".contains(*c)).collect();
     let named = if named.trim().is_empty() { id.clone() } else { named.trim().to_owned() };
-    // a child has no launcher of its own, Download Play starts it
-    let (named, target) = if is_child(id) {
-        let shown = pn.join("games").join(DOWNLOAD_PLAY).join("name.txt");
-        std::fs::write(&shown, "Download Play\n").map_err(|e| at(&shown, e))?;
-        ("Download Play".to_owned(), DOWNLOAD_PLAY.to_owned())
-    } else {
-        (named, id.clone())
-    };
-    let script = format!("#!/bin/bash\nexec \"$(dirname \"$0\")/pocket-native/run.sh\" {target}\n");
-    // two games of one name, a USA and a European copy, each keep their own
-    let mut launcher = top.join(format!("{named}.sh"));
-    if std::fs::read(&launcher).is_ok_and(|other| !String::from_utf8_lossy(&other).contains(&format!("run.sh\" {target}\n"))) {
-        launcher = top.join(format!("{named} ({target}).sh"));
+    // a child has no launcher of its own, Download Play starts it, which every
+    // build puts beside the games: a host hands its child to one with none
+    let shown = pn.join("games").join(DOWNLOAD_PLAY);
+    std::fs::create_dir_all(&shown).and_then(|()| std::fs::write(shown.join("name.txt"), "Download Play\n")).map_err(|e| at(&shown, e))?;
+    let mut launchers = vec![("Download Play".to_owned(), DOWNLOAD_PLAY.to_owned())];
+    if !is_child(id) {
+        launchers.insert(0, (named, id.clone()));
     }
-    std::fs::write(&launcher, &script).map_err(|e| at(&launcher, e))?;
-    // the one an earlier build named by the title id
-    let by_id = top.join(format!("{id}.sh"));
-    if by_id != launcher && std::fs::read(&by_id).is_ok_and(|old| old == script.as_bytes()) {
-        let _ = std::fs::remove_file(&by_id);
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(&launcher, std::fs::Permissions::from_mode(0o755));
+    for (named, target) in launchers {
+        let script = format!("#!/bin/bash\nexec \"$(dirname \"$0\")/pocket-native/run.sh\" {target}\n");
+        // two games of one name, a USA and a European copy, each keep their own
+        let mut launcher = top.join(format!("{named}.sh"));
+        if std::fs::read(&launcher).is_ok_and(|other| !String::from_utf8_lossy(&other).contains(&format!("run.sh\" {target}\n"))) {
+            launcher = top.join(format!("{named} ({target}).sh"));
+        }
+        std::fs::write(&launcher, &script).map_err(|e| at(&launcher, e))?;
+        // the one an earlier build named by the title id
+        let by_id = top.join(format!("{id}.sh"));
+        if by_id != launcher && std::fs::read(&by_id).is_ok_and(|old| old == script.as_bytes()) {
+            let _ = std::fs::remove_file(&by_id);
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(&launcher, std::fs::Permissions::from_mode(0o755));
+        }
     }
 
     say("== copying the game".to_owned());
