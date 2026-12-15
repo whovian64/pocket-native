@@ -44,6 +44,12 @@ pub fn fast_speed(setting: u32) -> Option<f64> {
     (setting != UNLIMITED).then_some(setting.clamp(2, 4) as f64)
 }
 
+/// the game's speed with frame interpolation off and the cap at 60 or more,
+/// fast enough that a 30 fps game makes as many pictures as the cap shows.
+pub fn to_cap(cap: u32, interpolation: bool) -> Option<f64> {
+    (!interpolation && (60..=120).contains(&cap)).then_some(cap as f64 / 30.0)
+}
+
 /// the speeds the menu steps through.
 pub const FAST_SPEEDS: [u32; 4] = [2, 3, 4, UNLIMITED];
 

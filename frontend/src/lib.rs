@@ -399,6 +399,11 @@ pub fn run(mut args: Vec<String>) {
     // fast forward, since when, and the sound kept of it; the frames run
     // in the second the fps counter counts, and how fast they went
     let mut fast: Option<(Instant, pacing::Skipping)> = None;
+    let to_cap_on = std::env::var_os("ZAKURO_SPEED_TO_CAP").is_some();
+    if to_cap_on {
+        log::info!("switch: the game goes as fast as the frame cap with interpolation off");
+    }
+    let mut pinned = false;
     let (mut ran, mut last_speed) = (0u32, 100u32);
     // the seconds a frame takes going as fast as it goes
     let mut fast_frame = 1.0 / 60.0;
@@ -771,7 +776,11 @@ pub fn run(mut args: Vec<String>) {
         held = keys.clone();
 
         // fast forward makes the frames that much shorter, or none at all
-        let speed = fast.as_ref().map(|_| pacing::fast_speed(settings.fast_forward));
+        let to_cap = pacing::to_cap(game.frame_cap(&settings), settings.interpolation).filter(|_| to_cap_on);
+        if to_cap.is_some() != pinned {
+            (fast, pinned) = (to_cap.map(|_| (Instant::now(), pacing::Skipping::default())), to_cap.is_some());
+        }
+        let speed = fast.as_ref().map(|_| to_cap.or(pacing::fast_speed(settings.fast_forward)));
         let pace = match speed {
             Some(Some(speed)) => frame.div_f64(speed),
             Some(None) => Duration::ZERO,
