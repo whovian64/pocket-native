@@ -187,7 +187,7 @@ public final class Launcher extends Activity {
             }
         });
         view.setOnItemLongClickListener((parent, row, position, id) -> {
-            if (position >= games.size()) {
+            if (position >= games.size() || downloadPlay(games.get(position))) {
                 return false;
             }
             showGame(games.get(position), null);
@@ -485,6 +485,20 @@ public final class Launcher extends Activity {
         }
     }
 
+    /** Download Play's folder among the games, the children it hands out in it. */
+    static final String DOWNLOAD_PLAY = "download-play";
+
+    /** Download Play's folder, shown once a game built a child for it. */
+    private static boolean downloadPlay(File folder) {
+        File[] children = DOWNLOAD_PLAY.equals(folder.getName()) ? folder.listFiles() : null;
+        for (File child : children == null ? new File[0] : children) {
+            if (new File(child, "game.3ds").isFile()) {
+                return true;
+            }
+        }
+        return false;
+    }
+
     private File codeFor(String id) {
         return new File(new File(getFilesDir(), "code"), id + ".so");
     }
@@ -501,7 +515,7 @@ public final class Launcher extends Activity {
             }
             for (File folder : folders) {
                 // not one still coming in, or left half copied
-                if (!folder.getName().startsWith(".") && new File(folder, "game.3ds").isFile()) {
+                if (!folder.getName().startsWith(".") && (new File(folder, "game.3ds").isFile() || downloadPlay(folder))) {
                     games.add(folder);
                 }
             }
@@ -2666,6 +2680,15 @@ public final class Launcher extends Activity {
         copied.delete();
         banner(new File(incoming, "game.3ds"), incoming);
         File folder = new File(incoming.getParentFile(), id);
+        // a Download Play child, in Download Play's folder
+        if (id.startsWith("00040001")) {
+            File shown = new File(incoming.getParentFile(), DOWNLOAD_PLAY);
+            shown.mkdirs();
+            try (OutputStream out = new FileOutputStream(new File(shown, "name.txt"))) {
+                out.write("Download Play\n".getBytes(StandardCharsets.UTF_8));
+            }
+            folder = new File(shown, id);
+        }
         if (folder.isDirectory()) {
             // a game added again keeps its saves and settings
             for (String name : GAME_FILES) {

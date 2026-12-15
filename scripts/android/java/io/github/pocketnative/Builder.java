@@ -243,9 +243,19 @@ public final class Builder extends Service {
                 note(error);
                 return error;
             }
-            File[] built = new File(out, "Pocket Native/pocket-native/games").listFiles();
+            File made = new File(out, "Pocket Native/pocket-native/games");
+            File[] built = made.listFiles((dir, file) -> !Launcher.DOWNLOAD_PLAY.equals(file));
             if (built == null || built.length != 1) {
                 return "the build left no game";
+            }
+            // what it hands out through Download Play, taken in as a game is
+            File[] children = new File(made, Launcher.DOWNLOAD_PLAY).listFiles(File::isDirectory);
+            for (File child : children == null ? new File[0] : children) {
+                File settledChild = new File(games, ".built-" + child.getName());
+                Launcher.deleteAll(settledChild);
+                if (!child.renameTo(settledChild)) {
+                    note("could not move its Download Play child into place");
+                }
             }
             // which Pocket Native built it, for Update games to tell, there
             // before the launcher can take it

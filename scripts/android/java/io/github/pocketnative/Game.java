@@ -124,6 +124,18 @@ public final class Game extends NativeActivity {
                     startActivity(new Intent("io.github.pocketnative.PLAY").setClass(Game.this, Launcher.class)
                             .putExtra("game", getIntent().getStringExtra("game")).putExtra("again", true));
                 }
+                // Download Play: the child it joined for, named in its folder's next
+                File folder = new File(getIntent().getStringExtra("game")), next = new File(folder, "next");
+                if (code == 4 && next.isFile()) {
+                    try {
+                        String child = new String(java.nio.file.Files.readAllBytes(next.toPath()), java.nio.charset.StandardCharsets.UTF_8).trim();
+                        next.delete();
+                        startActivity(new Intent("io.github.pocketnative.PLAY").setClass(Game.this, Launcher.class)
+                                .putExtra("game", new File(folder, child).getPath()).putExtra("again", true));
+                    } catch (java.io.IOException ignored) {
+                        // no child to start, back to the list
+                    }
+                }
                 finish();
                 done.countDown();
             }

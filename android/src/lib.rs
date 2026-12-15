@@ -107,7 +107,8 @@ fn android_main(app: AndroidApp) {
         let pad = pad.clone();
         let _ = std::thread::Builder::new().name("motion".into()).spawn(move || read_motion(&pad));
     }
-    let rom = folder.join("game.3ds").to_string_lossy().into_owned();
+    // Download Play's folder has no game of its own, the frontend takes the folder
+    let rom = Some(folder.join("game.3ds")).filter(|rom| rom.is_file()).unwrap_or_else(|| folder.clone()).to_string_lossy().into_owned();
     let game = std::thread::Builder::new().name("game".into()).spawn(move || pocket_native::run(vec![rom])).expect("a thread for the game");
 
     let mut window = Some(window);
