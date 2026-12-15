@@ -1,5 +1,6 @@
 //! high-level service emulation.
 
+pub mod ac;
 pub mod apt;
 pub mod boss;
 pub mod cam;
@@ -121,6 +122,7 @@ pub fn handle_request(system: &mut System, target: Target) {
         "boss:U" | "boss:P" => boss::handle(system, &buffer, header),
         "cam:u" => cam::handle(system, &buffer, header),
         "nwm::UDS" => uds::handle(system, &buffer, header),
+        "ac:u" | "ac:i" => ac::handle(system, &buffer, header),
         _ => misc::handle(system, &buffer, header, &name),
     };
 
