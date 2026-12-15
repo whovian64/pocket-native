@@ -461,9 +461,51 @@ pub fn handle(system: &mut System, buffer: &CommandBuffer, header: Header) -> bo
             }
             true
         }
+        // Wrap / Unwrap(output size, input size, nonce offset, nonce size,
+        // input, output): sealed with AES-CCM, the nonce taken out of the
+        // data and put in front
+        0x0046 | 0x0047 => {
+            let get = |system: &mut System, index: u32| buffer.get(&mut system.memory, index);
+            let (output_size, input_size, offset, nonce_size) = (get(system, 1) as usize, get(system, 2) as usize, get(system, 3) as usize, get(system, 4) as usize);
+            let (input, output) = (get(system, 6), get(system, 8));
+            let nonce_size = (nonce_size & !3).min(12);
+            let mut data = vec![0u8; input_size];
+            system.memory.read_bytes(input, &mut data);
+            let mut nonce = [0u8; 12];
+            let result = if command == 0x0046 {
+                let offset = offset.min(input_size.saturating_sub(nonce_size));
+                nonce[..nonce_size].copy_from_slice(&data[offset..offset + nonce_size]);
+                let plain = [&data[..offset], &data[offset + nonce_size..]].concat();
+                let (sealed, mac) = ccm(&nonce, &plain);
+                let out = [&nonce[..nonce_size], &sealed, &mac].concat();
+                system.memory.write_bytes(output, &out[..out.len().min(output_size)]);
+                0
+            } else if input_size < nonce_size + 16 {
+                WRAP_FAILED
+            } else {
+                nonce[..nonce_size].copy_from_slice(&data[..nonce_size]);
+                let (sealed, mac) = data[nonce_size..].split_at(input_size - nonce_size - 16);
+                let (plain, expected) = ccm_open(&nonce, sealed);
+                if expected[..] == *mac {
+                    let offset = offset.min(plain.len());
+                    let out = [&plain[..offset], &nonce[..nonce_size], &plain[offset..]].concat();
+                    system.memory.write_bytes(output, &out[..out.len().min(output_size)]);
+                    0
+                } else {
+                    WRAP_FAILED
+                }
+            };
+            buffer.set(&mut system.memory, 0, Header::new(command, 1, 4).0);
+            buffer.set(&mut system.memory, 1, result);
+            for (index, word) in [(2, 5), (3, 6), (4, 7), (5, 8)] {
+                let value = get(system, word);
+                buffer.set(&mut system.memory, index, value);
+            }
+            true
+        }
         // ReceiveDeliverArg / SetWirelessRebootInfo and the rest of the
         // hand-off machinery.
-        0x0035 | 0x0045 | 0x0046 | 0x0047 => {
+        0x0035 | 0x0045 => {
             buffer.reply(&mut system.memory, command, &[0, 0]);
             true
         }
@@ -515,6 +557,69 @@ pub fn handle(system: &mut System, buffer: &CommandBuffer, header: Header) -> bo
     }
 }
 
+const WRAP_FAILED: u32 = zakuro_common::result::ResultCode::new(zakuro_common::result::Level::Status, zakuro_common::result::Summary::WrongArgument, zakuro_common::result::Module::Ps, 1).0;
+
+/// AES-CCM as the console seals with it, a 12-byte nonce and a 16-byte MAC,
+/// the first block giving the length rounded up to a whole block. the key
+/// is the console's own, all zeroes here as Azahar has it without one, so
+/// what one Pocket Native device wraps another unwraps.
+fn ccm(nonce: &[u8; 12], plain: &[u8]) -> (Vec<u8>, [u8; 16]) {
+    let sealed = ccm_counter(nonce, plain);
+    let mac = ccm_mac(nonce, plain);
+    (sealed, mac)
+}
+
+/// the plain data of what [ccm] sealed, and the MAC it should have come with.
+fn ccm_open(nonce: &[u8; 12], sealed: &[u8]) -> (Vec<u8>, [u8; 16]) {
+    let plain = ccm_counter(nonce, sealed);
+    let mac = ccm_mac(nonce, &plain);
+    (plain, mac)
+}
+
+fn ccm_block(block: [u8; 16]) -> [u8; 16] {
+    use aes::cipher::{BlockEncrypt, KeyInit};
+    let cipher = aes::Aes128::new(&[0u8; 16].into());
+    let mut block = aes::Block::from(block);
+    cipher.encrypt_block(&mut block);
+    block.into()
+}
+
+fn ccm_count(nonce: &[u8; 12], index: u32) -> [u8; 16] {
+    let mut block = [0u8; 16];
+    block[0] = 2;
+    block[1..13].copy_from_slice(nonce);
+    block[13..].copy_from_slice(&index.to_be_bytes()[1..]);
+    ccm_block(block)
+}
+
+fn ccm_counter(nonce: &[u8; 12], data: &[u8]) -> Vec<u8> {
+    let mut out = data.to_vec();
+    for (index, chunk) in out.chunks_mut(16).enumerate() {
+        for (byte, key) in chunk.iter_mut().zip(ccm_count(nonce, index as u32 + 1)) {
+            *byte ^= key;
+        }
+    }
+    out
+}
+
+fn ccm_mac(nonce: &[u8; 12], plain: &[u8]) -> [u8; 16] {
+    let mut first = [0u8; 16];
+    first[0] = 0x3A;
+    first[1..13].copy_from_slice(nonce);
+    first[13..].copy_from_slice(&(plain.len().next_multiple_of(16) as u32).to_be_bytes()[1..]);
+    let mut mac = ccm_block(first);
+    for chunk in plain.chunks(16) {
+        for (byte, data) in mac.iter_mut().zip(chunk) {
+            *byte ^= data;
+        }
+        mac = ccm_block(mac);
+    }
+    for (byte, key) in mac.iter_mut().zip(ccm_count(nonce, 0)) {
+        *byte ^= key;
+    }
+    mac
+}
+
 /// queues a parameter for the title and signals the event it waits on.
 pub(crate) fn send_parameter(system: &mut System, parameter: Parameter) {
     system.services.apt.parameter = Some(parameter);
@@ -559,4 +664,42 @@ fn capture_block(system: &mut System, size: u32) -> Option<ObjectId> {
     system.kernel.objects.add_ref(object);
     system.services.apt.capture_block = Some((object, size));
     Some(object)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::services::tests::system_with_thread;
+    use crate::services::{handle_request, Target};
+
+    fn seal(system: &mut System, buffer: &CommandBuffer, command: u16, input: &[u8], output_size: usize) -> (u32, Vec<u8>) {
+        let tls = system.kernel.current().unwrap().tls;
+        let (from, to) = (tls + 0x400, tls + 0x800);
+        system.memory.write_bytes(from, input);
+        let words = [output_size as u32, input.len() as u32, 4, 12, Descriptor::static_buffer(input.len() as u32, 0), from, Descriptor::static_buffer(output_size as u32, 1), to];
+        buffer.set(&mut system.memory, 0, Header::new(command, 4, 4).0);
+        for (i, word) in words.iter().enumerate() {
+            buffer.set(&mut system.memory, i as u32 + 1, *word);
+        }
+        handle_request(system, Target::service("APT:U".into(), 0));
+        let mut out = vec![0u8; output_size];
+        system.memory.read_bytes(to, &mut out);
+        (buffer.get(&mut system.memory, 1), out)
+    }
+
+    /// what one console wraps another unwraps, the nonce back in its place,
+    /// and a wrapped block altered on the way is refused.
+    #[test]
+    fn wrapped_data_unwraps_and_tampering_shows() {
+        let (mut system, buffer) = system_with_thread();
+        let input: Vec<u8> = (0..40).collect();
+        let (result, wrapped) = seal(&mut system, &buffer, 0x0046, &input, 56);
+        assert_eq!(result, 0);
+        assert_eq!(wrapped[..12], input[4..16], "the nonce goes first");
+        let (result, unwrapped) = seal(&mut system, &buffer, 0x0047, &wrapped, 40);
+        assert_eq!((result, unwrapped), (0, input));
+        let mut altered = wrapped.clone();
+        altered[20] ^= 1;
+        assert_eq!(seal(&mut system, &buffer, 0x0047, &altered, 40).0, WRAP_FAILED);
+    }
 }
