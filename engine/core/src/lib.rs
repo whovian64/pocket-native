@@ -13,6 +13,7 @@ pub use recomp_abi::{found, mods};
 pub mod replay;
 pub mod recompiled;
 pub mod services;
+pub mod wireless;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
@@ -72,6 +73,8 @@ pub struct Config {
     /// a mod's exheader.bin with its name, which lays the game's code out
     /// with room for the mod's own.
     pub exheader: Option<(String, std::path::PathBuf)>,
+    /// local wireless and where it goes, switched off when none.
+    pub wireless: Option<wireless::Settings>,
 }
 
 impl Default for Config {
@@ -94,6 +97,7 @@ impl Default for Config {
             play_coins: services::fs::FIRST_PLAY_COINS,
             romfs_mods: Vec::new(),
             exheader: None,
+            wireless: None,
         }
     }
 }
