@@ -1903,7 +1903,8 @@ public final class Launcher extends Activity {
             // the games an older Pocket Native built first, ticked
             String now = version();
             rebuilding.clear();
-            rebuilding.addAll(games);
+            // Download Play's children build again with the games they came from
+            games.stream().filter(folder -> !downloadPlay(folder)).forEach(rebuilding::add);
             Collections.sort(rebuilding, (a, b) -> Boolean.compare(now.equals(builtWith(a)), now.equals(builtWith(b))));
             for (File folder : rebuilding) {
                 String with = builtWith(folder);
@@ -3401,8 +3402,12 @@ public final class Launcher extends Activity {
             }
             File last = null;
             for (File volume : volumes()) {
-                File[] folders = new File(volume, "games").listFiles();
-                for (File folder : folders == null ? new File[0] : folders) {
+                List<File> folders = new ArrayList<>();
+                for (File games : new File[] {new File(volume, "games"), new File(new File(volume, "games"), DOWNLOAD_PLAY)}) {
+                    File[] inside = games.listFiles();
+                    Collections.addAll(folders, inside == null ? new File[0] : inside);
+                }
+                for (File folder : folders) {
                     if (new File(folder, "data/log.txt").lastModified() > (last == null ? 0 : new File(last, "data/log.txt").lastModified())) {
                         last = folder;
                     }
