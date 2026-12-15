@@ -386,7 +386,7 @@ impl Default for Settings {
             shortcuts: BTreeMap::new(),
             touch_controls: cfg!(target_os = "android"),
             name: "Player".into(),
-            local_wireless: true,
+            local_wireless: false,
             wireless_peers: Vec::new(),
             play_coins: None,
             renderer: None,
