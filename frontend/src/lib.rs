@@ -80,6 +80,9 @@ fn apply_options(system: &mut System, game: &GameSettings, profile: &Profile, ba
 /// address is made once and kept with the settings.
 fn wireless(settings: &mut Settings, path: &std::path::Path) -> Option<zakuro_core::wireless::Settings> {
     let on = std::env::var("ZAKURO_WIRELESS").map_or(settings.local_wireless, |value| value != "0");
+    if let Some(wireless) = WIRELESS.get() {
+        wireless(on);
+    }
     if !on {
         return None;
     }
@@ -1254,6 +1257,10 @@ pub static CLIPBOARD: std::sync::OnceLock<fn() -> Option<String>> = std::sync::O
 /// frontend that has one, an Android activity, false where it could not ask;
 /// how it went comes back through driver_picked.
 pub static PICK_DRIVER: std::sync::OnceLock<fn() -> bool> = std::sync::OnceLock::new();
+
+/// local wireless going on or off, for a program around the frontend that
+/// must let broadcasts in for it, an Android activity.
+pub static WIRELESS: std::sync::OnceLock<fn(bool)> = std::sync::OnceLock::new();
 pub use menu::{driver_picked, Picked};
 
 /// what the software keyboard is up for: a title, the owner's name, cheat

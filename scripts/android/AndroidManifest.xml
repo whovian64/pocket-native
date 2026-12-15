@@ -22,6 +22,8 @@
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_DATA_SYNC" />
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
     <uses-permission android:name="android.permission.WAKE_LOCK" />
+    <!-- local wireless: the broadcasts devices find each other by -->
+    <uses-permission android:name="android.permission.CHANGE_WIFI_MULTICAST_STATE" />
     <!-- games in a PocketNative folder a file manager reaches, when the
          person lets the app manage all files -->
     <uses-permission android:name="android.permission.MANAGE_EXTERNAL_STORAGE" />

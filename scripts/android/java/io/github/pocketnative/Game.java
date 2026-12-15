@@ -5,6 +5,7 @@ import android.content.ActivityNotFoundException;
 import android.content.Intent;
 import android.content.pm.ActivityInfo;
 import android.net.Uri;
+import android.net.wifi.WifiManager;
 import android.os.Bundle;
 import android.view.WindowInsets;
 import android.view.WindowInsetsController;
@@ -25,6 +26,7 @@ public final class Game extends NativeActivity {
     private static final int PICK_DRIVER = 1;
     /** how a driver from the picker went, as driverPicked tells the game */
     private static final int NOTHING = 0, INSTALLING = 1, INSTALLED = 2, NOT_DRIVER = 3, FAILED = 4;
+    private WifiManager.MulticastLock broadcasts;
 
     /** how a driver from the picker went, to the game's menu, with its folder's name once in. */
     private static native void driverPicked(int outcome, String name);
@@ -129,6 +131,26 @@ public final class Game extends NativeActivity {
         try {
             done.await(1, TimeUnit.SECONDS);
         } catch (InterruptedException ignored) {
+        }
+    }
+
+    /**
+     * local wireless on or off, from the game's thread: the broadcasts other
+     * devices find this one by, which Wi-Fi drops while no lock is held.
+     */
+    public synchronized void wireless(boolean on) {
+        if (broadcasts == null) {
+            WifiManager wifi = (WifiManager) getApplicationContext().getSystemService(WIFI_SERVICE);
+            if (wifi == null) {
+                return;
+            }
+            broadcasts = wifi.createMulticastLock("pocket-native local wireless");
+            broadcasts.setReferenceCounted(false);
+        }
+        if (on) {
+            broadcasts.acquire();
+        } else if (broadcasts.isHeld()) {
+            broadcasts.release();
         }
     }
 }

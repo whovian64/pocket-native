@@ -96,6 +96,7 @@ fn android_main(app: AndroidApp) {
     VM.store(app.vm_as_ptr(), Ordering::Relaxed);
     let _ = pocket_native::BEFORE_EXIT.set(finish);
     let _ = pocket_native::CLIPBOARD.set(clipboard);
+    let _ = pocket_native::WIRELESS.set(wireless);
     match register_picker(&app) {
         Ok(()) => {
             let _ = pocket_native::PICK_DRIVER.set(pick_driver);
@@ -493,6 +494,23 @@ fn register_picker(app: &AndroidApp) -> Result<(), String> {
         let _ = env.exception_clear();
     }
     done.map_err(|e| e.to_string())
+}
+
+/// Game's lock that lets Wi-Fi broadcasts in, held while local wireless is on.
+fn wireless(on: bool) {
+    let (vm, activity) = (VM.load(Ordering::Relaxed), ACTIVITY.load(Ordering::Relaxed));
+    if vm.is_null() || activity.is_null() {
+        return;
+    }
+    // SAFETY: the VM and activity android_main was given, which live as long
+    // as the app
+    let Ok(vm) = (unsafe { JavaVM::from_raw(vm.cast()) }) else { return };
+    let Ok(mut env) = vm.attach_current_thread_permanently() else { return };
+    let activity = unsafe { JObject::from_raw(activity.cast()) };
+    if env.call_method(&activity, "wireless", "(Z)V", &[JValue::Bool(on.into())]).is_err() || env.exception_check().unwrap_or(false) {
+        let _ = env.exception_clear();
+        log::warn!("wireless: no lock for broadcasts");
+    }
 }
 
 /// the system's file picker for a driver, over the game, which goes on at
