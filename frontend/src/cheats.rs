@@ -11,6 +11,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use zakuro_core::cheats::{self, Cheat, Space};
+use zakuro_core::found;
 use zakuro_core::mods::{self, CodeMods};
 
 /// what the last import did.
@@ -241,6 +242,34 @@ impl Cheats {
         !self.live && self.list.get(index).is_some_and(|cheat| !mods::writes(cheat, &self.code).is_empty())
     }
 
+    /// the patches the title's patches.txt finds in the game's code, a cheat
+    /// each and off, and those found before as the code has them now, gone
+    /// where it has no place for them.
+    pub fn found(&mut self, shipped: &[(String, String)], code: &[u8]) {
+        let before = self.list.clone();
+        for cheat in self.list.iter_mut().filter(|cheat| found::patch_of(cheat).is_some()) {
+            if let Some((_, patch)) = shipped.iter().find(|(name, _)| *name == cheat.name) {
+                cheat.notes.retain(|note| !note.starts_with(found::NOTE));
+                cheat.notes.push(format!("{}{patch}", found::NOTE));
+            }
+        }
+        for name in found::refresh(&mut self.list, code, self.code.start) {
+            log::info!("the cheat {name} doesn't fit this version of the game, it is left out");
+        }
+        for (name, patch) in shipped {
+            if !self.list.iter().any(|cheat| &cheat.name == name) {
+                if let Some(codes) = found::find(patch, code, self.code.start) {
+                    self.list.push(found::cheat(name, patch, &codes));
+                }
+            }
+        }
+        if self.list != before {
+            if let Err(error) = self.save() {
+                log::warn!("could not save {}, {error}", self.file_name());
+            }
+        }
+    }
+
     /// the code mods and code cheats on in the game's folder, as it starts.
     pub fn code_mods(&mut self, folder: &Path) -> Result<CodeMods, String> {
         self.patches = mods::patches(folder)?;
@@ -419,6 +448,31 @@ mod tests {
 
     fn file(data: &Path) -> PathBuf {
         data.parent().unwrap().join("cheats").join(format!("{TITLE:016X}.txt"))
+    }
+
+    /// the title's patches go in as cheats, off, where the code has them, a
+    /// found one takes the patch shipped now, and one the code has no place
+    /// for goes.
+    #[test]
+    fn found_cheats_come_off_follow_the_shipped_patch_and_go_where_they_dont_fit() {
+        let (root, data) = card("found");
+        let base = 0x0010_0000;
+        let code: Vec<u8> = [0x3F80_0000u32, 0xE92D_4010, 0xE1A0_0004, 0xE8BD_8010].iter().flat_map(|word| word.to_le_bytes()).collect();
+        let hash = [0xE92D_4010u64, 0xE1A0_0004, 0xE8BD_8010].iter().fold(0u64, |sum, &word| sum.wrapping_mul(0x0000_0100_0000_01B3).wrapping_add(word));
+        let patch = format!("3:{hash:x} -4:3F800000:00000000");
+        std::fs::create_dir_all(file(&data).parent().unwrap()).unwrap();
+        std::fs::write(file(&data), format!("[Old]\n*citra_enabled\n*{}{patch} -8:0:0\n00100000 00000000\n\n[Mine]\n00100000 00000001\n", found::NOTE)).unwrap();
+        let (mut cheats, _) = Cheats::load(&data, TITLE, base..base + 0x1000, &mut BTreeMap::new());
+        cheats.found(&[("No outlines".to_owned(), patch.clone()), ("Old".to_owned(), patch.clone()), ("Nowhere".to_owned(), "3:1 -4:0:0".to_owned())], &code);
+        assert_eq!(cheats.list.iter().map(|cheat| (cheat.name.as_str(), cheat.enabled, cheat.codes.join(","))).collect::<Vec<_>>(), [("Old", true, "00100000 00000000".to_owned()), ("Mine", false, "00100000 00000001".to_owned()), ("No outlines", false, "00100000 00000000".to_owned())]);
+        assert_eq!(found::patch_of(&cheats.list[0]), Some(patch.as_str()));
+        let (again, _) = Cheats::load(&data, TITLE, base..base + 0x1000, &mut BTreeMap::new());
+        assert_eq!(again.list, cheats.list);
+        // another version, which has no place for them
+        let mut other = Cheats { list: again.list.clone(), ..Cheats::load(&data, TITLE, base..base + 0x1000, &mut BTreeMap::new()).0 };
+        other.found(&[], &code[4..]);
+        assert_eq!(other.list.iter().map(|cheat| cheat.name.as_str()).collect::<Vec<_>>(), ["Mine"]);
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     /// cheats.txt and the switches in the game's settings go into the

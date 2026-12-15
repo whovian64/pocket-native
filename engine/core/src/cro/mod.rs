@@ -523,6 +523,8 @@ impl CroManager {
             offset += 8;
         }
         set_field(memory, base, header::FIXED_SIZE, fixed);
+        // titles copy data back into a module only while it reads CRO0
+        memory.write_bytes(base + header::MAGIC, b"FIXD");
         fixed
     }
 
@@ -1030,5 +1032,26 @@ mod tests {
         register(memory, crs, a, true);
         unregister(memory, crs, c);
         assert_eq!((links(memory, crs), links(memory, a)), ((a, 0), (0, a)), "in none");
+    }
+
+    /// a fixed module's magic says so: Smash copies a module's data back
+    /// into its image after unloading it only while it reads CRO0, over
+    /// memory fixing gave back otherwise.
+    #[test]
+    fn a_fixed_module_says_so() {
+        let (mut system, base, _) = headers();
+        let memory = &mut system.memory;
+        memory.write_bytes(base + header::MAGIC, b"CRO0");
+        set_field(memory, base, header::CODE_OFFSET, base + 0x180);
+        set_field(memory, base, header::CODE_SIZE, 0x1000);
+        let magic = |memory: &mut Memory| {
+            let mut magic = [0u8; 4];
+            memory.read_bytes(base + header::MAGIC, &mut magic);
+            magic
+        };
+        assert_eq!(CroManager::default().fix(memory, base, 0x5000, 0), 0);
+        assert_eq!(&magic(memory), b"CRO0", "level 0 fixes nothing");
+        assert_eq!(CroManager::default().fix(memory, base, 0x5000, 3), 0x2000);
+        assert_eq!(&magic(memory), b"FIXD");
     }
 }

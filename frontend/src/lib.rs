@@ -285,6 +285,12 @@ pub fn run(mut args: Vec<String>) {
     if switched {
         settings::save(&game_path, &game);
     }
+    let shipped = std::fs::read_to_string(profile::titles_dir().join(format!("{title_id:016X}")).join("patches.txt")).map(|text| zakuro_core::found::parse(&text)).unwrap_or_default();
+    if !shipped.is_empty() || cheats.list.iter().any(|cheat| zakuro_core::found::patch_of(cheat).is_some()) {
+        if let Some(Ok(code)) = system.title.as_ref().map(|title| title.code()) {
+            cheats.found(&shipped, &code);
+        }
+    }
     cheats.live = system.code_changes();
     if !cheats.list.is_empty() {
         let on = cheats.list.iter().filter(|cheat| cheat.enabled).count();
@@ -928,7 +934,10 @@ pub fn run(mut args: Vec<String>) {
             // then on can differ, as hung Dragon Quest VII
             let faults = zakuro_core::memory::fastmem::FAULTS.load(std::sync::atomic::Ordering::Relaxed);
             if faults != counted_faults {
-                log::warn!("the game touched {faults} pages with nothing mapped so far, each given a blank page");
+                let faulted = &zakuro_core::memory::fastmem::FAULTED;
+                let pages = &faulted[counted_faults.min(faulted.len())..faults.min(faulted.len())];
+                let pages: Vec<String> = pages.iter().map(|page| format!("{:08X}", page.load(std::sync::atomic::Ordering::Relaxed))).collect();
+                log::warn!("the game touched {faults} pages with nothing mapped so far, each given a blank page{}", if pages.is_empty() { String::new() } else { format!(": {}", pages.join(" ")) });
                 counted_faults = faults;
             }
             (counted, rendered, since) = (0, 0, Instant::now());

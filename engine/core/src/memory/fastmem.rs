@@ -4,7 +4,7 @@
 //! guest has not mapped fault, and the handler puts a page of zeros there,
 //! which is what reading unmapped memory gives anyway.
 
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
 
 /// 4 GiB and a page, an access at the very top may run past the end.
 const SPAN: usize = (1 << 32) + 0x1000;
@@ -14,6 +14,8 @@ const SLOTS: usize = 64;
 static VIEWS: [AtomicUsize; SLOTS] = [const { AtomicUsize::new(0) }; SLOTS];
 /// how many unmapped pages the code touched.
 pub static FAULTS: AtomicUsize = AtomicUsize::new(0);
+/// the first of those pages, at the guest's address.
+pub static FAULTED: [AtomicU32; 16] = [const { AtomicU32::new(0) }; 16];
 
 /// the fault handler there was before ours, for faults that are not ours.
 static mut PREVIOUS: Option<libc::sigaction> = None;
@@ -132,7 +134,9 @@ extern "C" fn on_fault(signal: libc::c_int, info: *mut libc::siginfo_t, context:
                     -1,
                     0,
                 );
-                FAULTS.fetch_add(1, Ordering::Relaxed);
+                if let Some(slot) = FAULTED.get(FAULTS.fetch_add(1, Ordering::Relaxed)) {
+                    slot.store((page - base) as u32, Ordering::Relaxed);
+                }
                 return;
             }
         }
@@ -160,6 +164,17 @@ extern "C" fn on_fault(signal: libc::c_int, info: *mut libc::siginfo_t, context:
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// a read of a page nothing is mapped at gives zeros, and the page is
+    /// written down by its guest address
+    #[test]
+    fn an_unmapped_page_reads_zeros_and_is_written_down() {
+        let Some(view) = View::new() else { return };
+        // SAFETY: inside the view, the handler maps the page
+        assert_eq!(unsafe { view.base().add(0x0EAB_CDEF).read_volatile() }, 0);
+        let count = FAULTS.load(Ordering::Relaxed).min(FAULTED.len());
+        assert!(FAULTED[..count].iter().any(|page| page.load(Ordering::Relaxed) == 0x0EAB_C000));
+    }
 
     /// a title's addresses near the end of its own don't reach the host's
     #[test]
