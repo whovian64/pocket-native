@@ -2131,6 +2131,9 @@ fn disturb() {
 
 type Job = Box<dyn FnOnce() + Send>;
 
+/// a vertex program by its words, entry point and output map.
+type VertexProgram = (u64, u32, [u32; SEMANTICS]);
+
 struct AssertSend<T>(T);
 
 // SAFETY: only used for work the sending thread waits on, so nothing it
@@ -2524,12 +2527,14 @@ pub struct Gles {
     programs: rustc_hash::FxHashMap<ProgramKey, glow::Program>,
     compiler: Option<Compiler>,
     shades: bool,
-    translated: rustc_hash::FxHashMap<(u64, u32, [u32; SEMANTICS]), Option<u64>>,
+    translated: rustc_hash::FxHashMap<(VertexProgram, Option<u16>), Option<u64>>,
+    /// how many sets of on/off uniforms each vertex program was built for.
+    switch_variants: rustc_hash::FxHashMap<VertexProgram, u8>,
     /// programs whose SPIR-V a translator saved, made at the next draw
     spirv_ready: rustc_hash::FxHashSet<ProgramKey>,
     vertex_sources: HashMap<u64, String>,
     /// what each translation came from, for the manifest.
-    vertex_inputs: HashMap<u64, (u64, u32, [u32; SEMANTICS], Option<u64>)>,
+    vertex_inputs: HashMap<u64, (VertexProgram, Option<u64>, Option<u16>)>,
     /// what each program being made came from, for the manifest.
     inputs: HashMap<ProgramKey, String>,
     shaded_array: glow::VertexArray,
@@ -2735,6 +2740,7 @@ impl Gles {
                 spirv_ready: Default::default(),
                 shades,
                 translated: Default::default(),
+                switch_variants: Default::default(),
                 vertex_sources: HashMap::new(),
                 vertex_inputs: HashMap::new(),
                 inputs: HashMap::new(),
@@ -4315,8 +4321,9 @@ impl Gles {
         let vertex = match vertex {
             0 => "0".to_owned(),
             hash => {
-                let Some((fingerprint, entry, semantics, uploaded)) = self.vertex_inputs.get(&hash) else { return };
-                [*fingerprint, *entry as u64].into_iter().chain(semantics.iter().map(|&value| value as u64)).chain(*uploaded).map(|value| format!("{value:x}")).collect::<Vec<_>>().join(":")
+                let Some(((fingerprint, entry, semantics), uploaded, switches)) = self.vertex_inputs.get(&hash) else { return };
+                let fields = [*fingerprint, *entry as u64].into_iter().chain(semantics.iter().map(|&value| value as u64)).chain(*uploaded).map(|value| format!("{value:x}"));
+                fields.chain(switches.map(|switches| format!("s{switches:x}"))).collect::<Vec<_>>().join(":")
             }
         };
         let line = format!("{vertex} {inputs}");
@@ -5890,7 +5897,7 @@ impl Gles {
         }
         self.current()?;
         let vertex = match draw.geometry {
-            Geometry::Shaded(shading) => self.vertex_stage(shading.unit, shading.semantics)?,
+            Geometry::Shaded(shading) => self.drawn_vertex_stage(shading.unit, shading.semantics)?,
             Geometry::Triangles(_) => 0,
         };
         // a buffer upside down: its vertex program's own variant, y turned
@@ -6321,17 +6328,40 @@ impl Gles {
         self.worker.flush();
     }
 
-    fn vertex_stage(&mut self, unit: &ShaderUnit, semantics: [u32; SEMANTICS]) -> Result<u64, String> {
-        let key = (unit.fingerprint(), unit.entry_point, semantics);
-        if let Some(found) = self.translated.get(&key) {
+    /// a draw's vertex program with the on/off uniforms it reads set as the
+    /// draw has them, which leaves out what they turn off and is often far
+    /// shorter to build. one built whole already, from a list or an earlier
+    /// run, or drawn with more than eight sets of them, is used whole.
+    fn drawn_vertex_stage(&mut self, unit: &ShaderUnit, semantics: [u32; SEMANTICS]) -> Result<u64, String> {
+        static KEPT: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let read = unit.switches_read();
+        let switches = (read != 0 && !*KEPT.get_or_init(|| crate::switch("ZAKURO_SWITCHES_KEPT", "vertex programs keep their on/off uniforms"))).then_some(unit.bool_uniforms & read);
+        let program = (unit.fingerprint(), unit.entry_point, semantics);
+        if let Some(found) = self.translated.get(&(program, switches)) {
+            return found.ok_or_else(|| "the vertex program stays on the CPU".to_owned());
+        }
+        let variants = self.switch_variants.entry(program).or_default();
+        if switches.is_some() && (*variants >= 8 || self.translated.contains_key(&(program, None))) {
+            let found = self.vertex_stage(unit, semantics, None);
+            let whole = self.translated[&(program, None)];
+            self.translated.insert((program, switches), whole);
+            return found;
+        }
+        *variants += u8::from(switches.is_some());
+        self.vertex_stage(unit, semantics, switches)
+    }
+
+    fn vertex_stage(&mut self, unit: &ShaderUnit, semantics: [u32; SEMANTICS], switches: Option<u16>) -> Result<u64, String> {
+        let program = (unit.fingerprint(), unit.entry_point, semantics);
+        if let Some(found) = self.translated.get(&(program, switches)) {
             return found.ok_or_else(|| "the vertex program stays on the CPU".to_owned());
         }
         let prepared = unit.prepared();
-        let uploaded = prepared.as_ref().and_then(|program| program.key);
+        let uploaded = prepared.as_ref().and_then(|decoded| decoded.key);
         let translated = prepared
             .ok_or_else(|| "the program was not prepared".to_owned())
-            .and_then(|program| {
-                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| glsl::translate(&program, key.1, &key.2)))
+            .and_then(|decoded| {
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| glsl::translate(&decoded, program.1, &program.2, switches)))
                     .unwrap_or_else(|_| Err("the translation panicked".to_owned()))
             })
             .and_then(|source| vertex_es(&source));
@@ -6339,11 +6369,11 @@ impl Gles {
             Ok(source) => {
                 let hash = fnv(&[&source]);
                 self.vertex_sources.insert(hash, source);
-                self.vertex_inputs.insert(hash, (key.0, key.1, key.2, uploaded));
+                self.vertex_inputs.insert(hash, (program, uploaded, switches));
                 // the manifest's lines need it, a vertex shader from the
                 // kit's list included
                 if let Some(path) = manifest_path() {
-                    let file = vertex_path(&path, key.0);
+                    let file = vertex_path(&path, program.0);
                     let bytes: Vec<u8> = unit.program.iter().chain(unit.descriptors.iter()).flat_map(|word| word.to_le_bytes()).collect();
                     if std::fs::metadata(&file).map(|meta| meta.len()).ok() != Some(bytes.len() as u64) {
                         let _ = file.parent().map_or(Ok(()), std::fs::create_dir_all).and_then(|()| std::fs::write(&file, bytes));
@@ -6352,11 +6382,11 @@ impl Gles {
                 Some(hash)
             }
             Err(error) => {
-                log::warn!("program {:016X} from {} stays on the CPU, {error}", key.0, key.1);
+                log::warn!("program {:016X} from {} stays on the CPU, {error}", program.0, program.1);
                 None
             }
         };
-        self.translated.insert(key, result);
+        self.translated.insert((program, switches), result);
         result.ok_or_else(|| "the vertex program stays on the CPU".to_owned())
     }
 
@@ -7170,6 +7200,42 @@ mod tests {
         queue.bump(&job(3, true, true).key);
         let order: Vec<String> = std::iter::from_fn(|| queue.jobs.lock().unwrap().0.pop_front().map(|job| job.vertex)).collect();
         assert_eq!(order, ["3", "5", "6", "2", "4", "1"]);
+    }
+
+    /// a draw's vertex program is built for the on/off uniforms it reads
+    /// as the draw has them, eight sets of them at most, then whole.
+    #[test]
+    fn a_vertex_program_is_built_for_the_switches_it_reads() {
+        let mut gles = match Gles::new() {
+            Ok(gles) => gles,
+            Err(error) => {
+                eprintln!("no OpenGL ES here, skipped: {error}");
+                return;
+            }
+        };
+        // four ifs on switches 0-3, each moving another input to o0
+        let mut unit = ShaderUnit::new();
+        for k in 0..4u32 {
+            let at = 3 * k as usize;
+            unit.program[at] = 0x27 << 26 | k << 22 | (at as u32 + 2) << 10 | 1;
+            unit.program[at + 1] = 0x13 << 26 | k << 12;
+            unit.program[at + 2] = 0x13 << 26 | (k + 4) << 12;
+        }
+        unit.program[12] = 0x22 << 26;
+        unit.descriptors[0] = 0xF | 0x1B << 5;
+        unit.prepare();
+        let semantics: [u32; SEMANTICS] = std::array::from_fn(|i| if i < 4 { i as u32 } else { u32::MAX });
+        let mut built = |gles: &mut Gles, bools: u16| {
+            unit.bool_uniforms = bools;
+            gles.drawn_vertex_stage(&unit, semantics).expect("translated")
+        };
+        assert_eq!(built(&mut gles, 0b1), built(&mut gles, 0b1_0000_0001));
+        let variants: std::collections::HashSet<u64> = (0..8).map(|bools| built(&mut gles, bools)).collect();
+        assert_eq!(variants.len(), 8);
+        let rest: Vec<u64> = (8..16).map(|bools| built(&mut gles, bools)).collect();
+        let whole = gles.vertex_stage(&unit, semantics, None).expect("translated");
+        assert!(!variants.contains(&whole));
+        assert!(rest.iter().all(|&built| built == whole));
     }
 
     #[test]

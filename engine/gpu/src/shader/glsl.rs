@@ -47,7 +47,7 @@ impl ShaderUnit {
     #[cfg(test)]
     pub(crate) fn translate(&self, semantics: &[u32; SEMANTICS]) -> Result<String, String> {
         let program = self.prepared().ok_or("the program was not prepared")?;
-        translate(&program, self.entry_point, semantics)
+        translate(&program, self.entry_point, semantics, None)
     }
 
     /// the program as prepare decoded it, to translate it elsewhere.
@@ -59,9 +59,10 @@ impl ShaderUnit {
 /// a program from an entry point as a GLSL vertex shader with shade.vert's
 /// interface, its outputs going where semantics says, the output register
 /// times four plus the component for each, or MISSING or ZERO as
-/// hardware.rs has them.
-pub(crate) fn translate(program: &Program, entry_point: u32, semantics: &[u32; SEMANTICS]) -> Result<String, String> {
-    let translator = Translator::new(program, entry_point)?;
+/// hardware.rs has them. with switches, the on/off uniforms are those
+/// values, and what they turn off is left out.
+pub(crate) fn translate(program: &Program, entry_point: u32, semantics: &[u32; SEMANTICS], switches: Option<u16>) -> Result<String, String> {
+    let translator = Translator::new(program, entry_point, switches)?;
     let length: usize = translator.runs.values().map(|run| run.length() as usize).sum();
     if length > LONGEST {
         return Err(format!("{length} reachable instructions, more than {LONGEST}"));
@@ -140,16 +141,17 @@ struct Translator<'a> {
     runs: BTreeMap<u32, Run>,
     /// the input registers the reachable code reads.
     read: u16,
+    switches: Option<u16>,
 }
 
 impl<'a> Translator<'a> {
-    fn new(program: &'a Program, entry: u32) -> Result<Translator<'a>, String> {
+    fn new(program: &'a Program, entry: u32, switches: Option<u16>) -> Result<Translator<'a>, String> {
         let ops = &program.ops;
         // split where any word could send execution, find what is reachable,
         // then split again only where the reachable flow sends it, which
         // words of earlier programs left in memory no longer cut up
         let everywhere = starts(ops, entry, 0..ops.len() as u32);
-        let first = reachable(ops, &everywhere, entry)?;
+        let first = reachable(ops, &everywhere, entry, switches)?;
         let flows: Vec<u32> = first
             .values()
             .filter_map(|run| match run.exit {
@@ -157,8 +159,8 @@ impl<'a> Translator<'a> {
                 _ => None,
             })
             .collect();
-        let runs = reachable(ops, &starts(ops, entry, flows), entry)?;
-        Ok(Translator { ops, packed: program.inputs, entry, runs, read: 0 })
+        let runs = reachable(ops, &starts(ops, entry, flows), entry, switches)?;
+        Ok(Translator { ops, packed: program.inputs, entry, runs, read: 0, switches })
     }
 
     /// whether anything reachable is a flow instruction, which needs the
@@ -315,6 +317,39 @@ impl<'a> Translator<'a> {
             let op = self.ops[at as usize];
             let (destination, count) = op.instruction.flow_target();
             let next = at + 1;
+            let switches = self.switches;
+            let taken = |op: &Op| taken(op, switches);
+            match (op.opcode, fixed(&op, self.switches)) {
+                (CallU | JmpU, Some(false)) => {
+                    at = next;
+                    continue;
+                }
+                // past what it jumps over, unless a skip open here ends
+                // inside it
+                (JmpU, Some(true)) if destination > at && destination <= end && skips.iter().all(|&(_, to)| to >= destination) => {
+                    at = destination;
+                    continue;
+                }
+                (CallU, Some(true)) => {
+                    if depth >= BLOCK_LIMIT {
+                        return None;
+                    }
+                    cost += self.region(out, destination, destination + count, depth + 1, loops, inner, counts)?;
+                    at = next;
+                    continue;
+                }
+                (IfU, Some(on)) => {
+                    let after = destination + count;
+                    if destination < next || after > end || depth >= BLOCK_LIMIT || skips.iter().any(|&(_, to)| to < after) {
+                        return None;
+                    }
+                    let (from, to) = if on { (next, destination) } else { (destination, after) };
+                    cost += self.region(out, from, to, depth + 1, loops, inner, counts)?;
+                    at = after;
+                    continue;
+                }
+                _ => {}
+            }
             match op.opcode {
                 End => {
                     let _ = writeln!(out, "{pad}return;");
@@ -462,7 +497,7 @@ impl<'a> Translator<'a> {
         let op = &self.ops[at as usize];
         let (destination, count) = op.instruction.flow_target();
         let next = at + 1;
-        let taken = taken(op);
+        let taken = taken(op, self.switches);
         let indent = "            ";
         match op.opcode {
             OpCode::Call | OpCode::CallC | OpCode::CallU => {
@@ -711,7 +746,7 @@ struct Open {
 /// blocks it has open, the way shade.vert does, every way a condition or
 /// a loop's count could send it. a block's end is only an end with the
 /// block open, so the code a subroutine runs into at its end is not run.
-fn reachable(ops: &Ops, starts: &BTreeSet<u32>, entry: u32) -> Result<BTreeMap<u32, Run>, String> {
+fn reachable(ops: &Ops, starts: &BTreeSet<u32>, entry: u32, switches: Option<u16>) -> Result<BTreeMap<u32, Run>, String> {
     let mut runs = BTreeMap::new();
     let mut seen = HashSet::new();
     let mut pending = vec![(entry, Vec::new())];
@@ -727,7 +762,7 @@ fn reachable(ops: &Ops, starts: &BTreeSet<u32>, entry: u32) -> Result<BTreeMap<u
             match exit {
                 Exit::Fall(next) => pending.push((next, open)),
                 Exit::End => {}
-                Exit::Flow(flow) => pending.extend(follow(&ops[flow as usize], flow, open)),
+                Exit::Flow(flow) => pending.extend(follow(&ops[flow as usize], flow, open, switches)),
             }
         }
     }
@@ -761,7 +796,7 @@ fn settle(at: u32, open: Vec<Open>) -> Vec<(u32, Vec<Open>)> {
 
 /// where a flow instruction can send execution and the blocks it leaves
 /// open, both ways where its condition decides.
-fn follow(op: &Op, at: u32, open: Vec<Open>) -> Vec<(u32, Vec<Open>)> {
+fn follow(op: &Op, at: u32, open: Vec<Open>, switches: Option<u16>) -> Vec<(u32, Vec<Open>)> {
     let (destination, count) = op.instruction.flow_target();
     let next = at + 1;
     let push = |mut open: Vec<Open>, block: Open| {
@@ -771,14 +806,22 @@ fn follow(op: &Op, at: u32, open: Vec<Open>) -> Vec<(u32, Vec<Open>)> {
         open
     };
     let call = Open { end: destination + count, back: next, start: destination, is_loop: false };
+    let fixed = fixed(op, switches);
     match op.opcode {
+        OpCode::CallU | OpCode::JmpU if fixed == Some(false) => vec![(next, open)],
+        OpCode::CallU if fixed == Some(true) => vec![(destination, push(open, call))],
+        OpCode::JmpU if fixed == Some(true) => vec![(destination, open)],
         OpCode::Call => vec![(destination, push(open, call))],
         OpCode::CallC | OpCode::CallU => vec![(destination, push(open.clone(), call)), (next, open)],
         OpCode::IfU | OpCode::IfC => {
             let after = destination + count;
             let body = Open { end: next + (destination - next.min(destination)), back: after, start: next, is_loop: false };
             let otherwise = Open { end: after, back: after, start: destination, is_loop: false };
-            vec![(next, push(open.clone(), body)), (destination, push(open, otherwise))]
+            match fixed {
+                Some(true) => vec![(next, push(open, body))],
+                Some(false) => vec![(destination, push(open, otherwise))],
+                None => vec![(next, push(open.clone(), body)), (destination, push(open, otherwise))],
+            }
         }
         OpCode::JmpC | OpCode::JmpU => vec![(destination, open.clone()), (next, open)],
         OpCode::Loop => {
@@ -802,9 +845,23 @@ fn broken(mut open: Vec<Open>, next: u32) -> (u32, Vec<Open>) {
     (next, open)
 }
 
+/// whether an on/off uniform's flow instruction is taken, with the
+/// uniforms' values known.
+fn fixed(op: &Op, switches: Option<u16>) -> Option<bool> {
+    let set = switches? & (1 << op.instruction.bool_index()) != 0;
+    match op.opcode {
+        OpCode::CallU | OpCode::IfU => Some(set),
+        OpCode::JmpU => Some(set == (op.instruction.0 & 1 == 0)),
+        _ => None,
+    }
+}
+
 /// whether a flow instruction is taken, as shade.vert's flow_condition
 /// works it out, its fields folded in.
-fn taken(op: &Op) -> String {
+fn taken(op: &Op, switches: Option<u16>) -> String {
+    if let Some(taken) = fixed(op, switches) {
+        return taken.to_string();
+    }
     let instruction = op.instruction;
     let set = format!("((bools & {}u) != 0u)", 1u32 << instruction.bool_index());
     match op.opcode {
@@ -1147,6 +1204,35 @@ mod tests {
             }
         }
         assert!(compiled > 150, "only {compiled} of 250 programs translated");
+    }
+
+    /// with the on/off uniforms known, the same programs compile, no
+    /// longer than without and no longer reading them, and what they turn
+    /// off is gone.
+    #[test]
+    fn programs_with_their_switches_known_compile_shorter() {
+        let mut random = Random(15);
+        let (mut compiled, mut shorter) = (0, 0);
+        for _ in 0..250 {
+            let length = 4 + random.below(40);
+            let mut program = Vec::new();
+            for at in 0..length {
+                program.push(if random.below(3) == 0 { flow(&mut random, at, length) } else { arithmetic(&mut random) });
+            }
+            program.push(0x22 << 26);
+            let unit = unit(&program, random.below(4), &mut random);
+            let semantics = semantics(&mut random);
+            let Ok(general) = unit.translate(&semantics) else { continue };
+            let switches = random.below(1 << 16) as u16;
+            let decoded = unit.prepared().unwrap();
+            let folded = translate(&decoded, unit.entry_point, &semantics, Some(switches)).expect("what translates whole translates folded");
+            compile(&folded).unwrap_or_else(|error| panic!("{error}\n{folded}"));
+            assert!(folded.lines().count() <= general.lines().count(), "{folded}\n{general}");
+            assert!(!folded.contains("bools &"), "{folded}");
+            compiled += 1;
+            shorter += usize::from(folded.lines().count() < general.lines().count());
+        }
+        assert!(compiled > 150 && shorter > 50, "{compiled} compiled, {shorter} shorter");
     }
 
     /// execution falling into the words after a program, which run to the

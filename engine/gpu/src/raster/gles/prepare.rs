@@ -74,6 +74,14 @@ impl Gles {
             let vertex = match fields.next() {
                 Some("0") => 0,
                 Some(field) => {
+                    // the on/off uniforms it was built with, last
+                    let (field, switches) = match field.rsplit_once(":s") {
+                        Some((field, switches)) => match u16::from_str_radix(switches, 16) {
+                            Ok(switches) => (field, Some(switches)),
+                            Err(_) => continue,
+                        },
+                        None => (field, None),
+                    };
                     let Ok(parts) = field.split(':').map(|part| u64::from_str_radix(part, 16)).collect::<Result<Vec<u64>, _>>() else { continue };
                     let Some((&[fingerprint, entry], rest)) = parts.split_first_chunk::<2>() else { continue };
                     // the key of the binary the title uploaded may follow, for the kit
@@ -91,7 +99,7 @@ impl Gles {
                     let Some(unit) = unit else { continue };
                     unit.entry_point = entry as u32;
                     let began = std::time::Instant::now();
-                    let stage = self.vertex_stage(unit, semantics);
+                    let stage = self.vertex_stage(unit, semantics, switches);
                     translating += began.elapsed();
                     let Ok(hash) = stage else { continue };
                     hash
@@ -238,7 +246,7 @@ impl Gles {
                         match (u32::from_str_radix(entry, 16), semantics.and_then(|semantics| <[u32; SEMANTICS]>::try_from(semantics).ok())) {
                             (Ok(entry), Some(semantics)) => Self::listed_unit(&precache.dir, &mut precache.units, file).and_then(|unit| {
                                 unit.entry_point = entry;
-                                self.vertex_stage(unit, semantics).ok()
+                                self.vertex_stage(unit, semantics, None).ok()
                             }),
                             _ => None,
                         }
@@ -321,7 +329,7 @@ impl Gles {
         for (register, word) in map.iter().enumerate() {
             registers[crate::registers::REG_SHADER_OUTPUT_MAP + register] = hex(word).unwrap_or(0x1F1F_1F1F);
         }
-        let vertex = self.vertex_stage(unit, crate::raster::output_semantics(&registers)).ok()?;
+        let vertex = self.vertex_stage(unit, crate::raster::output_semantics(&registers), None).ok()?;
         let lit = map.iter().filter_map(|word| hex(word)).any(|word| word.to_le_bytes().iter().any(|&semantic| (4..=7).contains(&(semantic & 0x1F))));
         Some((vertex, lit))
     }
