@@ -399,11 +399,12 @@ pub fn run(mut args: Vec<String>) {
     // fast forward, since when, and the sound kept of it; the frames run
     // in the second the fps counter counts, and how fast they went
     let mut fast: Option<(Instant, pacing::Skipping)> = None;
-    let to_cap_on = std::env::var_os("ZAKURO_SPEED_TO_CAP").is_some();
-    if to_cap_on {
-        log::info!("switch: the game goes as fast as the frame cap with interpolation off");
+    let to_cap_on = std::env::var_os("ZAKURO_SPEED_TO_CAP");
+    let vblanks_only = to_cap_on.as_ref().is_some_and(|on| on == "vblank");
+    if let Some(on) = &to_cap_on {
+        log::info!("switch: the game goes as fast as the frame cap with interpolation off ({})", on.to_string_lossy());
     }
-    let mut pinned = false;
+    let (mut pinned, mut vblank_rate) = (false, 1.0);
     let (mut ran, mut last_speed) = (0u32, 100u32);
     // the seconds a frame takes going as fast as it goes
     let mut fast_frame = 1.0 / 60.0;
@@ -776,9 +777,13 @@ pub fn run(mut args: Vec<String>) {
         held = keys.clone();
 
         // fast forward makes the frames that much shorter, or none at all
-        let to_cap = pacing::to_cap(game.frame_cap(&settings), settings.interpolation).filter(|_| to_cap_on);
+        let to_cap = pacing::to_cap(game.frame_cap(&settings), settings.interpolation).filter(|_| to_cap_on.is_some());
         if to_cap.is_some() != pinned {
             (fast, pinned) = (to_cap.map(|_| (Instant::now(), pacing::Skipping::default())), to_cap.is_some());
+            if vblanks_only {
+                vblank_rate = to_cap.unwrap_or(1.0);
+                system.set_vblanks(60.0 * vblank_rate);
+            }
         }
         let speed = fast.as_ref().map(|_| to_cap.or(pacing::fast_speed(settings.fast_forward)));
         let pace = match speed {
@@ -858,11 +863,11 @@ pub fn run(mut args: Vec<String>) {
             }
         }
         let input = if probe.is_some() && script.is_empty() {
-            InputState { buttons: probe::Probe::buttons(frame_number), ..Default::default() }
+            InputState { buttons: probe::Probe::buttons((frame_number as f64 / vblank_rate) as u64), ..Default::default() }
         } else if script.is_empty() {
             InputState { buttons, circle_x, circle_y, c_stick_x, c_stick_y, touch: touching.then_some((cursor.0 as u16, cursor.1 as u16)), tilt, motion: motion.filter(|_| tilt == (0.0, 0.0)), blow: !hotkeys.holding() && input::blowing(&game_keys, &settings, &game.buttons) }
         } else {
-            scripted_input(&script, frame_number)
+            scripted_input(&script, (frame_number as f64 / vblank_rate) as u64)
         };
         let pad = input.buttons.bits();
         system.set_input(input);
@@ -922,7 +927,7 @@ pub fn run(mut args: Vec<String>) {
         let audio = system.take_audio();
         // going fast, runs of frames' sound go out and the frames between are
         // left out, the sound as long as the time that went
-        let kept = fast.as_mut().is_none_or(|(since, skipping)| skipping.keep(since.elapsed().as_secs_f64()));
+        let kept = pinned && vblanks_only || fast.as_mut().is_none_or(|(since, skipping)| skipping.keep(since.elapsed().as_secs_f64()));
         if !audio.is_empty() && probe.is_none() && kept {
             let _ = sound.send(audio);
         }
@@ -984,7 +989,7 @@ pub fn run(mut args: Vec<String>) {
                 fps += 1;
                 let second = fps_since.elapsed() >= Duration::from_secs(1);
                 if second {
-                    last_speed = (ran as f64 * 100.0 / 60.0 / fps_since.elapsed().as_secs_f64()).round() as u32;
+                    last_speed = (ran as f64 * 100.0 / 60.0 / vblank_rate / fps_since.elapsed().as_secs_f64()).round() as u32;
                     (last_fps, fps, fps_since, ran) = (fps, 0, Instant::now(), 0);
                     let crashed = (settings::crashed() == settings::Crashed::LastTime && settings.renderer.is_none()).then_some(settings::CRASHED_NOTE);
                     if zakuro_core::services::host_archive::storage_full() {
