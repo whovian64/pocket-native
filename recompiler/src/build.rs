@@ -162,11 +162,14 @@ pub fn generate(
 pub fn code_mods(title: &mut Title, folder: &Path, events: &(dyn Fn(Event) + Sync)) -> Result<Option<(u64, Vec<u8>)>, String> {
     let text = title.exheader.text;
     let text = text.address..text.address + text.num_pages * 0x1000;
-    let mut mods = abi::mods::CodeMods::find(folder, title.program_id(), &text)?;
+    let original = title.code().map_err(|error| format!("could not read the code, {error}"))?;
+    let mut mods = abi::mods::CodeMods::find(folder, title.program_id(), &text, &original)?;
+    for name in &mods.lost {
+        events(Event::Note(format!("{name} doesn't fit this version of the game, it is built without it")));
+    }
     if mods.is_empty() {
         return Ok(None);
     }
-    let original = title.code().map_err(|error| format!("could not read the code, {error}"))?;
     let mut code = original.clone();
     for line in mods.apply(&mut code, &text) {
         events(Event::Note(format!("{line}. The game is built without it; if that's wrong, report it with this line.")));
@@ -362,7 +365,7 @@ mod tests {
         assert!(c.contains("E3A00007") && c.contains("E3A01009"), "{c}");
         let mods = std::fs::read_to_string(dir.join("c").join("mods.c")).unwrap();
         let text = 0x0010_0000..0x0010_1000;
-        let stamp = abi::mods::CodeMods::find(&folder, 0x0004_0000_0005_5D00, &text).unwrap().stamp();
+        let stamp = abi::mods::CodeMods::find(&folder, 0x0004_0000_0005_5D00, &text, &[]).unwrap().stamp();
         assert!(mods.contains(&format!("0x{stamp:016X}ull")));
         // and with none on, none
         std::fs::write(folder.join("mods").join("one").join("off"), b"").unwrap();

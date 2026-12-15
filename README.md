@@ -333,6 +333,13 @@ away too, also ones under a condition, like a button held. Only games
 built with 0.6.6 or before need one rebuild first; the menu marks those
 codes there.
 
+A few games come with cheats Pocket Native finds by the game's own code
+rather than by address, so they should fit any region or update: **No
+outlines** for Pokémon X, Y, Omega Ruby and Alpha Sapphire takes away the
+black outlines around characters. They show up in the game's cheats,
+off, once it has started, and only where the game's code has a place for
+them.
+
 **Add cheats** takes codes typed or pasted in, either codes alone, which
 it asks a name for (Cheat 1 if left blank), or a cheat file's text with
 its names. It shows what it will add first; lines that aren't codes, two
