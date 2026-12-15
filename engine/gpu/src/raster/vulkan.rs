@@ -56,6 +56,9 @@ pub(crate) struct Device {
     pub(crate) dynamic: Option<ash::ext::extended_dynamic_state::Device>,
     pub(crate) memory_fd: Option<ash::khr::external_memory_fd::Device>,
     pub(crate) semaphore_fd: Option<ash::khr::external_semaphore_fd::Device>,
+    /// our PanVK's, a draw's lowest and highest index, so it reads none of
+    /// them back
+    pub(crate) index_range: Option<unsafe extern "system" fn(vk::CommandBuffer, u32, u32)>,
     #[cfg(target_os = "android")]
     pub(crate) hardware_buffers: Option<ash::android::external_memory_android_hardware_buffer::Device>,
     /// the queue family a hardware buffer's image goes to for GL
@@ -231,6 +234,9 @@ impl Device {
         let dynamic = caps.dynamic_state.then(|| ash::ext::extended_dynamic_state::Device::new(&instance, &device));
         let memory_fd = (caps.share || caps.planes).then(|| ash::khr::external_memory_fd::Device::new(&instance, &device));
         let semaphore_fd = (caps.share || caps.buffers).then(|| ash::khr::external_semaphore_fd::Device::new(&instance, &device));
+        // SAFETY: the driver gives it with this signature
+        let index_range = unsafe { (instance.fp_v1_0().get_device_proc_addr)(device.handle(), c"vkCmdSetIndexRangePN".as_ptr()) }
+            .map(|set| unsafe { std::mem::transmute::<unsafe extern "system" fn(), unsafe extern "system" fn(vk::CommandBuffer, u32, u32)>(set) });
         #[cfg(target_os = "android")]
         let hardware_buffers = caps.buffers.then(|| ash::android::external_memory_android_hardware_buffer::Device::new(&instance, &device));
         #[cfg(target_os = "android")]
@@ -256,6 +262,7 @@ impl Device {
             dynamic,
             memory_fd,
             semaphore_fd,
+            index_range,
             #[cfg(target_os = "android")]
             hardware_buffers,
             #[cfg(target_os = "android")]

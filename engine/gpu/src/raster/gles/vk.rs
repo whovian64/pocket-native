@@ -2047,7 +2047,7 @@ impl VkExec {
                 strides[0] = stride as u64;
                 (None, None)
             }
-            Submit::Shaded { uniforms, uniforms_hash, attributes, indices, count, resident_indices, .. } => {
+            Submit::Shaded { uniforms, uniforms_hash, attributes, indices, count, range, resident_indices, .. } => {
                 let shading_at = match self.last_shading.filter(|&(hash, laps, at)| hash == *uniforms_hash && self.shading.holds(laps, at)) {
                     Some((.., at)) => at,
                     None if device.pushes => 0,
@@ -2138,7 +2138,7 @@ impl VkExec {
                 let index_bytes: &[u8] = resident_indices.as_deref().unwrap_or(indices);
                 let wide = index_bytes.len() != *count as usize * 2;
                 let index_at = self.indices.push(device, &mut self.recorder, index_bytes, 4)?;
-                (Some(shading_at), Some((index_at, wide, *count as u32)))
+                (Some(shading_at), Some((index_at, wide, *count as u32, *range)))
             }
         };
         // a ring grown partway has this draw's arrays in two buffers: again, all in the new one
@@ -2371,10 +2371,13 @@ impl VkExec {
                     };
                     device.device.cmd_draw(command, count, 1, vertex_offset as u32, 0);
                 }
-                Some((index_at, wide, count)) => {
+                Some((index_at, wide, count, range)) => {
                     if cache.index != Some((self.indices.buffer.buffer, wide)) {
                         device.device.cmd_bind_index_buffer(command, self.indices.buffer.buffer, 0, if wide { vk::IndexType::UINT32 } else { vk::IndexType::UINT16 });
                         cache.index = Some((self.indices.buffer.buffer, wide));
+                    }
+                    if let Some(set) = device.index_range {
+                        unsafe { set(command, range.0, range.1) };
                     }
                     device.device.cmd_draw_indexed(command, count, 1, (index_at / if wide { 4 } else { 2 }) as u32, vertex_offset as i32, 0);
                 }
