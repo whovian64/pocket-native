@@ -47,6 +47,13 @@ enum Field {
     ShowBuilding,
     ShowSaving,
     Wireless,
+    /// what local wireless is doing, its port, a player's address and
+    /// adding one, and this device's address.
+    WirelessStatus,
+    Port,
+    Peer(usize),
+    AddPeer,
+    Identity,
     Rotation,
     FrameCap,
     FastForward,
@@ -165,6 +172,7 @@ enum Page {
     Settings,
     Device,
     Controls,
+    Multiplayer,
     Game,
     Advanced,
     Hacks,
@@ -201,6 +209,7 @@ impl Page {
             Page::Settings => ("Settings", "Paused"),
             Page::Device => ("Device", "Paused"),
             Page::Controls => ("Controls", "Paused"),
+            Page::Multiplayer => ("Multiplayer", "All games"),
             Page::Game => ("This game", "Paused"),
             Page::Advanced => ("Advanced", "This game"),
             Page::Hacks => ("Speed hacks", "This game"),
@@ -222,7 +231,7 @@ impl Page {
 impl Field {
     /// picked with A rather than changed with left and right.
     fn action(self) -> bool {
-        matches!(self, Field::Resume | Field::Reset | Field::Quit | Field::Restart | Field::Compatible | Field::Defaults | Field::Back | Field::EditControls | Field::EditLayout | Field::BuiltIn(_) | Field::Filter(_) | Field::AboveFilters | Field::NoFilters | Field::SetDefault | Field::Name | Field::Open(_) | Field::Unmap | Field::Import | Field::NoCheats | Field::Shortcut(_) | Field::Unbind | Field::Add | Field::Adding(_) | Field::NotCode(_) | Field::Save | Field::Edit | Field::ImportDriver)
+        matches!(self, Field::Resume | Field::Reset | Field::Quit | Field::Restart | Field::Compatible | Field::Defaults | Field::Back | Field::EditControls | Field::EditLayout | Field::BuiltIn(_) | Field::Filter(_) | Field::AboveFilters | Field::NoFilters | Field::SetDefault | Field::Name | Field::Open(_) | Field::Unmap | Field::Import | Field::NoCheats | Field::Shortcut(_) | Field::Unbind | Field::Add | Field::Adding(_) | Field::NotCode(_) | Field::Save | Field::Edit | Field::ImportDriver | Field::WirelessStatus | Field::Peer(_) | Field::AddPeer | Field::Identity)
     }
 }
 
@@ -239,6 +248,8 @@ pub enum Action {
     EditLayout,
     /// the owner's name to type.
     EditName,
+    /// a player's address to type.
+    AddPlayer,
     /// cheats to type in.
     TypeCheats,
 }
@@ -317,6 +328,7 @@ fn useful(field: Field, settings: &Settings) -> bool {
         Field::Renderer => zakuro_gpu::vulkan_usable() || (zakuro_gpu::VULKAN_BUILT && settings.renderer(defaults()) == Renderer::Vulkan),
         Field::GpuDriver => useful(Field::Renderer, settings) && settings.renderer(defaults()) == Renderer::Vulkan && drivers().len() > 1 && (!cfg!(target_os = "android") || zakuro_gpu::adreno()),
         Field::ImportDriver => adds_drivers(cfg!(target_os = "android"), zakuro_gpu::adreno(), settings),
+        Field::Identity => settings.wireless_mac.is_some(),
         _ => true,
     }
 }
@@ -380,13 +392,13 @@ fn pick_driver() {
 }
 
 /// a page's sections, titled, with every field it has on any handheld.
-fn every(page: Page, profile: &Profile) -> Vec<(&'static str, Vec<Field>)> {
+fn every(page: Page, profile: &Profile, settings: &Settings) -> Vec<(&'static str, Vec<Field>)> {
     let toggles = |range: std::ops::RangeInclusive<usize>| range.map(Field::Toggle).collect();
     let back = ("", vec![Field::Back]);
     let restart = "Requires restart";
     match page {
         Page::Main => vec![
-            ("", vec![Field::Resume, Field::Open(Page::Settings), Field::Open(Page::Device), Field::Open(Page::Controls), Field::Open(Page::Game), Field::Open(Page::Advanced)]),
+            ("", vec![Field::Resume, Field::Open(Page::Settings), Field::Open(Page::Device), Field::Open(Page::Controls), Field::Open(Page::Multiplayer), Field::Open(Page::Game), Field::Open(Page::Advanced)]),
             ("", vec![Field::Reset, Field::Quit]),
         ],
         Page::Settings => vec![
@@ -398,10 +410,15 @@ fn every(page: Page, profile: &Profile) -> Vec<(&'static str, Vec<Field>)> {
         ],
         Page::Device => vec![
             ("Touch", vec![Field::TouchControls, Field::EditControls, Field::TouchSpeed, Field::Cursor]),
-            ("Console", vec![Field::PlayCoins, Field::Wireless]),
+            ("Console", vec![Field::PlayCoins]),
             ("Graphics", vec![Field::Renderer, Field::GpuDriver, Field::ImportDriver]),
             back,
         ],
+        Page::Multiplayer => {
+            let peers = (0..settings.wireless_peers.len()).map(Field::Peer);
+            let local = [Field::Wireless, Field::WirelessStatus, Field::Port].into_iter().chain(peers).chain([Field::AddPeer, Field::Identity]).collect();
+            vec![("Local", local), back]
+        }
         Page::Controls => vec![
             ("", vec![Field::Open(Page::Buttons), Field::Open(Page::Sticks), Field::Open(Page::Shortcuts), Field::Buttons]),
             ("Tilt", vec![Field::ReverseTiltX, Field::ReverseTiltY]),
@@ -468,7 +485,7 @@ fn every(page: Page, profile: &Profile) -> Vec<(&'static str, Vec<Field>)> {
 /// the same with the fields that do something on this handheld, a section
 /// left with none gone.
 fn sections(page: Page, profile: &Profile, settings: &Settings) -> Vec<(&'static str, Vec<Field>)> {
-    every(page, profile)
+    every(page, profile, settings)
         .into_iter()
         .filter_map(|(section, fields)| {
             let useful: Vec<Field> = fields.iter().copied().filter(|&field| useful(field, settings)).collect();
@@ -647,6 +664,11 @@ fn label(field: Field, settings: &Settings, game: &GameSettings, profile: &Profi
         Field::Name => ("Your name", settings.name.clone()),
         Field::PlayCoins => ("Play Coins", play_coins(settings).to_string()),
         Field::Wireless => ("Local wireless", if settings.local_wireless { "On" } else { "Off" }.into()),
+        Field::WirelessStatus => ("Status", wireless_status(settings)),
+        Field::Port => ("Port", settings.wireless_port.to_string()),
+        Field::Peer(index) => return (settings.wireless_peers.get(index).cloned().unwrap_or_default(), String::new()),
+        Field::AddPeer => ("Add player", String::new()),
+        Field::Identity => ("This device", settings.wireless_mac.as_deref().map_or("", |mac| mac.get(9..).unwrap_or(mac)).into()),
         Field::Amiibo => ("amiibo", crate::amiibo::label()),
         Field::Renderer => ("Graphics API", if settings.renderer(defaults()) == Renderer::Vulkan { "Vulkan" } else { "OpenGL ES" }.into()),
         Field::GpuDriver => {
@@ -782,7 +804,15 @@ fn change(field: Field, by: isize, settings: &mut Settings, game: &mut GameSetti
         Field::ShowClock => settings.show_clock = !settings.show_clock,
         Field::ShowBuilding => settings.show_building = !settings.show_building,
         Field::ShowSaving => settings.show_saving = !settings.show_saving,
-        Field::Wireless => settings.local_wireless = !settings.local_wireless,
+        Field::Wireless => {
+            settings.local_wireless = !settings.local_wireless;
+            if settings.wireless_mac.is_none() {
+                change(Field::Identity, by, settings, game, profile);
+            }
+        }
+        Field::Port => settings.wireless_port = (settings.wireless_port as isize + by).clamp(1024, 65528) as u16,
+        Field::Peer(index) if index < settings.wireless_peers.len() => _ = settings.wireless_peers.remove(index),
+        Field::Identity => settings.wireless_mac = Some(zakuro_core::wireless::mac_string(&zakuro_core::wireless::new_mac())),
         Field::Rotation => settings.rotation = step(&[Rotation::Auto, Rotation::Clockwise, Rotation::CounterClockwise, Rotation::UpsideDown, Rotation::Off], settings.rotation, by),
         Field::FrameCap => game.frame_cap = Some(step(&crate::pacing::caps(zakuro_gpu::refresh_rate()), frame_cap(game, settings), by)),
         Field::FastForward => settings.fast_forward = step(&crate::pacing::FAST_SPEEDS, settings.fast_forward, by),
@@ -841,7 +871,7 @@ fn change(field: Field, by: isize, settings: &mut Settings, game: &mut GameSetti
         Field::Import => {
             crate::cheats::lock().import();
         }
-        Field::NoCheats | Field::NoMods | Field::Add | Field::Adding(_) | Field::NotCode(_) | Field::Save | Field::Edit | Field::ImportDriver => {}
+        Field::NoCheats | Field::NoMods | Field::Add | Field::Adding(_) | Field::NotCode(_) | Field::Save | Field::Edit | Field::ImportDriver | Field::WirelessStatus | Field::Peer(_) | Field::AddPeer => {}
         Field::Resume | Field::Reset | Field::Quit | Field::Restart | Field::Back | Field::EditControls | Field::EditLayout | Field::AboveFilters | Field::NoFilters | Field::Name | Field::Open(_) | Field::Layer | Field::Shortcut(_) => {}
     }
     settings.keep_screens(game);
@@ -899,7 +929,12 @@ fn help(field: Field, profile: &Profile) -> &str {
         Field::Region => "System region reported to the game.",
         Field::Name => "Console and Mii name for all games. Existing saves keep theirs.",
         Field::PlayCoins => "Play Coins for all games, 0 to 300. Some games need a restart.",
-        Field::Wireless => "Local play with devices on the same network. Needs a restart.",
+        Field::Wireless => "Local play with devices on the same network.",
+        Field::WirelessStatus => "What local wireless is doing now.",
+        Field::Port => "Devices that play together use the same port.",
+        Field::Peer(_) => "A player broadcasts don't reach. A removes it.",
+        Field::AddPeer => "An address broadcasts don't reach, like 192.168.1.20.",
+        Field::Identity => "This device's address in local play. A makes a new one.",
         Field::Amiibo => "Puts an amiibo on the reader. Add .bin dumps to the amiibo folder.",
         Field::Renderer => "Vulkan may be faster on some devices. Needs a restart.",
         Field::GpuDriver => "Vulkan driver to use. Needs a restart.",
@@ -914,6 +949,7 @@ fn help(field: Field, profile: &Profile) -> &str {
             Page::Device if zakuro_gpu::VULKAN_BUILT => "Touch controls, touch cursor, Play Coins and graphics.",
             Page::Device => "Touch controls, touch cursor and Play Coins.",
             Page::Controls => "Buttons, sticks, shortcuts and tilt.",
+            Page::Multiplayer => "Local wireless and players.",
             Page::Game => "Game options, amiibo, cheats and mods.",
             Page::Advanced => "Per-game tweaks for speed and compatibility.",
             Page::Hacks => "Speed hacks. Turn them off first if a game looks wrong.",
@@ -1046,6 +1082,25 @@ fn wrap(canvas: &Canvas, face: usize, text: &str, width: f32) -> Vec<String> {
         }
     }
     lines
+}
+
+/// what local wireless was doing when the menu opened.
+static WIRELESS: Mutex<zakuro_core::services::uds::Activity> = Mutex::new(zakuro_core::services::uds::Activity::Off);
+
+pub fn set_wireless(activity: zakuro_core::services::uds::Activity) {
+    *WIRELESS.lock().unwrap_or_else(PoisonError::into_inner) = activity;
+}
+
+fn wireless_status(settings: &Settings) -> String {
+    use zakuro_core::services::uds::Activity;
+    let players = |count: u8| if count == 1 { "1 player".to_owned() } else { format!("{count} players") };
+    match *WIRELESS.lock().unwrap_or_else(PoisonError::into_inner) {
+        _ if !settings.local_wireless => "Off".into(),
+        Activity::Off | Activity::Idle => "Idle".into(),
+        Activity::Searching => "Searching".into(),
+        Activity::Hosting(count) => format!("Hosting ({})", players(count)),
+        Activity::Connected(count) => format!("Connected ({})", players(count)),
+    }
 }
 
 /// the play coins the game had when it started, shown until the menu sets
@@ -1193,12 +1248,18 @@ impl Menu {
                 self.open = false;
                 Action::EditLayout
             }
-            Field::Reset | Field::Quit | Field::Restart if self.confirm != Some(self.cursor) => {
+            Field::Reset | Field::Quit | Field::Restart | Field::Peer(_) | Field::Identity if self.confirm != Some(self.cursor) => {
                 self.confirm = Some(self.cursor);
                 Action::Redraw
             }
             Field::Reset | Field::Restart => Action::Reset,
             Field::Name => Action::EditName,
+            Field::AddPeer => Action::AddPlayer,
+            Field::Peer(_) | Field::Identity => {
+                self.confirm = None;
+                self.change(field, 1, settings, game, profile);
+                Action::Changed
+            }
             Field::Quit => Action::Quit,
             // the cheats added go above, the cursor stays on the import
             Field::Import => {
@@ -1423,6 +1484,8 @@ impl Menu {
                 let ask = match field {
                     Field::Quit => "Quit? Unsaved progress is lost",
                     Field::Restart => "Restart? Unsaved progress is lost",
+                    Field::Peer(_) => "Remove this player?",
+                    Field::Identity => "Make a new address?",
                     _ => "Reset? Unsaved progress is lost",
                 };
                 canvas.text(BIG, ask, x0 + 22.0, y, rgba(WARNING, 255), false);
@@ -1618,7 +1681,7 @@ mod tests {
     use super::*;
     use crate::font::Font;
 
-    const PAGES: [Page; 18] = [Page::Main, Page::Settings, Page::Device, Page::Controls, Page::Game, Page::Advanced, Page::Hacks, Page::Graphics, Page::Cpu, Page::Loading, Page::System, Page::Buttons, Page::Sticks, Page::Shortcuts, Page::Cheats, Page::Adding, Page::Mods, Page::Filters];
+    const PAGES: [Page; 19] = [Page::Main, Page::Settings, Page::Device, Page::Controls, Page::Multiplayer, Page::Game, Page::Advanced, Page::Hacks, Page::Graphics, Page::Cpu, Page::Loading, Page::System, Page::Buttons, Page::Sticks, Page::Shortcuts, Page::Cheats, Page::Adding, Page::Mods, Page::Filters];
 
     /// the tests that set the game's cheats, one at a time.
     static CHEATS: std::sync::Mutex<()> = std::sync::Mutex::new(());
@@ -1628,7 +1691,7 @@ mod tests {
 
     /// every field each page can have, on any handheld.
     fn everywhere(profile: &Profile) -> Vec<Field> {
-        PAGES.into_iter().flat_map(|page| every(page, profile).into_iter().flat_map(|(_, fields)| fields)).collect()
+        PAGES.into_iter().flat_map(|page| every(page, profile, &Settings::default()).into_iter().flat_map(|(_, fields)| fields)).collect()
     }
 
     /// a button pressed and let go.
@@ -1676,11 +1739,33 @@ mod tests {
         let settings = [
             Field::Layout, Field::Aspect, Field::Resolution, Field::Smooth, Field::OwnScreens, Field::SetDefault, Field::SmallCorner, Field::SmallSize, Field::SmallSolid, Field::EditLayout, Field::Stretch, Field::Interpolate, Field::ShowFps, Field::ShowClock, Field::ShowBuilding, Field::ShowSaving, Field::Rotation,
             Field::FrameCap, Field::FastForward, Field::Power, Field::FrameSkip, Field::TouchSpeed, Field::Cursor, Field::Buttons, Field::LeftStick, Field::Dpad, Field::RightStick, Field::ReverseTiltX, Field::ReverseTiltY,
-            Field::TouchControls, Field::EditControls, Field::Language, Field::Region, Field::Name, Field::PlayCoins, Field::Wireless, Field::Amiibo, Field::Renderer, Field::GpuDriver, Field::ImportDriver, Field::Resume, Field::Reset, Field::Quit, Field::Restart, Field::Compatible, Field::Defaults, Field::Unmap,
+            Field::TouchControls, Field::EditControls, Field::Language, Field::Region, Field::Name, Field::PlayCoins, Field::Wireless, Field::WirelessStatus, Field::Port, Field::AddPeer, Field::Identity, Field::Amiibo, Field::Renderer, Field::GpuDriver, Field::ImportDriver, Field::Resume, Field::Reset, Field::Quit, Field::Restart, Field::Compatible, Field::Defaults, Field::Unmap,
         ];
         for setting in settings {
             assert_eq!(fields.iter().filter(|&&field| field == setting).count(), 1, "{setting:?}");
         }
+    }
+
+    /// local wireless switched on gets this device an address, a player's
+    /// address goes with A pressed twice, and the port stays in range.
+    #[test]
+    fn players_and_the_address_on_the_multiplayer_page() {
+        let (mut settings, mut game, profile) = (Settings::default(), GameSettings::default(), Profile::default());
+        settings.wireless_peers = vec!["192.168.1.20".into(), "192.168.1.21".into()];
+        let mut menu = Menu { page: Page::Multiplayer, ..Menu::default() };
+        assert!(!fields(menu.page, &profile, &settings).contains(&Field::Identity));
+        select(&mut menu, Field::Wireless, &profile);
+        press(&mut menu, A, &mut settings, &mut game, &profile);
+        assert!(settings.local_wireless && settings.wireless_mac.as_deref().and_then(zakuro_core::wireless::parse_mac).is_some());
+        menu.cursor = fields(menu.page, &profile, &settings).iter().position(|&field| field == Field::Peer(0)).unwrap();
+        press(&mut menu, A, &mut settings, &mut game, &profile);
+        assert_eq!(settings.wireless_peers.len(), 2);
+        press(&mut menu, A, &mut settings, &mut game, &profile);
+        assert_eq!(settings.wireless_peers, ["192.168.1.21"]);
+        assert_eq!(fields(menu.page, &profile, &settings)[menu.cursor], Field::Peer(0));
+        settings.wireless_port = 65528;
+        change(Field::Port, 1, &mut settings, &mut game, &profile);
+        assert_eq!(settings.wireless_port, 65528);
     }
 
     /// a layout or filter picked is the game's own, a new default leaves
@@ -1711,7 +1796,7 @@ mod tests {
     fn every_page_opens_from_its_parent_and_goes_back() {
         let (settings, profile) = (Settings::default(), Profile::default());
         for page in PAGES.into_iter().skip(1).filter(|&page| page != Page::Adding) {
-            let opened = every(page.parent(), &profile).into_iter().flat_map(|(_, fields)| fields).filter(|&field| field == Field::Open(page)).count();
+            let opened = every(page.parent(), &profile, &settings).into_iter().flat_map(|(_, fields)| fields).filter(|&field| field == Field::Open(page)).count();
             assert_eq!(opened, 1, "{page:?}");
             if page.parent() != Page::Main {
                 assert_eq!(page.parent().parent(), Page::Main, "{page:?}");
@@ -1758,7 +1843,7 @@ mod tests {
     #[test]
     fn the_settings_page_keeps_this_games_own() {
         let (mut settings, mut game, profile) = (Settings { frame_cap: 20, power: Power::Saver, ..Settings::default() }, GameSettings::default(), Profile::default());
-        let speed = every(Page::Settings, &profile).into_iter().find(|(section, _)| *section == "Speed").unwrap().1;
+        let speed = every(Page::Settings, &profile, &Settings::default()).into_iter().find(|(section, _)| *section == "Speed").unwrap().1;
         assert_eq!(speed, [Field::FrameCap, Field::Toggle(36), Field::Power, Field::Toggle(0), Field::Toggle(29), Field::Toggle(30), Field::FrameSkip, Field::FastForward]);
         assert_eq!(label(Field::FrameCap, &settings, &game, &profile).1, "20 fps");
         let before = settings.clone();
@@ -1916,7 +2001,7 @@ mod tests {
             assert!(!useful(Field::ImportDriver, settings));
             assert!(!fields(Page::Device, &profile, settings).contains(&Field::ImportDriver));
         }
-        let graphics = every(Page::Device, &profile).into_iter().find(|(section, _)| *section == "Graphics").map(|(_, fields)| fields);
+        let graphics = every(Page::Device, &profile, &Settings::default()).into_iter().find(|(section, _)| *section == "Graphics").map(|(_, fields)| fields);
         assert_eq!(graphics, Some(vec![Field::Renderer, Field::GpuDriver, Field::ImportDriver]));
     }
 

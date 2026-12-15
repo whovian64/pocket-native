@@ -150,6 +150,46 @@ impl UdsState {
     }
 }
 
+/// what local wireless is doing, for the menu, with the players in the
+/// network.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Activity {
+    Off,
+    Idle,
+    Searching,
+    Hosting(u8),
+    Connected(u8),
+}
+
+pub fn activity(system: &System) -> Activity {
+    let uds = &system.services.uds;
+    if system.config.wireless.is_none() {
+        return Activity::Off;
+    }
+    if uds.link.is_none() || !uds.initialized {
+        return Activity::Idle;
+    }
+    match uds.status.status {
+        HOST => Activity::Hosting(uds.status.total),
+        CLIENT | SPECTATOR => Activity::Connected(uds.status.total),
+        _ => Activity::Searching,
+    }
+}
+
+/// local wireless switched or set up anew while a title runs: a link on
+/// other settings leaves its network and closes, and the title's next
+/// command opens one on the new, or finds wireless off.
+pub fn configure(system: &mut System, wireless: Option<wireless::Settings>) {
+    if system.config.wireless == wireless {
+        return;
+    }
+    system.config.wireless = wireless;
+    if system.services.uds.link.is_some() {
+        leave(system, false);
+        system.services.uds.link = None;
+    }
+}
+
 /// opens the link the first time a title asks for local wireless, none
 /// with it off or when the device has no network to open one on.
 fn open_link(system: &mut System) -> bool {
@@ -175,7 +215,8 @@ pub fn handle(system: &mut System, buffer: &CommandBuffer, header: Header) -> bo
     let command = header.command_id();
     let get = |system: &mut System, index: u32| buffer.get(&mut system.memory, index);
     let initialize = matches!(command, 0x0001 | 0x001B);
-    if (initialize && !open_link(system)) || (!initialize && system.services.uds.link.is_none()) {
+    let open = if initialize || system.services.uds.initialized { open_link(system) } else { system.services.uds.link.is_some() };
+    if !open {
         // wireless switched off, which the offline reply says
         return false;
     }
@@ -1137,6 +1178,33 @@ mod tests {
         b.system.cpu.cycles += LOST_TICKS;
         b.tick();
         assert_eq!(b.system.services.uds.status.status, NOT_CONNECTED);
+    }
+
+    /// wireless switched off from the menu mid-game: the guest hears its
+    /// host go, and the host's title finds wireless off.
+    #[test]
+    fn switching_wireless_off_leaves_the_network() {
+        let air = Air::default();
+        let mut a = Console::new(&air, 1, "Host");
+        let mut b = Console::new(&air, 2, "Guest");
+        host(&mut a, 4);
+        b.tick();
+        let network = scan_for(&mut b);
+        join(&mut b, &network);
+        for _ in 0..4 {
+            a.tick();
+            b.tick();
+        }
+        b.wake();
+        assert_eq!((activity(&a.system), activity(&b.system)), (Activity::Hosting(2), Activity::Connected(2)));
+        configure(&mut a.system, None);
+        b.tick();
+        assert_eq!((activity(&a.system), b.system.services.uds.status.status), (Activity::Off, NOT_CONNECTED));
+        assert_eq!(a.request(0x000B, &[], 0)[0], zakuro_common::result::errors::UDS_WIRELESS_OFF.0);
+        // and on again, the next command opens a link
+        configure(&mut a.system, Some(wireless::Settings { port: 25010, ..wireless::Settings::default() }));
+        let reply = a.request(0x000B, &[], 0)[0];
+        assert!(reply == 0 || a.system.services.uds.link.is_none(), "{reply:08X}");
     }
 
     /// wireless off, the old reply.

@@ -337,6 +337,8 @@ pub struct Settings {
     /// with a port.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub wireless_peers: Vec<String>,
+    /// the first port local play listens on.
+    pub wireless_port: u16,
     /// this device's address in local play, made the first time it's on.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub wireless_mac: Option<String>,
@@ -391,6 +393,7 @@ impl Default for Settings {
             name: "Player".into(),
             local_wireless: false,
             wireless_peers: Vec::new(),
+            wireless_port: zakuro_core::wireless::DEFAULT_PORT,
             wireless_mac: None,
             play_coins: None,
             renderer: None,

@@ -90,7 +90,7 @@ fn wireless(settings: &mut Settings, path: &std::path::Path) -> Option<zakuro_co
         settings::save(path, settings);
         mac
     });
-    wireless.mac = Some(mac);
+    (wireless.mac, wireless.port) = (Some(mac), settings.wireless_port);
     if let Some(port) = std::env::var("ZAKURO_WIRELESS_PORT").ok().and_then(|port| port.parse().ok()) {
         wireless.port = port;
     }
@@ -618,6 +618,13 @@ pub fn run(mut args: Vec<String>) {
                             settings.name = text.clone();
                             settings::save(&settings_path, &settings);
                         }
+                        Typing::Player if button == 1 => {
+                            let address = text.trim().to_owned();
+                            if !settings.wireless_peers.contains(&address) {
+                                settings.wireless_peers.push(address);
+                            }
+                            settings::save(&settings_path, &settings);
+                        }
                         Typing::Game => {
                             log::info!("keyboard: answered with button {button}, {} characters", text.chars().count());
                             system.answer_keyboard(&text, button);
@@ -696,6 +703,7 @@ pub fn run(mut args: Vec<String>) {
                     menu_drawn = false;
                 }
                 Action::Resume => {
+                    zakuro_core::services::uds::configure(&mut system, wireless(&mut settings, &settings_path));
                     settings::save(&settings_path, &settings);
                     settings.keep_screens(&mut game);
                     settings::save(&game_path, &game);
@@ -729,6 +737,17 @@ pub fn run(mut args: Vec<String>) {
                     (typing, typing_drawn, purpose) = (Some(keyboard::Keyboard::new(request, &keys, !fingers.is_empty())), false, Typing::Name);
                     continue;
                 }
+                Action::AddPlayer => {
+                    let request = zakuro_core::services::keyboard::Request {
+                        hint: "Player address".into(),
+                        max_length: 64,
+                        buttons: vec!["Cancel".into(), "OK".into()],
+                        valid: zakuro_core::services::keyboard::Valid::NotEmptyNotBlank,
+                        ..Default::default()
+                    };
+                    (typing, typing_drawn, purpose) = (Some(keyboard::Keyboard::new(request, &keys, !fingers.is_empty())), false, Typing::Player);
+                    continue;
+                }
                 Action::TypeCheats => {
                     (typing, typing_drawn, purpose) = (Some(cheats_keyboard(cheats::lock().draft(), &keys, !fingers.is_empty())), false, Typing::Cheats);
                     continue;
@@ -740,6 +759,7 @@ pub fn run(mut args: Vec<String>) {
                 if !menu_drawn || drawn_controls != menu_controls {
                     if !menu_drawn {
                         let mut canvas = Canvas::new(&font, PANEL);
+                        menu::set_wireless(zakuro_core::services::uds::activity(&system));
                         menu.draw(&mut canvas, &settings, &game, &profile, &title);
                         overlay = Some(Arc::new(canvas.finish()));
                     }
@@ -1230,6 +1250,7 @@ pub use menu::{driver_picked, Picked};
 enum Typing {
     Game,
     Name,
+    Player,
     Cheats,
     CheatName,
 }
