@@ -14,6 +14,9 @@ pub struct Profile {
     /// the advanced settings the game needs, until the player changes them.
     #[serde(default)]
     pub advanced: Option<crate::settings::Advanced>,
+    /// the shipped patches tested on the game, on the first time it has them.
+    #[serde(default)]
+    pub cheats_on: Vec<String>,
 }
 
 /// an option the menu turns on and off.

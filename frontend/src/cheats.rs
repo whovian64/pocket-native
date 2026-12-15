@@ -243,10 +243,10 @@ impl Cheats {
     }
 
     /// the shipped patches found in the game's code, a cheat
-    /// each and off, and those found before as the code has them now, gone
+    /// each, off unless tested on the game, and those found before as the code has them now, gone
     /// where it has no place for them. patches of one name are one cheat,
     /// the first that fits the code.
-    pub fn found(&mut self, shipped: &[(String, String)], code: &[u8]) {
+    pub fn found(&mut self, shipped: &[(String, String)], on: &[String], code: &[u8]) {
         let before = self.list.clone();
         for cheat in self.list.iter_mut().filter(|cheat| found::patch_of(cheat).is_some()) {
             let named = shipped.iter().filter(|(name, _)| *name == cheat.name);
@@ -261,7 +261,7 @@ impl Cheats {
         for (name, patch) in shipped {
             if !self.list.iter().any(|cheat| &cheat.name == name) {
                 if let Some(codes) = found::find(patch, code, self.code.start) {
-                    self.list.push(found::cheat(name, patch, &codes));
+                    self.list.push(Cheat { enabled: on.contains(name), ..found::cheat(name, patch, &codes) });
                 }
             }
         }
@@ -452,7 +452,7 @@ mod tests {
         data.parent().unwrap().join("cheats").join(format!("{TITLE:016X}.txt"))
     }
 
-    /// the title's patches go in as cheats, off, where the code has them, a
+    /// the title's patches go in as cheats, off unless tested on it, where the code has them, a
     /// found one takes the patch shipped now, and one the code has no place
     /// for goes.
     #[test]
@@ -465,14 +465,14 @@ mod tests {
         std::fs::create_dir_all(file(&data).parent().unwrap()).unwrap();
         std::fs::write(file(&data), format!("[Old]\n*citra_enabled\n*{}{patch} -8:0:0\n00100000 00000000\n\n[Mine]\n00100000 00000001\n", found::NOTE)).unwrap();
         let (mut cheats, _) = Cheats::load(&data, TITLE, base..base + 0x1000, &mut BTreeMap::new());
-        cheats.found(&[("No outlines".to_owned(), patch.clone()), ("Old".to_owned(), "3:1 -4:0:0".to_owned()), ("Old".to_owned(), patch.clone()), ("Nowhere".to_owned(), "3:1 -4:0:0".to_owned())], &code);
-        assert_eq!(cheats.list.iter().map(|cheat| (cheat.name.as_str(), cheat.enabled, cheat.codes.join(","))).collect::<Vec<_>>(), [("Old", true, "00100000 00000000".to_owned()), ("Mine", false, "00100000 00000001".to_owned()), ("No outlines", false, "00100000 00000000".to_owned())]);
+        cheats.found(&[("No outlines".to_owned(), patch.clone()), ("Old".to_owned(), "3:1 -4:0:0".to_owned()), ("Old".to_owned(), patch.clone()), ("Nowhere".to_owned(), "3:1 -4:0:0".to_owned())], &["No outlines".to_owned()], &code);
+        assert_eq!(cheats.list.iter().map(|cheat| (cheat.name.as_str(), cheat.enabled, cheat.codes.join(","))).collect::<Vec<_>>(), [("Old", true, "00100000 00000000".to_owned()), ("Mine", false, "00100000 00000001".to_owned()), ("No outlines", true, "00100000 00000000".to_owned())]);
         assert_eq!(found::patch_of(&cheats.list[0]), Some(patch.as_str()));
         let (again, _) = Cheats::load(&data, TITLE, base..base + 0x1000, &mut BTreeMap::new());
         assert_eq!(again.list, cheats.list);
         // another version, which has no place for them
         let mut other = Cheats { list: again.list.clone(), ..Cheats::load(&data, TITLE, base..base + 0x1000, &mut BTreeMap::new()).0 };
-        other.found(&[], &code[4..]);
+        other.found(&[], &[], &code[4..]);
         assert_eq!(other.list.iter().map(|cheat| cheat.name.as_str()).collect::<Vec<_>>(), ["Mine"]);
         std::fs::remove_dir_all(root).unwrap();
     }

@@ -310,7 +310,7 @@ pub fn run(mut args: Vec<String>) {
         .collect();
     if !shipped.is_empty() || cheats.list.iter().any(|cheat| zakuro_core::found::patch_of(cheat).is_some()) {
         if let Some(Ok(code)) = system.title.as_ref().map(|title| title.code()) {
-            cheats.found(&shipped, &code);
+            cheats.found(&shipped, &profile.cheats_on, &code);
         }
     }
     cheats.live = system.code_changes();
