@@ -31,6 +31,8 @@ const MAX_SEND: usize = 0x5C6;
 const MAX_BEACONS: usize = 15;
 const MAX_BINDS: usize = 16;
 const MIN_RECEIVE: u32 = 0x5F4;
+/// the packets a bind holds back past its queue before the rest are lost.
+const WAITING: usize = 64;
 
 /// a beacon every 102.4 ms, a scan takes about 0.3 s, a title waits up to
 /// five for a host to take it in, and a host unheard that long is gone.
@@ -95,6 +97,9 @@ struct Bind {
     event: ObjectId,
     capacity: usize,
     queue: VecDeque<(u16, Vec<u8>)>,
+    /// what came in a burst the queue had no room for yet, which the air
+    /// would have spread out, going in as the title takes the queue's.
+    waiting: VecDeque<(u16, Vec<u8>)>,
 }
 
 #[derive(Default)]
@@ -385,7 +390,7 @@ pub fn handle(system: &mut System, buffer: &CommandBuffer, header: Header) -> bo
                 let event = system.kernel.objects.insert(KObject::Event(Event::new(ResetType::OneShot, "nwm::UDS:Bind")));
                 system.kernel.objects.add_ref(event);
                 let handle = system.kernel.handles.create(&mut system.kernel.objects, event, "nwm::UDS bind event");
-                system.services.uds.binds.push(Bind { id, channel, node, event, capacity: capacity as usize, queue: VecDeque::new() });
+                system.services.uds.binds.push(Bind { id, channel, node, event, capacity: capacity as usize, queue: VecDeque::new(), waiting: VecDeque::new() });
                 buffer.set(&mut system.memory, 0, Header::new(command, 1, 2).0);
                 buffer.set(&mut system.memory, 1, 0);
                 buffer.set(&mut system.memory, 2, Descriptor::handles(1));
@@ -416,6 +421,12 @@ pub fn handle(system: &mut System, buffer: &CommandBuffer, header: Header) -> bo
                 return true;
             }
             let (src, data) = bind.queue.pop_front().unwrap_or_default();
+            let (mut held, waited) = (bind.queue.iter().map(|(_, data)| data.len()).sum::<usize>(), bind.waiting.len());
+            while let Some((_, next)) = bind.waiting.front().filter(|(_, next)| held + next.len() <= bind.capacity) {
+                held += next.len();
+                bind.queue.extend(bind.waiting.pop_front());
+            }
+            let (moved, event) = (bind.waiting.len() < waited, bind.event);
             let size = data.len() as u32;
             let (destination, capacity) = static_destination(system, buffer);
             system.memory.write_bytes(destination, &data[..data.len().min(capacity as usize)]);
@@ -426,6 +437,9 @@ pub fn handle(system: &mut System, buffer: &CommandBuffer, header: Header) -> bo
             buffer.set(&mut system.memory, 3, src as u32);
             buffer.set(&mut system.memory, 4, Descriptor::static_buffer(span, 0));
             buffer.set(&mut system.memory, 5, destination);
+            if moved {
+                system.kernel.signal_event(event);
+            }
         }
         // SendTo(?, node, channel, ?, size, flags, data)
         0x0017 => {
@@ -988,7 +1002,11 @@ fn secure_data(system: &mut System, frame: &Frame) {
     let mut events = Vec::new();
     for bind in uds.binds.iter_mut().filter(|bind| bind.channel == header.channel && (matches!(bind.node, 0 | EVERY_NODE) || bind.node == header.src)) {
         let held: usize = bind.queue.iter().map(|(_, data)| data.len()).sum();
-        if held + payload.len() > bind.capacity {
+        if !bind.waiting.is_empty() || held + payload.len() > bind.capacity {
+            if bind.waiting.len() < WAITING {
+                bind.waiting.push_back((header.src, payload.to_vec()));
+                continue;
+            }
             log::debug!("nwm::UDS: bind {} is full, a packet is lost", bind.id);
             continue;
         }
@@ -1197,6 +1215,34 @@ mod tests {
         a.tick();
         let status = a.status();
         assert_eq!((status.total, status.bitmask), (1, 0b1));
+    }
+
+    /// a burst bigger than a bind's buffer waits and goes in as the title
+    /// takes, where the air would have spread it out, none of it lost.
+    #[test]
+    fn a_burst_waits_for_room() {
+        let air = Air::default();
+        let mut a = Console::new(&air, 1, "Host");
+        let mut b = Console::new(&air, 2, "Guest");
+        host(&mut a, 4);
+        b.tick();
+        let network = scan_for(&mut b);
+        join(&mut b, &network);
+        for _ in 0..4 {
+            a.tick();
+            b.tick();
+        }
+        b.wake();
+        assert_eq!(b.request(0x0012, &[1, MIN_RECEIVE, 3, EVERY_NODE as u32], 0)[0], 0);
+        let burst: Vec<Vec<u8>> = (0..5u8).map(|n| vec![n; 0x300]).collect();
+        for data in &burst {
+            assert_eq!(send(&mut a, 2, 3, data), 0);
+        }
+        b.tick();
+        for data in &burst {
+            assert_eq!(pull(&mut b, 1), (1, data.clone()));
+        }
+        assert_eq!(pull(&mut b, 1), (0, Vec::new()));
     }
 
     /// with no host answering, ConnectToNetwork times out, and a guest
