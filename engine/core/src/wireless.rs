@@ -61,7 +61,7 @@ pub struct Settings {
     pub mac: Option<Mac>,
 }
 
-pub const DEFAULT_PORT: u16 = 24870;
+pub const DEFAULT_PORT: u16 = 24880;
 /// how many devices on one machine can listen, each on a port of its own.
 const PORTS: u16 = 8;
 
