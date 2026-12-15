@@ -44,7 +44,9 @@ pub fn handle(system: &mut System, buffer: &CommandBuffer, header: Header) -> bo
         // the salt's low 20 bits, the same for no two consoles
         0x0003 => {
             let salt = buffer.get(&mut system.memory, 1) & 0xF_FFFF;
-            let hash = system.config.identity.map_or(CONSOLE_HASH, |mac| {
+            // salt 0 is the one a Mii carries as made on this console, kept
+            // the same so the console's Mii and the Miis saved stay its own
+            let hash = system.config.identity.filter(|_| salt != 0).map_or(CONSOLE_HASH, |mac| {
                 let digest = crate::services::uds_frames::sha1(&[&mac[..], &salt.to_le_bytes()].concat());
                 u64::from_le_bytes(digest[12..].try_into().unwrap())
             });
@@ -226,6 +228,7 @@ mod tests {
         assert_ne!(hash(&mut system, 6), mine);
         system.config.identity = Some([0x40, 0xF4, 0x07, 1, 2, 4]);
         assert_ne!(hash(&mut system, 5), mine);
+        assert_eq!(hash(&mut system, 0), super::CONSOLE_HASH);
     }
 
     /// a country's letters by id and back, as the CFG module has them.
