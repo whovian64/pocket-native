@@ -19,6 +19,7 @@ mod amiibo;
 mod busy;
 mod cheats;
 mod crash;
+mod download_play;
 mod filters;
 mod font;
 mod hint;
@@ -425,7 +426,18 @@ pub fn run(mut args: Vec<String>) {
     let font = Font::load();
     let mut menu = Menu::default();
     let mut joined: Option<zakuro_core::services::dlp::Session> = None;
+    // a game not here, the host's copy asked for or coming
+    let mut fetching: Option<(zakuro_core::services::dlp::Session, std::net::SocketAddr, std::sync::mpsc::Receiver<download_play::Fetched>)> = None;
+    let mut fetch = menu::Fetch::None;
+    let mut hosting = download_play::Host::default();
+    let recompiled = PathBuf::from(std::env::var_os("ZAKURO_RECOMPILED").unwrap_or_default());
+    let child_of = |id: u64| {
+        let child = std::path::Path::new(&path).join(format!("{id:016X}"));
+        let code = download_play::code(&recompiled, &child, id);
+        (child, code)
+    };
     if download_play {
+        download_play::sweep(std::path::Path::new(&path), &recompiled);
         zakuro_core::services::dlp::search(&mut system);
         menu.download_play();
     }
@@ -778,8 +790,29 @@ pub fn run(mut args: Vec<String>) {
                     zakuro_core::services::dlp::join(&mut system, host);
                     menu_drawn = false;
                 }
+                Action::Download(host) => {
+                    let session = zakuro_core::services::dlp::sessions(&system).into_iter().find(|session| session.host == host);
+                    let address = zakuro_core::services::uds::found(&system).into_iter().find(|found| found.mac == host).map(|found| found.address);
+                    if let (Some(session), Some(address)) = (session, address) {
+                        let (child, code) = child_of(session.child);
+                        let receiver = download_play::fetch(address, session.child, child, code, false);
+                        (fetching, fetch) = (Some((session, address, receiver)), menu::Fetch::Asking);
+                    } else {
+                        menu.say("Can't reach the host");
+                    }
+                    menu_drawn = false;
+                }
+                Action::Accept => {
+                    if let (Some((session, address, receiver)), menu::Fetch::Offer(size)) = (&mut fetching, fetch) {
+                        let (child, code) = child_of(session.child);
+                        (*receiver, fetch) = (download_play::fetch(*address, session.child, child, code, true), menu::Fetch::Getting(0, size));
+                    }
+                    menu_drawn = false;
+                }
                 Action::Leave => {
                     joined = None;
+                    (fetching, fetch) = (None, menu::Fetch::None);
+                    download_play::sweep(std::path::Path::new(&path), &recompiled);
                     zakuro_core::services::dlp::search(&mut system);
                     menu_drawn = false;
                 }
@@ -875,14 +908,37 @@ pub fn run(mut args: Vec<String>) {
                     }
                 }
                 if state == Download::Lost {
-                    joined = None;
+                    if let Some(session) = joined.take() {
+                        let (child, code) = child_of(session.child);
+                        download_play::forget(&child, &code);
+                    }
                     dlp::search(&mut system);
                 }
+                let mut came = false;
+                for said in fetching.iter().flat_map(|(_, _, receiver)| receiver.try_iter()) {
+                    match said {
+                        download_play::Fetched::Size(size) => fetch = menu::Fetch::Offer(size),
+                        download_play::Fetched::Progress(done, size) => fetch = menu::Fetch::Getting(done, size),
+                        download_play::Fetched::Done => came = true,
+                        download_play::Fetched::Failed(why) => {
+                            menu.say(why);
+                            fetch = menu::Fetch::None;
+                        }
+                    }
+                }
+                if came || fetch == menu::Fetch::None {
+                    if let Some((session, _, _)) = fetching.take().filter(|_| came) {
+                        dlp::join(&mut system, session.host);
+                        joined = Some(session);
+                    }
+                    fetch = menu::Fetch::None;
+                }
                 let sessions = dlp::sessions(&system).into_iter().map(|session| {
-                    let built = child(session.child).join("game.3ds").is_file();
-                    (session, built)
+                    let (child, code) = child_of(session.child);
+                    (session, download_play::built(&child, &code))
                 });
-                menu_drawn &= !menu::set_download(state, sessions.collect(), joined.as_ref().map_or("", |session| session.title.as_str()));
+                let shown = joined.as_ref().or(fetching.as_ref().map(|(session, _, _)| session)).map_or("", |session| session.title.as_str());
+                menu_drawn &= !menu::set_download(state, sessions.collect(), shown, fetch);
             }
             if menu.open && wireless_checked.elapsed() >= Duration::from_secs(1) {
                 wireless_checked = Instant::now();
@@ -1194,6 +1250,7 @@ pub fn run(mut args: Vec<String>) {
                     }
                 }
                 if second {
+                    hosting.update(&system, std::path::Path::new(&path));
                     for invite in zakuro_core::services::uds::invites(&mut system) {
                         let name = if invite.name.is_empty() { "A player" } else { &invite.name };
                         invited = Some((format!("{name} has invited you to play {}", invite.game), Instant::now() + Duration::from_secs(6)));
@@ -1287,9 +1344,19 @@ pub fn run(mut args: Vec<String>) {
     if starting.is_some() {
         settings::started_in(&config_dir);
     }
+    // a copy from a host goes once its child ends, as on a 3DS, the last
+    // thing done: saving the settings would make its folder again
+    let leave_copies = || {
+        if download_play && exit_code != NEXT {
+            download_play::sweep(std::path::Path::new(&path), &recompiled);
+        } else if !download_play && exit_code != RESET {
+            download_play::ended(std::path::Path::new(&path), &data, &recompiled);
+        }
+    };
     if let Some(probe) = probe {
         let code = probe.report(&mut system, &path, title_id, !profile.name.is_empty(), frame_number, stopped);
         system.stop_gpu();
+        leave_copies();
         std::process::exit(if exit_code == NEXT { NEXT } else { code });
     }
     // what the game did with the play coins, for the next one
@@ -1302,6 +1369,7 @@ pub fn run(mut args: Vec<String>) {
     settings::save(&game_path, &game);
     system.stop_gpu();
     zakuro_core::services::host_archive::settle(&data);
+    leave_copies();
     if let Some(before) = BEFORE_EXIT.get() {
         before(exit_code);
     }

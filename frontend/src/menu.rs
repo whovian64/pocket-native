@@ -70,6 +70,7 @@ enum Field {
     NoSessions,
     Joining,
     Leave,
+    Accept,
     Identity,
     Rotation,
     FrameCap,
@@ -279,6 +280,10 @@ pub enum Action {
     Invite(Mac),
     /// a Download Play session to join, by its host.
     Join(Mac),
+    /// one whose game isn't here: the host's copy asked for.
+    Download(Mac),
+    /// the host's copy taken.
+    Accept,
     Leave,
     Kick(Mac),
 }
@@ -472,10 +477,11 @@ fn every(page: Page, profile: &Profile, settings: &Settings) -> Vec<(&'static st
         Page::DownloadPlay => {
             let download = DOWNLOAD.lock().unwrap_or_else(PoisonError::into_inner);
             match download.state {
-                Download::Searching | Download::Lost => {
+                Download::Searching | Download::Lost if download.fetch == Fetch::None => {
                     let sessions: Vec<Field> = (0..download.sessions.len()).map(Field::Session).collect();
                     vec![("Nearby", if sessions.is_empty() { vec![Field::NoSessions] } else { sessions }), ("", vec![Field::Quit])]
                 }
+                _ if matches!(download.fetch, Fetch::Offer(_)) => vec![("", vec![Field::Accept, Field::Leave]), ("", vec![Field::Quit])],
                 _ => vec![("", vec![Field::Joining, Field::Leave]), ("", vec![Field::Quit])],
             }
         }
@@ -743,22 +749,29 @@ fn label(field: Field, settings: &Settings, game: &GameSettings, profile: &Profi
         Field::Kick => ("Kick", String::new()),
         Field::Session(index) => {
             return match DOWNLOAD.lock().unwrap_or_else(PoisonError::into_inner).sessions.get(index) {
-                Some((session, true)) => (session.title.clone(), session.player.clone()),
-                Some((session, false)) => (session.title.clone(), "Not built".into()),
+                Some((session, _)) => (session.title.clone(), session.player.clone()),
                 None => Default::default(),
             };
         }
         Field::NoSessions => ("Nobody is hosting", String::new()),
         Field::Joining => {
             let download = DOWNLOAD.lock().unwrap_or_else(PoisonError::into_inner);
-            let state = match download.state {
-                Download::Joining => "Joining",
-                Download::Joined => "Waiting for the host",
-                _ => "Starting",
+            let state = match (download.fetch, download.state) {
+                (Fetch::Asking, _) => "Asking the host".into(),
+                (Fetch::Getting(done, size), _) => format!("Downloading {}%", done * 100 / size.max(1)),
+                (_, Download::Joining) => "Joining".into(),
+                (_, Download::Joined) => "Waiting for the host".into(),
+                _ => "Starting".into(),
             };
-            return (download.joined.clone(), state.into());
+            return (download.joined.clone(), state);
         }
+        Field::Leave if DOWNLOAD.lock().unwrap_or_else(PoisonError::into_inner).fetch != Fetch::None => ("Cancel", String::new()),
         Field::Leave => ("Leave", String::new()),
+        Field::Accept => {
+            let download = DOWNLOAD.lock().unwrap_or_else(PoisonError::into_inner);
+            let Fetch::Offer(size) = download.fetch else { return Default::default() };
+            return (format!("Download {}", download.joined), format!("{} MB", size.div_ceil(1_000_000)));
+        }
         Field::Block => ("Block", String::new()),
         Field::AddPeer => ("Add player", String::new()),
         Field::Identity => ("This device", settings.wireless_mac.as_deref().map_or("", |mac| mac.get(9..).unwrap_or(mac)).into()),
@@ -978,7 +991,7 @@ fn change(field: Field, by: isize, settings: &mut Settings, game: &mut GameSetti
             crate::cheats::lock().import();
         }
         Field::NoCheats | Field::NoMods | Field::Add | Field::Adding(_) | Field::NotCode(_) | Field::Save | Field::Edit | Field::ImportDriver | Field::WirelessStatus | Field::Peer(_) | Field::AddPeer => {}
-        Field::Found(_) | Field::NoPlayers | Field::Favorite(_) | Field::Blocked(_) | Field::Player | Field::Invite | Field::Kick | Field::Session(_) | Field::NoSessions | Field::Joining | Field::Leave => {}
+        Field::Found(_) | Field::NoPlayers | Field::Favorite(_) | Field::Blocked(_) | Field::Player | Field::Invite | Field::Kick | Field::Session(_) | Field::NoSessions | Field::Joining | Field::Leave | Field::Accept => {}
         Field::Resume | Field::Reset | Field::Quit | Field::Restart | Field::Back | Field::EditControls | Field::EditLayout | Field::AboveFilters | Field::NoFilters | Field::Name | Field::Open(_) | Field::Layer | Field::Shortcut(_) => {}
     }
     settings.keep_screens(game);
@@ -1052,6 +1065,7 @@ fn help(field: Field, profile: &Profile) -> &str {
         Field::NoSessions => "Games hosting Download Play show up here.",
         Field::Joining => "The game starts when the host starts it.",
         Field::Leave => "Back to the list.",
+        Field::Accept => "Deleted once you stop playing.",
         Field::Block => "They can't see or join your games.",
         Field::AddPeer => "An address broadcasts don't reach, like 192.168.1.20.",
         Field::Identity => "This device's address in local play. A makes a new one.",
@@ -1226,7 +1240,7 @@ pub fn set_wireless(activity: zakuro_core::services::uds::Activity, mut found: V
     changed
 }
 
-static DOWNLOAD: Mutex<DownloadPlay> = Mutex::new(DownloadPlay { state: Download::Searching, sessions: Vec::new(), joined: String::new() });
+static DOWNLOAD: Mutex<DownloadPlay> = Mutex::new(DownloadPlay { state: Download::Searching, sessions: Vec::new(), joined: String::new(), fetch: Fetch::None });
 
 #[derive(PartialEq)]
 struct DownloadPlay {
@@ -1234,12 +1248,23 @@ struct DownloadPlay {
     /// the sessions found, each with whether its child is built here.
     sessions: Vec<(Session, bool)>,
     joined: String,
+    fetch: Fetch,
+}
+
+/// the host's copy of a game not here: asked for, offered at its size,
+/// coming.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Fetch {
+    None,
+    Asking,
+    Offer(u64),
+    Getting(u64, u64),
 }
 
 /// where Download Play is and what it found; true when it changed, for the
 /// menu to be drawn again.
-pub fn set_download(state: Download, sessions: Vec<(Session, bool)>, joined: &str) -> bool {
-    let now = DownloadPlay { state, sessions, joined: joined.to_owned() };
+pub fn set_download(state: Download, sessions: Vec<(Session, bool)>, joined: &str, fetch: Fetch) -> bool {
+    let now = DownloadPlay { state, sessions, joined: joined.to_owned(), fetch };
     let mut download = DOWNLOAD.lock().unwrap_or_else(PoisonError::into_inner);
     let changed = *download != now;
     *download = now;
@@ -1304,6 +1329,11 @@ fn play_coins(settings: &Settings) -> u16 {
 impl Menu {
     /// opens on the paused page, on Resume unless it was closed there.
     /// Download Play's own page, the app's only one.
+    /// a line said under the menu, as one of its own.
+    pub fn say(&mut self, said: &'static str) {
+        self.said = Some(said);
+    }
+
     pub fn download_play(&mut self) {
         (self.open, self.page, self.cursor, self.confirm, self.said) = (true, Page::DownloadPlay, 0, None, None);
     }
@@ -1496,13 +1526,11 @@ impl Menu {
             Field::Quit => Action::Quit,
             Field::Session(index) => match DOWNLOAD.lock().unwrap_or_else(PoisonError::into_inner).sessions.get(index) {
                 Some((session, true)) => Action::Join(session.host),
-                Some(_) => {
-                    self.said = Some("Build this game to play it here");
-                    Action::Redraw
-                }
+                Some((session, false)) => Action::Download(session.host),
                 None => Action::None,
             },
             Field::Leave => Action::Leave,
+            Field::Accept => Action::Accept,
             // the cheats added go above, the cursor stays on the import
             Field::Import => {
                 change(field, 1, settings, game, profile);
@@ -2060,28 +2088,36 @@ mod tests {
     }
 
     /// Download Play's page: a session whose game is built joined, one not
-    /// built only said, and Leave once joined.
+    /// built asks the host for its copy, offered at its size, and Leave once
+    /// joined.
     #[test]
     fn download_play_joins_a_built_game_and_leaves() {
         let (mut settings, mut game, profile) = (Settings::default(), GameSettings::default(), Profile::default());
         let host = [0x40, 0xF4, 0x07, 1, 2, 3];
         let session = |child| Session { host, child, title: "MARIO KART 7".into(), player: "Stephen".into() };
-        set_download(Download::Searching, vec![(session(0x0004_0001_0003_0800), true), (session(0x0004_0001_0003_0900), false)], "");
+        set_download(Download::Searching, vec![(session(0x0004_0001_0003_0800), true), (session(0x0004_0001_0003_0900), false)], "", Fetch::None);
         let mut menu = Menu::default();
         menu.download_play();
         assert_eq!(menu.page, Page::DownloadPlay);
-        assert_eq!(label(Field::Session(1), &settings, &game, &profile), ("MARIO KART 7".into(), "Not built".into()));
         menu.cursor = 1;
-        assert!(!matches!(press(&mut menu, A, &mut settings, &mut game, &profile), Action::Join(_)));
-        assert_eq!(menu.said, Some("Build this game to play it here"));
+        assert!(matches!(press(&mut menu, A, &mut settings, &mut game, &profile), Action::Download(mac) if mac == host));
+        set_download(Download::Searching, Vec::new(), "MARIO KART 7", Fetch::Offer(116_400_000));
+        assert_eq!(fields(menu.page, &profile, &settings)[..2], [Field::Accept, Field::Leave]);
+        assert_eq!(label(Field::Accept, &settings, &game, &profile), ("Download MARIO KART 7".into(), "117 MB".into()));
+        assert_eq!(label(Field::Leave, &settings, &game, &profile).0, "Cancel");
+        menu.cursor = 0;
+        assert!(matches!(press(&mut menu, A, &mut settings, &mut game, &profile), Action::Accept));
+        set_download(Download::Searching, Vec::new(), "MARIO KART 7", Fetch::Getting(58_200_000, 116_400_000));
+        assert_eq!(label(Field::Joining, &settings, &game, &profile).1, "Downloading 50%");
+        set_download(Download::Searching, vec![(session(0x0004_0001_0003_0800), true)], "", Fetch::None);
         menu.cursor = 0;
         assert!(matches!(press(&mut menu, A, &mut settings, &mut game, &profile), Action::Join(mac) if mac == host));
-        set_download(Download::Joined, Vec::new(), "MARIO KART 7");
+        set_download(Download::Joined, Vec::new(), "MARIO KART 7", Fetch::None);
         assert_eq!(fields(menu.page, &profile, &settings)[..2], [Field::Joining, Field::Leave]);
         assert_eq!(label(Field::Joining, &settings, &game, &profile), ("MARIO KART 7".into(), "Waiting for the host".into()));
         menu.cursor = 1;
         assert!(matches!(press(&mut menu, A, &mut settings, &mut game, &profile), Action::Leave));
-        set_download(Download::Searching, Vec::new(), "");
+        set_download(Download::Searching, Vec::new(), "", Fetch::None);
     }
 
     /// a layout or filter picked is the game's own, a new default leaves
