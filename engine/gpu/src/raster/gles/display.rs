@@ -885,7 +885,7 @@ pub(super) enum Part {
     Cursor { x: i32, y: i32 },
     /// a screen's buffer, the top one's version and the present's time when
     /// it is interpolated.
-    Surface { texture: glow::Texture, screen: [i32; 4], area: [i32; 4], smooth: bool, top: bool, picture: Option<(u64, crate::Timing)> },
+    Surface { texture: glow::Texture, screen: [i32; 4], area: [i32; 4], smooth: bool, top: bool, picture: Option<(u64, crate::Timing)>, mid: Option<glow::Texture> },
     Pixels { index: usize, pixels: Vec<u8>, width: u32, height: u32, area: [i32; 4], smooth: bool },
     Overlay(Arc<crate::Overlay>),
 }
@@ -1157,7 +1157,7 @@ pub(super) unsafe fn draw_parts(
                         gl.disable(glow::SCISSOR_TEST);
                         continue;
                     }
-                    Part::Surface { texture, screen, area, smooth, top, picture } => {
+                    Part::Surface { texture, screen, area, smooth, top, picture, mid } => {
                         let whole = fit.area(area);
                         let step = match picture {
                             Some((version, timing)) => panel.between.step((texture, version), timing),
@@ -1176,7 +1176,7 @@ pub(super) unsafe fn draw_parts(
                             panel.between.keep(gl, program, texture, screen, slot)?;
                             gl.bind_framebuffer(glow::FRAMEBUFFER, framebuffer);
                         }
-                        if let Step::Blend { at, .. } = step {
+                        if let (Step::Blend { at, .. }, None) = (step, mid) {
                             if filtered {
                                 let (copy, [w, h]) = panel.screen_for_filter(gl, top, [screen[0], screen[1]])?;
                                 panel.between.draw(gl, Some(copy), [0, 0, w, -h], None, Some(linear), at)?;
@@ -1195,6 +1195,14 @@ pub(super) unsafe fn draw_parts(
                             continue;
                         }
                         gl.use_program(Some(program));
+                        let texture = match (step, mid) {
+                            (Step::Blend { .. }, Some(mid)) => {
+                                static SAID: std::sync::Once = std::sync::Once::new();
+                                SAID.call_once(|| log::info!("a picture between from the geometry went up"));
+                                mid
+                            }
+                            _ => texture,
+                        };
                         (texture, screen, 0, whole, smooth, top)
                     }
                     Part::Overlay(overlay) if overlay.bottom && bottom.is_some() => {
@@ -1426,8 +1434,12 @@ pub(super) fn show(gl: GlRef, parts: Vec<Part>, frames: u32) -> Result<(), Strin
                     }
                     // a % in the name numbers each picture rather than keeping the last
                     static SHOTS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
-                    let path = path.to_string_lossy().replace('%', &format!("{:05}", SHOTS.fetch_add(1, std::sync::atomic::Ordering::Relaxed)));
-                    let _ = std::fs::write(path, ppm);
+                    let shot = SHOTS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    let from: u32 = std::env::var("ZAKURO_PANEL_SHOT_FROM").ok().and_then(|from| from.parse().ok()).unwrap_or(0);
+                    let path = path.to_string_lossy().replace('%', &format!("{shot:05}"));
+                    if (from..from + 40).contains(&shot) {
+                        let _ = std::fs::write(path, ppm);
+                    }
                 }
                 return Ok(());
             }

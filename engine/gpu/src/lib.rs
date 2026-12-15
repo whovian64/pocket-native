@@ -9,6 +9,7 @@ pub mod pack;
 pub mod preset;
 pub mod journal;
 pub mod lighting;
+mod mid;
 pub mod raster;
 pub mod registers;
 pub mod renderer;
@@ -75,7 +76,7 @@ type Span = (u32, u32);
 /// the buffers the pair was first found drawing into, and the other eye's
 /// take a copy of those before anything else touches them. Metroid: Samus
 /// Returns draws its whole scene so.
-#[derive(Default)]
+#[derive(Default, Clone)]
 struct Twins {
     /// buffers filled since anything drew into them, with the value.
     fresh: Vec<(Span, u32)>,
@@ -102,7 +103,7 @@ fn overlap(a: Span, b: Span) -> bool {
 /// stereo), at most what a replay of what they drew could spare: the data
 /// the words point to isn't looked at. the lists a picture starts with in
 /// the same order as one of those are what a replay could put back whole.
-#[derive(Default)]
+#[derive(Default, Clone)]
 struct ListStats {
     last: [Vec<u64>; 2],
     now: Vec<u64>,
@@ -161,7 +162,7 @@ impl FramebufferConfig {
 
 /// vertices a title sends one attribute at a time, by selecting fixed attribute
 /// 15 and writing to the fixed attribute data registers.
-#[derive(Default)]
+#[derive(Default, Clone)]
 struct Immediate {
     /// the vertex being assembled.
     attributes: [shader::Vec4; 16],
@@ -442,6 +443,8 @@ pub struct Gpu {
     bottom_shown: Option<u32>,
     /// bottom pictures drawn.
     pub bottom_pictures: u64,
+    /// geometry interpolation, while the panel interpolates
+    mid: Option<Box<mid::Mid>>,
     /// decoded textures and the lighting tables, kept across draws.
     resources: raster::Resources,
 }
@@ -526,6 +529,7 @@ impl Gpu {
             skipped_at: 0,
             bottom_shown: None,
             bottom_pictures: 0,
+            mid: None,
             busy: std::time::Duration::ZERO,
             resources: raster::Resources::default(),
         }
@@ -646,6 +650,7 @@ impl Gpu {
         value: u32,
         width: u32,
     ) {
+        self.mid_record(mid::Op::Fill(start, end, value, width));
         if end <= start {
             return;
         }
@@ -768,6 +773,10 @@ impl Gpu {
             }
         }
         let shown_on = reached.map(|(screen, _)| screen);
+        let mid_top = shown_on == Some(0) && !right_only && self.mid.as_ref().is_some_and(|mid| !mid.replaying);
+        if shown_on != Some(0) || right_only {
+            self.mid_record(mid::Op::Transfer(input_paddr, output_paddr, input_dimensions, output_dimensions, flags));
+        }
         let screen = shown_on.is_some();
         // the draws name their color buffers by physical address, which
         // translate takes where transfers name them
@@ -832,6 +841,11 @@ impl Gpu {
         }
         self.picture_hash = 0;
         if right_only || self.skipping && (screen || from_skipped) {
+            if mid_top {
+                if let Some(mid) = self.mid.as_mut() {
+                    mid.next();
+                }
+            }
             self.transfers += 1;
             return;
         }
@@ -892,7 +906,7 @@ impl Gpu {
 
         // what the host GPU drew it transfers itself, keeping the output
         #[cfg(feature = "gles")]
-        if let Some(hardware) = self.resources.hardware.as_mut() {
+        if self.resources.hardware.is_some() {
             let transfer = raster::host::Transfer {
                 input: input_base,
                 output: output_base,
@@ -909,8 +923,13 @@ impl Gpu {
                 output_format,
                 column: 0,
             };
+            let halfway = mid_top && self.mid_replay(memory, &transfer);
+            let Some(hardware) = self.resources.hardware.as_mut() else { return };
             match hardware.display_transfer(memory, &transfer) {
                 Ok(true) => {
+                    if halfway {
+                        hardware.tag_mid(transfer.output);
+                    }
                     self.transfers += 1;
                     return;
                 }
@@ -1037,6 +1056,7 @@ impl Gpu {
         input_gap: u32,
         output_gap: u32,
     ) {
+        self.mid_record(mid::Op::Copy(input_paddr, output_paddr, size, input_gap, output_gap));
         self.twins_settle();
         let input_width = (input_gap & 0xFFFF) * 16;
         let input_skip = (input_gap >> 16) * 16;
@@ -1103,6 +1123,74 @@ impl Gpu {
         self.transfers += 1;
     }
 
+    fn mid_record(&mut self, op: mid::Op) {
+        if self.mid.as_ref().is_none_or(|mid| mid.replaying) {
+            return;
+        }
+        if self.mid.as_ref().is_some_and(|mid| mid.start.is_none()) {
+            let book = Box::new(self.book());
+            if let Some(mid) = self.mid.as_mut() {
+                mid.start = Some(book);
+            }
+        }
+        if let Some(mid) = self.mid.as_mut() {
+            mid.ops.push(op);
+        }
+    }
+
+    fn mid_run<M: GpuMemory>(&mut self, memory: &mut M, ops: &[mid::Op]) {
+        let mut renderer = SoftwareRenderer::default();
+        for op in ops {
+            match op {
+                mid::Op::List(paddr, size, words) => {
+                    if let Some(mid) = self.mid.as_mut() {
+                        mid.words = Some(words.clone());
+                    }
+                    self.process_command_list(memory, &mut renderer, *paddr, *size);
+                }
+                &mid::Op::Fill(start, end, value, width) => self.memory_fill(memory, start, end, value, width),
+                &mid::Op::Copy(input, output, size, input_gap, output_gap) => self.texture_copy(memory, input, output, size, input_gap, output_gap),
+                &mid::Op::Transfer(input, output, input_dims, output_dims, flags) => self.display_transfer(memory, input, output, input_dims, output_dims, flags),
+            }
+        }
+    }
+
+    /// the top picture's work again, blended halfway to the picture before and kept as the picture between, then
+    /// as it is so the title's buffers hold it, whether there is a picture between
+    #[cfg(feature = "gles")]
+    fn mid_replay<M: GpuMemory>(&mut self, memory: &mut M, transfer: &raster::host::Transfer) -> bool {
+        let Some(mut mid) = self.mid.take() else { return false };
+        let worth = mid.worth();
+        let ops = std::mem::take(&mut mid.ops);
+        let start = mid.start.take();
+        self.mid = Some(mid);
+        if let (true, Some(start)) = (worth, start) {
+            static SAID: std::sync::Once = std::sync::Once::new();
+            SAID.call_once(|| log::info!("switch: frame interpolation draws the pictures between from the geometry"));
+            let end = self.book();
+            for blend in [true, false] {
+                if let Some(mid) = self.mid.as_mut() {
+                    mid.blend(blend);
+                }
+                self.rebook(&start);
+                self.mid_run(memory, &ops);
+                if blend {
+                    if let Some(hardware) = self.resources.hardware.as_mut() {
+                        let _ = hardware.display_transfer(memory, transfer);
+                        if let Err(error) = hardware.keep_mid(transfer.output) {
+                            log::warn!("no picture between, {error}");
+                        }
+                    }
+                }
+            }
+            self.rebook(&end);
+        }
+        if let Some(mid) = self.mid.as_mut() {
+            mid.next();
+        }
+        worth
+    }
+
     // -- command lists ------------------------------------------------------
 
     /// walks a command list, applying its register writes and dispatching any
@@ -1114,6 +1202,11 @@ impl Gpu {
         paddr: u32,
         size: u32,
     ) {
+        if self.mid.as_ref().is_some_and(|mid| !mid.replaying) {
+            let mut words = Vec::new();
+            read_command_buffer(memory, paddr, size, &mut words);
+            self.mid_record(mid::Op::List(paddr, size, words));
+        }
         let start = std::time::Instant::now();
         self.resources.textures.begin_list();
         self.run_command_list(memory, renderer, paddr, size);
@@ -1165,6 +1258,19 @@ impl Gpu {
     /// over them, the top screen filtered when smooth and, when interpolated,
     /// blended between its last two as the present's time says.
     pub fn present_panel(&mut self, shown: [Option<(PanelImage, [i32; 4])>; 2], cursor: Option<(i32, i32)>, overlays: Vec<std::sync::Arc<Overlay>>, smooth: bool, interpolate: Option<Timing>, frames: u32) {
+        #[cfg(feature = "gles")]
+        {
+            static FLAT: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+            let flat = *FLAT.get_or_init(|| switch("ZAKURO_FLAT_BETWEEN", "frame interpolation by motion search only"));
+            match self.mid.as_mut() {
+                _ if interpolate.is_some() && self.resources.hardware.as_ref().is_some_and(|hardware| hardware.keeps_mid()) && !flat => {
+                    let mid = self.mid.get_or_insert_with(Default::default);
+                    (mid.idle, mid.presents) = (0, mid.presents + 1);
+                }
+                Some(mid) if mid.idle < 120 => mid.idle += 1,
+                _ => self.mid = None,
+            }
+        }
         #[cfg(feature = "gles")]
         if let Some(hardware) = self.resources.hardware.as_mut().or(self.panel.as_mut()) {
             hardware.present(shown, cursor, overlays, smooth, interpolate, frames);
@@ -1277,7 +1383,10 @@ impl Gpu {
         size: u32,
     ) {
         let mut words = std::mem::take(&mut self.list);
-        read_command_buffer(memory, paddr, size, &mut words);
+        match self.mid.as_mut().and_then(|mid| mid.words.take()) {
+            Some(recorded) => words = recorded,
+            None => read_command_buffer(memory, paddr, size, &mut words),
+        }
         self.hash_words(&words);
         let (drawn, mut hash) = (self.draw_calls, self.list_stats.as_ref().map(|_| fold(0, &words)));
         // buffers jump into each other, and a buffer jumping to itself
@@ -1774,6 +1883,11 @@ impl Gpu {
             registers: &self.internal,
         });
         self.prepare_shaders();
+        let blended = match self.mid.as_mut() {
+            Some(mid) => mid.uniforms(raster::draw_key(&self.internal, &self.vertex_shader, indexed), &self.vertex_shader.float_uniforms),
+            None => None,
+        };
+        let own = blended.map(|blended| std::mem::replace(&mut self.vertex_shader.float_uniforms, blended));
         let vertices = raster::draw(
             &self.internal,
             &self.vertex_shader,
@@ -1783,6 +1897,9 @@ impl Gpu {
             &mut self.resources,
             indexed,
         );
+        if let Some(own) = own {
+            self.vertex_shader.float_uniforms = own;
+        }
         self.vertices_drawn += vertices as u64;
     }
 

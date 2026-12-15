@@ -2397,6 +2397,26 @@ impl Edge {
     }
 }
 
+/// a draw as the same draw of the picture before has it: shader, layout, vertices and targets
+pub(crate) fn draw_key(registers: &[u32], vertex_shader: &ShaderUnit, indexed: bool) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = rustc_hash::FxHasher::default();
+    (
+        vertex_shader.entry_point,
+        vertex_shader.fingerprint(),
+        &registers[LAYOUT_REGISTERS],
+        loc_register(registers, REG_ATTRIBUTE_BASE),
+        registers[REG_INDEX_ARRAY],
+        registers[REG_VERTEX_COUNT],
+        if indexed { 0 } else { registers[REG_VERTEX_OFFSET] },
+        registers[REG_TEXTURE0_ADDRESS],
+        registers[REG_DEPTH_BUFFER_ADDRESS],
+        registers[REG_COLOR_BUFFER_ADDRESS],
+    )
+        .hash(&mut hasher);
+    hasher.finish()
+}
+
 /// executes a draw call, fetches vertices, shades them, assembles triangles
 /// and fills them. Returns the number of vertices processed.
 pub fn draw<M: GpuMemory>(

@@ -2531,7 +2531,18 @@ impl Worker {
     }
 }
 
+/// a geometry halfway picture, the screen surface at addr as it was drawn halfway to the picture of that version
+struct MidPicture {
+    texture: glow::Texture,
+    framebuffer: glow::Framebuffer,
+    size: (i32, i32),
+    addr: u32,
+    version: Option<u64>,
+}
+
 pub struct Gles {
+    mids: [Option<MidPicture>; 2],
+    mid_next: usize,
     gl: GlRef,
     worker: Arc<Worker>,
     presenting: Arc<std::sync::atomic::AtomicUsize>,
@@ -2798,6 +2809,8 @@ impl Gles {
                 crashed: crashed(),
                 fingerprints: Default::default(),
                 pictures: 0,
+                mids: [None, None],
+                mid_next: 0,
                 warned_logic_op: false,
                 preloading: false,
                 precaching: false,
@@ -2920,6 +2933,61 @@ impl Gles {
 
     /// a length of the console's in the surfaces' pixels: whole for any
     /// multiple of 4, as every tile and surface edge is.
+    /// whether pictures between can be kept, not yet where the screens are Vulkan images
+    pub(crate) fn keeps_mid(&self) -> bool {
+        !vulkan()
+    }
+
+    /// keeps the screen surface at addr as the halfway picture to the one it is drawn over with next
+    pub(crate) fn keep_mid(&mut self, addr: u32) -> Result<(), String> {
+        if !self.worker.here() {
+            let worker = self.worker.clone();
+            return worker.run(|| self.keep_mid(addr));
+        }
+        let Some(index) = self.surfaces.iter().position(|s| s.addr == addr && matches!(s.kind, Kind::Color(_)) && !s.tiled) else { return Ok(()) };
+        let size = (self.up(self.surfaces[index].width) as i32, self.up(self.surfaces[index].height) as i32);
+        let from = self.framebuffer(Some(index), None)?;
+        self.mid_next ^= 1;
+        let slot = self.mid_next;
+        disturb();
+        let gl = &self.gl;
+        // SAFETY: on the GL thread, as the transfer before it
+        unsafe {
+            if self.mids[slot].as_ref().is_none_or(|mid| mid.size != size) {
+                if let Some(old) = self.mids[slot].take() {
+                    gl.delete_texture(old.texture);
+                    gl.delete_framebuffer(old.framebuffer);
+                }
+                let texture = gl.create_texture()?;
+                gl.bind_texture(glow::TEXTURE_2D, Some(texture));
+                gl.tex_storage_2d(glow::TEXTURE_2D, 1, glow::RGBA8, size.0, size.1);
+                gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_MIN_FILTER, glow::LINEAR as i32);
+                gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_MAG_FILTER, glow::LINEAR as i32);
+                let framebuffer = gl.create_framebuffer()?;
+                gl.bind_framebuffer(glow::FRAMEBUFFER, Some(framebuffer));
+                gl.framebuffer_texture_2d(glow::FRAMEBUFFER, glow::COLOR_ATTACHMENT0, glow::TEXTURE_2D, Some(texture), 0);
+                self.mids[slot] = Some(MidPicture { texture, framebuffer, size, addr, version: None });
+            }
+            let Some(mid) = self.mids[slot].as_mut() else { return Ok(()) };
+            (mid.addr, mid.version) = (addr, None);
+            gl.bind_framebuffer(glow::READ_FRAMEBUFFER, Some(from));
+            gl.bind_framebuffer(glow::DRAW_FRAMEBUFFER, Some(mid.framebuffer));
+            gl.disable(glow::SCISSOR_TEST);
+            gl.color_mask(true, true, true, true);
+            gl.blit_framebuffer(0, 0, size.0, size.1, 0, 0, size.0, size.1, glow::COLOR_BUFFER_BIT, glow::NEAREST);
+            gl.bind_framebuffer(glow::FRAMEBUFFER, None);
+        }
+        Ok(())
+    }
+
+    /// the halfway picture kept last goes with the screen surface's version the real picture made
+    pub(crate) fn tag_mid(&mut self, addr: u32) {
+        let version = self.surfaces.iter().find(|s| s.addr == addr && matches!(s.kind, Kind::Color(_)) && !s.tiled).map(|s| s.version);
+        if let Some(mid) = self.mids.iter_mut().flatten().find(|mid| mid.addr == addr && mid.version.is_none()) {
+            mid.version = version;
+        }
+    }
+
     fn up(&self, length: u32) -> u32 {
         length * self.quarters / 4
     }
@@ -5321,7 +5389,8 @@ impl Gles {
                         let top = index == 0;
                         // the bottom screen too once it is drawn bigger, its pixels no longer the console's
                         let smooth = smooth && (top || self.scaled());
-                        parts.push(Part::Surface { texture: s.texture, screen, area, smooth, top, picture: interpolate.filter(|_| top).map(|timing| (s.version, timing)) });
+                        let mid = self.mids.iter().flatten().find(|mid| top && mid.addr == s.addr && mid.version == Some(s.version)).map(|mid| mid.texture);
+                        parts.push(Part::Surface { texture: s.texture, screen, area, smooth, top, picture: interpolate.filter(|_| top).map(|timing| (s.version, timing)), mid });
                     }
                 }
                 crate::PanelImage::Pixels(pixels, width, height) => parts.push(Part::Pixels { index, pixels, width, height, area, smooth: smooth && index == 0 }),
