@@ -242,13 +242,15 @@ impl Cheats {
         !self.live && self.list.get(index).is_some_and(|cheat| !mods::writes(cheat, &self.code).is_empty())
     }
 
-    /// the patches the title's patches.txt finds in the game's code, a cheat
+    /// the shipped patches found in the game's code, a cheat
     /// each and off, and those found before as the code has them now, gone
-    /// where it has no place for them.
+    /// where it has no place for them. patches of one name are one cheat,
+    /// the first that fits the code.
     pub fn found(&mut self, shipped: &[(String, String)], code: &[u8]) {
         let before = self.list.clone();
         for cheat in self.list.iter_mut().filter(|cheat| found::patch_of(cheat).is_some()) {
-            if let Some((_, patch)) = shipped.iter().find(|(name, _)| *name == cheat.name) {
+            let named = shipped.iter().filter(|(name, _)| *name == cheat.name);
+            if let Some((_, patch)) = named.clone().find(|(_, patch)| found::find(patch, code, self.code.start).is_some()).or(named.clone().next()) {
                 cheat.notes.retain(|note| !note.starts_with(found::NOTE));
                 cheat.notes.push(format!("{}{patch}", found::NOTE));
             }
@@ -463,7 +465,7 @@ mod tests {
         std::fs::create_dir_all(file(&data).parent().unwrap()).unwrap();
         std::fs::write(file(&data), format!("[Old]\n*citra_enabled\n*{}{patch} -8:0:0\n00100000 00000000\n\n[Mine]\n00100000 00000001\n", found::NOTE)).unwrap();
         let (mut cheats, _) = Cheats::load(&data, TITLE, base..base + 0x1000, &mut BTreeMap::new());
-        cheats.found(&[("No outlines".to_owned(), patch.clone()), ("Old".to_owned(), patch.clone()), ("Nowhere".to_owned(), "3:1 -4:0:0".to_owned())], &code);
+        cheats.found(&[("No outlines".to_owned(), patch.clone()), ("Old".to_owned(), "3:1 -4:0:0".to_owned()), ("Old".to_owned(), patch.clone()), ("Nowhere".to_owned(), "3:1 -4:0:0".to_owned())], &code);
         assert_eq!(cheats.list.iter().map(|cheat| (cheat.name.as_str(), cheat.enabled, cheat.codes.join(","))).collect::<Vec<_>>(), [("Old", true, "00100000 00000000".to_owned()), ("Mine", false, "00100000 00000001".to_owned()), ("No outlines", false, "00100000 00000000".to_owned())]);
         assert_eq!(found::patch_of(&cheats.list[0]), Some(patch.as_str()));
         let (again, _) = Cheats::load(&data, TITLE, base..base + 0x1000, &mut BTreeMap::new());

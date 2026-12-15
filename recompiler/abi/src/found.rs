@@ -4,9 +4,12 @@
 //! offsets left out since those move between builds, and the words changed
 //! at fixed distances from it, each as it must be before. one goes in only
 //! where each anchor is in the code once and each word is as it must be.
-//! titles/<title id>/patches.txt has them a line each, "name = patch", and
-//! a cheat made from one keeps its patch in a note, so a build finds it
-//! again in the code it builds.
+//! a new word written @n+distance is the game's own word that far from the
+//! patch's nth anchor, such as an address in another function's literals.
+//! titles/patches.txt has those looked for in every game and
+//! titles/<title id>/patches.txt a game's own, a line each, "name =
+//! patch", and a cheat made from one keeps its patch in a note, so a build
+//! finds it again in the code it builds.
 
 use crate::cheats::Cheat;
 
@@ -56,25 +59,42 @@ pub fn find(patch: &str, code: &[u8], base: u32) -> Option<Vec<(u32, u32)>> {
     let words: Vec<u32> = code.as_chunks::<4>().0.iter().map(|word| u32::from_le_bytes(*word)).collect();
     let masks: Vec<u64> = words.iter().map(|&word| masked(word)).collect();
     let hex = |text: &str| u32::from_str_radix(text, 16).ok();
-    let mut anchor: Option<usize> = None;
+    let mut anchors: Vec<usize> = Vec::new();
     let mut codes = Vec::new();
+    // the word a distance from an anchor, written +4 or -4
+    let from = |anchor: usize, place: &str| {
+        let (sign, distance) = place.split_at_checked(1)?;
+        let distance = hex(distance).filter(|distance| distance.is_multiple_of(4))? as usize / 4;
+        match sign {
+            "+" => anchor.checked_add(distance),
+            "-" => anchor.checked_sub(distance),
+            _ => None,
+        }
+    };
     for part in patch.split_whitespace() {
-        if let Some((sign, rest)) = part.split_at_checked(1).filter(|(sign, _)| *sign == "+" || *sign == "-") {
-            let mut fields = rest.split(':');
-            let (distance, before, after) = (hex(fields.next()?)?, fields.next()?, hex(fields.next()?)?);
+        if part.starts_with(['+', '-']) {
+            let mut fields = part.split(':');
+            let at = from(*anchors.last()?, fields.next()?)?;
+            let (before, after) = (fields.next()?, fields.next()?);
             let (was, mask) = match before.split_once('/') {
                 Some((was, mask)) => (hex(was)?, hex(mask)?),
                 None => (hex(before)?, u32::MAX),
             };
-            let steps = distance as usize / 4;
-            let at = if sign == "+" { anchor?.checked_add(steps)? } else { anchor?.checked_sub(steps)? };
-            if !distance.is_multiple_of(4) || fields.next().is_some() || words.get(at)? & mask != was {
+            let after = match after.strip_prefix('@') {
+                Some(place) => {
+                    let split = place.find(['+', '-'])?;
+                    let nth: usize = place[..split].parse().ok()?;
+                    *words.get(from(*anchors.get(nth.checked_sub(1)?)?, &place[split..])?)?
+                }
+                None => hex(after)?,
+            };
+            if fields.next().is_some() || words.get(at)? & mask != was {
                 return None;
             }
             codes.push((base.checked_add(at as u32 * 4)?, after));
         } else {
             let (count, hash) = part.split_once(':')?;
-            anchor = Some(once(&masks, count.parse().ok()?, u64::from_str_radix(hash, 16).ok()?)?);
+            anchors.push(once(&masks, count.parse().ok()?, u64::from_str_radix(hash, 16).ok()?)?);
         }
     }
     (!codes.is_empty()).then_some(codes)
@@ -163,6 +183,24 @@ mod tests {
         twice.extend(anchor);
         assert_eq!(find(&patch, &code(&twice), BASE), None);
         assert_eq!(find(&patch, &code(&anchor[..4]), BASE), None);
+    }
+
+    #[test]
+    fn a_new_word_can_be_the_games_own_from_another_anchor() {
+        // a function with an address in its literals, and another that wants it
+        let first = [0xE59F_1000, 0xE591_0000, 0xE12F_FF1E, 0x004B_DEF0];
+        let second = [0xE92D_4010, 0xE1A0_0004, 0xE8BD_8010, 0x0000_0000];
+        let patch = format!("3:{:x} 3:{:x} +C:0:@1+C", hash(&first[..3]), hash(&second[..3]));
+        let mut words = vec![0xE1A0_0000; 2];
+        words.extend(first);
+        words.extend(second);
+        assert_eq!(find(&patch, &code(&words), BASE), Some(vec![(BASE + 36, 0x004B_DEF0)]));
+        // another build, the address elsewhere
+        let mut moved = second.to_vec();
+        moved.extend([0xE1A0_0000, 0xE59F_1000, 0xE591_0000, 0xE12F_FF1E, 0x0050_0000]);
+        assert_eq!(find(&patch, &code(&moved), BASE), Some(vec![(BASE + 12, 0x0050_0000)]));
+        assert_eq!(find(&patch.replace("@1+C", "@3+C"), &code(&words), BASE), None);
+        assert_eq!(find(&patch.replace("@1+C", "@1+2"), &code(&words), BASE), None);
     }
 
     #[test]

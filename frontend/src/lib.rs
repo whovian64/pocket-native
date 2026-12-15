@@ -285,7 +285,12 @@ pub fn run(mut args: Vec<String>) {
     if switched {
         settings::save(&game_path, &game);
     }
-    let shipped = std::fs::read_to_string(profile::titles_dir().join(format!("{title_id:016X}")).join("patches.txt")).map(|text| zakuro_core::found::parse(&text)).unwrap_or_default();
+    let titles = profile::titles_dir();
+    let shipped: Vec<(String, String)> = [titles.join("patches.txt"), titles.join(format!("{title_id:016X}")).join("patches.txt")]
+        .iter()
+        .filter_map(|file| std::fs::read_to_string(file).ok())
+        .flat_map(|text| zakuro_core::found::parse(&text))
+        .collect();
     if !shipped.is_empty() || cheats.list.iter().any(|cheat| zakuro_core::found::patch_of(cheat).is_some()) {
         if let Some(Ok(code)) = system.title.as_ref().map(|title| title.code()) {
             cheats.found(&shipped, &code);
