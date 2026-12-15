@@ -64,6 +64,7 @@ pub fn write(title: &Title, found: &[Shbin], dir: &Path, lists: &[&Path]) -> std
     let mut lines = cgfx::lines(&seen, found, &named);
     bch::lines(&seen, found, &mut lines);
     lists::add(title, found, dir, lists, &mut lines)?;
+    unfolded_out(&mut lines);
     let mut lines: Vec<(String, usize)> = lines.into_iter().collect();
     if lines.is_empty() {
         return Ok(0);
@@ -76,6 +77,13 @@ pub fn write(title: &Title, found: &[Shbin], dir: &Path, lists: &[&Path]) -> std
     std::fs::create_dir_all(dir)?;
     std::fs::write(dir.join("precache.txt"), std::iter::once(HEADER).chain(lines.iter().map(|(line, _)| line.as_str())).collect::<Vec<_>>().join("\n") + "\n")?;
     Ok(lines.len())
+}
+
+/// leaves out the whole lines of a program the lists have with its on/off
+/// uniforms, which the engine leaves out too.
+fn unfolded_out(lines: &mut HashMap<String, usize>) {
+    let folded: HashSet<String> = lines.keys().filter_map(|line| Some(line.split(' ').next()?.rsplit_once(":s")?.0.to_owned())).collect();
+    lines.retain(|line, _| line.split(' ').next().is_none_or(|vertex| !folded.contains(vertex)));
 }
 
 /// the lighting registers for config 0 and 1, the tables' absolutes,
@@ -136,6 +144,15 @@ mod tests {
         commands(&words, 0, 4, &mut regs).unwrap();
         assert_eq!(regs[&0x107], 0x1F41);
         assert_eq!(regs[&0x126], 0x0300_0000);
+    }
+
+    #[test]
+    fn whole_lines_of_a_folded_program_are_left_out() {
+        let mut lines: HashMap<String, usize> = ["3:1c:s5 a", "3:1c b", "3:1d b", "0 c"].into_iter().map(|line| (line.to_owned(), 1)).collect();
+        unfolded_out(&mut lines);
+        let mut left: Vec<&str> = lines.keys().map(String::as_str).collect();
+        left.sort();
+        assert_eq!(left, ["0 c", "3:1c:s5 a", "3:1d b"]);
     }
 
     #[test]
