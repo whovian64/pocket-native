@@ -1917,6 +1917,8 @@ impl Planes {
         let shown = gl.create_texture()?;
         gl.bind_texture(glow::TEXTURE_2D, Some(shown));
         (self.target_texture)(glow::TEXTURE_2D, image);
+        // one level, the default filter would want more and show nothing
+        gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_MIN_FILTER, glow::NEAREST as i32);
         // the texture keeps it
         self.egl.DestroyImageKHR(self.display, image);
         let drawn = match gl.get_error() {
