@@ -167,6 +167,12 @@ impl ShaderUnit {
         self.decoded.as_ref().map_or(u16::MAX, |program| program.inputs)
     }
 
+    /// the on/off uniforms the program's flow reads, one bit each, none
+    /// until it is prepared.
+    pub fn switches_read(&self) -> u16 {
+        self.decoded.as_ref().map_or(0, |program| program.switches)
+    }
+
     /// a hash of the program and its descriptors, the same for the same
     /// words.
     pub fn fingerprint(&self) -> u64 {
@@ -419,6 +425,8 @@ pub struct Program {
     outputs: u16,
     /// a hash of the words it came from, which the GPU keeps programs by.
     fingerprint: u64,
+    /// the on/off uniforms its flow instructions read, one bit each.
+    pub(crate) switches: u16,
     /// the key of the shader binary the title uploaded, as a title's shader
     /// list knows it: FNV-1a over the program and descriptors it sent.
     pub(crate) key: Option<u64>,
@@ -429,8 +437,11 @@ impl Program {
         let used = unit.program.iter().rposition(|&word| word != 0).map_or(0, |last| last + 1);
         let decode = |&word: &u32| Op::decode(Instruction(word), &unit.descriptors);
         let ops = Ops { ops: unit.program[..used].iter().map(decode).collect(), zero: decode(&0) };
-        let (mut inputs, mut outputs) = (0u16, 0u16);
+        let (mut inputs, mut outputs, mut switches) = (0u16, 0u16, 0u16);
         for op in ops.ops.iter().chain((used < PROGRAM_SIZE).then_some(&ops.zero)) {
+            if matches!(op.opcode, OpCode::CallU | OpCode::IfU | OpCode::JmpU) {
+                switches |= 1 << op.instruction.bool_index();
+            }
             let sources = match op.opcode {
                 OpCode::Mad | OpCode::MadI => 3,
                 OpCode::Mova | OpCode::Cmp => 2,
@@ -450,7 +461,7 @@ impl Program {
             let words = unit.program[..unit.program_write_offset].iter().chain(&unit.descriptors[..unit.descriptor_write_offset]);
             words.flat_map(|word| word.to_le_bytes()).fold(0xCBF2_9CE4_8422_2325, |hash, byte| (hash ^ byte as u64).wrapping_mul(0x100_0000_01B3))
         });
-        Program { ops, inputs, outputs, fingerprint: unit.fingerprint(), key }
+        Program { ops, inputs, outputs, fingerprint: unit.fingerprint(), switches, key }
     }
 }
 

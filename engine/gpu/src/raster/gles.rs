@@ -2394,6 +2394,9 @@ fn disturb() {
 
 type Job = Box<dyn FnOnce() + Send>;
 
+/// a vertex program by its words, entry point and output map.
+type VertexProgram = (u64, u32, [u32; SEMANTICS]);
+
 struct AssertSend<T>(T);
 
 // SAFETY: only used for work the sending thread waits on, so nothing it
@@ -2787,12 +2790,14 @@ pub struct Gles {
     programs: rustc_hash::FxHashMap<ProgramKey, glow::Program>,
     compiler: Option<Compiler>,
     shades: bool,
-    translated: rustc_hash::FxHashMap<(u64, u32, [u32; SEMANTICS]), Option<u64>>,
+    translated: rustc_hash::FxHashMap<(VertexProgram, Option<u16>), Option<u64>>,
+    /// how many sets of on/off uniforms each vertex program was built for.
+    switch_variants: rustc_hash::FxHashMap<VertexProgram, u8>,
     /// programs whose SPIR-V a translator saved, made at the next draw
     spirv_ready: rustc_hash::FxHashSet<ProgramKey>,
     vertex_sources: HashMap<u64, String>,
     /// what each translation came from, for the manifest.
-    vertex_inputs: HashMap<u64, (u64, u32, [u32; SEMANTICS], Option<u64>)>,
+    vertex_inputs: HashMap<u64, (VertexProgram, Option<u64>, Option<u16>)>,
     /// what each program being made came from, for the manifest.
     inputs: HashMap<ProgramKey, String>,
     shaded_array: glow::VertexArray,
@@ -2998,6 +3003,7 @@ impl Gles {
                 spirv_ready: Default::default(),
                 shades,
                 translated: Default::default(),
+                switch_variants: Default::default(),
                 vertex_sources: HashMap::new(),
                 vertex_inputs: HashMap::new(),
                 inputs: HashMap::new(),
@@ -4020,7 +4026,7 @@ impl Gles {
             .max_by_key(|(s, _)| (s.dirty.is_some(), s.height))
             .map(|(s, row)| (s.addr, (s.width, s.height), row, s.dirty_overlaps(t.output, output_len)))
         else {
-            return self.transfer_below_memory(memory, t);
+            return Ok(self.transfer_depth(memory, t)? || self.transfer_below_memory(memory, t)?);
         };
         let input_end = addr as u64 + (input_size.0 * input_size.1 * input_kind.bytes()) as u64;
         let output_end = t.output as u64 + output_len as u64;
@@ -4049,6 +4055,44 @@ impl Gles {
                 break (source, target);
             }
         };
+        let source = &self.surfaces[source];
+        self.run_transfer(t, vec![(source.texture, source.height, row, 0, t.copy.1)], target)?;
+        Ok(true)
+    }
+
+    /// a drawn depth buffer sent on as the colours its bytes make, as Ace
+    /// Combat sends its own to linear memory four times a picture: from the
+    /// copy a texture over it gets, which is the right way up.
+    fn transfer_depth<M: GpuMemory>(&mut self, memory: &mut M, t: &Transfer) -> Result<bool, String> {
+        let rows = t.copy.1 * t.scale.1;
+        let texture = DrawnTexture { addr: t.input, width: t.input_width, height: rows, format: t.input_format };
+        if t.input_linear || t.column != 0 || !crate::exact_with(crate::speedup::TILES) {
+            return Ok(false);
+        }
+        let Some((source, row)) = self.texture_source(&texture) else { return Ok(false) };
+        let s = &self.surfaces[source];
+        let (addr, size, kind, len) = (s.addr, (s.width, s.height), s.kind, s.size());
+        let output_len = t.output_width * t.output_height * Kind::Color(t.output_format).bytes();
+        if !matches!(kind, Kind::Depth(_)) || !drawn_over(s, row, rows) || (addr < t.output.saturating_add(output_len) && t.output < addr + len) {
+            return Ok(false);
+        }
+        self.current()?;
+        let target = loop {
+            let source = self.surface_rows(memory, addr, size, kind, true, Some((row, row + rows)))?;
+            let target = self.surface_rows(memory, t.output, (t.output_width, t.output_height), Kind::Color(t.output_format), t.output_tiled, None)?;
+            if self.surfaces[source].checked && self.surfaces[target].checked {
+                break target;
+            }
+        };
+        let copy = self.copy_texture(memory, &texture)?;
+        self.run_transfer(&Transfer { flip: !t.flip, ..t.clone() }, vec![(copy, rows, 0, 0, t.copy.1)], target)?;
+        Ok(true)
+    }
+
+    /// the transfer into a surface, from each part's texture, how many rows
+    /// it has, the first one read, and the output rows it fills, from and
+    /// how many.
+    fn run_transfer(&mut self, t: &Transfer, parts: Vec<(glow::Texture, u32, u32, u32, u32)>, target: usize) -> Result<(), String> {
         let program = match self.transfer {
             Some(program) => program,
             None => {
@@ -4060,63 +4104,64 @@ impl Gles {
         };
         let gl = self.gl;
         let t = t.clone();
-        let (source_texture, target_texture) = (self.surfaces[source].texture, self.surfaces[target].texture);
+        let rows = t.copy.1 * t.scale.1;
+        let target_texture = self.surfaces[target].texture;
         // in the surfaces' pixels: the copy, the rows, and where it reads
         let quarters = self.quarters;
         let up = move |length: u32| length * quarters / 4;
-        self.worker.post_keeping(move || unsafe {
-            #[cfg(feature = "vulkan")]
-            if vulkan() {
-                let values: [(&str, &[i32]); 11] = [
-                    ("size", &[up(t.copy.0) as i32, up(t.copy.1) as i32]),
-                    ("scale", &[t.scale.0 as i32, t.scale.1 as i32]),
-                    ("input_height", &[up(rows) as i32]),
-                    ("output_height", &[up(t.output_height) as i32]),
-                    ("flip", &[t.flip as i32]),
-                    ("input_format", &[format_index(t.input_format)]),
-                    ("output_format", &[format_index(t.output_format)]),
-                    ("source_row", &[up(row) as i32]),
-                    ("source_column", &[up(t.column) as i32]),
-                    ("target_row", &[0]),
-                    ("source_height", &[up(input_size.1) as i32]),
-                ];
-                let (width, height) = (up(t.copy.0), up(t.copy.1));
-                let area = [0, up(t.output_height) as i32 - height as i32, width as i32, height as i32];
-                if let Err(error) = vk(|vk| vk.dispatch(program, [source_texture, target_texture], &values, (width.div_ceil(8), height.div_ceil(8)), area)) {
-                    log::error!("Vulkan could not run a display transfer, {error}");
+        self.worker.post_keeping(move || {
+            for (source, source_height, source_row, target_row, count) in parts {
+                if count == 0 {
+                    continue;
                 }
-                return;
+                let groups = (up(t.copy.0).div_ceil(8), up(count).div_ceil(8));
+                let pairs = [("size", [up(t.copy.0) as i32, up(count) as i32]), ("scale", [t.scale.0 as i32, t.scale.1 as i32])];
+                let values = [
+                    // a flip turns the rows read over, not the whole input
+                    ("input_height", up(rows) as i32),
+                    ("output_height", up(t.output_height) as i32),
+                    ("flip", t.flip as i32),
+                    ("input_format", format_index(t.input_format)),
+                    ("output_format", format_index(t.output_format)),
+                    ("source_row", up(source_row) as i32),
+                    ("source_column", up(t.column) as i32),
+                    ("target_row", up(target_row) as i32),
+                    ("source_height", up(source_height) as i32),
+                ];
+                #[cfg(feature = "vulkan")]
+                if vulkan() {
+                    let values: Vec<(&str, &[i32])> = pairs.iter().map(|(name, pair)| (*name, &pair[..])).chain(values.iter().map(|(name, value)| (*name, std::slice::from_ref(value)))).collect();
+                    let area = [0, (up(t.output_height) - up(target_row) - up(count)) as i32, up(t.copy.0) as i32, up(count) as i32];
+                    if let Err(error) = vk(|vk| vk.dispatch(program, [source, target_texture], &values, groups, area)) {
+                        log::error!("Vulkan could not run a display transfer, {error}");
+                    }
+                    continue;
+                }
+                flush_clears(Some(source));
+                flush_clears(Some(target_texture));
+                disturb();
+                // SAFETY: on the GL thread, both textures have immutable rgba8
+                // storage and the dispatch stays inside them
+                unsafe {
+                    gl.use_program(Some(program));
+                    for (name, [x, y]) in pairs {
+                        gl.uniform_2_i32(gl.get_uniform_location(program, name).as_ref(), x, y);
+                    }
+                    for (name, value) in values {
+                        gl.uniform_1_i32(gl.get_uniform_location(program, name).as_ref(), value);
+                    }
+                    gl.bind_image_texture(0, Some(source), 0, false, 0, glow::READ_ONLY, glow::RGBA8);
+                    gl.bind_image_texture(1, Some(target_texture), 0, false, 0, glow::WRITE_ONLY, glow::RGBA8);
+                    gl.dispatch_compute(groups.0, groups.1, 1);
+                    gl.memory_barrier(glow::ALL_BARRIER_BITS);
+                }
             }
-            flush_clears(Some(source_texture));
-            flush_clears(Some(target_texture));
-            disturb();
-            // SAFETY: on the GL thread, both textures have immutable rgba8
-            // storage and the dispatch stays inside them
-            gl.use_program(Some(program));
-            let int = |name: &str, value: i32| gl.uniform_1_i32(gl.get_uniform_location(program, name).as_ref(), value);
-            let pair = |name: &str, x: u32, y: u32| gl.uniform_2_i32(gl.get_uniform_location(program, name).as_ref(), x as i32, y as i32);
-            pair("size", up(t.copy.0), up(t.copy.1));
-            pair("scale", t.scale.0, t.scale.1);
-            // a flip turns the rows read over, not the whole input
-            int("input_height", up(rows) as i32);
-            int("output_height", up(t.output_height) as i32);
-            int("flip", t.flip as i32);
-            int("input_format", format_index(t.input_format));
-            int("output_format", format_index(t.output_format));
-            int("source_row", up(row) as i32);
-            int("source_column", up(t.column) as i32);
-            int("target_row", 0);
-            int("source_height", up(input_size.1) as i32);
-            gl.bind_image_texture(0, Some(source_texture), 0, false, 0, glow::READ_ONLY, glow::RGBA8);
-            gl.bind_image_texture(1, Some(target_texture), 0, false, 0, glow::WRITE_ONLY, glow::RGBA8);
-            gl.dispatch_compute(up(t.copy.0).div_ceil(8), up(t.copy.1).div_ceil(8), 1);
-            gl.memory_barrier(glow::ALL_BARRIER_BITS);
         });
         let target = &mut self.surfaces[target];
         target.drew((0, target.height));
         target.screen_batch += 1;
         self.end_batch();
-        Ok(true)
+        Ok(())
     }
 
     /// a display transfer whose input starts with rows nothing drew and
@@ -4170,86 +4215,10 @@ impl Gles {
                 break (memory_rows, drawing, target);
             }
         };
-        let program = match self.transfer {
-            Some(program) => program,
-            None => {
-                let worker = self.worker.clone();
-                let program = worker.run(|| self.compute(TRANSFER_SOURCE))?;
-                self.transfer = Some(program);
-                program
-            }
-        };
-        let gl = self.gl;
-        let t = t.clone();
-        // each part: its source, the source's height, and the output rows
-        // it fills, from and how many
         let (memory_rows, drawing) = ((self.surfaces[memory_rows].texture, lead), (self.surfaces[drawing].texture, size.1));
         let [(a, a_height), (b, b_height)] = if before { [memory_rows, drawing] } else { [drawing, memory_rows] };
         let split = a_height / t.scale.1;
-        let parts = [(a, a_height, 0, split), (b, b_height, split, t.copy.1 - split)];
-        let target_texture = self.surfaces[target].texture;
-        self.worker.post_keeping(move || unsafe {
-            #[cfg(feature = "vulkan")]
-            if vulkan() {
-                for (source, height, first, count) in parts {
-                    if count == 0 {
-                        continue;
-                    }
-                    let values: [(&str, &[i32]); 11] = [
-                        ("size", &[t.copy.0 as i32, count as i32]),
-                        ("scale", &[t.scale.0 as i32, t.scale.1 as i32]),
-                        ("input_height", &[t.input_height as i32]),
-                        ("output_height", &[t.output_height as i32]),
-                        ("flip", &[0]),
-                        ("input_format", &[format_index(t.input_format)]),
-                        ("output_format", &[format_index(t.output_format)]),
-                        ("source_row", &[0]),
-                        ("source_column", &[0]),
-                        ("target_row", &[first as i32]),
-                        ("source_height", &[height as i32]),
-                    ];
-                    let area = [0, (t.output_height - first - count) as i32, t.copy.0 as i32, count as i32];
-                    if let Err(error) = vk(|vk| vk.dispatch(program, [source, target_texture], &values, (t.copy.0.div_ceil(8), count.div_ceil(8)), area)) {
-                        log::error!("Vulkan could not run a display transfer, {error}");
-                    }
-                }
-                return;
-            }
-            for (source, ..) in parts {
-                flush_clears(Some(source));
-            }
-            flush_clears(Some(target_texture));
-            disturb();
-            // SAFETY: on the GL thread, every texture has immutable rgba8
-            // storage and each dispatch stays inside them
-            gl.use_program(Some(program));
-            let int = |name: &str, value: i32| gl.uniform_1_i32(gl.get_uniform_location(program, name).as_ref(), value);
-            let pair = |name: &str, x: u32, y: u32| gl.uniform_2_i32(gl.get_uniform_location(program, name).as_ref(), x as i32, y as i32);
-            pair("scale", t.scale.0, t.scale.1);
-            int("input_height", t.input_height as i32);
-            int("output_height", t.output_height as i32);
-            int("flip", 0);
-            int("input_format", format_index(t.input_format));
-            int("output_format", format_index(t.output_format));
-            int("source_row", 0);
-            int("source_column", 0);
-            gl.bind_image_texture(1, Some(target_texture), 0, false, 0, glow::WRITE_ONLY, glow::RGBA8);
-            for (source, height, first, count) in parts {
-                if count == 0 {
-                    continue;
-                }
-                pair("size", t.copy.0, count);
-                int("source_height", height as i32);
-                int("target_row", first as i32);
-                gl.bind_image_texture(0, Some(source), 0, false, 0, glow::READ_ONLY, glow::RGBA8);
-                gl.dispatch_compute(t.copy.0.div_ceil(8), count.div_ceil(8), 1);
-                gl.memory_barrier(glow::ALL_BARRIER_BITS);
-            }
-        });
-        let target = &mut self.surfaces[target];
-        target.drew((0, target.height));
-        target.screen_batch += 1;
-        self.end_batch();
+        self.run_transfer(t, vec![(a, a_height, 0, 0, split), (b, b_height, 0, split, t.copy.1 - split)], target)?;
         Ok(true)
     }
 
@@ -4648,8 +4617,9 @@ impl Gles {
         let vertex = match vertex {
             0 => "0".to_owned(),
             hash => {
-                let Some((fingerprint, entry, semantics, uploaded)) = self.vertex_inputs.get(&hash) else { return };
-                [*fingerprint, *entry as u64].into_iter().chain(semantics.iter().map(|&value| value as u64)).chain(*uploaded).map(|value| format!("{value:x}")).collect::<Vec<_>>().join(":")
+                let Some(((fingerprint, entry, semantics), uploaded, switches)) = self.vertex_inputs.get(&hash) else { return };
+                let fields = [*fingerprint, *entry as u64].into_iter().chain(semantics.iter().map(|&value| value as u64)).chain(*uploaded).map(|value| format!("{value:x}"));
+                fields.chain(switches.map(|switches| format!("s{switches:x}"))).collect::<Vec<_>>().join(":")
             }
         };
         let line = format!("{vertex} {inputs}");
@@ -6229,7 +6199,7 @@ impl Gles {
         }
         self.current()?;
         let vertex = match draw.geometry {
-            Geometry::Shaded(shading) => self.vertex_stage(shading.unit, shading.semantics)?,
+            Geometry::Shaded(shading) => self.drawn_vertex_stage(shading.unit, shading.semantics)?,
             Geometry::Triangles(_) => 0,
         };
         // a buffer upside down: its vertex program's own variant, y turned
@@ -6664,17 +6634,40 @@ impl Gles {
         self.worker.flush();
     }
 
-    fn vertex_stage(&mut self, unit: &ShaderUnit, semantics: [u32; SEMANTICS]) -> Result<u64, String> {
-        let key = (unit.fingerprint(), unit.entry_point, semantics);
-        if let Some(found) = self.translated.get(&key) {
+    /// a draw's vertex program with the on/off uniforms it reads set as the
+    /// draw has them, which leaves out what they turn off and is often far
+    /// shorter to build. one built whole already, from a list or an earlier
+    /// run, or drawn with more than eight sets of them, is used whole.
+    fn drawn_vertex_stage(&mut self, unit: &ShaderUnit, semantics: [u32; SEMANTICS]) -> Result<u64, String> {
+        static KEPT: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let read = unit.switches_read();
+        let switches = (read != 0 && !*KEPT.get_or_init(|| crate::switch("ZAKURO_SWITCHES_KEPT", "vertex programs keep their on/off uniforms"))).then_some(unit.bool_uniforms & read);
+        let program = (unit.fingerprint(), unit.entry_point, semantics);
+        if let Some(found) = self.translated.get(&(program, switches)) {
+            return found.ok_or_else(|| "the vertex program stays on the CPU".to_owned());
+        }
+        let variants = self.switch_variants.entry(program).or_default();
+        if switches.is_some() && (*variants >= 8 || self.translated.contains_key(&(program, None))) {
+            let found = self.vertex_stage(unit, semantics, None);
+            let whole = self.translated[&(program, None)];
+            self.translated.insert((program, switches), whole);
+            return found;
+        }
+        *variants += u8::from(switches.is_some());
+        self.vertex_stage(unit, semantics, switches)
+    }
+
+    fn vertex_stage(&mut self, unit: &ShaderUnit, semantics: [u32; SEMANTICS], switches: Option<u16>) -> Result<u64, String> {
+        let program = (unit.fingerprint(), unit.entry_point, semantics);
+        if let Some(found) = self.translated.get(&(program, switches)) {
             return found.ok_or_else(|| "the vertex program stays on the CPU".to_owned());
         }
         let prepared = unit.prepared();
-        let uploaded = prepared.as_ref().and_then(|program| program.key);
+        let uploaded = prepared.as_ref().and_then(|decoded| decoded.key);
         let translated = prepared
             .ok_or_else(|| "the program was not prepared".to_owned())
-            .and_then(|program| {
-                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| glsl::translate(&program, key.1, &key.2)))
+            .and_then(|decoded| {
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| glsl::translate(&decoded, program.1, &program.2, switches)))
                     .unwrap_or_else(|_| Err("the translation panicked".to_owned()))
             })
             .and_then(|source| vertex_es(&source));
@@ -6682,11 +6675,11 @@ impl Gles {
             Ok(source) => {
                 let hash = fnv(&[&source]);
                 self.vertex_sources.insert(hash, source);
-                self.vertex_inputs.insert(hash, (key.0, key.1, key.2, uploaded));
+                self.vertex_inputs.insert(hash, (program, uploaded, switches));
                 // the manifest's lines need it, a vertex shader from the
                 // kit's list included
                 if let Some(path) = manifest_path() {
-                    let file = vertex_path(&path, key.0);
+                    let file = vertex_path(&path, program.0);
                     let bytes: Vec<u8> = unit.program.iter().chain(unit.descriptors.iter()).flat_map(|word| word.to_le_bytes()).collect();
                     if std::fs::metadata(&file).map(|meta| meta.len()).ok() != Some(bytes.len() as u64) {
                         let _ = file.parent().map_or(Ok(()), std::fs::create_dir_all).and_then(|()| std::fs::write(&file, bytes));
@@ -6695,11 +6688,11 @@ impl Gles {
                 Some(hash)
             }
             Err(error) => {
-                log::warn!("program {:016X} from {} stays on the CPU, {error}", key.0, key.1);
+                log::warn!("program {:016X} from {} stays on the CPU, {error}", program.0, program.1);
                 None
             }
         };
-        self.translated.insert(key, result);
+        self.translated.insert((program, switches), result);
         result.ok_or_else(|| "the vertex program stays on the CPU".to_owned())
     }
 
@@ -7515,6 +7508,42 @@ mod tests {
         assert_eq!(order, ["3", "5", "6", "2", "4", "1"]);
     }
 
+    /// a draw's vertex program is built for the on/off uniforms it reads
+    /// as the draw has them, eight sets of them at most, then whole.
+    #[test]
+    fn a_vertex_program_is_built_for_the_switches_it_reads() {
+        let mut gles = match Gles::new() {
+            Ok(gles) => gles,
+            Err(error) => {
+                eprintln!("no OpenGL ES here, skipped: {error}");
+                return;
+            }
+        };
+        // four ifs on switches 0-3, each moving another input to o0
+        let mut unit = ShaderUnit::new();
+        for k in 0..4u32 {
+            let at = 3 * k as usize;
+            unit.program[at] = 0x27 << 26 | k << 22 | (at as u32 + 2) << 10 | 1;
+            unit.program[at + 1] = 0x13 << 26 | k << 12;
+            unit.program[at + 2] = 0x13 << 26 | (k + 4) << 12;
+        }
+        unit.program[12] = 0x22 << 26;
+        unit.descriptors[0] = 0xF | 0x1B << 5;
+        unit.prepare();
+        let semantics: [u32; SEMANTICS] = std::array::from_fn(|i| if i < 4 { i as u32 } else { u32::MAX });
+        let mut built = |gles: &mut Gles, bools: u16| {
+            unit.bool_uniforms = bools;
+            gles.drawn_vertex_stage(&unit, semantics).expect("translated")
+        };
+        assert_eq!(built(&mut gles, 0b1), built(&mut gles, 0b1_0000_0001));
+        let variants: std::collections::HashSet<u64> = (0..8).map(|bools| built(&mut gles, bools)).collect();
+        assert_eq!(variants.len(), 8);
+        let rest: Vec<u64> = (8..16).map(|bools| built(&mut gles, bools)).collect();
+        let whole = gles.vertex_stage(&unit, semantics, None).expect("translated");
+        assert!(!variants.contains(&whole));
+        assert!(rest.iter().all(|&built| built == whole));
+    }
+
     #[test]
     fn programs_sharing_a_vertex_stage_compile_it_once() {
         let gles = match Gles::new() {
@@ -7663,6 +7692,59 @@ mod tests {
             assert!(gles.surfaces.iter().any(|s| s.addr == input && !s.tiled && s.dirty.is_some()), "the picture stayed on the GPU");
             gles.flush(&mut memory).unwrap();
             assert_eq!(&memory.0[output as usize..output as usize + expected.len()], &expected[..], "flip {flip}");
+        }
+    }
+
+    #[test]
+    fn a_transfer_of_a_drawn_depth_buffer_stays_on_the_gpu_and_sends_its_bytes() {
+        let mut gles = match Gles::new() {
+            Ok(gles) => gles,
+            Err(error) => {
+                eprintln!("no OpenGL ES here, skipped: {error}");
+                return;
+            }
+        };
+        let (width, height) = (32u32, 48u32);
+        // each where nothing was drawn before
+        for (case, (flip, output_tiled, first, rows)) in [(true, false, 0, height), (false, false, 0, height), (false, true, 8, 32), (true, true, 16, 32)].into_iter().enumerate() {
+            let input = 0x1000 + case as u32 * 0x10000;
+            let output = input + 0x8000;
+            let mut memory = Flat(vec![0; 0x50000]);
+            let size = (width * height * 4) as usize;
+            for (i, byte) in memory.0[input as usize..input as usize + size].iter_mut().enumerate() {
+                *byte = (i * 37 + i / 5) as u8;
+            }
+            let start = input + first / 8 * 8 * width * 4;
+            let mut expected = vec![0u8; (width * rows * 4) as usize];
+            for y in 0..rows {
+                for x in 0..width {
+                    let from = start as usize + pixel_offset(true, x, y, width, 4);
+                    let to = pixel_offset(output_tiled, x, if flip { rows - 1 - y } else { y }, width, 4);
+                    expected[to..to + 4].copy_from_slice(&memory.0[from..from + 4]);
+                }
+            }
+            let depth = gles.surface_rows(&mut memory, input, (width, height), Kind::Depth(4), true, None).unwrap();
+            gles.surfaces[depth].drew((0, height));
+            let transfer = Transfer {
+                input: start,
+                output,
+                input_width: width,
+                input_height: rows,
+                output_width: width,
+                output_height: rows,
+                copy: (width, rows),
+                scale: (1, 1),
+                flip,
+                input_linear: false,
+                output_tiled,
+                input_format: ColorFormat::Rgba8,
+                output_format: ColorFormat::Rgba8,
+                column: 0,
+            };
+            assert!(gles.display_transfer(&mut memory, &transfer).unwrap(), "flip {flip}");
+            assert!(gles.surfaces.iter().any(|s| s.kind == Kind::Depth(4) && s.dirty.is_some()), "the depth buffer wasn't read back");
+            gles.flush(&mut memory).unwrap();
+            assert!(memory.0[output as usize..output as usize + expected.len()] == expected[..], "flip {flip} tiled {output_tiled} from {first}");
         }
     }
 

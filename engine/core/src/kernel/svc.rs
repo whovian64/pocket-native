@@ -101,6 +101,7 @@ fn run(system: &mut System, number: u32) {
         0x2B => get_process_info(system),
         0x2D => connect_to_port(system),
         0x32 => send_sync_request(system),
+        0x33 => open_process(system),
         0x35 => get_process_id(system),
         0x37 => get_thread_id(system),
         0x38 => get_resource_limit(system),
@@ -114,14 +115,17 @@ fn run(system: &mut System, number: u32) {
         // memory is coherent for us, but a store or flush says the title's
         // CPU wrote there, which the GPU may have read before
         0x52..=0x54 => {
-            if number != 0x52 {
-                zakuro_gpu::journal::note(system.cpu.regs[1], system.cpu.regs[2]);
+            let (addr, len) = (system.cpu.regs[1], system.cpu.regs[2]);
+            match number {
+                0x52 => system.sync_gpu_from(addr, len, "invalidate"),
+                _ => zakuro_gpu::journal::note(addr, len),
             }
             system.cpu.regs[0] = 0;
         }
         0x55 | 0x56 => {
             system.cpu.regs[0] = 0;
         }
+        0x70 => control_process_memory(system),
         _ => {
             if system.unimplemented_svcs.insert(number) {
                 log::warn!(
@@ -1106,6 +1110,38 @@ fn get_process_info(system: &mut System) {
     system.cpu.regs[0] = 0;
     system.cpu.regs[1] = value as u32;
     system.cpu.regs[2] = (value >> 32) as u32;
+}
+
+/// svcOpenProcess, r1 = a process's id, its handle there after. the title is
+/// the only one, mods with code of their own ask for it.
+fn open_process(system: &mut System) {
+    if system.cpu.regs[1] != system.kernel.process_id {
+        system.cpu.regs[0] = errors::INVALID_HANDLE.0;
+        return;
+    }
+    let object = system.kernel.objects.insert(KObject::Process);
+    let handle = system.kernel.handles.create(&mut system.kernel.objects, object, "Process");
+    system.cpu.regs[0] = 0;
+    system.cpu.regs[1] = handle;
+}
+
+/// svcControlProcessMemory, r0 = process, r1 = addr0, r2 = addr1, r3 = size,
+/// r4 = operation, r5 = permission. only the one that changes what may be
+/// done with pages, which mods have their own code run and write with.
+fn control_process_memory(system: &mut System) {
+    let [_, addr, _, size, operation, permission] = std::array::from_fn(|index| system.cpu.regs[index]);
+    let permission = Permission::from_bits_truncate(permission & 0x7);
+    system.cpu.regs[0] = if operation & MEMOP_OP_MASK != MEMOP_PROTECT {
+        log::warn!("svcControlProcessMemory operation {operation} at 0x{addr:08X} isn't there");
+        errors::UNIMPLEMENTED.0
+    } else if (addr | size) & PAGE_MASK != 0 {
+        errors::MISALIGNED_SIZE.0
+    } else if system.memory.protect(addr, size, permission) {
+        log::info!("the code changes what 0x{size:X} bytes of memory at 0x{addr:08X} may be used for, {permission:?}");
+        0
+    } else {
+        errors::INVALID_ADDRESS.0
+    };
 }
 
 fn get_process_id(system: &mut System) {

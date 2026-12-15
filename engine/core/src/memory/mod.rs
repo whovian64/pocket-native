@@ -223,6 +223,19 @@ impl Memory {
         true
     }
 
+    /// lets the guest write to mapped pages or not, false when one isn't
+    /// mapped. the fastmem view lets it anyway.
+    pub fn protect(&mut self, vaddr: VAddr, size: u32, permission: Permission) -> bool {
+        let pages = (vaddr >> PAGE_BITS) as usize..(vaddr as usize + size as usize).div_ceil(PAGE_SIZE as usize);
+        if pages.end > self.read_table.len() || pages.clone().any(|page| self.read_table[page].is_null()) {
+            return false;
+        }
+        for page in pages {
+            self.write_table[page] = if permission.contains(Permission::WRITE) { self.read_table[page] } else { std::ptr::null_mut() };
+        }
+        true
+    }
+
     pub fn unmap(&mut self, vaddr: VAddr, size: u32) {
         #[cfg(any(target_os = "linux", target_os = "android"))]
         if let Some(view) = &self.view {

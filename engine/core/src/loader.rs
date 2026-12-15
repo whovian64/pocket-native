@@ -29,8 +29,14 @@ pub fn region_lockout(path: impl AsRef<std::path::Path>) -> Option<u32> {
 }
 
 pub fn load(path: impl AsRef<std::path::Path>, mut config: Config) -> Result<System, LoadError> {
-    let title = Title::load(path)?;
+    let mut title = Title::load(path)?;
     log::info!("loaded {}", title.describe());
+    if let Some((name, path)) = &config.exheader {
+        match std::fs::read(path).map_err(|error| error.to_string()).and_then(|exheader| title.lay_out(&exheader)) {
+            Ok(()) => log::info!("the code laid out as the mod {name}'s exheader.bin says"),
+            Err(error) => log::warn!("the mod {name}'s exheader.bin {error}, its code may not fit"),
+        }
+    }
 
     let exheader = &title.exheader;
     let region = match exheader.memory_type {
@@ -363,14 +369,8 @@ fn map_stack(system: &mut System, stack_size: u32) {
 mod tests {
     use super::*;
 
-    /// the code is mapped with the code mods the library carries, the
-    /// bytes its translation read.
-    #[test]
-    fn the_code_is_mapped_with_the_mods_the_library_was_built_with() {
-        let dir = std::env::temp_dir().join(format!("zakuro-loader-mods-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        // a bare executable partition, mov r0, #0 and bx lr at 0x00100000
+    /// a bare executable partition, mov r0, #0 and bx lr at 0x00100000.
+    fn bare_title() -> Vec<u8> {
         let mut image = vec![0u8; 0x1C00];
         let put = |image: &mut Vec<u8>, at: usize, value: u32| image[at..at + 4].copy_from_slice(&value.to_le_bytes());
         image[0x100..0x104].copy_from_slice(b"NCCH");
@@ -386,6 +386,76 @@ mod tests {
         put(&mut image, 0xA0C, 0x1000);
         put(&mut image, 0xC00, 0xE3A0_0000);
         put(&mut image, 0xC04, 0xE12F_FF1E);
+        image
+    }
+
+    /// a mod's exheader gives its code room past the game's, where it is in
+    /// place before the game starts, and the mod has it run from there.
+    #[test]
+    fn a_mods_own_code_goes_where_its_exheader_has_room() {
+        let dir = std::env::temp_dir().join(format!("zakuro-loader-exheader-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let image = bare_title();
+        std::fs::write(dir.join("game.cxi"), &image).unwrap();
+        let mut exheader = image[0x200..0xA00].to_vec();
+        exheader[0x3C..0x40].copy_from_slice(&0x2800u32.to_le_bytes());
+        exheader[0x200..0x208].copy_from_slice(&0x0004_0000_0005_5D00u64.to_le_bytes());
+        let start = |exheader: &[u8]| {
+            std::fs::write(dir.join("exheader.bin"), exheader).unwrap();
+            load(dir.join("game.cxi"), Config { exheader: Some(("one".into(), dir.join("exheader.bin"))), ..Config::default() }).unwrap()
+        };
+        let mut system = start(&exheader);
+        let put = |code: &mut [u8]| {
+            assert_eq!(code.len(), 0x4000);
+            code[0] = 7;
+            code[0x3F00..0x3F04].copy_from_slice(&[1, 2, 3, 4]);
+        };
+        system.change_code(true, put).unwrap();
+        let mut now = [0u8; 4];
+        system.memory.read_bytes_quiet(0x0010_3F00, &mut now);
+        assert_eq!(now, [1, 2, 3, 4]);
+        // not again once it runs, where the mod keeps its data too
+        system.memory.poke_bytes(0x0010_3F00, &[9]);
+        system.change_code(false, put).unwrap();
+        system.memory.read_bytes_quiet(0x0010_3F00, &mut now);
+        assert_eq!(now, [9, 2, 3, 4]);
+
+        // its loader: its own process, then the code's page to write to
+        assert!(!system.memory.write_bytes_quiet(0x0010_0000, &[8]));
+        let mut call = |number: u32, regs: [u32; 6]| {
+            system.cpu.regs[..6].copy_from_slice(&regs);
+            crate::kernel::svc::dispatch(&mut system, number);
+            (system.cpu.regs[0], system.cpu.regs[1])
+        };
+        let (_, id) = call(0x35, [0, 0xFFFF_8001, 0, 0, 0, 0]);
+        let (result, process) = call(0x33, [0, id, 0, 0, 0, 0]);
+        assert_eq!(result, 0);
+        assert_ne!(call(0x33, [0, id + 1, 0, 0, 0, 0]).0, 0);
+        assert_eq!(call(0x70, [process, 0x0010_0000, 0x0010_0000, 0x1000, 6, 7]).0, 0);
+        assert_ne!(call(0x70, [process, 0x0030_0000, 0x0030_0000, 0x1000, 6, 7]).0, 0);
+        assert_ne!(call(0x70, [process, 0xFFFF_F000, 0xFFFF_F000, 0x2000, 6, 7]).0, 0);
+        assert!(system.memory.write_bytes_quiet(0x0010_0000, &[8]));
+
+        // another game's, and one that can't be, change nothing
+        let mut other = exheader.clone();
+        other[0x201] = 1;
+        let mut far = exheader.clone();
+        far[0x3C..0x40].copy_from_slice(&0xFFFF_0000u32.to_le_bytes());
+        for wrong in [&other[..], &far, &exheader[..0x100]] {
+            start(wrong).change_code(true, |code| assert_eq!(code.len(), 0x1000)).unwrap();
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// the code is mapped with the code mods the library carries, the
+    /// bytes its translation read.
+    #[test]
+    fn the_code_is_mapped_with_the_mods_the_library_was_built_with() {
+        let dir = std::env::temp_dir().join(format!("zakuro-loader-mods-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let image = bare_title();
         std::fs::write(dir.join("game.cxi"), &image).unwrap();
         let original = image[0xC00..0x1C00].to_vec();
         let mut patched = original.clone();

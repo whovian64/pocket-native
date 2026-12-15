@@ -117,6 +117,8 @@ pub struct Title {
     pub exefs: ExeFs,
     exefs_offset: u64,
     pub romfs: Option<RomFs>,
+    /// how long code is with the room a mod's exheader gives it, 0 without.
+    room: usize,
 }
 
 impl Title {
@@ -177,6 +179,7 @@ impl Title {
             exefs,
             exefs_offset,
             romfs,
+            room: 0,
         })
     }
 
@@ -197,13 +200,43 @@ impl Title {
     }
 
     /// the executable image, decompressed if the exheader says it is BLZ'd.
+    /// laid out as a mod's, it goes on in zeros to the end of .bss.
     pub fn code(&self) -> Result<Vec<u8>, FsError> {
         let raw = self.exefs_file(".code").ok_or(FsError::NoCode)?;
-        if self.exheader.compress_code {
-            lz77::decompress(raw)
-        } else {
-            Ok(raw.to_vec())
+        let mut code = if self.exheader.compress_code { lz77::decompress(raw)? } else { raw.to_vec() };
+        if self.room > code.len() {
+            code.resize(self.room, 0);
         }
+        Ok(code)
+    }
+
+    /// lays the code out as a mod's exheader.bin says, which makes .data or
+    /// .bss longer for the mod's own code. the rest of it isn't taken.
+    pub fn lay_out(&mut self, exheader: &[u8]) -> Result<(), String> {
+        let mod_s = ExHeader::parse(exheader).map_err(|error| error.to_string())?;
+        if mod_s.program_id != self.ncch.program_id && mod_s.program_id != self.exheader.program_id {
+            return Err(format!("is for title {:016X}", mod_s.program_id));
+        }
+        let pages = |info: &CodeSetInfo| info.num_pages as u64 * 0x1000;
+        let (text, rodata, data) = (mod_s.text, mod_s.rodata, mod_s.data);
+        let end = data.address as u64 + (data.size as u64 + mod_s.bss_size as u64).next_multiple_of(0x1000).max(pages(&data));
+        if [text, rodata, data].iter().any(|info| info.address % 0x1000 != 0 || info.size as u64 > pages(info))
+            || text.address != self.exheader.text.address
+            || text.address as u64 + pages(&text) > rodata.address as u64
+            || rodata.address as u64 + pages(&rodata) > data.address as u64
+            || end > 0x0400_0000
+        {
+            return Err("lays the code out in a way it can't be".into());
+        }
+        self.room = (pages(&text) + pages(&rodata) + (end - data.address as u64)) as usize;
+        (self.exheader.text, self.exheader.rodata, self.exheader.data) = (text, rodata, data);
+        (self.exheader.bss_size, self.exheader.stack_size) = (mod_s.bss_size, mod_s.stack_size);
+        Ok(())
+    }
+
+    /// whether a mod's exheader lays the code out.
+    pub fn laid_out(&self) -> bool {
+        self.room > 0
     }
 
     /// reads len bytes at offset from a RomFS file.

@@ -69,6 +69,9 @@ pub struct Config {
     /// folders laid over the game's RomFS in turn, a later one's files over
     /// an earlier one's.
     pub romfs_mods: Vec<std::path::PathBuf>,
+    /// a mod's exheader.bin with its name, which lays the game's code out
+    /// with room for the mod's own.
+    pub exheader: Option<(String, std::path::PathBuf)>,
 }
 
 impl Default for Config {
@@ -90,6 +93,7 @@ impl Default for Config {
             clock: None,
             play_coins: services::fs::FIRST_PLAY_COINS,
             romfs_mods: Vec::new(),
+            exheader: None,
         }
     }
 }

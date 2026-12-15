@@ -1,4 +1,4 @@
-//! code mods: the code.ips patches of the mods a game has on, and the
+//! code mods: the code.ips or code.bps of the mods a game has on, and the
 //! cheats that write into its code where a build can put them. a build
 //! translates the code with them and keeps the bytes they changed in the
 //! library, for the host to put the same in memory, with a stamp of them
@@ -71,6 +71,80 @@ pub fn apply_ips(code: &mut [u8], patch: &[u8]) -> Result<(), String> {
     Ok(())
 }
 
+/// applies a BPS patch to code, all of it or none: "BPS1", the sizes of
+/// what it was made from, of what it makes and of a note, then copies, the
+/// low two bits of each length saying from where, and the CRC-32 of both and
+/// of the patch. code may be longer than what it was made from, zeros there.
+pub fn apply_bps(code: &mut [u8], patch: &[u8]) -> Result<(), String> {
+    let crc32 = |bytes: &[u8]| !bytes.iter().fold(!0u32, |crc, &byte| (0..8).fold(crc ^ byte as u32, |crc, _| crc >> 1 ^ (crc & 1) * 0xEDB8_8320));
+    let body = patch.len().checked_sub(12).filter(|&body| body >= 4 && patch.starts_with(b"BPS1")).ok_or("is not a BPS patch")?;
+    let sum = |at: usize| u32::from_le_bytes(patch[at..at + 4].try_into().unwrap());
+    if crc32(&patch[..body + 8]) != sum(body + 8) {
+        return Err("doesn't match its own checksum".into());
+    }
+    let mut at = 4;
+    let number = |at: &mut usize| -> Result<usize, String> {
+        let (mut value, mut shift) = (0usize, 1usize);
+        loop {
+            let byte = *patch[..body].get(*at).ok_or("is cut short before its end")? as usize;
+            *at += 1;
+            value = (byte & 0x7F).checked_mul(shift).and_then(|part| value.checked_add(part)).ok_or("holds a number too big")?;
+            if byte & 0x80 != 0 {
+                return Ok(value);
+            }
+            shift = shift.checked_mul(128).ok_or("holds a number too big")?;
+            value = value.checked_add(shift).ok_or("holds a number too big")?;
+        }
+    };
+    let (from, to, note) = (number(&mut at)?, number(&mut at)?, number(&mut at)?);
+    at = at.checked_add(note).ok_or("holds a number too big")?;
+    if from > code.len() || code[from..].iter().any(|&byte| byte != 0) || crc32(&code[..from]) != sum(body) {
+        return Err("was made from other code".into());
+    }
+    if to > code.len() {
+        return Err(format!("makes 0x{to:X} bytes, past the code's end at 0x{:X}", code.len()));
+    }
+    let mut made: Vec<u8> = Vec::with_capacity(to);
+    let (mut source, mut target) = (0usize, 0usize);
+    while at < body {
+        let length = number(&mut at)?;
+        let (kind, length) = (length & 3, (length >> 2) + 1);
+        if length > to - made.len() {
+            return Err("makes more than it says".into());
+        }
+        let mut moved = |from: usize| -> Result<usize, String> {
+            let by = number(&mut at)?;
+            (if by & 1 != 0 { from.checked_sub(by >> 1) } else { from.checked_add(by >> 1) }).ok_or("copies from outside the code".into())
+        };
+        match kind {
+            0 => made.extend_from_slice(code[..from].get(made.len()..made.len() + length).ok_or("copies from outside the code")?),
+            1 => {
+                made.extend_from_slice(patch[..body].get(at..at + length).ok_or("is cut short before its end")?);
+                at += length;
+            }
+            2 => {
+                source = moved(source)?;
+                made.extend_from_slice(source.checked_add(length).and_then(|end| code[..from].get(source..end)).ok_or("copies from outside the code")?);
+                source += length;
+            }
+            _ => {
+                target = moved(target)?;
+                // it may reach what it makes itself, a byte at a time
+                for _ in 0..length {
+                    made.push(*made.get(target).ok_or("copies from outside the code")?);
+                    target += 1;
+                }
+            }
+        }
+    }
+    if made.len() != to || crc32(&made) != sum(body + 4) {
+        return Err("doesn't make what its checksum says".into());
+    }
+    code[..to].copy_from_slice(&made);
+    code[to..].fill(0);
+    Ok(())
+}
+
 /// the IPS32 patch that turns original into patched, of the same size.
 pub fn diff(original: &[u8], patched: &[u8]) -> Vec<u8> {
     let mut patch = b"IPS32".to_vec();
@@ -116,7 +190,7 @@ pub fn child(dir: &Path, name: &str) -> Option<PathBuf> {
     entries.map(|entry| entry.path()).find(|path| path.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.eq_ignore_ascii_case(name)))
 }
 
-/// where a mod keeps its romfs folder and code.ips: the mod's folder, or
+/// where a mod keeps its romfs folder and code patch: the mod's folder, or
 /// one inside it up to 5 deep, as a Luma mod's luma/titles/<title id>.
 pub fn root(dir: &Path) -> Option<PathBuf> {
     // a pack for more than one game keeps each under its title id: the one
@@ -134,7 +208,7 @@ pub fn root(dir: &Path) -> Option<PathBuf> {
     };
     let mut level = vec![dir.to_path_buf()];
     for _ in 0..5 {
-        if let Some(found) = level.iter().find(|dir| child(dir, "romfs").is_some_and(|path| path.is_dir()) || code_ips(dir).is_some()) {
+        if let Some(found) = level.iter().find(|dir| child(dir, "romfs").is_some_and(|path| path.is_dir()) || code_patch(dir).is_some()) {
             return Some(found.clone());
         }
         level = level.iter().filter_map(|dir| std::fs::read_dir(dir).ok()).flat_map(|read| read.flatten().map(|entry| entry.path())).filter(|path| path.is_dir() && !other(path)).collect();
@@ -143,10 +217,21 @@ pub fn root(dir: &Path) -> Option<PathBuf> {
     None
 }
 
-/// a mod's code.ips, at the top of its root or in its exefs folder (Luma's
-/// and Citra's ways), named in any case.
-pub fn code_ips(root: &Path) -> Option<PathBuf> {
-    child(root, "code.ips").filter(|file| file.is_file()).or_else(|| child(&child(root, "exefs")?, "code.ips"))
+/// a mod's file, at the top of its root or in its exefs folder (Luma's and
+/// Citra's ways), named in any case.
+fn file_of(root: &Path, name: &str) -> Option<PathBuf> {
+    child(root, name).filter(|file| file.is_file()).or_else(|| child(&child(root, "exefs")?, name))
+}
+
+/// a mod's code.ips or code.bps, the one with checksums first.
+pub fn code_patch(root: &Path) -> Option<PathBuf> {
+    file_of(root, "code.bps").or_else(|| file_of(root, "code.ips"))
+}
+
+/// the exheader.bin of the last mod on that brings one with its code, with
+/// the mod's name: the game's code laid out with room for the mod's own.
+pub fn exheader(folder: &Path) -> Option<(String, PathBuf)> {
+    enabled(folder).ok()?.into_iter().rev().find_map(|(name, root)| code_patch(&root).and_then(|_| Some((name, file_of(&root, "exheader.bin")?))))
 }
 
 /// FNV-1a, what tells a module a mod brings from another.
@@ -199,11 +284,11 @@ fn enabled(folder: &Path) -> Result<Vec<(String, PathBuf)>, String> {
     Ok(dirs.into_iter().filter(|(_, dir)| !dir.join("off").exists()).filter_map(|(name, dir)| Some((name, root(&dir)?))).collect())
 }
 
-/// the code.ips of each mod a game's folder has on, in turn.
+/// the code.ips or code.bps of each mod a game's folder has on, in turn.
 pub fn patches(folder: &Path) -> Result<Vec<(String, Vec<u8>)>, String> {
     let mut found = Vec::new();
     for (name, root) in enabled(folder)? {
-        let Some(file) = code_ips(&root) else { continue };
+        let Some(file) = code_patch(&root) else { continue };
         found.push((name, std::fs::read(&file).map_err(|e| at(&file, e))?));
     }
     Ok(found)
@@ -232,7 +317,7 @@ pub fn modules(folder: &Path) -> Result<Vec<(String, Vec<u8>)>, String> {
     Ok(found)
 }
 
-/// the code mods and code cheats a game has on: each mod's code.ips, and
+/// the code mods and code cheats a game has on: each mod's code patch, and
 /// each cheat's fixed writes into text, the executable's code.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct CodeMods {
@@ -259,7 +344,9 @@ impl CodeMods {
         CodeMods { modules, ..self }
     }
 
-    /// those of a game's folder, its mods and cheats/<title id>.txt.
+    /// those of a game's folder a build can put in, its mods and
+    /// cheats/<title id>.txt. a mod with an exheader.bin has its code beside
+    /// the game's, which the host lays out and runs as the game starts.
     pub fn find(folder: &Path, program_id: u64, text: &Range<u32>) -> Result<CodeMods, String> {
         let file = folder.join("cheats").join(format!("{program_id:016X}.txt"));
         let cheats = match std::fs::read(&file) {
@@ -267,7 +354,9 @@ impl CodeMods {
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => Vec::new(),
             Err(error) => return Err(format!("{}, {error}", file.display())),
         };
-        Ok(CodeMods::new(patches(folder)?, &cheats, text).with_modules(modules(folder)?))
+        let hosts: Vec<String> = enabled(folder)?.into_iter().filter(|(_, root)| file_of(root, "exheader.bin").is_some()).map(|(name, _)| name).collect();
+        let patches = patches(folder)?.into_iter().filter(|(name, _)| !hosts.contains(name)).collect();
+        Ok(CodeMods::new(patches, &cheats, text).with_modules(modules(folder)?))
     }
 
     pub fn is_empty(&self) -> bool {
@@ -310,13 +399,12 @@ impl CodeMods {
     /// code is left out, and why is given back, a line each.
     pub fn apply(&mut self, code: &mut [u8], text: &Range<u32>) -> Vec<String> {
         let mut left_out = Vec::new();
-        self.patches.retain(|(name, patch)| match apply_ips(code, patch) {
-            Ok(()) => true,
-            Err(error) => {
-                let why = if error.contains("past the code") || error.contains("cuts the code") { ", it may be made for another version of the game" } else { ", the file may be damaged" };
-                left_out.push(format!("left out the mod {name}: its code.ips {error}{why}"));
-                false
-            }
+        self.patches.retain(|(name, patch)| {
+            let (file, done) = if patch.starts_with(b"BPS") { ("code.bps", apply_bps(code, patch)) } else { ("code.ips", apply_ips(code, patch)) };
+            let Err(error) = done else { return true };
+            let why = if ["past the code", "cuts the code", "from other code"].iter().any(|said| error.contains(said)) { ", it may be made for another version of the game" } else { ", the file may be damaged" };
+            left_out.push(format!("left out the mod {name}: its {file} {error}{why}"));
+            false
         });
         self.cheats.retain(|(name, writes)| {
             let size = code.len();
@@ -405,6 +493,82 @@ mod tests {
         }
         apply_ips(&mut code, &[good, vec![0, 0, 16]].concat()).unwrap();
         assert_eq!(code[0], 7);
+    }
+
+    /// a BPS patch of the actions, each a length and kind with its bytes,
+    /// with the checksums it ends on.
+    fn bps(from: &[u8], to: &[u8], actions: &[u8]) -> Vec<u8> {
+        let crc32 = |bytes: &[u8]| !bytes.iter().fold(!0u32, |crc, &byte| (0..8).fold(crc ^ byte as u32, |crc, _| crc >> 1 ^ (crc & 1) * 0xEDB8_8320));
+        assert_eq!(crc32(b"123456789"), 0xCBF4_3926);
+        let number = |mut value: usize| {
+            let mut bytes = Vec::new();
+            while value > 0x7F {
+                bytes.push(value as u8 & 0x7F);
+                value = (value >> 7) - 1;
+            }
+            bytes.push(value as u8 | 0x80);
+            bytes
+        };
+        let mut patch = [b"BPS1".to_vec(), number(from.len()), number(to.len()), number(4), b"note".to_vec(), actions.to_vec()].concat();
+        patch.extend(crc32(from).to_le_bytes());
+        patch.extend(crc32(to).to_le_bytes());
+        patch.extend(crc32(&patch).to_le_bytes());
+        patch
+    }
+
+    #[test]
+    fn a_bps_patch_makes_longer_code_in_the_room_there_is() {
+        let original: Vec<u8> = (0..200).collect();
+        // 0..8 kept, 7 8 9 new, 4 from 100, 4 from 98, then those 7 8 9 over
+        // and over
+        let actions = [vec![0x80 | 7 << 2, 0x80 | 2 << 2 | 1, 7, 8, 9], vec![0x80 | 3 << 2 | 2, 200 & 0x7F, 0x80], vec![0x80 | 3 << 2 | 2, 0x80 | 6 << 1 | 1], vec![0x80 | 8 << 2 | 3, 0x80 | 8 << 1]].concat();
+        let made = [&original[..8], &[7, 8, 9], &original[100..104], &original[98..102], &[7, 8, 9, 100, 101, 102, 103, 98, 99]].concat();
+        let patch = bps(&original, &made, &actions);
+        let mut code = [original.clone(), vec![0; 56]].concat();
+        apply_bps(&mut code, &patch).unwrap();
+        assert_eq!(code[..made.len()], made);
+        assert!(code[made.len()..].iter().all(|&byte| byte == 0));
+        // the last copy reaches what it makes
+        let made = [&original[..1], &[5, 6], &[5, 6, 5, 6, 5, 6, 5, 6, 5][..]].concat();
+        let patch = bps(&original[..4], &made, &[0x80, 0x80 | 1 << 2 | 1, 5, 6, 0x80 | 8 << 2 | 3, 0x80 | 1 << 1]);
+        let mut code = [&original[..4], &[0; 12]].concat();
+        apply_bps(&mut code, &patch).unwrap();
+        assert_eq!(code[..12], made);
+        for (code, patch, said) in [
+            ([&original[..4], &[0; 4]].concat(), patch.clone(), "past the code's end"),
+            ([&[9], &original[1..4], &[0; 12]].concat(), patch.clone(), "from other code"),
+            ([&original[..4], &[0, 1, 0, 0]].concat(), patch.clone(), "from other code"),
+            (original[..16].to_vec(), patch[..patch.len() - 1].to_vec(), "own checksum"),
+            (original[..16].to_vec(), b"BPS1".to_vec(), "not a BPS"),
+            ([&original[..4], &[0; 12]].concat(), bps(&original[..4], &made, &[0x80 | 9 << 2]), "outside the code"),
+            ([&original[..4], &[0; 12]].concat(), bps(&original[..4], &made, &[0x80 | 1 << 2 | 1, 5]), "cut short"),
+            ([&original[..4], &[0; 12]].concat(), bps(&original[..4], &made, &[0x80 | 3, 0x80 | 1 << 1]), "outside the code"),
+            ([&original[..4], &[0; 12]].concat(), bps(&original[..4], &made, &[0x80 | 1 << 2]), "what its checksum says"),
+            ([&original[..4], &[0; 12]].concat(), bps(&original[..4], &made, &[0x7F, 0x7F, 0x7F, 0x7F, 0x7F, 0x7F, 0x7F, 0x7F, 0x7F, 0x7F, 0xFF]), "too big"),
+        ] {
+            let mut now = code.clone();
+            let error = apply_bps(&mut now, &patch).unwrap_err();
+            assert!(error.contains(said), "{said}: {error}");
+            assert_eq!(now, code);
+        }
+    }
+
+    /// a mod with room of its own for its code is left to the host, whole.
+    #[test]
+    fn a_mod_with_an_exheader_stays_out_of_a_build() {
+        let game = folder("exheader");
+        for (path, bytes) in [("a/code.ips", &b"a"[..]), ("b/code.ips", b"b"), ("b/code.bps", b"bps"), ("b/exheader.bin", b"x"), ("c/romfs/f", b"c"), ("c/exheader.bin", b"y")] {
+            let path = game.join("mods").join(path);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, bytes).unwrap();
+        }
+        let names = |patches: &[(String, Vec<u8>)]| patches.iter().map(|(name, bytes)| format!("{name} {}", String::from_utf8_lossy(bytes))).collect::<Vec<_>>();
+        assert_eq!(names(&patches(&game).unwrap()), ["a a", "b bps"]);
+        assert_eq!(names(&CodeMods::find(&game, 1, &TEXT).unwrap().patches), ["a a"]);
+        assert_eq!(exheader(&game), Some(("b".to_owned(), game.join("mods").join("b").join("exheader.bin"))));
+        std::fs::write(game.join("mods").join("b").join("off"), b"").unwrap();
+        assert_eq!(exheader(&game), None);
+        std::fs::remove_dir_all(game).unwrap();
     }
 
     #[test]
