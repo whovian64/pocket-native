@@ -88,7 +88,13 @@ impl Settings {
     }
 }
 
-/// a console address of Nintendo's, the rest new each start.
+/// "40:F4:07:12:34:56" as an address.
+pub fn parse_mac(text: &str) -> Option<Mac> {
+    let bytes: Vec<u8> = text.trim().split(':').map(|byte| u8::from_str_radix(byte, 16)).collect::<Result<_, _>>().ok()?;
+    bytes.try_into().ok()
+}
+
+/// a console address of Nintendo's, the rest made up.
 pub fn new_mac() -> Mac {
     use std::hash::{BuildHasher, Hasher};
     let mut hasher = std::collections::hash_map::RandomState::new().build_hasher();
@@ -169,6 +175,9 @@ impl Lan {
         for port in settings.port..settings.port.saturating_add(PORTS) {
             match UdpSocket::bind(SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, port)) {
                 Ok(socket) => {
+                    // another instance on this device is another console
+                    let mut mac = mac;
+                    mac[5] ^= (port - settings.port) as u8;
                     socket.set_nonblocking(true)?;
                     socket.set_broadcast(true)?;
                     log::info!("wireless: listening on port {port} as {}", mac_string(&mac));
@@ -341,6 +350,8 @@ mod tests {
         assert!(matches!(decode(&hello([1; 6])), Some(Datagram::Hello([1, 1, 1, 1, 1, 1]))));
         assert!(decode(b"PNW\x01\x05\x09").is_none());
         assert!(decode(&encode(&sent)[..20]).is_none());
+        assert_eq!(parse_mac(&mac_string(&[0x40, 0xF4, 0x07, 1, 0xAB, 0xFF])), Some([0x40, 0xF4, 0x07, 1, 0xAB, 0xFF]));
+        assert_eq!(parse_mac("40:F4:07"), None);
     }
 
     #[test]
@@ -364,6 +375,9 @@ mod tests {
             return;
         };
         assert_ne!(host.port(), guest.port());
+        if let Ok(twin) = Lan::open(&settings, [1; 6]) {
+            assert_ne!(twin.mac(), host.mac());
+        }
         let beacon = Frame { kind: FrameKind::Beacon, ..frame(BROADCAST) };
         let beacon = Frame { from: [1; 6], ..beacon };
         host.send(&beacon);

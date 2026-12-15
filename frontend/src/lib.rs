@@ -75,15 +75,22 @@ fn apply_options(system: &mut System, game: &GameSettings, profile: &Profile, ba
     system.set_skip_right_eye(advanced.skip_right_eye);
 }
 
-/// a .3ds/.cci image's title id from its header, 0 for anything else.
 /// local wireless from the settings, ZAKURO_WIRELESS=0 or 1 over them, and
-/// ZAKURO_WIRELESS_PORT and ZAKURO_WIRELESS_PEERS for tests.
-fn wireless(settings: &Settings) -> Option<zakuro_core::wireless::Settings> {
+/// ZAKURO_WIRELESS_PORT and ZAKURO_WIRELESS_PEERS for tests. the device's
+/// address is made once and kept with the settings.
+fn wireless(settings: &mut Settings, path: &std::path::Path) -> Option<zakuro_core::wireless::Settings> {
     let on = std::env::var("ZAKURO_WIRELESS").map_or(settings.local_wireless, |value| value != "0");
     if !on {
         return None;
     }
     let mut wireless = zakuro_core::wireless::Settings::default();
+    let mac = settings.wireless_mac.as_deref().and_then(zakuro_core::wireless::parse_mac).unwrap_or_else(|| {
+        let mac = zakuro_core::wireless::new_mac();
+        settings.wireless_mac = Some(zakuro_core::wireless::mac_string(&mac));
+        settings::save(path, settings);
+        mac
+    });
+    wireless.mac = Some(mac);
     if let Some(port) = std::env::var("ZAKURO_WIRELESS_PORT").ok().and_then(|port| port.parse().ok()) {
         wireless.port = port;
     }
@@ -92,6 +99,7 @@ fn wireless(settings: &Settings) -> Option<zakuro_core::wireless::Settings> {
     Some(wireless)
 }
 
+/// a .3ds/.cci image's title id from its header, 0 for anything else.
 fn title_id_of(path: &str) -> u64 {
     let mut header = [0u8; 0x110];
     let read = std::fs::File::open(path).and_then(|mut file| std::io::Read::read_exact(&mut file, &mut header));
@@ -237,7 +245,7 @@ pub fn run(mut args: Vec<String>) {
         // takes it, so that a scripted run meets the same encounters
         clock: std::env::var("ZAKURO_CLOCK").ok().and_then(|v| v.parse().ok()),
         play_coins: settings.play_coins.unwrap_or(zakuro_core::services::fs::FIRST_PLAY_COINS),
-        wireless: wireless(&settings),
+        wireless: wireless(&mut settings, &settings_path),
         ..Config::default()
     };
     // the play coins every game shares once the menu set them

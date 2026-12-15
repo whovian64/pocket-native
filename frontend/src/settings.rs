@@ -337,6 +337,9 @@ pub struct Settings {
     /// with a port.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub wireless_peers: Vec<String>,
+    /// this device's address in local play, made the first time it's on.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub wireless_mac: Option<String>,
     /// the play coins every game is told once set, each game's own until
     /// then.
     pub play_coins: Option<u16>,
@@ -388,6 +391,7 @@ impl Default for Settings {
             name: "Player".into(),
             local_wireless: false,
             wireless_peers: Vec::new(),
+            wireless_mac: None,
             play_coins: None,
             renderer: None,
             gpu_driver: None,
