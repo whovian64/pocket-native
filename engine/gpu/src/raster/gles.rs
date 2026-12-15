@@ -1589,6 +1589,8 @@ unsafe fn buffered(gl: &glow::Context, fns: &BufferFns, texture: glow::Texture, 
             };
             gl.bind_texture(glow::TEXTURE_2D, Some(texture));
             (fns.target_texture)(glow::TEXTURE_2D, image);
+            // one level, the default filter would want more and show nothing
+            gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_MIN_FILTER, glow::NEAREST as i32);
             let screen = BufferScreen { texture, image, extent, shown: false };
             match gl.get_error() {
                 glow::NO_ERROR => {
