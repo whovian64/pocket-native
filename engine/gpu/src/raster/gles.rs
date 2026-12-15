@@ -1589,6 +1589,8 @@ unsafe fn buffered(gl: &glow::Context, fns: &BufferFns, texture: glow::Texture, 
             };
             gl.bind_texture(glow::TEXTURE_2D, Some(texture));
             (fns.target_texture)(glow::TEXTURE_2D, image);
+            // one level, the default filter would want more and show nothing
+            gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_MIN_FILTER, glow::NEAREST as i32);
             let screen = BufferScreen { texture, image, extent, shown: false };
             match gl.get_error() {
                 glow::NO_ERROR => {
@@ -2396,6 +2398,16 @@ type Job = Box<dyn FnOnce() + Send>;
 
 /// a vertex program by its words, entry point and output map.
 type VertexProgram = (u64, u32, [u32; SEMANTICS]);
+
+/// the sets of on/off uniforms a vertex program is built for, from the
+/// lists or drawn, before draws take it whole.
+const SWITCH_SETS: u8 = 8;
+
+/// vertex programs built whole as before, ZAKURO_SWITCHES_KEPT=1.
+fn switches_kept() -> bool {
+    static KEPT: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *KEPT.get_or_init(|| crate::switch("ZAKURO_SWITCHES_KEPT", "vertex programs keep their on/off uniforms"))
+}
 
 struct AssertSend<T>(T);
 
@@ -6636,31 +6648,36 @@ impl Gles {
 
     /// a draw's vertex program with the on/off uniforms it reads set as the
     /// draw has them, which leaves out what they turn off and is often far
-    /// shorter to build. one built whole already, from a list or an earlier
-    /// run, or drawn with more than eight sets of them, is used whole.
+    /// shorter to build. one built whole already, from an earlier run or a
+    /// list that has it only whole, or built with eight sets of them, from
+    /// the lists or drawn, is used whole.
     fn drawn_vertex_stage(&mut self, unit: &ShaderUnit, semantics: [u32; SEMANTICS]) -> Result<u64, String> {
-        static KEPT: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         let read = unit.switches_read();
-        let switches = (read != 0 && !*KEPT.get_or_init(|| crate::switch("ZAKURO_SWITCHES_KEPT", "vertex programs keep their on/off uniforms"))).then_some(unit.bool_uniforms & read);
+        let switches = (read != 0 && !switches_kept()).then_some(unit.bool_uniforms & read);
         let program = (unit.fingerprint(), unit.entry_point, semantics);
         if let Some(found) = self.translated.get(&(program, switches)) {
             return found.ok_or_else(|| "the vertex program stays on the CPU".to_owned());
         }
-        let variants = self.switch_variants.entry(program).or_default();
-        if switches.is_some() && (*variants >= 8 || self.translated.contains_key(&(program, None))) {
+        if switches.is_some() && (self.switch_variants.get(&program).is_some_and(|&sets| sets >= SWITCH_SETS) || self.translated.contains_key(&(program, None))) {
             let found = self.vertex_stage(unit, semantics, None);
             let whole = self.translated[&(program, None)];
             self.translated.insert((program, switches), whole);
             return found;
         }
-        *variants += u8::from(switches.is_some());
         self.vertex_stage(unit, semantics, switches)
     }
 
     fn vertex_stage(&mut self, unit: &ShaderUnit, semantics: [u32; SEMANTICS], switches: Option<u16>) -> Result<u64, String> {
+        // those it reads, a list's from a program memory with more in it
+        let read = unit.switches_read();
+        let switches = switches.map(|switches| switches & read).filter(|_| read != 0);
         let program = (unit.fingerprint(), unit.entry_point, semantics);
         if let Some(found) = self.translated.get(&(program, switches)) {
             return found.ok_or_else(|| "the vertex program stays on the CPU".to_owned());
+        }
+        if switches.is_some() {
+            let sets = self.switch_variants.entry(program).or_default();
+            *sets = sets.saturating_add(1);
         }
         let prepared = unit.prepared();
         let uploaded = prepared.as_ref().and_then(|decoded| decoded.key);
