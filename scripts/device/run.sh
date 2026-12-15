@@ -101,12 +101,13 @@ if [ -n "$vt" ]; then
         done
     fi
 fi
-[ -n "$es" ] && kill -CONT $es
-sudo -n systemctl restart oga_events >/dev/null 2>&1 &
 # the menu drew through the kwin that stopped, so it starts again after kwin,
-# which waits for kwin's panels. That stops this script's unit too, so last
+# which waits for kwin's panels, queued before the menu wakes: it can end then
+# and take this script's unit with it
 if [ -n "$kwin" ]; then
     for b in $dark; do echo 4 > "$b" 2>/dev/null; done
-    systemd-run --no-block --collect sh -c 'systemctl start kwin.service; systemctl try-restart essway.service' >/dev/null 2>&1
+    systemd-run --no-block --collect sh -c 'systemctl start kwin.service; systemctl restart essway.service' >/dev/null 2>&1
 fi
+[ -n "$es" ] && kill -CONT $es
+sudo -n systemctl restart oga_events >/dev/null 2>&1 &
 exit 0
