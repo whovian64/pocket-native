@@ -202,15 +202,22 @@ impl Lan {
         self.port
     }
 
-    /// everyone a broadcast might reach: the LAN and this machine, on every
-    /// port of the range, and the peers named.
+    /// everyone a broadcast might reach: the LAN on the first port, where
+    /// each device listens, this machine on every port of the range, and
+    /// the devices heard on another port and the peers named, one by one.
+    /// a broadcast to each port of the range was 16 for every beacon, slow
+    /// air on wifi and held back by a handheld saving power.
     fn everywhere(&self) -> Vec<SocketAddr> {
-        let mut targets: Vec<SocketAddr> = (self.first_port..self.first_port.saturating_add(PORTS))
-            .flat_map(|port| [SocketAddrV4::new(Ipv4Addr::BROADCAST, port), SocketAddrV4::new(Ipv4Addr::LOCALHOST, port)])
-            .filter(|target| !(target.ip().is_loopback() && target.port() == self.port))
+        let mut targets: Vec<SocketAddr> = std::iter::once(SocketAddrV4::new(Ipv4Addr::BROADCAST, self.first_port))
+            .chain((self.first_port..self.first_port.saturating_add(PORTS)).filter(|&port| port != self.port).map(|port| SocketAddrV4::new(Ipv4Addr::LOCALHOST, port)))
             .map(SocketAddr::V4)
             .collect();
-        targets.extend(&self.fixed);
+        let elsewhere = self.peers.values().map(|(address, _)| *address).filter(|address| !address.ip().is_loopback() && address.port() != self.first_port);
+        for address in elsewhere.chain(self.fixed.iter().copied()) {
+            if !targets.contains(&address) {
+                targets.push(address);
+            }
+        }
         targets
     }
 
@@ -367,6 +374,20 @@ mod tests {
 
     /// two devices on this machine find each other on the port range and
     /// trade frames, the way two players on one LAN do.
+    /// a beacon goes to the LAN once, on the first port, and to each other
+    /// port of this machine.
+    #[test]
+    fn broadcasts_go_to_the_lan_once() {
+        let settings = Settings { port: 24970, ..Settings::default() };
+        let Ok(lan) = Lan::open(&settings, [3; 6]) else {
+            eprintln!("no UDP sockets here, skipped");
+            return;
+        };
+        let targets = lan.everywhere();
+        assert_eq!(targets.iter().filter(|target| target.ip() == std::net::IpAddr::V4(Ipv4Addr::BROADCAST)).count(), 1);
+        assert_eq!(targets.len(), PORTS as usize);
+    }
+
     #[test]
     fn two_devices_on_one_machine_find_each_other() {
         let settings = Settings { port: 24990, ..Settings::default() };
