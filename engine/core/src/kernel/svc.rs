@@ -35,7 +35,7 @@ fn invalid_handle(system: &mut System, handle: u32, what: &str) -> u32 {
 /// reach services, which load code, or that nothing implements stop the
 /// code, and the step runs them.
 pub fn in_place(number: u32) -> bool {
-    matches!(number, 0x02 | 0x0A..=0x0C | 0x11 | 0x13..=0x1D | 0x21..=0x25 | 0x27 | 0x28 | 0x2A | 0x2B | 0x35 | 0x37..=0x3A | 0x3D | 0x52..=0x56)
+    matches!(number, 0x02 | 0x0A..=0x0C | 0x11 | 0x13..=0x1D | 0x21..=0x25 | 0x27..=0x2B | 0x35 | 0x37..=0x3A | 0x3D | 0x52..=0x56)
 }
 
 /// runs one supervisor call, the other cores told when it changed a thread.
@@ -97,6 +97,7 @@ fn run(system: &mut System, number: u32) {
         0x25 => wait_synchronization_n(system),
         0x27 => duplicate_handle(system),
         0x28 => get_system_tick(system),
+        0x29 => get_handle_info(system),
         0x2A => get_system_info(system),
         0x2B => get_process_info(system),
         0x2D => connect_to_port(system),
@@ -1094,6 +1095,28 @@ fn get_system_info(system: &mut System) {
 }
 
 /// svcGetProcessInfo, r1 = process handle, r2 = type.
+/// svcGetHandleInfo, r1 = a handle, r2 = what of it: 0 the tick a process
+/// began at, the title's where its clock starts, 1 how many hold it, 2 and
+/// 0x32107 nothing, as on the console.
+fn get_handle_info(system: &mut System) {
+    let (handle, kind) = (system.cpu.regs[1], system.cpu.regs[2]);
+    let Some(object) = system.kernel.resolve(handle) else {
+        system.cpu.regs[0] = errors::INVALID_HANDLE.0;
+        return;
+    };
+    let value = match kind {
+        0 | 2 | 0x32107 => 0,
+        1 => system.kernel.objects.holders(object).saturating_sub(1),
+        _ => {
+            system.cpu.regs[0] = errors::INVALID_ENUM_VALUE.0;
+            return;
+        }
+    };
+    system.cpu.regs[0] = 0;
+    system.cpu.regs[1] = value;
+    system.cpu.regs[2] = 0;
+}
+
 fn get_process_info(system: &mut System) {
     let kind = system.cpu.regs[2];
     let value: u64 = match kind {
@@ -1285,6 +1308,20 @@ mod tests {
         };
         let first = read();
         assert_eq!(read() - first, SYSTEM_TICK_COST);
+    }
+
+    /// the title's own process began where its clock starts, and a kind
+    /// the console doesn't know is refused.
+    #[test]
+    fn handle_info_of_the_process() {
+        let mut system = System::new(crate::Config::default());
+        let mut ask = |kind: u32| {
+            system.cpu.regs[1..3].copy_from_slice(&[0xFFFF_8001, kind]);
+            dispatch(&mut system, 0x29);
+            (system.cpu.regs[0], system.cpu.regs[1])
+        };
+        assert_eq!(ask(0), (0, 0));
+        assert_eq!(ask(3).0, errors::INVALID_ENUM_VALUE.0);
     }
 
     /// the second core catching up behind the first reads the first's

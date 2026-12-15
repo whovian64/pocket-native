@@ -133,6 +133,11 @@ impl ObjectStore {
         }
     }
 
+    /// how many hold an object.
+    pub(crate) fn holders(&self, id: ObjectId) -> u32 {
+        self.slots.get(id.0 as usize).and_then(Option::as_ref).map_or(0, |slot| slot.refcount)
+    }
+
     /// counts one holder less, freeing the object with the last.
     pub(crate) fn release(&mut self, id: ObjectId) {
         let Some(Some(slot)) = self.slots.get_mut(id.0 as usize) else {
