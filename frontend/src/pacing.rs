@@ -50,6 +50,12 @@ pub fn to_cap(cap: u32, interpolation: bool) -> bool {
     !interpolation && (60..=120).contains(&cap)
 }
 
+/// the pictures a second a game whose patch follows the cap is let make: the
+/// cap where the game goes as fast as it, else no more than 60.
+pub fn rate(cap: u32, interpolation: bool) -> u32 {
+    if to_cap(cap, interpolation) { cap } else { cap.clamp(20, 60) }
+}
+
 /// the game's speed for its pictures to come as often as the cap shows them,
 /// counted every so many frames. it goes faster once the game takes the same
 /// 2 to 4 vblanks a picture twice in a row, a 30 fps game twice as fast at

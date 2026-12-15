@@ -310,6 +310,7 @@ pub fn run(mut args: Vec<String>) {
     if switched {
         settings::save(&game_path, &game);
     }
+    let mut rate = pacing::rate(game.frame_cap(&settings), settings.interpolation);
     let titles = profile::titles_dir();
     let shipped: Vec<(String, String)> = [titles.join("patches.txt"), titles.join(format!("{title_id:016X}")).join("patches.txt")]
         .iter()
@@ -318,7 +319,7 @@ pub fn run(mut args: Vec<String>) {
         .collect();
     if !shipped.is_empty() || cheats.list.iter().any(|cheat| zakuro_core::found::patch_of(cheat).is_some()) {
         if let Some(Ok(code)) = system.title.as_ref().map(|title| title.code()) {
-            cheats.found(&shipped, &profile.cheats_on, &code);
+            cheats.found(&shipped, &profile.cheats_on, &code, rate);
         }
     }
     cheats.live = system.code_changes();
@@ -693,6 +694,12 @@ pub fn run(mut args: Vec<String>) {
                     apply_options(&mut system, &game, &profile, &base_drops);
                     let advanced = Advanced::of(&game, &profile);
                     (most_skipped, shown_only, unlock) = (fixed_skip.unwrap_or(advanced.frame_skip), advanced.shown_only, advanced.unlock_frame_rate);
+                    if pacing::rate(game.frame_cap(&settings), settings.interpolation) != rate {
+                        rate = pacing::rate(game.frame_cap(&settings), settings.interpolation);
+                        if let Some(Ok(code)) = system.title.as_ref().map(|title| title.code()) {
+                            cheats::lock().found(&shipped, &[], &code, rate);
+                        }
+                    }
                     apply_power(game.power(&settings));
                     if let Some(coins) = settings.play_coins {
                         system.config.play_coins = coins;
@@ -823,11 +830,15 @@ pub fn run(mut args: Vec<String>) {
         held = keys.clone();
 
         // fast forward makes the frames that much shorter, or none at all
-        let wanted = (unlock || to_cap_on.is_some()) && pacing::to_cap(game.frame_cap(&settings), settings.interpolation);
+        // a patch on that follows the cap: the game as many vblanks as it
+        // shows pictures, its clock as it was
+        let follows = cheats::lock().follows_rate();
+        let wanted = (unlock || follows || to_cap_on.is_some()) && pacing::to_cap(game.frame_cap(&settings), settings.interpolation);
         if wanted && frame_number.is_multiple_of(60) {
             to_cap_speed.window(frame_number, system.top_pictures(), game.frame_cap(&settings));
         }
-        let to_cap = Some(to_cap_speed.speed).filter(|&speed| wanted && speed > 1.0);
+        let aim = if follows { game.frame_cap(&settings) as f64 / 60.0 } else { to_cap_speed.speed };
+        let to_cap = Some(aim).filter(|&aim| wanted && aim > 1.0);
         if to_cap != pinned {
             if to_cap.is_some() != pinned.is_some() {
                 fast = to_cap.map(|_| (Instant::now(), pacing::Skipping::default()));

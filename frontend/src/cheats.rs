@@ -246,21 +246,21 @@ impl Cheats {
     /// each, off unless tested on the game, and those found before as the code has them now, gone
     /// where it has no place for them. patches of one name are one cheat,
     /// the first that fits the code.
-    pub fn found(&mut self, shipped: &[(String, String)], on: &[String], code: &[u8]) {
+    pub fn found(&mut self, shipped: &[(String, String)], on: &[String], code: &[u8], rate: u32) {
         let before = self.list.clone();
         for cheat in self.list.iter_mut().filter(|cheat| found::patch_of(cheat).is_some()) {
             let named = shipped.iter().filter(|(name, _)| *name == cheat.name);
-            if let Some((_, patch)) = named.clone().find(|(_, patch)| found::find(patch, code, self.code.start).is_some()).or(named.clone().next()) {
+            if let Some((_, patch)) = named.clone().find(|(_, patch)| found::find(patch, code, self.code.start, rate).is_some()).or(named.clone().next()) {
                 cheat.notes.retain(|note| !note.starts_with(found::NOTE));
                 cheat.notes.push(format!("{}{patch}", found::NOTE));
             }
         }
-        for name in found::refresh(&mut self.list, code, self.code.start) {
+        for name in found::refresh(&mut self.list, code, self.code.start, rate) {
             log::info!("the cheat {name} doesn't fit this version of the game, it is left out");
         }
         for (name, patch) in shipped {
             if !self.list.iter().any(|cheat| &cheat.name == name) {
-                if let Some(codes) = found::find(patch, code, self.code.start) {
+                if let Some(codes) = found::find(patch, code, self.code.start, rate) {
                     self.list.push(Cheat { enabled: on.contains(name), ..found::cheat(name, patch, &codes) });
                 }
             }
@@ -298,6 +298,11 @@ impl Cheats {
             let rest: Vec<(u32, u32)> = cheat.lines.iter().enumerate().filter(|(line, _)| !built.contains(line)).map(|(_, &line)| line).collect();
             cheats::run(&rest, space, pad);
         }
+    }
+
+    /// whether a cheat on lets the game make as many pictures as the cap.
+    pub fn follows_rate(&self) -> bool {
+        self.live && self.list.iter().any(|cheat| cheat.enabled && found::patch_of(cheat).is_some_and(found::follows_rate))
     }
 
     /// a cheat on or off, in its file at once.
@@ -479,14 +484,14 @@ mod tests {
         std::fs::create_dir_all(file(&data).parent().unwrap()).unwrap();
         std::fs::write(file(&data), format!("[Old]\n*citra_enabled\n*{}{patch} -8:0:0\n00100000 00000000\n\n[Mine]\n00100000 00000001\n", found::NOTE)).unwrap();
         let (mut cheats, _) = Cheats::load(&data, TITLE, base..base + 0x1000, &mut BTreeMap::new());
-        cheats.found(&[("No outlines".to_owned(), patch.clone()), ("Old".to_owned(), "3:1 -4:0:0".to_owned()), ("Old".to_owned(), patch.clone()), ("Nowhere".to_owned(), "3:1 -4:0:0".to_owned())], &["No outlines".to_owned()], &code);
+        cheats.found(&[("No outlines".to_owned(), patch.clone()), ("Old".to_owned(), "3:1 -4:0:0".to_owned()), ("Old".to_owned(), patch.clone()), ("Nowhere".to_owned(), "3:1 -4:0:0".to_owned())], &["No outlines".to_owned()], &code, 60);
         assert_eq!(cheats.list.iter().map(|cheat| (cheat.name.as_str(), cheat.enabled, cheat.codes.join(","))).collect::<Vec<_>>(), [("Old", true, "00100000 00000000".to_owned()), ("Mine", false, "00100000 00000001".to_owned()), ("No outlines", true, "00100000 00000000".to_owned())]);
         assert_eq!(found::patch_of(&cheats.list[0]), Some(patch.as_str()));
         let (again, _) = Cheats::load(&data, TITLE, base..base + 0x1000, &mut BTreeMap::new());
         assert_eq!(again.list, cheats.list);
         // another version, which has no place for them
         let mut other = Cheats { list: again.list.clone(), ..Cheats::load(&data, TITLE, base..base + 0x1000, &mut BTreeMap::new()).0 };
-        other.found(&[], &[], &code[4..]);
+        other.found(&[], &[], &code[4..], 60);
         assert_eq!(other.list.iter().map(|cheat| cheat.name.as_str()).collect::<Vec<_>>(), ["Mine"]);
         std::fs::remove_dir_all(root).unwrap();
     }

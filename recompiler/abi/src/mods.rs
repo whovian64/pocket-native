@@ -360,7 +360,7 @@ impl CodeMods {
         let hosts: Vec<String> = enabled(folder)?.into_iter().filter(|(_, root)| file_of(root, "exheader.bin").is_some()).map(|(name, _)| name).collect();
         let patches = patches(folder)?.into_iter().filter(|(name, _)| !hosts.contains(name)).collect();
         let on: Vec<String> = cheats.iter().filter(|cheat| cheat.enabled).map(|cheat| cheat.name.clone()).collect();
-        let lost = crate::found::refresh(&mut cheats, code, text.start).into_iter().filter(|name| on.contains(name)).collect();
+        let lost = crate::found::refresh(&mut cheats, code, text.start, 60).into_iter().filter(|name| on.contains(name)).collect();
         Ok(CodeMods { lost, ..CodeMods::new(patches, &cheats, text).with_modules(modules(folder)?) })
     }
 
