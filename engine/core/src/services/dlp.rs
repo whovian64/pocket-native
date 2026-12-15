@@ -119,6 +119,8 @@ pub struct DlpState {
     found: Vec<Found>,
     order: usize,
     host: Option<Mac>,
+    /// the host Download Play's own client joined.
+    joined: Mac,
     passphrase: [u8; 9],
     /// the title's SMDH, for the name and icon its session shows.
     pub smdh: Vec<u8>,
@@ -518,7 +520,7 @@ fn read_mac(system: &mut System, buffer: &CommandBuffer, first: u32) -> Mac {
 }
 
 /// a reply of values, then the data in the caller's first static buffer.
-fn reply_static(system: &mut System, buffer: &CommandBuffer, command: u16, values: &[u32], data: &[u8]) {
+pub(crate) fn reply_static(system: &mut System, buffer: &CommandBuffer, command: u16, values: &[u32], data: &[u8]) {
     let tls = system.kernel.current().map_or(0, |thread| thread.tls);
     let (destination, capacity) = buffer.static_buffer(&mut system.memory, tls, 0);
     let size = data.len().min(capacity as usize);
@@ -572,6 +574,79 @@ fn signal(system: &mut System) {
 fn guest_index(system: &System, node: u16) -> Option<usize> {
     let index = (node as usize).checked_sub(2)?;
     (index < system.services.dlp.guests.len()).then_some(index)
+}
+
+/// a session Download Play found: its host, the child it hands out, the
+/// title's name and its host player's.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Session {
+    pub host: Mac,
+    pub child: u64,
+    pub title: String,
+    pub player: String,
+}
+
+/// where Download Play's own client is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Download {
+    Searching,
+    Joining,
+    Joined,
+    /// the host began, its address and passphrase as a child takes them.
+    Begun([u8; 16]),
+    Lost,
+}
+
+/// Download Play's own client, the system's in place of a title's: it
+/// looks for every session around.
+pub fn search(system: &mut System) {
+    let name = config_name(system);
+    begin(system, name, 0);
+    uds::take_beacons(system);
+    let dlp = &mut system.services.dlp;
+    (dlp.event, dlp.client, dlp.max_found, dlp.scanning, dlp.state) = (None, true, 16, true, SCANNING);
+}
+
+pub fn sessions(system: &System) -> Vec<Session> {
+    let text = |units: &[u16]| String::from_utf16_lossy(&units[..units.iter().position(|&unit| unit == 0).unwrap_or(units.len())]);
+    let found = system.services.dlp.found.iter().filter(|found| found.title.is_some());
+    found
+        .filter_map(|found| {
+            let first = found.packets[0].as_ref()?;
+            let units: Vec<u16> = (0..0x40).map(|i| u16::from_be_bytes([first[64 + i * 2], first[65 + i * 2]])).collect();
+            let player = found.nodes.iter().find(|node| node.id == HOST_NODE).map_or(String::new(), |node| text(&node.name));
+            Some(Session { host: found.mac, child: u64::from_be_bytes(first[16..24].try_into().ok()?), title: text(&units), player })
+        })
+        .collect()
+}
+
+/// joins a session found, as one that has the child already.
+pub fn join(system: &mut System, host: Mac) -> bool {
+    let Some(network) = system.services.dlp.found.iter().find(|found| found.mac == host && found.title.is_some()).map(|found| found.network.clone()) else {
+        return false;
+    };
+    let dlp = &mut system.services.dlp;
+    (dlp.scanning, dlp.host, dlp.state, dlp.joined) = (false, Some(host), JOINED, host);
+    log::info!("dlp: Download Play joins the session of {}", wireless::mac_string(&host));
+    uds::join(system, &network, CLIENT_CONNECTION);
+    true
+}
+
+pub fn download(system: &System) -> Download {
+    let dlp = &system.services.dlp;
+    let (status, _, _) = uds::membership(system);
+    match dlp.state {
+        COMPLETE => {
+            let mut info = [0u8; 16];
+            info[..6].copy_from_slice(&dlp.joined);
+            info[6..15].copy_from_slice(&dlp.passphrase);
+            Download::Begun(info)
+        }
+        _ if dlp.scanning => Download::Searching,
+        _ if dlp.host.is_some() && status == CLIENT => Download::Joined,
+        _ if dlp.host.is_some() => Download::Joining,
+        _ => Download::Lost,
+    }
 }
 
 /// a packet's header: its type, size, and which of a kind it is.
@@ -985,6 +1060,52 @@ mod tests {
         assert_eq!(guest.request(0x000C, &[], 0)[1] >> 24, COMPLETE);
         assert_eq!(guest.request(0x000F, &[], 0)[1..4], [0x6867_6665, 0x6C6B_6A69, 0x6D]);
         assert_eq!(host.request(0x000B, &[16, 0, 0], 0)[1], 0, "the clients went on to the title's network");
+    }
+
+    /// Download Play, with no title of its own, finds the session, joins it
+    /// and hears the host begin: the child it starts asks APT for the host.
+    #[test]
+    fn download_play_joins_and_hands_its_child_the_host() {
+        fn run(host: &mut Console, guest: &mut Console, ticks: usize) {
+            for _ in 0..ticks {
+                host.tick();
+                guest.system.cpu.cycles += nanos_to_ticks(5_000_000);
+                uds::tick(&mut guest.system);
+                tick(&mut guest.system);
+            }
+        }
+        let air = Air::default();
+        let mut host = Console::new(&air, 1, "dlp:SRVR");
+        let (mut system, buffer) = system_with_thread();
+        system.config.wireless = Some(wireless::Settings::default());
+        system.services.uds.set_link(air.link([0x40, 0xF4, 0x07, 0, 0, 2]));
+        let mut guest = Console { system, buffer, service: "APT:U" };
+        assert_eq!(host.request(0x0005, &[0, 0], 0)[0], 0);
+        search(&mut guest.system);
+        run(&mut host, &mut guest, 100);
+        let found = sessions(&guest.system);
+        assert_eq!(found.len(), 1);
+        assert_eq!((found[0].host, found[0].child), ([0x40, 0xF4, 0x07, 0, 0, 1], TITLE & 0xFFFF_FFFF | CHILD_HIGH));
+        assert_eq!(download(&guest.system), Download::Searching);
+
+        assert!(join(&mut guest.system, found[0].host));
+        run(&mut host, &mut guest, 100);
+        assert_eq!(download(&guest.system), Download::Joined);
+        assert_eq!(host.request(0x000D, &[2], 0)[1] >> 24, JOINED, "the host took it in");
+
+        assert_eq!(host.request(0x0007, &[], 0)[0], 0);
+        run(&mut host, &mut guest, 100);
+        assert_eq!(host.request(0x0008, &[0x6867_6665, 0x6C6B_6A69, 0x6D], 0)[0], 0);
+        run(&mut host, &mut guest, 10);
+        let Download::Begun(info) = download(&guest.system) else { panic!("the host began, {:?}", download(&guest.system)) };
+        assert_eq!(info[..15], *b"\x40\xF4\x07\0\0\x01efghijklm");
+
+        guest.system.services.apt.wireless_reboot = info;
+        let out = guest.take();
+        assert_eq!(guest.request(0x0045, &[0x10], 0)[0], 0);
+        let mut told = [0u8; 16];
+        guest.system.memory.read_bytes(out, &mut told);
+        assert_eq!(told, info);
     }
 
     #[test]

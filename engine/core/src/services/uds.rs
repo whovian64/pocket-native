@@ -634,6 +634,18 @@ pub(crate) fn begin_hosting(system: &mut System, info: &[u8]) {
 }
 
 pub(crate) fn connect(system: &mut System, buffer: &CommandBuffer, command: u16, info: &[u8], connection: u8) {
+    join(system, info, connection);
+    // a title waits until the host has taken it in, or for nothing
+    buffer.reply_error(&mut system.memory, command, TIMEOUT);
+    let now = system.cpu.cycles;
+    if let Some(thread) = system.kernel.current_thread {
+        system.services.uds.connecting = Some((thread, command, now + CONNECT_TICKS));
+        system.kernel.sleep_current(CONNECT_TICKS, now);
+    }
+}
+
+/// asks the network's host to take this one in.
+pub(crate) fn join(system: &mut System, info: &[u8], connection: u8) {
     let now = system.cpu.cycles;
     let uds = &mut system.services.uds;
     let mut network = vec![0u8; frames::NETWORK_INFO_SIZE];
@@ -648,12 +660,6 @@ pub(crate) fn connect(system: &mut System, buffer: &CommandBuffer, command: u16,
     let host = uds.host_mac();
     log::info!("nwm::UDS: joining the network of {}", wireless::mac_string(&host));
     uds.send(FrameKind::Authentication, host, frames::authentication(1));
-    // a title waits until the host has taken it in, or for nothing
-    buffer.reply_error(&mut system.memory, command, TIMEOUT);
-    if let Some(thread) = system.kernel.current_thread {
-        system.services.uds.connecting = Some((thread, command, now + CONNECT_TICKS));
-        system.kernel.sleep_current(CONNECT_TICKS, now);
-    }
 }
 
 /// answers the title waiting in ConnectToNetwork, at once.

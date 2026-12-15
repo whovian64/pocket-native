@@ -147,6 +147,17 @@ pub fn load(path: impl AsRef<std::path::Path>, mut config: Config) -> Result<Sys
     Ok(system)
 }
 
+/// a system with no title, the screens shown for Download Play's page.
+pub fn empty(config: Config) -> System {
+    let mut system = System::new(config);
+    if system.config.hardware_renderer {
+        if let Err(error) = system.gpu.enable_panel() {
+            log::warn!("{error}, nothing shown");
+        }
+    }
+    system
+}
+
 /// the recompiled code for the title, from where the config says or where
 /// 3dsrecomp build installed it, none to interpret it all.
 fn open_library(system: &System, title: &Title) -> Result<Option<(crate::recompiled::Library, std::path::PathBuf)>, LoadError> {

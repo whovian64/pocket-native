@@ -37,6 +37,9 @@ pub struct AptState {
     pub initialized: bool,
     /// address and handle of the shared font block, once mapped.
     pub shared_font: Option<(u32, u32)>,
+    /// what Download Play left a child it started: its host's address and
+    /// the passphrase of the host's network.
+    pub wireless_reboot: [u8; 16],
     /// the library applet a title is starting. there is no applet to run,
     /// so APT answers for it the way it would answer.
     pub library_applet: Option<u32>,
@@ -503,9 +506,14 @@ pub fn handle(system: &mut System, buffer: &CommandBuffer, header: Header) -> bo
             }
             true
         }
-        // ReceiveDeliverArg / SetWirelessRebootInfo and the rest of the
-        // hand-off machinery.
-        0x0035 | 0x0045 => {
+        // GetWirelessRebootInfo(size)
+        0x0045 => {
+            let info = system.services.apt.wireless_reboot;
+            crate::services::dlp::reply_static(system, buffer, command, &[], &info);
+            true
+        }
+        // ReceiveDeliverArg and the rest of the hand-off machinery.
+        0x0035 => {
             buffer.reply(&mut system.memory, command, &[0, 0]);
             true
         }
