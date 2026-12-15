@@ -32,15 +32,26 @@ es=$(pgrep -f "^/usr/bin/emulationstation/emulationstation( |$)" || true)
 # seatd take them from it for the game, and switching back gives them back.
 # tty12 stays a text console, cleared, as the kernel ignores switches from
 # one in graphics mode
-vt=""
+vt="" kwin="" dark=""
 if systemctl is-active -q sway.service 2>/dev/null && command -v chvt >/dev/null; then
     vt=$(fgconsole 2>/dev/null)
     [ -z "$vt" ] || [ "$vt" = 12 ] && vt=1
     printf '\033[2J\033[H\033[?25l' > /dev/tty12 2>/dev/null
     chvt 12
-    # a blanked console turns the panels off under the game
-    echo 0 > /sys/class/graphics/fb0/blank 2>/dev/null
+elif systemctl is-active -q kwin.service 2>/dev/null; then
+    # ROCKNIX 20261208 on: kwin opens the panels itself, in no logind session,
+    # so a VT switch takes nothing from it and it stops for the game. Alone:
+    # the menu's unit needs it, and this script's unit goes with that one
+    kwin=1
+    systemctl stop --job-mode=ignore-requirements kwin.service
+    printf '\033[2J\033[H' > /dev/tty0 2>/dev/null
+    # a second panel kwin had nothing on has its light off
+    for b in /sys/class/backlight/*/bl_power; do
+        [ -f "$b" ] && [ "$(cat "$b")" != 0 ] && { dark="$dark $b"; echo 0 > "$b" 2>/dev/null; }
+    done
 fi
+# a blanked console turns the panels off under the game
+[ -n "$vt$kwin" ] && echo 0 > /sys/class/graphics/fb0/blank 2>/dev/null
 # spruceOS (Miyoo Flip) keeps two of the four cores offline to save battery;
 # wake them for the game and put them back as they were afterwards
 offline=""
@@ -92,4 +103,10 @@ if [ -n "$vt" ]; then
 fi
 [ -n "$es" ] && kill -CONT $es
 sudo -n systemctl restart oga_events >/dev/null 2>&1 &
+# the menu drew through the kwin that stopped, so it starts again after kwin,
+# which waits for kwin's panels. That stops this script's unit too, so last
+if [ -n "$kwin" ]; then
+    for b in $dark; do echo 4 > "$b" 2>/dev/null; done
+    systemd-run --no-block --collect sh -c 'systemctl start kwin.service; systemctl try-restart essway.service' >/dev/null 2>&1
+fi
 exit 0
