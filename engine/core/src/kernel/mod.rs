@@ -809,6 +809,17 @@ impl Kernel {
         self.reschedule_pending = true;
     }
 
+    /// ends a sleep early, the thread running again from tick, a service
+    /// answering a request it made the thread wait on.
+    pub fn wake_early(&mut self, id: ThreadId, tick: u64) {
+        let thread = &mut self.threads[id as usize];
+        if thread.status == ThreadStatus::Sleeping {
+            thread.wakeup_at = Some(tick);
+            self.timeout_at(tick);
+            self.reschedule_pending = true;
+        }
+    }
+
     /// ends a thread, which gives back every mutex it holds, all the way
     /// down, the way the console's kernel does. one held by a dead thread
     /// would block whoever waits on it next forever.

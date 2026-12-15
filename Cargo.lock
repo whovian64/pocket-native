@@ -4224,6 +4224,7 @@ dependencies = [
 name = "zakuro-core"
 version = "0.6.6"
 dependencies = [
+ "aes",
  "bitflags 2.13.2",
  "chrono",
  "env_logger",
