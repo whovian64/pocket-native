@@ -108,7 +108,7 @@ fn folder(kit: &Kit, id: &str) -> PathBuf {
 
 /// the child a card hands out through Download Play, decrypted into the
 /// work folder.
-fn child_of(game: &Path, work: &Path, keys: Option<&Keys>) -> Result<Option<PathBuf>, String> {
+pub fn child_of(game: &Path, work: &Path, keys: Option<&Keys>) -> Result<Option<PathBuf>, String> {
     let Some(cia) = child_cia(game)? else { return Ok(None) };
     let (packed, child) = (work.join("child.cia"), work.join("child.cci"));
     std::fs::write(&packed, cia).map_err(|e| format!("{}, {e}", packed.display()))?;

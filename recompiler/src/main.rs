@@ -25,6 +25,7 @@ usage, 3dsrecomp analyze <rom>
        3dsrecomp shaders <rom> [<dir> [precache [<title list> [<other titles' lists>...]]]]
        3dsrecomp learn <rom> <a run's shaders.txt> <title list>
        3dsrecomp decrypt <.cia or .3ds> <out.3ds> [--keys <aes_keys.txt>]
+       3dsrecomp child <.3ds> <work dir> [--keys <aes_keys.txt>]
        3dsrecomp kit <rom> <out> [--kit <dir>] [--work <dir>] [--keys <aes_keys.txt>] [--precache] [--game-only] [--prepare | --finish]
 
 build without a dir works in the cache and installs the library where
@@ -104,6 +105,17 @@ fn main() {
             if let Err(error) = keys.and_then(|keys| decrypt::decrypt(Path::new(game), Path::new(out), keys.as_ref())) {
                 eprintln!("{error}");
                 exit(1);
+            }
+        }
+        ["child", game, work] => {
+            let keys = options.keys.as_deref().map(decrypt::load_keys).transpose();
+            match keys.and_then(|keys| kit::child_of(Path::new(game), Path::new(work), keys.as_ref())) {
+                Ok(Some(child)) => println!("{}", child.display()),
+                Ok(None) => {}
+                Err(error) => {
+                    eprintln!("{error}");
+                    exit(1);
+                }
             }
         }
         ["kit", rom, out] => {
