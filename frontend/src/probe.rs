@@ -126,7 +126,14 @@ impl Probe {
             let hash = hasher.finish();
             self.looks[index] = (hash, self.looks[index].1 + u64::from(hash != self.looks[index].0));
         }
-        let _ = writeln!(self.seen, "{:016x} {:016x}", self.looks[0].0, self.looks[1].0);
+        let _ = write!(self.seen, "{:016x} {:016x}", self.looks[0].0, self.looks[1].0);
+        // ZAKURO_PROBE_WORDS=address,address adds the game's words there to each frame's line
+        for address in std::env::var("ZAKURO_PROBE_WORDS").unwrap_or_default().split(',').filter_map(|word| u32::from_str_radix(word.trim_start_matches("0x"), 16).ok()) {
+            let mut word = [0u8; 4];
+            system.memory.read_bytes_quiet(address, &mut word);
+            let _ = write!(self.seen, " {:08x}", u32::from_le_bytes(word));
+        }
+        let _ = writeln!(self.seen);
     }
 
     /// A for twenty frames out of forty, Start in place of every tenth.
