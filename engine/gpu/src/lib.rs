@@ -386,6 +386,8 @@ pub struct Gpu {
     /// hash to, and the last two bottom pictures', which tell a bottom
     /// screen standing still, and how many were skipped since one was drawn.
     picture_hash: u64,
+    /// lists of a picture drawing the top screen left out of its hash
+    unhashed: bool,
     bottom_hashes: [u64; 2],
     /// the hash at the last bottom picture's first draw, its first command
     /// list read whole by then.
@@ -514,6 +516,7 @@ impl Gpu {
             skipping: false,
             drawing: false,
             picture_hash: 0,
+            unhashed: false,
             bottom_hashes: [0, 1],
             bottom_first: 0,
             bottom_skipped: 0,
@@ -846,7 +849,9 @@ impl Gpu {
             }
         }
         if fast() && shown_on == Some(1) {
-            self.bottom_hashes = [self.picture_hash, self.bottom_hashes[0]];
+            // one partly hashed matches none
+            let hash = if self.unhashed { !self.bottom_hashes[0] } else { self.picture_hash };
+            self.bottom_hashes = [hash, self.bottom_hashes[0]];
             if self.skipping {
                 self.bottom_skipped += 1;
             } else {
@@ -855,7 +860,7 @@ impl Gpu {
                 self.bottom_pictures += 1;
             }
         }
-        self.picture_hash = 0;
+        (self.picture_hash, self.unhashed) = (0, false);
         if right_only || self.skipping && (screen || from_skipped) {
             if mid_top {
                 if let Some(mid) = self.mid.as_mut() {
@@ -1761,6 +1766,11 @@ impl Gpu {
     /// bottom screen skipping can still use it. four lanes at once.
     fn hash_words(&mut self, words: &[u32]) {
         if !fast() || !self.skip_bottom || self.both_screens {
+            return;
+        }
+        // a top screen picture's hash goes unused
+        if self.drawing && self.screens_drawn == 2 {
+            self.unhashed = true;
             return;
         }
         // two words a step
