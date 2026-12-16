@@ -1443,6 +1443,12 @@ pub(super) fn show(gl: GlRef, parts: Vec<Part>, frames: u32) -> Result<(), Strin
                         let _ = std::fs::write(path, ppm);
                     }
                 }
+                // held up by the GPU's last picture, as a flip queued behind it would hold a panel
+                thread_local! { static SHOWN: std::cell::Cell<Option<glow::Fence>> = const { std::cell::Cell::new(None) }; }
+                if let Some(old) = SHOWN.replace(gl.fence_sync(glow::SYNC_GPU_COMMANDS_COMPLETE, 0).ok()) {
+                    gl.client_wait_sync(old, glow::SYNC_FLUSH_COMMANDS_BIT, 1_000_000_000);
+                    gl.delete_sync(old);
+                }
                 return Ok(());
             }
             if let (Some(turn), Some(canvas)) = (turn, panel.canvas) {
