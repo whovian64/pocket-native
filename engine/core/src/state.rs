@@ -84,8 +84,9 @@ fn build() -> Option<u64> {
         // name it gives lives as long as the object
         let mut info: libc::Dl_info = unsafe { std::mem::zeroed() };
         if unsafe { libc::dladdr(build as *const libc::c_void, &mut info) } != 0 && !info.dli_fname.is_null() {
-            let name = unsafe { std::ffi::CStr::from_ptr(info.dli_fname) };
-            paths.push(std::path::PathBuf::from(name.to_string_lossy().into_owned()));
+            let name = unsafe { std::ffi::CStr::from_ptr(info.dli_fname) }.to_string_lossy().into_owned();
+            // a library loaded from inside an APK goes by the APK
+            paths.push(std::path::PathBuf::from(name.split_once("!/").map_or(name.as_str(), |(apk, _)| apk)));
         }
     }
     paths.extend(std::env::current_exe().ok());
