@@ -12,16 +12,16 @@ instead of emulated.
 [![Discord](https://img.shields.io/badge/Discord-join-5865F2?logo=discord&logoColor=white)](https://discord.gg/fZ7Q9hmWCd)
 [![Ko-fi](https://img.shields.io/badge/Ko--fi-support-FF5E5B?logo=ko-fi&logoColor=white)](https://ko-fi.com/whovian64)
 
-## New in 0.6.5
+## New in 0.7.0
 
-- **No Docker or Podman any more.** The kit builds games on your PC by
-  itself, on Windows or Linux, and on Windows on Arm laptops in my testing.
-- **Build games on your phone.** The Android app has a Build games page:
-  pick a folder with your games and it builds them right there (hardware
-  limitations may prevent your device from recompiling).
-- **Minecraft: New Nintendo 3DS Edition** has improved a lot.
-- Faster on Mali handhelds like the R36S, a few percent up to around 10 in
-  my testing, depending on the game.
+- **Play together.** Local wireless games play between Pocket Native
+  devices on the same Wi-Fi, Download Play included: Mario Kart 7, Smash,
+  Animal Crossing and Pokémon passersby in my testing.
+- **Save states**, three per game. They're experimental, so keep saving in
+  the game too.
+- **A real 60 fps** in Resident Evil: Revelations and Federation Force,
+  and 90 or 120 on screens that fast.
+- A new menu, layouts, filters, mods, cheats and amiibo.
 
 The full list is in the [release notes](https://github.com/whovian64/pocket-native/releases/latest).
 
@@ -258,6 +258,26 @@ fast ones can smear thin details. It's off by default.
 **Fast forward** has no buttons until you set some under **Controls >
 Shortcuts**. It runs the game at 2x, 3x, 4x or as fast as it goes, set
 under **Settings > Speed**, and the sound skips along with it.
+
+**Local wireless.** Games that play over the 3DS's local wireless play
+between Pocket Native devices on the same Wi-Fi, phones, handhelds and PCs
+mixed. Turn on **Local wireless** on the menu's **Multiplayer** page on
+each device, then host and join from the game's own menus like on a 3DS.
+The page lists everyone nearby running Pocket Native, with their game, and
+a player on another network (Tailscale, say) can be added by address.
+Everyone needs the same Pocket Native version.
+
+**Download Play.** When a game hosts Download Play, the others start
+**Download Play**, which the kit puts next to every game that has it (on
+Android it's always in the list), and join. The host sends its copy, and
+it's gone once the game ends. Copies only go between devices with the same
+kind of processor.
+
+**Save states** are experimental: keep saving in the game too. **State
+slot** picks one of three, **Save state** and **Load state** use it. A
+state loads only in the same game and Pocket Native version, and not with
+the second or third core on, during local wireless or with the keyboard
+open. Loading one doesn't take the game's own save file back with it.
 
 **Typing.** A game that asks for a name or other text opens a keyboard
 over the bottom screen, the game waiting under it: the d-pad and A type,
