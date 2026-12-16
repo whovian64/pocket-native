@@ -30,12 +30,12 @@ if ! "$engine" image inspect "$image" >/dev/null 2>&1; then
     "$engine" build -f "$repo/scripts/android/Containerfile" -t "$image" "$repo/scripts/android"
 fi
 mkdir -p "$out/.work-android"
-llvm=$(sed -n 's/.*String LLVM = "\(.*\)";/\1/p' "$repo/scripts/android/java/io/github/pocketnative/Builder.java")
-sum=$(sed -n 's/.*LLVM_SHA256 = "\(.*\)";/\1/p' "$repo/scripts/android/java/io/github/pocketnative/Builder.java")
+llvm=$(sed -n 's/.*String LLVM = "\(.*\)";/\1/p' "$repo/android/app/java/io/github/pocketnative/Builder.java")
+sum=$(sed -n 's/.*LLVM_SHA256 = "\(.*\)";/\1/p' "$repo/android/app/java/io/github/pocketnative/Builder.java")
 [ -n "${LLVM_PACK:-}" ] && [ -f "$LLVM_PACK" ] || { echo "LLVM_PACK names llvm-$llvm-android.tar.zst, which kit/build-llvm.sh android makes"; exit 2; }
 [ "$(sha256sum "$LLVM_PACK" | cut -c1-64)" = "$sum" ] || { echo "$LLVM_PACK isn't the compiler Builder.java expects (LLVM_SHA256)"; exit 2; }
 cp "$LLVM_PACK" "$out/.work-android/llvm-$llvm-android.tar.zst"
-drivers="$repo/scripts/android/java/io/github/pocketnative/Drivers.java"
+drivers="$repo/android/app/java/io/github/pocketnative/Drivers.java"
 turnip=$(sed -n 's/.*String TURNIP = "\(.*\)";/\1/p' "$drivers")
 sum=$(sed -n 's/.*TURNIP_SHA256 = "\(.*\)";/\1/p' "$drivers")
 [ -n "${TURNIP_PACK:-}" ] && [ -f "$TURNIP_PACK" ] || { echo "TURNIP_PACK names pocket-native-turnip-$turnip.zip, which kit/build-turnip.sh makes"; exit 2; }

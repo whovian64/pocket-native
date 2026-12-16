@@ -1047,7 +1047,7 @@ mod tests {
     /// the built-in Turnip as Drivers.java has it, which build.sh packs.
     #[test]
     fn the_built_in_turnip_is_the_apps() {
-        let java = std::fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("../scripts/android/java/io/github/pocketnative/Drivers.java")).unwrap();
+        let java = std::fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("../android/app/java/io/github/pocketnative/Drivers.java")).unwrap();
         assert!(java.contains(&format!("String BUILT_IN = \"{BUILT_IN}\";")) && java.contains(&format!("String TURNIP = \"{TURNIP}\";")));
     }
 

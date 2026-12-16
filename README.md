@@ -404,10 +404,10 @@ is tried again in Docker Desktop, if it's running.
 | `engine/gpu/src/raster/gles/` | Its parts: the GLSL (`sources.rs`), building programs and the compiler threads (`programs.rs`), getting pictures onto the panels (`display.rs`) |
 | `recompiler/` | 3dsrecomp, which turns a game's code into ARM64 and C, and the kit's build (`kit.rs`, `compile.rs`) |
 | `frontend/` | The `pocket-native` program: panel, input, sound, menu, probe |
-| `android/` | The Android app's native side, the build on the phone included |
+| `android/` | The Android app: its Java (`app/java`, the launcher's pages in `Launcher.java`, the game in `Game.java`), pictures and manifest (`app/`), and its native side (`src/`), the build on the phone included |
 | `kit/` | The kit's window |
 | `titles/<title id>/` | Per-game profiles, shader lists and hand-written code overrides |
-| `scripts/` | The kit's build scripts (`build.sh`, `build.ps1`, `container/`), the Android build (`android/`) and what runs on the handheld (`device/`) |
+| `scripts/` | The kit's build scripts (`build.sh`, `build.ps1`, `container/`), the scripts that build the APK (`android/`) and what runs on the handheld (`device/`) |
 | `tools/` | Build helpers: title IDs, `.cia` and `.3ds` decryption, the system font, licenses |
 
 Pocket Native builds and runs on a Linux PC too, with Mesa's OpenGL ES:

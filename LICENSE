@@ -26,7 +26,7 @@ SOFTWARE.
 The Pocket Native logos are not under the MIT License above.
 
 The Pocket Native logo and icon, in every form and size (the files in
-assets/logo/ and scripts/android/res/mipmap-*/, and the same pictures built
+assets/logo/ and android/app/res/mipmap-*/, and the same pictures built
 into the kit, the engine, the Android app and the AppImage), are
 Copyright (c) 2026 whovian. All rights reserved.
 
