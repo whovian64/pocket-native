@@ -30,6 +30,9 @@ public final class SecondScreen implements SurfaceHolder.Callback, View.OnTouchL
     /** kept so that it is not collected while it shows. */
     private static Presentation shown;
 
+    /** the display it was asked for, so that it can come back after a stop. */
+    private static Display wanted;
+
     /**
      * shows the screen on the first display that is not the activity's, from
      * the activity's own thread, and says whether there was such a display.
@@ -47,11 +50,40 @@ public final class SecondScreen implements SurfaceHolder.Callback, View.OnTouchL
         if (other == null) {
             return false;
         }
-        final Display target = other;
-        Log.i("PocketNative", "second screen on display " + target.getDisplayId() + ", " + target.getName());
+        Log.i("PocketNative", "second screen on display " + other.getDisplayId() + ", " + other.getName());
+        wanted = other;
+        open(activity);
+        return true;
+    }
+
+    /** the activity went to the background: the window goes, its surface with it. */
+    public static void hide(Activity activity) {
         activity.runOnUiThread(new Runnable() {
             @Override
             public void run() {
+                if (shown != null) {
+                    shown.dismiss();
+                    shown = null;
+                }
+            }
+        });
+    }
+
+    /** the activity is back: the window comes up again if it was asked for. */
+    public static void back(Activity activity) {
+        if (wanted != null) {
+            open(activity);
+        }
+    }
+
+    private static void open(final Activity activity) {
+        final Display target = wanted;
+        activity.runOnUiThread(new Runnable() {
+            @Override
+            public void run() {
+                if (shown != null) {
+                    return;
+                }
                 Presentation presentation = new Presentation(activity, target);
                 SurfaceView view = new SurfaceView(presentation.getContext());
                 SecondScreen screen = new SecondScreen();
@@ -77,7 +109,6 @@ public final class SecondScreen implements SurfaceHolder.Callback, View.OnTouchL
                 }
             }
         });
-        return true;
     }
 
     @Override

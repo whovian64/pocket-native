@@ -55,6 +55,18 @@ public final class Game extends NativeActivity {
     }
 
     @Override
+    protected void onStop() {
+        SecondScreen.hide(this);
+        super.onStop();
+    }
+
+    @Override
+    protected void onStart() {
+        super.onStart();
+        SecondScreen.back(this);
+    }
+
+    @Override
     public void onWindowFocusChanged(boolean focused) {
         super.onWindowFocusChanged(focused);
         if (focused) {
