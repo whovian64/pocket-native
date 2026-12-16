@@ -143,8 +143,8 @@ If something comes out wrong, these go in `run.sh` next to the other
 | `ZAKURO_TOUCH_BOTTOM=...` | Names the bottom panel's touch screen by its place in `/sys` (`fe5e0000.i2c` by default) |
 | `ZAKURO_TOUCH_FLIP=x`, `y` or `xy` | Mirrors the touch screens, for touches landing on the wrong side |
 
-The game's log is `log.txt` in its `data` folder: please add it to a
-report.
+The game's log is `log.txt` in its saves folder, `saves/<title id>/`:
+please add it to a report.
 
 ## Controls
 
@@ -290,26 +290,26 @@ screen with both small ones beside it. Custom is experimental: **Edit
 layout** moves and resizes both screens, by touch or with the buttons, for
 the way the device is held then.
 
-**Filters.** LCD grid and Scanlines are built in. Your own go in a `filters`
-folder beside `games`, in folders as their packs come: RetroArch's presets
+**Filters.** LCD grid and Scanlines are built in. Your own go in the
+`filters` folder in `Pocket Native`, in folders as their packs come: RetroArch's presets
 and shaders (`.glslp`, `.slangp`, `.glsl`, `.slang`) and the one file shaders
 of Dolphin, Citra and Azahar. In the Android app, Import filters is under
 Settings > Display. Not every shader works on OpenGL ES, the menu says "Not
 supported" for one that doesn't, and big presets are too slow for handhelds.
 A filter that takes a game down at the start is off the next time.
 
-**Texture packs.** A Citra or Azahar texture pack goes in a `textures`
-folder in the game's `data` folder, next to its `log.txt`: what the pack
-puts in `load/textures/<title id>/`, its PNGs and `pack.json`. Only PNG
+**Texture packs.** A Citra or Azahar texture pack goes in
+`textures/<title id>/` in `Pocket Native`: what the pack puts in
+`load/textures/<title id>/`, its PNGs and `pack.json`. Only PNG
 pictures load for now, not DDS or KTX. It needs
 the GPU drawing, and its pictures take memory, so a big pack may be too
-much for a handheld with 1 GB. On Android the game's folder is in the
+much for a handheld with 1 GB. On Android these folders are in the
 app's own storage, out of a file manager's reach: Import texture pack on
 the game's page picks that folder.
 
 **Mods.** A Luma3DS or Citra mod, a fan translation say, goes in a folder
-of its own in a `mods` folder in the game's folder:
-`games/<title id>/mods/<any name>/`, with the mod's `romfs` folder inside.
+of its own in the game's mods folder:
+`mods/<title id>/<any name>/`, with the mod's `romfs` folder inside.
 A mod laid out for Luma (`luma/titles/<title id>/romfs`) should work as it
 is. The game reads the mod's files in place of its own, the names matched
 whatever their case like on the console's SD card, and nothing gets
@@ -334,23 +334,23 @@ Keep it beside the patch, the mod needs it. Their code always runs
 interpreted, a rebuild doesn't change that. If a mod comes in a folder
 per version of the game, copy only the one for yours.
 
-**amiibo.** Dumps of your own amiibo, the `.bin` files, go in an `amiibo`
-folder beside `games` (`pocket-native/amiibo/`), or Import amiibo on the
+**amiibo.** Dumps of your own amiibo, the `.bin` files, go in the `amiibo`
+folder in `Pocket Native`, or Import amiibo on the
 Android app's game page. **This game > amiibo** puts one on the reader
 while the game runs. The dump is read without keys, so it shows up as
 registered to your name, and what a game saves on it is kept in
 `amiibo/data/` rather than written into your dump.
 
 **Cheats.** Cheats are kept the way Citra and Azahar keep them: one file
-per game named after its title id, `cheats/<title id>.txt` in the game's
-folder, with Gateway (Action Replay) codes and a `*citra_enabled` line on
-the ones that are on, so the same file should work in either. To add
-some, put Citra's or Azahar's file for the game, or their whole `cheats`
-folder, in a `cheats` folder beside `games` (`pocket-native/cheats/` on a
-Linux handheld), then pick **This game > Cheats > Import cheats**. It
-adds the ones the game doesn't have yet and leaves the rest, on or off,
-as they are. A `cheats.txt` put in the game's folder is taken in when
-the game starts. Codes that write into the game's own code work right
+per game named after its title id, `cheats/<title id>.txt` in
+`Pocket Native`, with Gateway (Action Replay) codes and a `*citra_enabled`
+line on the ones that are on, so the same file should work in either, and
+Citra's whole `cheats` folder can go there as it is. To add some to a game
+that has cheats already, put Citra's or Azahar's file for the game there,
+then pick **This game > Cheats > Import cheats**. It adds the ones the game
+doesn't have yet and leaves the rest, on or off, as they are. A
+`cheats.txt` put in the game's saves folder is taken in when the game
+starts. Codes that write into the game's own code work right
 away too, also ones under a condition, like a button held. Only games
 built with 0.6.6 or before need one rebuild first; the menu marks those
 codes there.
@@ -431,7 +431,7 @@ are only for my releases and forks I've approved, see the end of
 [LICENSE](LICENSE). The menu font is under the SIL
 Open Font License, see [assets/fonts/OFL.txt](assets/fonts/OFL.txt).
 Every build also puts `LICENSE`, `CREDITS.md`, `OFL.txt` and
-`THIRD_PARTY_LICENSES.txt` in `Pocket Native/pocket-native`.
+`THIRD_PARTY_LICENSES.txt` in `Pocket Native/engine`.
 
 Pocket Native is not affiliated with or endorsed by Nintendo. Nintendo
 3DS and the game names are trademarks of their owners.
