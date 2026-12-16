@@ -23,7 +23,7 @@ fn shelf() -> MutexGuard<'static, Shelf> {
 }
 
 /// the amiibo folder among the folders.
-pub fn load(folders: &zakuro_core::layout::Layout) {
+pub fn load(folders: &zakuro_core::folders::Folders) {
     shelf().folder = Some(std::path::absolute(folders.amiibo()).unwrap_or_else(|_| folders.amiibo()));
 }
 
@@ -88,7 +88,7 @@ mod tests {
         std::fs::write(folder.join("notes.txt"), [0u8; 540]).unwrap();
         std::fs::write(folder.join("half.bin"), [0u8; 100]).unwrap();
 
-        load(&zakuro_core::layout::Layout::new(&root));
+        load(&zakuro_core::folders::Folders::new(&root));
         assert_eq!(label(), "None");
         let mut seen = Vec::new();
         for _ in 0..3 {

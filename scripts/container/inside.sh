@@ -51,7 +51,7 @@ case "${rom,,}" in
 esac
 id=$(python3 tools/title_id.py "$game")
 name=$(sed -n '/^name = "/{s/^name = "\(.*\)"$/\1/p;q}' "titles/$id/profile.toml" 2>/dev/null || true)
-# the folders as recompiler/abi/src/layout.rs lays them out, a Download Play
+# the folders as recompiler/abi/src/folders.rs lays them out, a Download Play
 # child in Download Play's folder, which starts it
 top="/out/Pocket Native"
 folder="$top/games/$id"

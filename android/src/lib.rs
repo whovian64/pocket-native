@@ -5,7 +5,7 @@
 //!
 //! The launcher names the game's build folder in the intent's "game" extra,
 //! its sysdata/ and vertex/, and the folder on shared storage it is in, laid
-//! out as recompiler/abi/src/layout.rs says, in "root": the ROM in roms/, the
+//! out as recompiler/abi/src/folders.rs says, in "root": the ROM in roms/, the
 //! saves and the log in saves/<title id>/. The game's code is code/<title id>.so in the app's own
 //! storage, the one place Android loads code from, and the profiles,
 //! settings and the shader cache are beside it.
@@ -32,7 +32,7 @@ use android_activity::input::{Axis, InputEvent, KeyAction, Keycode, MotionAction
 use android_activity::{AndroidApp, InputStatus, MainEvent, PollEvent};
 use jni::objects::{JClass, JObject, JObjectArray, JString, JValue};
 use jni::sys::{jboolean, jfloat, jint, JNI_TRUE};
-use recomp3ds::abi::layout::Layout;
+use recomp3ds::abi::folders::Folders;
 use jni::{JNIEnv, JavaVM, NativeMethod};
 
 use pocket_native::input::{self, Pad, A, B, DOWN, FN, L1, L2, L3, LEFT, R1, R2, R3, RIGHT, SELECT, START, UP, X, Y};
@@ -47,7 +47,7 @@ const TOUCHSCREEN: u32 = 0x0000_1002;
 fn android_main(app: AndroidApp) {
     let own = app.internal_data_path().unwrap_or_else(|| PathBuf::from("/data/local/tmp/pocket-native"));
     let (folder, root) = match (extra(&app, "game"), extra(&app, "root")) {
-        (Ok(Some(folder)), Ok(Some(root))) => (PathBuf::from(folder), Layout::new(root)),
+        (Ok(Some(folder)), Ok(Some(root))) => (PathBuf::from(folder), Folders::new(root)),
         // started without a game, from a shortcut to this activity
         _ => std::process::exit(2),
     };
@@ -177,7 +177,7 @@ fn android_main(app: AndroidApp) {
 }
 
 /// the frontend's places and switches, as run.sh gives them on ArkOS.
-fn set_up(own: &Path, folder: &Path, root: &Layout, data: &Path) {
+fn set_up(own: &Path, folder: &Path, root: &Folders, data: &Path) {
     let _ = std::env::set_current_dir(folder);
     std::env::set_var("POCKET_NATIVE_LOG", data.join("log.txt"));
     std::env::set_var("ZAKURO_FAST", "1");

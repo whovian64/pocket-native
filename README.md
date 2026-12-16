@@ -400,14 +400,18 @@ is tried again in Docker Desktop, if it's running.
 | Path | What's in it |
 |---|---|
 | `engine/` | The Zakuro emulator: CPU, GPU, file systems, system services |
+| `engine/core/src/wireless.rs` | Local wireless between devices over UDP; the 3DS's side in `services/uds.rs`, Download Play's in `services/dlp.rs` |
+| `engine/core/src/state.rs` | Save states |
+| `engine/gpu/src/raster.rs` | The software renderer, its vertices, textures and pixels in `raster/` |
 | `engine/gpu/src/raster/gles.rs` | The OpenGL ES renderer: surfaces, textures, draws and transfers |
 | `engine/gpu/src/raster/gles/` | Its parts: the GLSL (`sources.rs`), building programs and the compiler threads (`programs.rs`), getting pictures onto the panels (`display.rs`) |
 | `recompiler/` | 3dsrecomp, which turns a game's code into ARM64 and C, and the kit's build (`kit.rs`, `compile.rs`) |
-| `frontend/` | The `pocket-native` program: panel, input, sound, menu, probe |
+| `recompiler/abi/src/folders.rs` | Where everything goes in the `Pocket Native` folder; `recompiler/src/migrate.rs` moves a folder from before 0.7.0 into it |
+| `frontend/` | The `pocket-native` program: panel, input, sound, menu, probe, Download Play (`download_play.rs`), mods, cheats and filters |
 | `android/` | The Android app: its Java (`app/java`, the launcher's pages in `Launcher.java`, the game in `Game.java`), pictures and manifest (`app/`), and its native side (`src/`), the build on the phone included |
 | `kit/` | The kit's window |
 | `titles/<title id>/` | Per-game profiles, shader lists and hand-written code overrides |
-| `scripts/` | The kit's build scripts (`build.sh`, `build.ps1`, `container/`), the scripts that build the APK (`android/`) and what runs on the handheld (`device/`) |
+| `scripts/` | The kit's build scripts (`build.sh`, `build.ps1`, `container/`), the scripts that build the APK (`android/`) and what runs on the handheld (`device/`, `migrate.sh` moving a card from before 0.7.0) |
 | `tools/` | Build helpers: title IDs, `.cia` and `.3ds` decryption, the system font, licenses |
 
 Pocket Native builds and runs on a Linux PC too, with Mesa's OpenGL ES:

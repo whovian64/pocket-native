@@ -66,13 +66,13 @@ final class Cheats {
 
     /** a game's cheats as its next start takes them, its cheats.txt and the switches in. */
     static Cheats read(File game, Map<String, Boolean> switched) throws IOException {
-        File root = Layout.root(game);
+        File root = Folders.root(game);
         String id = game.getName();
-        Cheats cheats = new Cheats(Layout.cheats(root, id));
+        Cheats cheats = new Cheats(Folders.cheats(root, id));
         if (cheats.file.exists()) {
             cheats.load();
         }
-        cheats.before = new File(Layout.saves(root, id), "cheats.txt");
+        cheats.before = new File(Folders.saves(root, id), "cheats.txt");
         try {
             List<Cheat> list = parse(Files.readAllBytes(cheats.before.toPath()));
             if (!list.isEmpty()) {

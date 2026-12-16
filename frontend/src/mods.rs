@@ -5,7 +5,7 @@
 use std::path::PathBuf;
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
-use zakuro_core::layout::{self, Layout};
+use zakuro_core::folders::{self, Folders};
 use zakuro_core::mods::{child, code_patch, root};
 
 pub struct Mod {
@@ -25,8 +25,8 @@ pub struct Mods {
 
 impl Mods {
     /// the title's mods, in name order.
-    pub fn load(folders: &Layout, program_id: u64) -> Mods {
-        let folder = &folders.mods(&layout::id(program_id));
+    pub fn load(folders: &Folders, program_id: u64) -> Mods {
+        let folder = &folders.mods(&folders::id(program_id));
         let mut list: Vec<Mod> = std::fs::read_dir(folder)
             .into_iter()
             .flatten()
@@ -77,7 +77,7 @@ mod tests {
 
     #[test]
     fn mods_are_found_switched_and_laid_in_order() {
-        let top = Layout::new(std::env::temp_dir().join(format!("pn-mods-{}", std::process::id())));
+        let top = Folders::new(std::env::temp_dir().join(format!("pn-mods-{}", std::process::id())));
         let _ = std::fs::remove_dir_all(top.root());
         let folder = top.mods("0004000000055D00");
         std::fs::create_dir_all(folder.join("b translation").join("RomFS")).unwrap();

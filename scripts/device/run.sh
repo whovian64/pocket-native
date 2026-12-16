@@ -3,7 +3,7 @@
 # launcher scripts/build.sh puts in the Pocket Native folder this engine
 # folder is in, or from 3ds.sh with the ROM it was given. EmulationStation
 # waits, stopped, while the game runs, and the game starts again when its
-# menu's Reset asks for it. The folders are as recompiler/abi/src/layout.rs
+# menu's Reset asks for it. The folders are as recompiler/abi/src/folders.rs
 # lays them out.
 dir="$(cd "$(dirname "$0")" && pwd)"
 root="$(dirname "$dir")"

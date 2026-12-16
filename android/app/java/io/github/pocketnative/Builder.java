@@ -94,7 +94,7 @@ public final class Builder extends Service {
         precache = intent.getBooleanExtra("precache", true);
         // the storage new games go on, and the one each game built again is on
         File root = new File(intent.getStringExtra("root"));
-        File games = Layout.games(root);
+        File games = Folders.games(root);
         ArrayList<String> roots = intent.getStringArrayListExtra("roots");
         // without it the phone sleeps with its screen off and the build with it
         PowerManager.WakeLock awake = getSystemService(PowerManager.class).newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "pocketnative:build");
@@ -187,9 +187,9 @@ public final class Builder extends Service {
     /** a game built onto a root, a game built again from home, the root it is on. */
     private String run(Uri rom, String name, File tools, String keys, int jobs, File home, File root) {
         File work = new File(getNoBackupFilesDir(), "build");
-        File games = Layout.games(root);
+        File games = Folders.games(root);
         File out = new File(games, ".building");
-        File kit = new File(out, Layout.FOLDER);
+        File kit = new File(out, Folders.FOLDER);
         try {
             Launcher.deleteAll(work);
             Launcher.deleteAll(out);
@@ -204,8 +204,8 @@ public final class Builder extends Service {
                 game = new File(rom.getPath());
                 String id = game.getName().replaceFirst("\\.3ds$", "");
                 File[][] learned = home == null ? new File[0][] : new File[][] {
-                    {new File(Layout.game(home, id), "title.hints"), new File(Layout.game(kit, id), "title.hints")},
-                    {new File(Layout.saves(home, id), "shaders.txt"), new File(Layout.saves(kit, id), "shaders.txt")},
+                    {new File(Folders.game(home, id), "title.hints"), new File(Folders.game(kit, id), "title.hints")},
+                    {new File(Folders.saves(home, id), "shaders.txt"), new File(Folders.saves(kit, id), "shaders.txt")},
                 };
                 for (File[] pair : learned) {
                     if (pair[0].isFile()) {
@@ -253,13 +253,13 @@ public final class Builder extends Service {
                 note(error);
                 return error;
             }
-            File made = Layout.games(kit);
+            File made = Folders.games(kit);
             File[] built = made.listFiles((dir, file) -> !Launcher.DOWNLOAD_PLAY.equals(file));
-            if (built == null || built.length != 1 || !Layout.rom(kit, built[0].getName()).isFile()) {
+            if (built == null || built.length != 1 || !Folders.rom(kit, built[0].getName()).isFile()) {
                 return "the build left no game";
             }
             // what it hands out through Download Play, taken in as a game is
-            File[] children = Layout.game(kit, Launcher.DOWNLOAD_PLAY).listFiles(File::isDirectory);
+            File[] children = Folders.game(kit, Launcher.DOWNLOAD_PLAY).listFiles(File::isDirectory);
             for (File child : children == null ? new File[0] : children) {
                 if (!settle(kit, child, games)) {
                     note("could not move its Download Play child into place");
@@ -288,7 +288,7 @@ public final class Builder extends Service {
     private static boolean settle(File kit, File folder, File games) {
         File settled = new File(games, ".built-" + folder.getName());
         Launcher.deleteAll(settled);
-        return Layout.rom(kit, folder.getName()).renameTo(new File(folder, "game.3ds")) && folder.renameTo(settled);
+        return Folders.rom(kit, folder.getName()).renameTo(new File(folder, "game.3ds")) && folder.renameTo(settled);
     }
 
     /** the compiler the app came with, unpacked and checked the first time. */

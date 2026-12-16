@@ -28,7 +28,7 @@ command -v adb >/dev/null || { echo "adb is not installed (Android platform-tool
 adb get-state >/dev/null 2>&1 || { echo "no handheld over adb: plug it in with USB debugging on"; exit 1; }
 
 # every game's build folder the app has, on each storage volume, laid out as
-# recompiler/abi/src/layout.rs says
+# recompiler/abi/src/folders.rs says
 folders() {
     adb shell "for d in /storage/*/Android/data/$package/files/games/* /sdcard/Android/data/$package/files/games/*; do [ -f \"\${d%/games/*}/roms/\${d##*/}.3ds\" ] && echo \"\$d\"; done" 2>/dev/null | tr -d '\r' | awk '!seen[$0]++'
 }

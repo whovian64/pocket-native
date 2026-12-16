@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use zakuro_core::layout::{self, Layout};
+use zakuro_core::folders::{self, Folders};
 
 /// in a copy from a host, gone once its child ends. It says kept when the
 /// ROM in roms was there before the copy, which then stays.
@@ -33,10 +33,10 @@ pub struct Child {
 impl Child {
     /// the child id's, its code in its folder, or beside the code of the one
     /// running where the code lives apart from the games, as on Android.
-    pub fn of(folders: &Layout, recompiled: &Path, id: u64) -> Self {
-        let dir = folders.game(&layout::id(id));
+    pub fn of(folders: &Folders, recompiled: &Path, id: u64) -> Self {
+        let dir = folders.game(&folders::id(id));
         let code = if recompiled.file_name().is_some_and(|name| name == "title.so") { dir.join("title.so") } else { recompiled.with_file_name(format!("{id:016X}.so")) };
-        Child { rom: folders.rom(&layout::id(id)), dir, code }
+        Child { rom: folders.rom(&folders::id(id)), dir, code }
     }
 
     /// built here or copied, with its code there.
@@ -267,7 +267,7 @@ pub struct Host {
 impl Host {
     /// the devices nearby, the ones a copy may go to, and the child handed
     /// out the first time the game hosts.
-    pub fn update(&mut self, system: &zakuro_core::System, folders: &Layout) {
+    pub fn update(&mut self, system: &zakuro_core::System, folders: &Folders) {
         use zakuro_core::services::{dlp, uds};
         let Some(id) = dlp::hosting(system) else { return };
         *self.allowed.lock().unwrap() = uds::found(system).iter().map(|found| found.address.ip()).collect();
@@ -284,12 +284,12 @@ impl Host {
 
 /// a child copied from a host ended: the copy goes, its log kept in
 /// Download Play's saves.
-pub fn ended(folders: &Layout, id: u64, data: &Path, recompiled: &Path) {
+pub fn ended(folders: &Folders, id: u64, data: &Path, recompiled: &Path) {
     let child = Child::of(folders, recompiled, id);
-    if !layout::is_child(&layout::id(id)) || !child.dir.join(TEMPORARY).exists() {
+    if !folders::is_child(&folders::id(id)) || !child.dir.join(TEMPORARY).exists() {
         return;
     }
-    let kept = folders.saves(layout::DOWNLOAD_PLAY);
+    let kept = folders.saves(folders::DOWNLOAD_PLAY);
     let _ = std::fs::create_dir_all(&kept).and_then(|()| std::fs::copy(data.join("log.txt"), kept.join("child-log.txt")));
     forget(&child);
 }
@@ -324,7 +324,7 @@ pub fn forget(child: &Child) {
 }
 
 /// the copies a child that never ended left, and the ones cut short.
-pub fn sweep(folders: &Layout, recompiled: &Path) {
+pub fn sweep(folders: &Folders, recompiled: &Path) {
     let folder = folders.download_play();
     for entry in std::fs::read_dir(&folder).into_iter().flatten().flatten() {
         let path = entry.path();
@@ -332,7 +332,7 @@ pub fn sweep(folders: &Layout, recompiled: &Path) {
         if let Some(id) = name.strip_suffix(".part").and_then(|id| u64::from_str_radix(id, 16).ok()) {
             let _ = std::fs::remove_dir_all(&path);
             let _ = std::fs::remove_file(Child::of(folders, recompiled, id).code.with_extension("part"));
-        } else if let Some(id) = u64::from_str_radix(&name, 16).ok().filter(|&id| layout::is_child(&layout::id(id))) {
+        } else if let Some(id) = u64::from_str_radix(&name, 16).ok().filter(|&id| folders::is_child(&folders::id(id))) {
             forget(&Child::of(folders, recompiled, id));
         }
     }
@@ -357,7 +357,7 @@ mod tests {
     fn a_child_is_copied_to_one_nearby_and_goes_after() {
         let dir = std::env::temp_dir().join(format!("dlp-copy-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
-        let (host, joiner) = (Layout::new(dir.join("host")), Layout::new(dir.join("joiner")));
+        let (host, joiner) = (Folders::new(dir.join("host")), Folders::new(dir.join("joiner")));
         let id = 0x0004_0001_0003_0800;
         let child = Child::of(&host, &host.game("0004000000030800").join("title.so"), id);
         assert_eq!(child.dir, host.root().join("games").join("download-play").join("0004000100030800"));

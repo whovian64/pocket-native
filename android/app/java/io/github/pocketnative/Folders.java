@@ -13,13 +13,13 @@ import java.util.Set;
 
 /**
  * where things are in a storage's folder, the root, as
- * recompiler/abi/src/layout.rs names them: a game's build in games/<id>,
+ * recompiler/abi/src/folders.rs names them: a game's build in games/<id>,
  * Download Play's children in games/download-play/<id>, the ROM in
  * roms/<id>.3ds, and what playing made in saves/, mods/, cheats/ and
  * textures/, for an update to leave alone. the code stays in the app's
  * own code/<id>.so.
  */
-final class Layout {
+final class Folders {
     static final String ENGINE = "engine";
     static final String GAMES = "games";
     static final String ROMS = "roms";
@@ -29,7 +29,7 @@ final class Layout {
     static final String FOLDER = "Pocket Native";
     private static final String TAG = "PocketNative";
 
-    private Layout() {
+    private Folders() {
     }
 
     /** a title Download Play hands out. */

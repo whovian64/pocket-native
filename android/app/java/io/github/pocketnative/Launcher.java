@@ -78,7 +78,7 @@ import org.json.JSONObject;
  * GitHub. A game plays in Game, in a process of its own.
  *
  * Each storage's folder, on a removable card when there is one, else on
- * shared storage, is laid out as Layout names it: a game's build in
+ * shared storage, is laid out as Folders names it: a game's build in
  * games/<title id> (sysdata/, name.txt and icon.png from the game's own
  * banner), its ROM in roms/<title id>.3ds, its saves and log in
  * saves/<title id>, and its mods, cheats and texture pack beside them. Its
@@ -246,7 +246,7 @@ public final class Launcher extends Activity {
             setIntent(new Intent());
             // a game moved since the shortcut was made, found by its title id
             for (File volume : here(new File(game)) ? new ArrayList<File>() : volumes()) {
-                File moved = Layout.game(volume, new File(game).getName());
+                File moved = Folders.game(volume, new File(game).getName());
                 if (here(moved)) {
                     game = moved.getPath();
                     break;
@@ -411,7 +411,7 @@ public final class Launcher extends Activity {
                     File to = same != null && same.canWrite() ? same : volumes.get(0);
                     // the games here, and the ones a move cut short
                     java.util.Set<String> ids = new java.util.TreeSet<>();
-                    File[] folders = Layout.games(volume).listFiles();
+                    File[] folders = Folders.games(volume).listFiles();
                     for (File folder : folders == null ? new File[0] : folders) {
                         if (!folder.getName().startsWith(".") && here(folder)) {
                             ids.add(folder.getName());
@@ -441,10 +441,10 @@ public final class Launcher extends Activity {
 
     /** a game's parts on a root, what playing made, its ROM, and its build last, the one that lists it. */
     private static File[] parts(File root, String id) {
-        File[] played = Layout.played(root, id);
+        File[] played = Folders.played(root, id);
         File[] all = java.util.Arrays.copyOf(played, played.length + 2);
-        all[played.length] = Layout.rom(root, id);
-        all[played.length + 1] = Layout.game(root, id);
+        all[played.length] = Folders.rom(root, id);
+        all[played.length + 1] = Folders.game(root, id);
         return all;
     }
 
@@ -467,7 +467,7 @@ public final class Launcher extends Activity {
             boolean added = here[build].exists() && !placed.contains(inside(to, here[build]));
             for (int i = 0; i < here.length; i++) {
                 if (there[i].exists() && here[i].exists() && !placed.contains(inside(to, here[i])) && !(added && i >= rom)
-                        && !(there[i].isFile() && here[i].isFile() && Layout.same(there[i], here[i]))) {
+                        && !(there[i].isFile() && here[i].isFile() && Folders.same(there[i], here[i]))) {
                     return false;
                 }
             }
@@ -571,10 +571,10 @@ public final class Launcher extends Activity {
         return new File(new File(getFilesDir(), "code"), id + ".so");
     }
 
-    /** whether a game is here: its build, and its ROM where Layout keeps it. */
+    /** whether a game is here: its build, and its ROM where Folders keeps it. */
     private static boolean here(File game) {
-        File root = Layout.root(game);
-        return root != null && game.isDirectory() && Layout.rom(root, game.getName()).isFile();
+        File root = Folders.root(game);
+        return root != null && game.isDirectory() && Folders.rom(root, game.getName()).isFile();
     }
 
     /** the storages laid out as 0.7.0 lays them out in this process. */
@@ -599,7 +599,7 @@ public final class Launcher extends Activity {
                 continue;
             }
             try {
-                Layout.migrate(root);
+                Folders.migrate(root);
             } catch (RuntimeException error) {
                 android.util.Log.w("PocketNative", "layout: " + root, error);
             }
@@ -643,7 +643,7 @@ public final class Launcher extends Activity {
         }
         games.clear();
         for (File volume : volumes()) {
-            File[] folders = Layout.games(volume).listFiles();
+            File[] folders = Folders.games(volume).listFiles();
             if (folders == null) {
                 continue;
             }
@@ -661,7 +661,7 @@ public final class Launcher extends Activity {
         empty.setVisibility(games.isEmpty() ? View.VISIBLE : View.GONE);
         // Download Play, always there after the games, on the storage new games go on
         if (!volumes().isEmpty()) {
-            File shown = Layout.game(volumes().get(0), DOWNLOAD_PLAY);
+            File shown = Folders.game(volumes().get(0), DOWNLOAD_PLAY);
             shown.mkdirs();
             try (OutputStream out = new FileOutputStream(new File(shown, "name.txt"))) {
                 out.write("Download Play\n".getBytes(StandardCharsets.UTF_8));
@@ -817,7 +817,7 @@ public final class Launcher extends Activity {
     private void start(File folder, boolean fresh) {
         Intent intent = new Intent(this, Game.class);
         intent.putExtra("game", folder.getAbsolutePath());
-        intent.putExtra("root", Layout.root(folder).getAbsolutePath());
+        intent.putExtra("root", Folders.root(folder).getAbsolutePath());
         intent.putExtra("orientation", prefs().getString("orientation", "auto"));
         intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | (fresh ? Intent.FLAG_ACTIVITY_CLEAR_TASK : 0));
         ActivityOptions options = ActivityOptions.makeBasic();
@@ -1026,10 +1026,10 @@ public final class Launcher extends Activity {
                 .setMessage("The game and its saves go from this phone. To keep the saves, copy it to a handheld or a folder first.")
                 .setPositiveButton("Delete", (picked, button) -> {
                     // its build first, gone from the list, then its ROM and what playing made
-                    File root = Layout.root(game);
+                    File root = Folders.root(game);
                     deleteAll(game);
-                    deleteAll(Layout.rom(root, game.getName()));
-                    for (File part : Layout.played(root, game.getName())) {
+                    deleteAll(Folders.rom(root, game.getName()));
+                    for (File part : Folders.played(root, game.getName())) {
                         deleteAll(part);
                     }
                     shownGame = null;
@@ -1369,7 +1369,7 @@ public final class Launcher extends Activity {
 
     /** a game's own settings, settings.toml in its saves, which the menu in game sets. */
     private static File gameSettings(File game) {
-        return new File(Layout.saves(Layout.root(game), game.getName()), "settings.toml");
+        return new File(Folders.saves(Folders.root(game), game.getName()), "settings.toml");
     }
 
     /**
@@ -1381,7 +1381,7 @@ public final class Launcher extends Activity {
     private String locked(File game) {
         if (playing(game)) {
             return "Close the game to change its settings here. While it plays, they're in its menu, the Menu button or Back.";
-        } else if (gameSettings(game).exists() ? readGame(game) == null : picksRegion(Layout.rom(Layout.root(game), game.getName()))) {
+        } else if (gameSettings(game).exists() ? readGame(game) == null : picksRegion(Folders.rom(Folders.root(game), game.getName()))) {
             return gameSettings(game).exists() ? CANT : "Play it once first: it picks its console's region the first time it starts. Then its settings can be changed here.";
         }
         return null;
@@ -1520,7 +1520,7 @@ public final class Launcher extends Activity {
 
     /** where every game finds amiibo dumps, beside the games folder. */
     private static File amiibo(File game) {
-        return Layout.amiibo(Layout.root(game));
+        return Folders.amiibo(Folders.root(game));
     }
 
     /** picked amiibo dumps into the amiibo folder, the files the size of one. */
@@ -1555,12 +1555,12 @@ public final class Launcher extends Activity {
 
     /** where the engine looks for the game's texture pack. */
     private static File textures(File game) {
-        return Layout.textures(Layout.root(game), game.getName());
+        return Folders.textures(Folders.root(game), game.getName());
     }
 
     /** where the engine looks for the game's mods, a folder each. */
     private static File mods(File game) {
-        return Layout.mods(Layout.root(game), game.getName());
+        return Folders.mods(Folders.root(game), game.getName());
     }
 
     /** a mod turned on or off, or removed. */
@@ -1650,14 +1650,14 @@ public final class Launcher extends Activity {
     /** where imported filters go: the filters folder on the storage new games go on. */
     private File filters() {
         List<File> volumes = volumes();
-        return volumes.isEmpty() ? new File(new File(getFilesDir(), "config"), "filters") : Layout.filters(volumes.get(0));
+        return volumes.isEmpty() ? new File(new File(getFilesDir(), "config"), "filters") : Folders.filters(volumes.get(0));
     }
 
     /** the filters imported, on each storage and in config/filters from before, which games still read. */
     private List<File> importedFilters() {
         List<File> places = new ArrayList<>(), found = new ArrayList<>();
         for (File volume : volumes()) {
-            places.add(Layout.filters(volume));
+            places.add(Folders.filters(volume));
         }
         places.add(new File(new File(getFilesDir(), "config"), "filters"));
         for (File place : places) {
@@ -1718,7 +1718,7 @@ public final class Launcher extends Activity {
      */
     private String importSave(Uri tree, File game, Progress progress) throws IOException {
         String id = game.getName();
-        File data = Layout.saves(Layout.root(game), id), saves = new File(data, "user/savedata");
+        File data = Folders.saves(Folders.root(game), id), saves = new File(data, "user/savedata");
         if (!new File(saves, id + ".format").isFile()) {
             return "Start the game once and save, then import";
         }
@@ -2142,8 +2142,8 @@ public final class Launcher extends Activity {
         int cia = 0;
         for (int i = 0; i < romChecks.size(); i++) {
             if (romChecks.get(i).isChecked() && updating) {
-                File folder = rebuilding.get(i), root = Layout.root(folder);
-                uris.add(Uri.fromFile(Layout.rom(root, folder.getName())).toString());
+                File folder = rebuilding.get(i), root = Folders.root(folder);
+                uris.add(Uri.fromFile(Folders.rom(root, folder.getName())).toString());
                 names.add(name(folder));
                 roots.add(root.getAbsolutePath());
             } else if (romChecks.get(i).isChecked()) {
@@ -2285,7 +2285,7 @@ public final class Launcher extends Activity {
             synchronized (INCOMING) {
                 layOut();
                 for (File volume : volumes()) {
-                    File[] found = Layout.games(volume).listFiles((dir, name) -> name.startsWith(".built-"));
+                    File[] found = Folders.games(volume).listFiles((dir, name) -> name.startsWith(".built-"));
                     for (File folder : found == null ? new File[0] : found) {
                         if (waits(folder)) {
                             continue;
@@ -2310,7 +2310,7 @@ public final class Launcher extends Activity {
     private void takeBuilt() {
         List<File> built = new ArrayList<>();
         for (File volume : volumes()) {
-            File[] found = Layout.games(volume).listFiles((dir, name) -> name.startsWith(".built-"));
+            File[] found = Folders.games(volume).listFiles((dir, name) -> name.startsWith(".built-"));
             if (found != null) {
                 Collections.addAll(built, found);
             }
@@ -2565,8 +2565,8 @@ public final class Launcher extends Activity {
         for (Document document : here) {
             rom |= "game.3ds".equals(document.name);
             code |= "title.so".equals(document.name);
-            games = document.folder && Layout.GAMES.equals(document.name) ? document : games;
-            roms = document.folder && Layout.ROMS.equals(document.name) ? document : roms;
+            games = document.folder && Folders.GAMES.equals(document.name) ? document : games;
+            roms = document.folder && Folders.ROMS.equals(document.name) ? document : roms;
         }
         if (rom && code) {
             found.add(gameFiles(tree, here));
@@ -2641,14 +2641,14 @@ public final class Launcher extends Activity {
      */
     private String exportGame(Uri tree, File game, Progress progress) throws IOException {
         String id = game.getName();
-        File code = codeFor(id), root = Layout.root(game), rom = Layout.rom(root, id), saves = Layout.saves(root, id);
+        File code = codeFor(id), root = Folders.root(game), rom = Folders.rom(root, id), saves = Folders.saves(root, id);
         if (!here(game) || !code.isFile()) {
             throw new IOException("the game is not all there, build it again");
         }
         File engine = handheld(progress);
-        String top = folder(tree, DocumentsContract.getTreeDocumentId(tree), Layout.FOLDER);
-        putTree(tree, folder(tree, top, Layout.ENGINE), engine, null, progress);
-        String into = folder(tree, folder(tree, top, Layout.GAMES), id);
+        String top = folder(tree, DocumentsContract.getTreeDocumentId(tree), Folders.FOLDER);
+        putTree(tree, folder(tree, top, Folders.ENGINE), engine, null, progress);
+        String into = folder(tree, folder(tree, top, Folders.GAMES), id);
         put(tree, into, "title.so", new FileInputStream(code), code.length(), progress);
         // what the handheld reads, and of what playing made the saves, the
         // shaders it learned and its settings, not logs or this phone's leftovers
@@ -2659,9 +2659,9 @@ public final class Launcher extends Activity {
             }
         }
         putTree(tree, into, game, kept, progress);
-        put(tree, folder(tree, top, Layout.ROMS), id + ".3ds", new FileInputStream(rom), rom.length(), progress);
+        put(tree, folder(tree, top, Folders.ROMS), id + ".3ds", new FileInputStream(rom), rom.length(), progress);
         if (saves.isDirectory()) {
-            putTree(tree, folder(tree, folder(tree, top, Layout.SAVES), id), saves, java.util.Arrays.asList("user", "shaders.txt", "settings.toml"), progress);
+            putTree(tree, folder(tree, folder(tree, top, Folders.SAVES), id), saves, java.util.Arrays.asList("user", "shaders.txt", "settings.toml"), progress);
         }
         String named = name(game).replace(": ", " - ").replaceAll("[\\\\/:*?\"<>|'!$`]", "");
         byte[] launcher = ("#!/bin/bash\nd=\"$(dirname \"$0\")\"; [ -f \"$d/engine/run.sh\" ] || d=\"$d/Pocket Native\"\nexec \"$d/engine/run.sh\" " + id + "\n").getBytes(StandardCharsets.UTF_8);
@@ -2673,12 +2673,12 @@ public final class Launcher extends Activity {
     private File handheld(Progress progress) throws IOException {
         String version = version();
         File dir = new File(getFilesDir(), "handheld-" + version);
-        if (new File(dir, Layout.ENGINE + "/pocket-native").isFile()) {
-            return new File(dir, Layout.ENGINE);
+        if (new File(dir, Folders.ENGINE + "/pocket-native").isFile()) {
+            return new File(dir, Folders.ENGINE);
         }
         File part = new File(getFilesDir(), "handheld.part");
         deleteAll(part);
-        File engine = new File(part, Layout.ENGINE);
+        File engine = new File(part, Folders.ENGINE);
         String prefix = "pocket-native-kit-" + version + "/";
         HttpURLConnection connection = (HttpURLConnection) new URL("https://github.com/whovian64/pocket-native/releases/download/v" + version + "/pocket-native-kit-" + version + ".zip").openConnection();
         if (connection.getResponseCode() != HttpURLConnection.HTTP_OK) {
@@ -2704,7 +2704,7 @@ public final class Launcher extends Activity {
             deleteAll(part);
             throw new IOException("the kit for handhelds came without Pocket Native");
         }
-        return new File(dir, Layout.ENGINE);
+        return new File(dir, Folders.ENGINE);
     }
 
     /** a folder's document in a picked tree, made when it isn't there. */
@@ -2800,7 +2800,7 @@ public final class Launcher extends Activity {
                 if (("/" + entry.getName()).contains("/" + DOWNLOAD_PLAY + "/")) {
                     continue;
                 }
-                if ("game.3ds".equals(name) || name.matches("[0-9A-Fa-f]{16}\\.3ds") && !Layout.isChild(name)) {
+                if ("game.3ds".equals(name) || name.matches("[0-9A-Fa-f]{16}\\.3ds") && !Folders.isChild(name)) {
                     copy(zip, new File(incoming, "game.3ds"), name, entry.getSize(), progress);
                     rom = true;
                 } else if ("title.so".equals(name)) {
@@ -2840,7 +2840,7 @@ public final class Launcher extends Activity {
                 return adding.run();
             } catch (IOException error) {
                 for (File volume : volumes()) {
-                    deleteAll(new File(Layout.games(volume), ".incoming"));
+                    deleteAll(new File(Folders.games(volume), ".incoming"));
                 }
                 throw error;
             }
@@ -2856,7 +2856,7 @@ public final class Launcher extends Activity {
         if (volumes.isEmpty()) {
             throw new IOException("no storage to put it on");
         }
-        File folder = new File(Layout.games(volumes.get(0)), ".incoming");
+        File folder = new File(Folders.games(volumes.get(0)), ".incoming");
         deleteAll(folder);
         if (!folder.mkdirs()) {
             throw new IOException("could not make " + folder);
@@ -2868,8 +2868,8 @@ public final class Launcher extends Activity {
     private File elsewhere(File folder) throws IOException {
         String id = titleId(new File(folder, "game.3ds"));
         for (File volume : volumes()) {
-            File there = Layout.game(volume, id);
-            if (!volume.equals(Layout.root(folder)) && here(there)) {
+            File there = Folders.game(volume, id);
+            if (!volume.equals(Folders.root(folder)) && here(there)) {
                 return there;
             }
         }
@@ -2920,16 +2920,16 @@ public final class Launcher extends Activity {
         copied.delete();
         File rom = new File(incoming, "game.3ds");
         banner(rom, incoming);
-        File root = Layout.root(incoming), folder = Layout.game(root, id);
+        File root = Folders.root(incoming), folder = Folders.game(root, id);
         // a Download Play child, in Download Play's folder
-        if (Layout.isChild(id)) {
-            File shown = Layout.game(root, DOWNLOAD_PLAY);
+        if (Folders.isChild(id)) {
+            File shown = Folders.game(root, DOWNLOAD_PLAY);
             shown.mkdirs();
             try (OutputStream out = new FileOutputStream(new File(shown, "name.txt"))) {
                 out.write("Download Play\n".getBytes(StandardCharsets.UTF_8));
             }
         }
-        File roms = Layout.rom(root, id);
+        File roms = Folders.rom(root, id);
         roms.getParentFile().mkdirs();
         if (folder.isDirectory()) {
             // a game added again: its ROM and build replaced, what playing made stays
@@ -2962,7 +2962,7 @@ public final class Launcher extends Activity {
                     place(child, new File(incoming, child.getName()), null);
                 }
             }
-            File[] there = Layout.played(Layout.root(old), id), here = Layout.played(root, id);
+            File[] there = Folders.played(Folders.root(old), id), here = Folders.played(root, id);
             for (int i = 0; i < there.length; i++) {
                 if (there[i].exists() && !here[i].exists()) {
                     File whole = new File(here[i].getParentFile(), "." + here[i].getName() + ".part");
@@ -2983,7 +2983,7 @@ public final class Launcher extends Activity {
         }
         if (old != null) {
             deleteAll(old);
-            Layout.rom(Layout.root(old), id).delete();
+            Folders.rom(Folders.root(old), id).delete();
             for (File gone : taken) {
                 deleteAll(gone);
             }
@@ -3821,7 +3821,7 @@ public final class Launcher extends Activity {
             // each game's saves, Download Play's and its children's among them
             File last = null;
             for (File volume : volumes()) {
-                File[] folders = new File(volume, Layout.SAVES).listFiles();
+                File[] folders = new File(volume, Folders.SAVES).listFiles();
                 for (File folder : folders == null ? new File[0] : folders) {
                     if (new File(folder, "log.txt").lastModified() > (last == null ? 0 : new File(last, "log.txt").lastModified())) {
                         last = folder;

@@ -8,7 +8,7 @@
 
 pub mod cheats;
 pub mod found;
-pub mod layout;
+pub mod folders;
 pub mod live;
 pub mod mods;
 

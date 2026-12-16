@@ -5,7 +5,7 @@
 
 use std::path::{Path, PathBuf};
 
-use crate::abi::layout::{self, Layout, DOWNLOAD_PLAY};
+use crate::abi::folders::{self, Folders, DOWNLOAD_PLAY};
 use crate::build::{self, Event};
 use crate::decrypt::{self, Keys};
 
@@ -78,7 +78,7 @@ fn build(kit: &Kit, events: &(dyn Fn(Event) + Sync)) -> Result<(), String> {
     // what the game hands out through Download Play, built after it as a
     // game of its own
     let keys = kit.keys.map(decrypt::load_keys).transpose()?;
-    let child = if layout::is_child(&prepared.id) { Ok(None) } else { child_of(&prepared.game, kit.work, keys.as_ref()) };
+    let child = if folders::is_child(&prepared.id) { Ok(None) } else { child_of(&prepared.game, kit.work, keys.as_ref()) };
     finish(kit, &prepared, events)?;
     match child {
         Ok(Some(child)) => {
@@ -97,13 +97,13 @@ fn build(kit: &Kit, events: &(dyn Fn(Event) + Sync)) -> Result<(), String> {
 /// an output folder's Pocket Native folder from before 0.7.0 moved into
 /// the layout of now.
 pub fn migrate(out: &Path, say: &dyn Fn(String)) {
-    crate::migrate::migrate(&out.join(layout::FOLDER), say);
+    crate::migrate::migrate(&out.join(folders::FOLDER), say);
 }
 
 impl Kit<'_> {
     /// the card's Pocket Native folder in the output folder.
-    pub fn layout(&self) -> Layout {
-        Layout::new(self.out.join(layout::FOLDER))
+    pub fn folders(&self) -> Folders {
+        Folders::new(self.out.join(folders::FOLDER))
     }
 }
 
@@ -205,13 +205,13 @@ pub fn prepare(kit: &Kit, events: &(dyn Fn(Event) + Sync)) -> Result<Prepared, S
     let name = std::fs::read_to_string(kit.kit.join("titles").join(&id).join("profile.toml"))
         .ok()
         .and_then(|profile| profile.lines().find_map(|line| line.strip_prefix("name = \"")?.strip_suffix('"').map(str::to_owned)));
-    let unnamed = if layout::is_child(&id) { "Download Play" } else { "(no profile yet)" };
+    let unnamed = if folders::is_child(&id) { "Download Play" } else { "(no profile yet)" };
     say(format!("== {id} {}", name.as_deref().unwrap_or(unnamed)));
 
     say("== recompiling the game for the handheld".to_owned());
     // the places the handheld ran the interpreter at, for the build to take,
     // and none of this PC's own
-    let root = kit.layout();
+    let root = kit.folders();
     let played = root.game(&id).join("title.hints");
     std::env::set_var("RECOMP_HINTS", &played);
     if std::fs::metadata(&played).is_ok_and(|meta| meta.len() > 0) {
@@ -237,7 +237,7 @@ pub fn finish(kit: &Kit, prepared: &Prepared, events: &(dyn Fn(Event) + Sync)) -
     let say = |text: String| events(Event::Note(text));
     let (game, id) = (&prepared.game, &prepared.id);
     let keys = kit.keys.map(decrypt::load_keys).transpose()?;
-    let root = kit.layout();
+    let root = kit.folders();
     let top = root.root();
     let engine = root.engine();
     let games = root.game(id);
@@ -325,11 +325,11 @@ pub fn finish(kit: &Kit, prepared: &Prepared, events: &(dyn Fn(Event) + Sync)) -
     let shown = root.download_play();
     std::fs::create_dir_all(&shown).and_then(|()| std::fs::write(shown.join("name.txt"), "Download Play\n")).map_err(|e| at(&shown, e))?;
     let mut launchers = vec![("Download Play".to_owned(), DOWNLOAD_PLAY.to_owned())];
-    if !layout::is_child(id) {
+    if !folders::is_child(id) {
         launchers.insert(0, (named, id.clone()));
     }
     for (named, target) in launchers {
-        let script = layout::launcher(&target);
+        let script = folders::launcher(&target);
         // two games of one name, a USA and a European copy, each keep their own
         let mut launcher = top.join(format!("{named}.sh"));
         if std::fs::read(&launcher).is_ok_and(|other| !String::from_utf8_lossy(&other).contains(&format!("run.sh\" {target}\n"))) {
@@ -845,7 +845,7 @@ fn mii_parts(data: &[u8]) -> Option<Vec<u8>> {
 /// a game that carries them (Animal Crossing: New Leaf does) or Nintendo's
 /// servers with the keys' common key, kept in work for the builds after,
 /// else Azahar's placeholder.
-fn mii_parts_everywhere(kit: &Kit, keys: Option<&Keys>, recomp: &Path, root: &Layout, say: &dyn Fn(String)) -> Result<(), String> {
+fn mii_parts_everywhere(kit: &Kit, keys: Option<&Keys>, recomp: &Path, root: &Folders, say: &dyn Fn(String)) -> Result<(), String> {
     let write = |path: &Path, data: &[u8]| std::fs::write(path, data).map_err(|e| format!("{}, {e}", path.display()));
     let kept = kit.work.join("mii_parts.dat");
     let own = ["CFL_Res.dat", "00000000.app.romfs"].iter().filter_map(|name| std::fs::read(kit.kit.join(name)).ok()).find_map(|data| mii_parts(&data));
@@ -989,8 +989,8 @@ mod tests {
         std::fs::remove_dir_all(&dir).unwrap();
         let none = Path::new("/out");
         let kit = Kit { rom: none, out: none, kit: none, work: none, precache: false, keys: None, game_only: true, fetch: None };
-        assert_eq!(kit.layout().game("0004000100012300"), Path::new("/out/Pocket Native/games/download-play/0004000100012300"));
-        assert_eq!(kit.layout().game("0004000000012300"), Path::new("/out/Pocket Native/games/0004000000012300"));
+        assert_eq!(kit.folders().game("0004000100012300"), Path::new("/out/Pocket Native/games/download-play/0004000100012300"));
+        assert_eq!(kit.folders().game("0004000000012300"), Path::new("/out/Pocket Native/games/0004000000012300"));
     }
 
     /// the console's Mii parts go to every game's sysdata, Download Play's
@@ -1008,7 +1008,7 @@ mod tests {
         parts.resize(0x100, 7);
         std::fs::write(dir.join("kit").join("CFL_Res.dat"), &parts).unwrap();
         let kit = Kit { rom: &dir, out: &dir.join("out"), kit: &dir.join("kit"), work: &dir.join("work"), precache: false, keys: None, game_only: false, fetch: None };
-        mii_parts_everywhere(&kit, None, &dir, &kit.layout(), &|_| {}).unwrap();
+        mii_parts_everywhere(&kit, None, &dir, &kit.folders(), &|_| {}).unwrap();
         assert_eq!(std::fs::read(game.join("CFL_Res.dat")).unwrap(), parts);
         assert_eq!(std::fs::read(child.join("CFL_Res.dat")).unwrap(), parts);
         let _ = std::fs::remove_dir_all(&dir);

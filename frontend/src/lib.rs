@@ -4,7 +4,7 @@
 //!
 //! ZAKURO_KMS=1 ZAKURO_ROOT="Pocket Native" ZAKURO_RECOMPILED=title.so pocket-native <rom>
 //!
-//! ZAKURO_ROOT is the folder whose layout recompiler/abi/src/layout.rs
+//! ZAKURO_ROOT is the folder whose layout recompiler/abi/src/folders.rs
 //! gives, the current one where it isn't set: the game's saves in
 //! saves/<title id> unless ZAKURO_DATA names another folder, its mods,
 //! cheats and texture pack, the amiibo and the filters.
@@ -47,7 +47,7 @@ use std::path::PathBuf;
 use std::sync::{mpsc, Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use zakuro_core::layout::Layout as Folders;
+use zakuro_core::folders::Folders;
 use zakuro_core::services::hid::{parse_input_script, scripted_input, InputState};
 use zakuro_core::{loader, Config, FrameOutcome, System};
 use zakuro_gpu::Overlay;
@@ -225,7 +225,7 @@ pub fn run(mut args: Vec<String>) {
     let download_play = std::path::Path::new(&path).is_dir();
     let folders = Folders::from_env().unwrap_or_else(|| Folders::new("."));
     // the game's id as its folders go by it
-    let id = if download_play { zakuro_core::layout::DOWNLOAD_PLAY.to_owned() } else { zakuro_core::layout::id(title_id_of(&path)) };
+    let id = if download_play { zakuro_core::folders::DOWNLOAD_PLAY.to_owned() } else { zakuro_core::folders::id(title_id_of(&path)) };
     let data = std::env::var_os("ZAKURO_DATA").map_or_else(|| folders.saves(&id), PathBuf::from);
     // a child Download Play started, where its host is
     let rebooted: Option<[u8; 16]> = std::fs::read(data.join("wireless-reboot")).ok().and_then(|info| info.try_into().ok());
@@ -934,7 +934,7 @@ pub fn run(mut args: Vec<String>) {
                 system.run_frame();
                 let state = dlp::download(&system);
                 if let (Download::Begun(info), Some(session)) = (state, &joined) {
-                    let next = zakuro_core::layout::id(session.child);
+                    let next = zakuro_core::folders::id(session.child);
                     let data = folders.saves(&next);
                     match std::fs::create_dir_all(&data).and_then(|()| std::fs::write(data.join("wireless-reboot"), info)).and_then(|()| std::fs::write(std::path::Path::new(&path).join("next"), next)) {
                         Ok(()) => {

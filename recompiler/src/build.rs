@@ -34,7 +34,7 @@ pub struct Options<'a> {
     pub overrides: Option<&'a Path>,
     /// the folder of the games, whose code mods and code cheats on for
     /// the title go into the code.
-    pub mods: Option<&'a abi::layout::Layout>,
+    pub mods: Option<&'a abi::folders::Folders>,
     /// set from elsewhere to stop it.
     pub cancel: Option<&'a AtomicBool>,
 }
@@ -53,12 +53,12 @@ pub fn generate(
     rom: &Path,
     pick: impl FnOnce(&Title) -> PathBuf,
     overrides: Option<&Path>,
-    mods: Option<&abi::layout::Layout>,
+    mods: Option<&abi::folders::Folders>,
     events: &(dyn Fn(Event) + Sync),
 ) -> Result<Generated, String> {
     let mut title = Title::load(rom).map_err(|error| format!("could not load {}, {error}", rom.display()))?;
     let patch = match mods {
-        Some(layout) => code_mods(&mut title, layout, events)?,
+        Some(folders) => code_mods(&mut title, folders, events)?,
         None => None,
     };
     let mut programs = crate::programs(&title).map_err(|error| format!("could not read the code, {error}"))?;
@@ -159,11 +159,11 @@ pub fn generate(
 /// puts the game's code mods and code cheats on into the title's code,
 /// giving their stamp and the patch of what they changed, none when there
 /// are none.
-pub fn code_mods(title: &mut Title, layout: &abi::layout::Layout, events: &(dyn Fn(Event) + Sync)) -> Result<Option<(u64, Vec<u8>)>, String> {
+pub fn code_mods(title: &mut Title, folders: &abi::folders::Folders, events: &(dyn Fn(Event) + Sync)) -> Result<Option<(u64, Vec<u8>)>, String> {
     let text = title.exheader.text;
     let text = text.address..text.address + text.num_pages * 0x1000;
     let original = title.code().map_err(|error| format!("could not read the code, {error}"))?;
-    let mut mods = abi::mods::CodeMods::find(layout, title.program_id(), &text, &original)?;
+    let mut mods = abi::mods::CodeMods::find(folders, title.program_id(), &text, &original)?;
     for name in &mods.lost {
         events(Event::Note(format!("{name} doesn't fit this version of the game, it is built without it")));
     }
@@ -347,7 +347,7 @@ mod tests {
     fn code_mods_are_translated_and_carried() {
         let dir = std::env::temp_dir().join(format!("recomp-build-mods-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
-        let folder = abi::layout::Layout::new(dir.join("Pocket Native"));
+        let folder = abi::folders::Folders::new(dir.join("Pocket Native"));
         std::fs::create_dir_all(folder.mods("0004000000055D00").join("one")).unwrap();
         std::fs::create_dir_all(folder.cheats_folder()).unwrap();
         let rom = dir.join("game.cxi");

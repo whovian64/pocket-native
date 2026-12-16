@@ -2479,7 +2479,7 @@ mod tests {
     #[test]
     fn the_cheats_page_imports_switches_them_and_goes_back() {
         let _one = CHEATS.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        let root = zakuro_core::layout::Layout::new(std::env::temp_dir().join(format!("pn-menu-cheats-{}", std::process::id())).join("Pocket Native"));
+        let root = zakuro_core::folders::Folders::new(std::env::temp_dir().join(format!("pn-menu-cheats-{}", std::process::id())).join("Pocket Native"));
         let data = root.saves("0004000000055D00");
         std::fs::create_dir_all(&data).unwrap();
         let (cheats, _) = crate::cheats::Cheats::load(&root, &data, 0x0004_0000_0005_5D00, 0x0010_0000..0x0020_0000, &mut Default::default());
@@ -2618,7 +2618,7 @@ mod tests {
     fn add_cheats_shows_what_goes_in_then_adds_them_off() {
         let _one = CHEATS.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         let root = std::env::temp_dir().join(format!("pn-menu-add-{}", std::process::id()));
-        let folder = zakuro_core::layout::Layout::new(&root);
+        let folder = zakuro_core::folders::Folders::new(&root);
         std::fs::create_dir_all(folder.saves("0004000000055D00")).unwrap();
         std::fs::create_dir_all(folder.cheats_folder()).unwrap();
         std::fs::write(folder.cheats("0004000000055D00"), "[Max money]\n*citra_enabled\n08123456 0098967F\n").unwrap();

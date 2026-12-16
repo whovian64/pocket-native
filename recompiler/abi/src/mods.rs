@@ -8,7 +8,7 @@ use std::ops::Range;
 use std::path::{Path, PathBuf};
 
 use crate::cheats::{self, Cheat};
-use crate::layout::{self, Layout};
+use crate::folders::{self, Folders};
 
 /// a patch's changes, each an offset and the bytes there.
 pub type Records = Vec<(u32, Vec<u8>)>;
@@ -197,7 +197,7 @@ pub fn root(dir: &Path, program_id: u64) -> Option<PathBuf> {
     // a pack for more than one game keeps each under its title id: the one
     // of the game it is a mod of, never another's
     let title = |name: &str| name.len() == 16 && name.bytes().all(|b| b.is_ascii_hexdigit());
-    let id = layout::id(program_id);
+    let id = folders::id(program_id);
     let other = |path: &Path| {
         path.strip_prefix(dir).is_ok_and(|inner| {
             inner.components().any(|part| {
@@ -230,8 +230,8 @@ pub fn code_patch(root: &Path) -> Option<PathBuf> {
 
 /// the exheader.bin of the last mod on that brings one with its code, with
 /// the mod's name: the game's code laid out with room for the mod's own.
-pub fn exheader(layout: &Layout, program_id: u64) -> Option<(String, PathBuf)> {
-    enabled(layout, program_id).ok()?.into_iter().rev().find_map(|(name, root)| code_patch(&root).and_then(|_| Some((name, file_of(&root, "exheader.bin")?))))
+pub fn exheader(folders: &Folders, program_id: u64) -> Option<(String, PathBuf)> {
+    enabled(folders, program_id).ok()?.into_iter().rev().find_map(|(name, root)| code_patch(&root).and_then(|_| Some((name, file_of(&root, "exheader.bin")?))))
 }
 
 /// FNV-1a, what tells a module a mod brings from another.
@@ -269,8 +269,8 @@ fn at(path: &Path, error: std::io::Error) -> String {
 
 /// the mods a game has on, mods/<title id>/<name>/ in the order of their
 /// names, each with its root. a mod with a file named off in it is off.
-fn enabled(layout: &Layout, program_id: u64) -> Result<Vec<(String, PathBuf)>, String> {
-    let mods = layout.mods(&layout::id(program_id));
+fn enabled(folders: &Folders, program_id: u64) -> Result<Vec<(String, PathBuf)>, String> {
+    let mods = folders.mods(&folders::id(program_id));
     if !mods.is_dir() {
         return Ok(Vec::new());
     }
@@ -285,9 +285,9 @@ fn enabled(layout: &Layout, program_id: u64) -> Result<Vec<(String, PathBuf)>, S
 }
 
 /// the code.ips or code.bps of each mod a game has on, in turn.
-pub fn patches(layout: &Layout, program_id: u64) -> Result<Vec<(String, Vec<u8>)>, String> {
+pub fn patches(folders: &Folders, program_id: u64) -> Result<Vec<(String, Vec<u8>)>, String> {
     let mut found = Vec::new();
-    for (name, root) in enabled(layout, program_id)? {
+    for (name, root) in enabled(folders, program_id)? {
         let Some(file) = code_patch(&root) else { continue };
         found.push((name, std::fs::read(&file).map_err(|e| at(&file, e))?));
     }
@@ -296,9 +296,9 @@ pub fn patches(layout: &Layout, program_id: u64) -> Result<Vec<(String, Vec<u8>)
 
 /// the modules, .cro files, the mods on bring in their romfs, by file name
 /// without .cro, a later mod's over an earlier one's.
-pub fn modules(layout: &Layout, program_id: u64) -> Result<Vec<(String, Vec<u8>)>, String> {
+pub fn modules(folders: &Folders, program_id: u64) -> Result<Vec<(String, Vec<u8>)>, String> {
     let mut found: Vec<(String, Vec<u8>)> = Vec::new();
-    for (_, root) in enabled(layout, program_id)? {
+    for (_, root) in enabled(folders, program_id)? {
         let mut dirs: Vec<PathBuf> = child(&root, "romfs").filter(|dir| dir.is_dir()).into_iter().collect();
         while let Some(dir) = dirs.pop() {
             for path in std::fs::read_dir(&dir).map_err(|e| at(&dir, e))?.flatten().map(|entry| entry.path()) {
@@ -350,18 +350,18 @@ impl CodeMods {
     /// cheats/<title id>.txt, the found ones where the code has them. a mod
     /// with an exheader.bin has its code beside the game's, which the host
     /// lays out and runs as the game starts.
-    pub fn find(layout: &Layout, program_id: u64, text: &Range<u32>, code: &[u8]) -> Result<CodeMods, String> {
-        let file = layout.cheats(&layout::id(program_id));
+    pub fn find(folders: &Folders, program_id: u64, text: &Range<u32>, code: &[u8]) -> Result<CodeMods, String> {
+        let file = folders.cheats(&folders::id(program_id));
         let mut cheats = match std::fs::read(&file) {
             Ok(bytes) => cheats::parse(&String::from_utf8_lossy(&bytes)),
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => Vec::new(),
             Err(error) => return Err(format!("{}, {error}", file.display())),
         };
-        let hosts: Vec<String> = enabled(layout, program_id)?.into_iter().filter(|(_, root)| file_of(root, "exheader.bin").is_some()).map(|(name, _)| name).collect();
-        let patches = patches(layout, program_id)?.into_iter().filter(|(name, _)| !hosts.contains(name)).collect();
+        let hosts: Vec<String> = enabled(folders, program_id)?.into_iter().filter(|(_, root)| file_of(root, "exheader.bin").is_some()).map(|(name, _)| name).collect();
+        let patches = patches(folders, program_id)?.into_iter().filter(|(name, _)| !hosts.contains(name)).collect();
         let on: Vec<String> = cheats.iter().filter(|cheat| cheat.enabled).map(|cheat| cheat.name.clone()).collect();
         let lost = crate::found::refresh(&mut cheats, code, text.start, 60).into_iter().filter(|name| on.contains(name)).collect();
-        Ok(CodeMods { lost, ..CodeMods::new(patches, &cheats, text).with_modules(modules(layout, program_id)?) })
+        Ok(CodeMods { lost, ..CodeMods::new(patches, &cheats, text).with_modules(modules(folders, program_id)?) })
     }
 
     pub fn is_empty(&self) -> bool {
@@ -562,18 +562,18 @@ mod tests {
     #[test]
     fn a_mod_with_an_exheader_stays_out_of_a_build() {
         let top = folder("exheader");
-        let (layout, game) = (Layout::new(&top), top.join("mods").join("0000000000000001"));
+        let (folders, game) = (Folders::new(&top), top.join("mods").join("0000000000000001"));
         for (path, bytes) in [("a/code.ips", &b"a"[..]), ("b/code.ips", b"b"), ("b/code.bps", b"bps"), ("b/exheader.bin", b"x"), ("c/romfs/f", b"c"), ("c/exheader.bin", b"y")] {
             let path = game.join(path);
             std::fs::create_dir_all(path.parent().unwrap()).unwrap();
             std::fs::write(path, bytes).unwrap();
         }
         let names = |patches: &[(String, Vec<u8>)]| patches.iter().map(|(name, bytes)| format!("{name} {}", String::from_utf8_lossy(bytes))).collect::<Vec<_>>();
-        assert_eq!(names(&patches(&layout, 1).unwrap()), ["a a", "b bps"]);
-        assert_eq!(names(&CodeMods::find(&layout, 1, &TEXT, &[]).unwrap().patches), ["a a"]);
-        assert_eq!(exheader(&layout, 1), Some(("b".to_owned(), game.join("b").join("exheader.bin"))));
+        assert_eq!(names(&patches(&folders, 1).unwrap()), ["a a", "b bps"]);
+        assert_eq!(names(&CodeMods::find(&folders, 1, &TEXT, &[]).unwrap().patches), ["a a"]);
+        assert_eq!(exheader(&folders, 1), Some(("b".to_owned(), game.join("b").join("exheader.bin"))));
         std::fs::write(game.join("b").join("off"), b"").unwrap();
-        assert_eq!(exheader(&layout, 1), None);
+        assert_eq!(exheader(&folders, 1), None);
         std::fs::remove_dir_all(top).unwrap();
     }
 
@@ -606,17 +606,17 @@ mod tests {
         put("d romfs only/romfs/file.bin", b"d");
         put("e as dropped in/luma/titles/0004000000055D00/exefs/code.ips", b"e");
         put(".hidden/code.ips", b".");
-        let names: Vec<(String, Vec<u8>)> = patches(&Layout::new(&top), 0x0004_0000_0005_5D00).unwrap();
+        let names: Vec<(String, Vec<u8>)> = patches(&Folders::new(&top), 0x0004_0000_0005_5D00).unwrap();
         let said = [("a luma", b"a"), ("b citra", b"b"), ("e as dropped in", b"e")].map(|(name, bytes)| (name.to_owned(), bytes.to_vec()));
         assert_eq!(names, said);
-        assert!(patches(&Layout::new(folder("none")), 0x0004_0000_0005_5D00).unwrap().is_empty());
+        assert!(patches(&Folders::new(folder("none")), 0x0004_0000_0005_5D00).unwrap().is_empty());
         std::fs::remove_dir_all(top).unwrap();
     }
 
     #[test]
     fn cheats_on_write_into_text_after_the_mods() {
         let top = folder("cheats");
-        let (game, id) = (Layout::new(&top), 0x0004_0000_0005_5D00);
+        let (game, id) = (Folders::new(&top), 0x0004_0000_0005_5D00);
         std::fs::create_dir_all(game.cheats_folder()).unwrap();
         std::fs::create_dir_all(game.mods("0004000000055D00").join("one")).unwrap();
         std::fs::write(game.mods("0004000000055D00").join("one").join("code.ips"), ips(&[(0x10, &[1, 2, 3, 4])])).unwrap();
@@ -641,7 +641,7 @@ mod tests {
     #[test]
     fn what_doesnt_fit_is_left_out_and_said_why() {
         let top = folder("left-out");
-        let game = Layout::new(&top);
+        let game = Folders::new(&top);
         std::fs::create_dir_all(game.cheats_folder()).unwrap();
         for (name, patch) in [("a fine", ips(&[(0, &[1])])), ("b other version", ips(&[(0x1000, &[2])])), ("c broken", b"PATCH\0".to_vec())] {
             std::fs::create_dir_all(game.mods("0004000000055D00").join(name)).unwrap();
@@ -675,7 +675,7 @@ mod tests {
         put("b/luma/titles/0004000000055D00/romfs/dllfield.cro", b"b");
         put("c/romfs/DllBox.cro", b"c");
         put("c/off", b"");
-        let game = Layout::new(&top);
+        let game = Folders::new(&top);
         let found = modules(&game, 0x0004_0000_0005_5D00).unwrap();
         assert_eq!(found, [("DllBag".to_owned(), b"bag".to_vec()), ("dllfield".to_owned(), b"b".to_vec())]);
         let with = CodeMods::find(&game, 0x0004_0000_0005_5D00, &TEXT, &[]).unwrap();
@@ -686,7 +686,7 @@ mod tests {
     #[test]
     fn a_pack_for_two_games_gives_each_its_own() {
         let top = folder("pack");
-        let game = Layout::new(&top);
+        let game = Folders::new(&top);
         for (id, other) in [("0004000000055D00", "0004000000055E00"), ("0004000000055E00", "0004000000055D00")] {
             for title in [id, other] {
                 let ips = game.mods(id).join("x and y").join("luma").join("titles").join(title).join("code.ips");

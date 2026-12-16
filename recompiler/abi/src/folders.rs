@@ -54,18 +54,18 @@ pub fn id(program_id: u64) -> String {
 
 /// the folder everything is in.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Layout {
+pub struct Folders {
     root: PathBuf,
 }
 
-impl Layout {
-    pub fn new(root: impl Into<PathBuf>) -> Layout {
-        Layout { root: root.into() }
+impl Folders {
+    pub fn new(root: impl Into<PathBuf>) -> Folders {
+        Folders { root: root.into() }
     }
 
     /// ZAKURO_ROOT, which run.sh and the Android app give the engine.
-    pub fn from_env() -> Option<Layout> {
-        std::env::var_os("ZAKURO_ROOT").filter(|root| !root.is_empty()).map(Layout::new)
+    pub fn from_env() -> Option<Folders> {
+        std::env::var_os("ZAKURO_ROOT").filter(|root| !root.is_empty()).map(Folders::new)
     }
 
     pub fn root(&self) -> &Path {
@@ -143,22 +143,22 @@ mod tests {
 
     #[test]
     fn each_thing_has_its_folder() {
-        let layout = Layout::new("/card/Pocket Native");
+        let folders = Folders::new("/card/Pocket Native");
         let at = |path: PathBuf| path.to_string_lossy().into_owned();
-        assert_eq!(at(layout.engine()), "/card/Pocket Native/engine");
-        assert_eq!(at(layout.game("0004000000030800")), "/card/Pocket Native/games/0004000000030800");
-        assert_eq!(at(layout.game("0004000100030800")), "/card/Pocket Native/games/download-play/0004000100030800");
-        assert_eq!(at(layout.game(DOWNLOAD_PLAY)), "/card/Pocket Native/games/download-play");
-        assert_eq!(at(layout.rom("0004000000030800")), "/card/Pocket Native/roms/0004000000030800.3ds");
-        assert_eq!(at(layout.rom("0004000100030800")), "/card/Pocket Native/roms/0004000100030800.3ds");
-        assert_eq!(at(layout.saves("0004000000030800")), "/card/Pocket Native/saves/0004000000030800");
-        assert_eq!(at(layout.saves(DOWNLOAD_PLAY)), "/card/Pocket Native/saves/download-play");
-        assert_eq!(at(layout.mods("0004000000030800")), "/card/Pocket Native/mods/0004000000030800");
-        assert_eq!(at(layout.cheats("0004000000030800")), "/card/Pocket Native/cheats/0004000000030800.txt");
-        assert_eq!(at(layout.textures("0004000000030800")), "/card/Pocket Native/textures/0004000000030800");
-        assert_eq!(at(layout.amiibo()), "/card/Pocket Native/amiibo");
-        assert_eq!(at(layout.filters()), "/card/Pocket Native/filters");
-        assert_eq!(at(layout.config()), "/card/Pocket Native/config");
+        assert_eq!(at(folders.engine()), "/card/Pocket Native/engine");
+        assert_eq!(at(folders.game("0004000000030800")), "/card/Pocket Native/games/0004000000030800");
+        assert_eq!(at(folders.game("0004000100030800")), "/card/Pocket Native/games/download-play/0004000100030800");
+        assert_eq!(at(folders.game(DOWNLOAD_PLAY)), "/card/Pocket Native/games/download-play");
+        assert_eq!(at(folders.rom("0004000000030800")), "/card/Pocket Native/roms/0004000000030800.3ds");
+        assert_eq!(at(folders.rom("0004000100030800")), "/card/Pocket Native/roms/0004000100030800.3ds");
+        assert_eq!(at(folders.saves("0004000000030800")), "/card/Pocket Native/saves/0004000000030800");
+        assert_eq!(at(folders.saves(DOWNLOAD_PLAY)), "/card/Pocket Native/saves/download-play");
+        assert_eq!(at(folders.mods("0004000000030800")), "/card/Pocket Native/mods/0004000000030800");
+        assert_eq!(at(folders.cheats("0004000000030800")), "/card/Pocket Native/cheats/0004000000030800.txt");
+        assert_eq!(at(folders.textures("0004000000030800")), "/card/Pocket Native/textures/0004000000030800");
+        assert_eq!(at(folders.amiibo()), "/card/Pocket Native/amiibo");
+        assert_eq!(at(folders.filters()), "/card/Pocket Native/filters");
+        assert_eq!(at(folders.config()), "/card/Pocket Native/config");
         assert_eq!(id(0x0004_0000_0003_0800), "0004000000030800");
         assert!(is_child("0004000100030800") && !is_child("0004000000030800"));
         assert_eq!(launcher("0004000000030800"), "#!/bin/bash\nd=\"$(dirname \"$0\")\"; [ -f \"$d/engine/run.sh\" ] || d=\"$d/Pocket Native\"\nexec \"$d/engine/run.sh\" 0004000000030800\n");

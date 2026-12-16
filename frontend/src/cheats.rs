@@ -10,7 +10,7 @@ use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
-use zakuro_core::layout::Layout;
+use zakuro_core::folders::Folders;
 
 use zakuro_core::cheats::{self, Cheat, Space};
 use zakuro_core::found;
@@ -139,9 +139,9 @@ impl Cheats {
     /// before is taken in, and the switches the menu kept in the game's
     /// settings, which go from there once the file has them: true when
     /// those changed.
-    pub fn load(folders: &Layout, data: &Path, title_id: u64, code: Range<u32>, switched: &mut BTreeMap<String, bool>) -> (Cheats, bool) {
-        let folders = Layout::new(std::path::absolute(folders.root()).unwrap_or_else(|_| folders.root().to_path_buf()));
-        let file = folders.cheats(&zakuro_core::layout::id(title_id));
+    pub fn load(folders: &Folders, data: &Path, title_id: u64, code: Range<u32>, switched: &mut BTreeMap<String, bool>) -> (Cheats, bool) {
+        let folders = Folders::new(std::path::absolute(folders.root()).unwrap_or_else(|_| folders.root().to_path_buf()));
+        let file = folders.cheats(&zakuro_core::folders::id(title_id));
         let before = data.join("cheats.txt");
         let mut imports = vec![file.clone()];
         let lower = file.with_file_name(format!("{title_id:016x}.txt"));
@@ -271,7 +271,7 @@ impl Cheats {
     }
 
     /// the title's code mods and code cheats on, as it starts.
-    pub fn code_mods(&mut self, folders: &Layout, title_id: u64) -> Result<CodeMods, String> {
+    pub fn code_mods(&mut self, folders: &Folders, title_id: u64) -> Result<CodeMods, String> {
         self.patches = mods::patches(folders, title_id)?;
         Ok(CodeMods::new(self.patches.clone(), &self.list, &self.code).with_modules(mods::modules(folders, title_id)?))
     }
@@ -469,7 +469,7 @@ mod tests {
     }
 
     fn load(data: &Path, title_id: u64, code: Range<u32>, switched: &mut BTreeMap<String, bool>) -> (Cheats, bool) {
-        Cheats::load(&Layout::new(data.parent().unwrap().parent().unwrap()), data, title_id, code, switched)
+        Cheats::load(&Folders::new(data.parent().unwrap().parent().unwrap()), data, title_id, code, switched)
     }
 
     /// the title's patches go in as cheats, off unless tested on it, where the code has them, a

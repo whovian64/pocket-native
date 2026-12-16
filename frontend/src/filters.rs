@@ -118,7 +118,7 @@ fn marker() -> PathBuf {
 /// the folders own filters are in, the filters folder among the folders
 /// and the config's, and the filter the last start ended under before it
 /// was up for long.
-pub fn load(folders: &zakuro_core::layout::Layout) -> Option<String> {
+pub fn load(folders: &zakuro_core::folders::Folders) -> Option<String> {
     let mut shelf = lock();
     shelf.roots = vec![std::path::absolute(folders.filters()).unwrap_or_else(|_| folders.filters()), crate::settings::config_dir().join("filters")];
     shelf.roots.dedup();

@@ -41,7 +41,7 @@ title list, which holds no game data. kit puts Pocket Native together
 for the handhelds in out around the game, as the container's build does,
 from the kit's files in the kit dir, the current one when none is given,
 after migrate, which moves a Pocket Native folder in out from before 0.7.0
-into the layout of now.";
+into the folders of now.";
 
 /// what the options on the command line ask for.
 #[derive(Default)]
@@ -169,8 +169,8 @@ fn load(path: &str) -> (Title, Vec<(String, Program)>) {
 /// builds the library in dir, or when there is none in the cache, and then
 /// installs it where hosts look for it.
 fn build(path: &str, given: Option<&Path>, options: &Options) {
-    let layout = options.mods.clone().map(recomp3ds::abi::layout::Layout::new);
-    let build_options = build::Options { dir: given, overrides: options.overrides.as_deref(), mods: layout.as_ref(), cancel: None };
+    let folders = options.mods.clone().map(recomp3ds::abi::folders::Folders::new);
+    let build_options = build::Options { dir: given, overrides: options.overrides.as_deref(), mods: folders.as_ref(), cancel: None };
     if let Err(error) = build::build(Path::new(path), &build_options, &print_event) {
         eprintln!("{error}");
         exit(1);

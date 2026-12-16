@@ -7,7 +7,7 @@
 use std::io::Read;
 use std::path::{Path, PathBuf};
 
-use recomp_abi::layout::{self, Layout};
+use recomp_abi::folders::{self, Folders};
 
 /// the folder everything was in, beside the launchers.
 pub const OLD: &str = "pocket-native";
@@ -49,29 +49,29 @@ pub fn migrate(root: &Path, say: &dyn Fn(String)) {
 /// an old folder moved into the layout at root, the launchers beside it
 /// changed.
 pub fn migrate_from(root: &Path, old: &Path, say: &dyn Fn(String)) {
-    let games = old.join(layout::GAMES);
+    let games = old.join(folders::GAMES);
     if !games.is_dir() {
         return;
     }
     let file = root.join("migration.txt");
     let said = std::fs::read_to_string(&file).unwrap_or_default().lines().map(str::to_owned).collect();
     let log = Log { file, said: std::cell::RefCell::new(said), say };
-    let layout = Layout::new(root);
+    let folders = Folders::new(root);
     log.line(format!("== moving {} into the layout of 0.7.0", old.display()));
-    let download_play = games.join(layout::DOWNLOAD_PLAY);
+    let download_play = games.join(folders::DOWNLOAD_PLAY);
     for (dir, children) in [(&download_play, true), (&games, false)] {
         for (name, path) in entries(dir) {
-            if path.is_dir() && !name.starts_with('.') && name != layout::DOWNLOAD_PLAY && (layout::is_child(&name) == children) {
-                game(&layout, &path, &name, &log);
+            if path.is_dir() && !name.starts_with('.') && name != folders::DOWNLOAD_PLAY && (folders::is_child(&name) == children) {
+                game(&folders, &path, &name, &log);
             }
         }
     }
-    game(&layout, &download_play, layout::DOWNLOAD_PLAY, &log);
+    game(&folders, &download_play, folders::DOWNLOAD_PLAY, &log);
     let _ = std::fs::remove_dir(&games);
-    for name in [layout::AMIIBO, layout::FILTERS, layout::CONFIG] {
+    for name in [folders::AMIIBO, folders::FILTERS, folders::CONFIG] {
         place(&old.join(name), &root.join(name), &log);
     }
-    cheats(&old.join(layout::CHEATS), &layout.cheats_folder(), &log);
+    cheats(&old.join(folders::CHEATS), &folders.cheats_folder(), &log);
     launchers(old.parent().unwrap_or(root), &log);
     let left: Vec<String> = entries(old).into_iter().map(|(name, _)| name).filter(|name| !ENGINE.contains(&name.as_str())).collect();
     if left.is_empty() {
@@ -90,7 +90,7 @@ pub fn migrate_from(root: &Path, old: &Path, say: &dyn Fn(String)) {
         }
         let _ = std::fs::remove_dir(old.join("titles"));
         match std::fs::remove_dir(old) {
-            Ok(()) => log.line(format!("{} is gone, the engine is in {} now", old.display(), layout.engine().display())),
+            Ok(()) => log.line(format!("{} is gone, the engine is in {} now", old.display(), folders.engine().display())),
             Err(_) => {
                 let left: Vec<String> = entries(old).into_iter().map(|(name, _)| name).collect();
                 log.line(format!("{} stays, it still has {}", old.display(), left.join(", ")));
@@ -110,33 +110,33 @@ fn entries(dir: &Path) -> Vec<(String, PathBuf)> {
 
 /// a game's folder from before: what playing made and its ROM to their
 /// places, its build into games/, or gone where a newer build is there.
-fn game(layout: &Layout, folder: &Path, id: &str, log: &Log) {
+fn game(folders: &Folders, folder: &Path, id: &str, log: &Log) {
     if !folder.is_dir() {
         return;
     }
     let data = folder.join("data");
-    place(&data.join(layout::TEXTURES), &layout.textures(id), log);
-    place(&data, &layout.saves(id), log);
-    place(&folder.join("cheats.txt"), &layout.saves(id).join("cheats.txt"), log);
-    place(&folder.join(layout::MODS), &layout.mods(id), log);
-    cheats(&folder.join(layout::CHEATS), &layout.cheats_folder(), log);
-    if id != layout::DOWNLOAD_PLAY {
+    place(&data.join(folders::TEXTURES), &folders.textures(id), log);
+    place(&data, &folders.saves(id), log);
+    place(&folder.join("cheats.txt"), &folders.saves(id).join("cheats.txt"), log);
+    place(&folder.join(folders::MODS), &folders.mods(id), log);
+    cheats(&folder.join(folders::CHEATS), &folders.cheats_folder(), log);
+    if id != folders::DOWNLOAD_PLAY {
         // a copy from a host whose ROM in roms was there before keeps it
         // when the copy goes
-        let there = layout.rom(id).exists();
-        place(&folder.join("game.3ds"), &layout.rom(id), log);
+        let there = folders.rom(id).exists();
+        place(&folder.join("game.3ds"), &folders.rom(id), log);
         if there && folder.join(".temporary").is_file() {
             let _ = std::fs::write(folder.join(".temporary"), b"kept\n");
         }
     }
-    let target = layout.game(id);
+    let target = folders.game(id);
     let newer = target.join("title.so").is_file();
     // the code last, so that a move cut short finds the rest still to do
     let mut rest = entries(folder);
     rest.sort_by_key(|(name, _)| name == "title.so");
     for (name, path) in rest {
         // what playing made, or the ROM, that could not move stays
-        if ["data", "cheats.txt", layout::MODS, layout::CHEATS, "game.3ds"].contains(&name.as_str()) || (id == layout::DOWNLOAD_PLAY && path.is_dir()) {
+        if ["data", "cheats.txt", folders::MODS, folders::CHEATS, "game.3ds"].contains(&name.as_str()) || (id == folders::DOWNLOAD_PLAY && path.is_dir()) {
             continue;
         }
         if newer && built(&name) {
@@ -145,7 +145,7 @@ fn game(layout: &Layout, folder: &Path, id: &str, log: &Log) {
             place(&path, &target.join(&name), log);
         }
     }
-    if std::fs::remove_dir(folder).is_err() && id != layout::DOWNLOAD_PLAY {
+    if std::fs::remove_dir(folder).is_err() && id != folders::DOWNLOAD_PLAY {
         let left: Vec<String> = entries(folder).into_iter().map(|(name, _)| name).collect();
         log.line(format!("{} stays, it still has {}", folder.display(), left.join(", ")));
     }
@@ -279,14 +279,14 @@ fn launchers(root: &Path, log: &Log) {
             continue;
         }
         let part = path.with_extension("sh.part");
-        let written = std::fs::write(&part, layout::launcher(id)).and_then(|()| {
+        let written = std::fs::write(&part, folders::launcher(id)).and_then(|()| {
             if let Ok(meta) = std::fs::metadata(&path) {
                 let _ = std::fs::set_permissions(&part, meta.permissions());
             }
             std::fs::rename(&part, &path)
         });
         match written {
-            Ok(()) => log.line(format!("{target}.sh starts the engine in {} now", layout::ENGINE)),
+            Ok(()) => log.line(format!("{target}.sh starts the engine in {} now", folders::ENGINE)),
             Err(error) => {
                 let _ = std::fs::remove_file(&part);
                 log.line(format!("could not change {}, {error}", path.display()));
@@ -355,45 +355,45 @@ mod tests {
     fn an_old_card_moves_into_the_layout_whole() {
         let root = dir("whole");
         old_card(&root);
-        let layout = Layout::new(&root);
+        let folders = Folders::new(&root);
         migrate(&root, &|_| {});
         let read = |path: PathBuf| std::fs::read(&path).unwrap_or_else(|error| panic!("{}, {error}", path.display()));
-        assert_eq!(read(layout.saves(MK7).join("user").join("save.bin")), b"precious");
-        assert_eq!(read(layout.saves(MK7).join("settings.toml")), b"[options]\n");
-        assert_eq!(read(layout.saves(MK7).join("cheats.txt")), b"[Older]\n00100010 00000004\n");
-        assert_eq!(read(layout.textures(MK7).join("a.png")), b"png");
-        assert_eq!(read(layout.mods(MK7).join("Fast karts").join("romfs").join("a.bin")), b"mod");
-        assert_eq!(read(layout.rom(MK7)), b"NCSD mk7");
-        assert_eq!(read(layout.game(MK7).join("title.so")), b"code");
-        assert_eq!(read(layout.game(MK7).join("title.hints")), b"hints");
-        assert_eq!(read(layout.game(MK7).join("sysdata").join("shared_font.bin")), b"font");
-        assert_eq!(read(layout.rom(CHILD)), b"NCSD child");
-        assert_eq!(read(layout.game(CHILD).join("title.so")), b"child code");
-        assert_eq!(read(layout.saves(CHILD).join("log.txt")), b"child log");
-        assert_eq!(read(layout.saves(layout::DOWNLOAD_PLAY).join("settings.toml")), b"[options]\n");
-        assert_eq!(read(layout.download_play().join("name.txt")), b"Download Play\n");
-        assert_eq!(read(layout.amiibo().join("Mario.bin")), [1; 540]);
-        assert_eq!(read(layout.filters().join("crt.glsl")), b"void main() {}");
-        assert_eq!(read(layout.config().join("settings.toml")), b"name = \"Me\"\n");
+        assert_eq!(read(folders.saves(MK7).join("user").join("save.bin")), b"precious");
+        assert_eq!(read(folders.saves(MK7).join("settings.toml")), b"[options]\n");
+        assert_eq!(read(folders.saves(MK7).join("cheats.txt")), b"[Older]\n00100010 00000004\n");
+        assert_eq!(read(folders.textures(MK7).join("a.png")), b"png");
+        assert_eq!(read(folders.mods(MK7).join("Fast karts").join("romfs").join("a.bin")), b"mod");
+        assert_eq!(read(folders.rom(MK7)), b"NCSD mk7");
+        assert_eq!(read(folders.game(MK7).join("title.so")), b"code");
+        assert_eq!(read(folders.game(MK7).join("title.hints")), b"hints");
+        assert_eq!(read(folders.game(MK7).join("sysdata").join("shared_font.bin")), b"font");
+        assert_eq!(read(folders.rom(CHILD)), b"NCSD child");
+        assert_eq!(read(folders.game(CHILD).join("title.so")), b"child code");
+        assert_eq!(read(folders.saves(CHILD).join("log.txt")), b"child log");
+        assert_eq!(read(folders.saves(folders::DOWNLOAD_PLAY).join("settings.toml")), b"[options]\n");
+        assert_eq!(read(folders.download_play().join("name.txt")), b"Download Play\n");
+        assert_eq!(read(folders.amiibo().join("Mario.bin")), [1; 540]);
+        assert_eq!(read(folders.filters().join("crt.glsl")), b"void main() {}");
+        assert_eq!(read(folders.config().join("settings.toml")), b"name = \"Me\"\n");
         // the game's own cheats keep their switches, the collection's file
         // gives it those it lacks and stays
-        let cheats = String::from_utf8(read(layout.cheats(MK7))).unwrap();
+        let cheats = String::from_utf8(read(folders.cheats(MK7))).unwrap();
         assert!(cheats.starts_with("[Fast]\n00100004 00000002\n[Mine]\n00100008 00000003\n"), "{cheats}");
         assert!(cheats.contains("[Moon jump]\n00100000 00000001\n") && cheats.matches("[Fast]").count() == 1, "{cheats}");
-        assert_eq!(read(layout.cheats("00040000000EC300")), b"[Rupees]\n00100000 00000999\n");
+        assert_eq!(read(folders.cheats("00040000000EC300")), b"[Rupees]\n00100000 00000999\n");
         assert!(root.join(OLD).join("cheats").join("0004000000030800.txt").is_file());
         // what's left is said, the engine's files with it
         assert!(!root.join(OLD).join("games").exists() && !root.join(OLD).join("config").exists());
         assert!(root.join(OLD).join("pocket-native").is_file());
-        assert_eq!(read(root.join("Mario Kart 7.sh")), layout::launcher(MK7).as_bytes());
-        assert_eq!(read(root.join("Download Play.sh")), layout::launcher(layout::DOWNLOAD_PLAY).as_bytes());
+        assert_eq!(read(root.join("Mario Kart 7.sh")), folders::launcher(MK7).as_bytes());
+        assert_eq!(read(root.join("Download Play.sh")), folders::launcher(folders::DOWNLOAD_PLAY).as_bytes());
         assert_eq!(read(root.join("Mine.sh")), b"#!/bin/bash\necho my own\n");
         let said = String::from_utf8(read(root.join("migration.txt"))).unwrap();
         assert!(said.contains("stays, it still has cheats"), "{said}");
         // again: nothing moves, nothing is lost, the old cheats aren't added twice
         migrate(&root, &|_| {});
-        assert_eq!(read(layout.saves(MK7).join("user").join("save.bin")), b"precious");
-        assert_eq!(String::from_utf8(read(layout.cheats(MK7))).unwrap(), cheats);
+        assert_eq!(read(folders.saves(MK7).join("user").join("save.bin")), b"precious");
+        assert_eq!(String::from_utf8(read(folders.cheats(MK7))).unwrap(), cheats);
         let _ = std::fs::remove_dir_all(&root);
     }
 
@@ -404,7 +404,7 @@ mod tests {
         std::fs::remove_dir_all(root.join(OLD).join("cheats")).unwrap();
         migrate(&root, &|_| {});
         assert!(!root.join(OLD).exists());
-        assert!(Layout::new(&root).saves(MK7).join("user").join("save.bin").is_file());
+        assert!(Folders::new(&root).saves(MK7).join("user").join("save.bin").is_file());
         let _ = std::fs::remove_dir_all(&root);
     }
 
@@ -414,23 +414,23 @@ mod tests {
     fn a_newer_build_copied_over_replaces_the_old() {
         let root = dir("newer");
         old_card(&root);
-        let layout = Layout::new(&root);
-        write(&layout.game(MK7).join("title.so"), b"new code");
-        write(&layout.game(MK7).join("vertex").join("vertex.txt"), b"new v");
-        write(&layout.rom(MK7), b"NCSD mk7");
-        write(&layout.rom(CHILD), b"NCSD newer child");
-        write(&layout.game(CHILD).join("title.so"), b"new child code");
-        write(&layout.saves(MK7).join("settings.toml"), b"[options]\n");
+        let folders = Folders::new(&root);
+        write(&folders.game(MK7).join("title.so"), b"new code");
+        write(&folders.game(MK7).join("vertex").join("vertex.txt"), b"new v");
+        write(&folders.rom(MK7), b"NCSD mk7");
+        write(&folders.rom(CHILD), b"NCSD newer child");
+        write(&folders.game(CHILD).join("title.so"), b"new child code");
+        write(&folders.saves(MK7).join("settings.toml"), b"[options]\n");
         migrate(&root, &|_| {});
         let old = root.join(OLD).join("games");
-        assert_eq!(std::fs::read(layout.game(MK7).join("title.so")).unwrap(), b"new code");
-        assert_eq!(std::fs::read(layout.game(MK7).join("vertex").join("vertex.txt")).unwrap(), b"new v");
+        assert_eq!(std::fs::read(folders.game(MK7).join("title.so")).unwrap(), b"new code");
+        assert_eq!(std::fs::read(folders.game(MK7).join("vertex").join("vertex.txt")).unwrap(), b"new v");
         // the hints the handheld wrote come along, the build had none
-        assert_eq!(std::fs::read(layout.game(MK7).join("title.hints")).unwrap(), b"hints");
+        assert_eq!(std::fs::read(folders.game(MK7).join("title.hints")).unwrap(), b"hints");
         assert!(!old.join(MK7).exists(), "{:?}", entries(&old.join(MK7)));
-        assert_eq!(std::fs::read(layout.saves(MK7).join("user").join("save.bin")).unwrap(), b"precious");
+        assert_eq!(std::fs::read(folders.saves(MK7).join("user").join("save.bin")).unwrap(), b"precious");
         assert_eq!(std::fs::read(old.join("download-play").join(CHILD).join("game.3ds")).unwrap(), b"NCSD child");
-        assert_eq!(std::fs::read(layout.rom(CHILD)).unwrap(), b"NCSD newer child");
+        assert_eq!(std::fs::read(folders.rom(CHILD)).unwrap(), b"NCSD newer child");
         let _ = std::fs::remove_dir_all(&root);
     }
 
@@ -440,18 +440,18 @@ mod tests {
     fn a_move_cut_short_goes_on_and_writes_nothing_over() {
         let root = dir("half");
         old_card(&root);
-        let layout = Layout::new(&root);
+        let folders = Folders::new(&root);
         let old = root.join(OLD).join("games").join(MK7);
-        write(&layout.saves(MK7).join("user").join("other.bin"), b"moved before");
-        write(&layout.saves(MK7).join("settings.toml"), b"[options]\nscale = 2\n");
-        std::fs::create_dir_all(layout.game(MK7)).unwrap();
-        std::fs::rename(old.join("vertex"), layout.game(MK7).join("vertex")).unwrap();
+        write(&folders.saves(MK7).join("user").join("other.bin"), b"moved before");
+        write(&folders.saves(MK7).join("settings.toml"), b"[options]\nscale = 2\n");
+        std::fs::create_dir_all(folders.game(MK7)).unwrap();
+        std::fs::rename(old.join("vertex"), folders.game(MK7).join("vertex")).unwrap();
         migrate(&root, &|_| {});
-        assert_eq!(std::fs::read(layout.game(MK7).join("vertex").join("vertex.txt")).unwrap(), b"v");
-        assert_eq!(std::fs::read(layout.game(MK7).join("name.txt")).unwrap(), b"Mario Kart 7");
-        assert_eq!(std::fs::read(layout.saves(MK7).join("user").join("save.bin")).unwrap(), b"precious");
-        assert_eq!(std::fs::read(layout.saves(MK7).join("user").join("other.bin")).unwrap(), b"moved before");
-        assert_eq!(std::fs::read(layout.saves(MK7).join("settings.toml")).unwrap(), b"[options]\nscale = 2\n");
+        assert_eq!(std::fs::read(folders.game(MK7).join("vertex").join("vertex.txt")).unwrap(), b"v");
+        assert_eq!(std::fs::read(folders.game(MK7).join("name.txt")).unwrap(), b"Mario Kart 7");
+        assert_eq!(std::fs::read(folders.saves(MK7).join("user").join("save.bin")).unwrap(), b"precious");
+        assert_eq!(std::fs::read(folders.saves(MK7).join("user").join("other.bin")).unwrap(), b"moved before");
+        assert_eq!(std::fs::read(folders.saves(MK7).join("settings.toml")).unwrap(), b"[options]\nscale = 2\n");
         assert_eq!(std::fs::read(old.join("data").join("settings.toml")).unwrap(), b"[options]\n");
         assert!(std::fs::read_to_string(root.join("migration.txt")).unwrap().contains("left "));
         let _ = std::fs::remove_dir_all(&root);
@@ -463,11 +463,11 @@ mod tests {
     fn an_old_folder_moved_up_goes_into_the_one_beside() {
         let dir = dir("up");
         old_card(&dir);
-        let root = dir.join(layout::FOLDER);
+        let root = dir.join(folders::FOLDER);
         migrate_from(&root, &dir.join(OLD), &|_| {});
-        let layout = Layout::new(&root);
-        assert_eq!(std::fs::read(layout.saves(MK7).join("user").join("save.bin")).unwrap(), b"precious");
-        assert_eq!(std::fs::read(dir.join("Mario Kart 7.sh")).unwrap(), layout::launcher(MK7).as_bytes());
+        let folders = Folders::new(&root);
+        assert_eq!(std::fs::read(folders.saves(MK7).join("user").join("save.bin")).unwrap(), b"precious");
+        assert_eq!(std::fs::read(dir.join("Mario Kart 7.sh")).unwrap(), folders::launcher(MK7).as_bytes());
         assert!(root.join("migration.txt").is_file() && !dir.join(OLD).join("games").exists());
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -481,11 +481,11 @@ mod tests {
         write(&old.join("game.3ds"), b"NCSD child");
         write(&old.join(".temporary"), b"");
         write(&old.join("title.so"), b"child code");
-        let layout = Layout::new(&root);
-        write(&layout.rom(CHILD), b"NCSD mine");
+        let folders = Folders::new(&root);
+        write(&folders.rom(CHILD), b"NCSD mine");
         migrate(&root, &|_| {});
-        assert_eq!(std::fs::read(layout.game(CHILD).join(".temporary")).unwrap(), b"kept\n");
-        assert_eq!(std::fs::read(layout.rom(CHILD)).unwrap(), b"NCSD mine");
+        assert_eq!(std::fs::read(folders.game(CHILD).join(".temporary")).unwrap(), b"kept\n");
+        assert_eq!(std::fs::read(folders.rom(CHILD)).unwrap(), b"NCSD mine");
         assert_eq!(std::fs::read(old.join("game.3ds")).unwrap(), b"NCSD child");
         let _ = std::fs::remove_dir_all(&root);
     }

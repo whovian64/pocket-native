@@ -9,7 +9,7 @@ pub mod live;
 pub mod kernel;
 pub mod loader;
 pub mod memory;
-pub use recomp_abi::{found, layout, mods};
+pub use recomp_abi::{folders, found, mods};
 pub mod replay;
 pub mod recompiled;
 pub mod services;
