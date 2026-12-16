@@ -2598,6 +2598,7 @@ pub struct Gles {
         samplers: rustc_hash::FxHashMap<(bool, Wrap, Wrap, Lod, bool), glow::Sampler>,
     blank: glow::Texture,
     transfer: Option<glow::Program>,
+    transfer_one: Option<glow::Program>,
     reinterpreter: Option<glow::Program>,
     /// the last draw's colour words and program and what they came from.
     fragment: Option<((u64, u32, [bool; 3], bool, bool, u64), Arc<[u32]>, glow::Program, u64)>,
@@ -2800,6 +2801,7 @@ impl Gles {
                 samplers: Default::default(),
                 blank,
                 transfer: None,
+                transfer_one: None,
                 reinterpreter: None,
                 fragment: None,
                 vertex_words: None,
@@ -2854,6 +2856,7 @@ impl Gles {
             if vulkan() {
                 return Ok(());
             }
+            self.transfer_one = Some(self.compute(TRANSFER_ONE_SOURCE)?);
             self.reinterpreter = Some(self.compute(REINTERPRET_SOURCE)?);
             self.upright = Some(self.compute(UPRIGHT_SOURCE)?);
             let depth = self.graphics(PACK_VERTEX_SOURCE, PACK_DEPTH_SOURCE)?;
@@ -3890,12 +3893,13 @@ impl Gles {
     /// it has, the first one read, and the output rows it fills, from and
     /// how many.
     fn run_transfer(&mut self, t: &Transfer, parts: Vec<(glow::Texture, u32, u32, u32, u32)>, target: usize) -> Result<(), String> {
-        let program = match self.transfer {
+        let one = t.scale == (1, 1) && !vulkan();
+        let program = match if one { self.transfer_one } else { self.transfer } {
             Some(program) => program,
             None => {
                 let worker = self.worker.clone();
-                let program = worker.run(|| self.compute(TRANSFER_SOURCE))?;
-                self.transfer = Some(program);
+                let program = worker.run(|| self.compute(if one { TRANSFER_ONE_SOURCE } else { TRANSFER_SOURCE }))?;
+                *if one { &mut self.transfer_one } else { &mut self.transfer } = Some(program);
                 program
             }
         };
