@@ -1,40 +1,7 @@
 //! Gateway (Action Replay) codes, as Citra's and Azahar's cheat files hold
 //! them, run against the game's memory once a frame.
 
-pub use recomp_abi::cheats::{fixed_writes, parse, Cheat, ENABLED};
-
-/// the file of the cheats, as Azahar writes one.
-pub fn file(cheats: &[Cheat]) -> String {
-    let mut text = String::new();
-    for cheat in cheats {
-        text.push_str(&format!("[{}]\n", cheat.name));
-        if cheat.enabled {
-            text.push_str(ENABLED);
-            text.push('\n');
-        }
-        for note in &cheat.notes {
-            text.push_str(&format!("*{note}\n"));
-        }
-        for code in &cheat.codes {
-            text.push_str(code);
-            text.push('\n');
-        }
-        text.push('\n');
-    }
-    text
-}
-
-/// adds the cheats whose names the list doesn't have, on or off as they
-/// come, and gives how many.
-pub fn merge(into: &mut Vec<Cheat>, from: Vec<Cheat>) -> usize {
-    let before = into.len();
-    for cheat in from {
-        if !into.iter().any(|have| have.name == cheat.name) {
-            into.push(cheat);
-        }
-    }
-    into.len() - before
-}
+pub use recomp_abi::cheats::{file, fixed_writes, merge, parse, Cheat, ENABLED};
 
 /// whether a cheat writes into code, the game's own: what a recompiled game
 /// never reads again. an offset from a pointer can't be known before it

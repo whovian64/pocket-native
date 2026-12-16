@@ -1,10 +1,11 @@
-//! mods in games/<title id>/mods/, a folder each: its romfs folder laid over
+//! mods in mods/<title id>/, a folder each: its romfs folder laid over
 //! the game's, its code.ips or code.bps put in the code. A file named off
 //! in a mod's folder turns it off.
 
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
+use zakuro_core::layout::{self, Layout};
 use zakuro_core::mods::{child, code_patch, root};
 
 pub struct Mod {
@@ -19,27 +20,29 @@ pub struct Mods {
     /// where the game's mods go, as the menu shows it.
     pub folder: String,
     pub list: Vec<Mod>,
+    program_id: u64,
 }
 
 impl Mods {
-    /// the mods in a game's mods folder, in name order.
-    pub fn load(folder: &Path) -> Mods {
+    /// the title's mods, in name order.
+    pub fn load(folders: &Layout, program_id: u64) -> Mods {
+        let folder = &folders.mods(&layout::id(program_id));
         let mut list: Vec<Mod> = std::fs::read_dir(folder)
             .into_iter()
             .flatten()
             .flatten()
             .map(|entry| entry.path())
             .filter(|path| path.is_dir() && !path.file_name().is_some_and(|name| name.to_string_lossy().starts_with('.')))
-            .filter(|path| root(path).is_some() || { log::warn!("mods: {} left out, there is no romfs folder, code.ips or code.bps in it", path.display()); false })
-            .map(|path| Mod { name: path.file_name().unwrap_or_default().to_string_lossy().into_owned(), on: !path.join("off").exists(), code: root(&path).and_then(|root| code_patch(&root)).is_some(), path })
+            .filter(|path| root(path, program_id).is_some() || { log::warn!("mods: {} left out, there is no romfs folder, code.ips or code.bps in it", path.display()); false })
+            .map(|path| Mod { name: path.file_name().unwrap_or_default().to_string_lossy().into_owned(), on: !path.join("off").exists(), code: root(&path, program_id).and_then(|root| code_patch(&root)).is_some(), path })
             .collect();
         list.sort_by(|a, b| a.name.cmp(&b.name));
-        Mods { folder: folder.to_string_lossy().into_owned(), list }
+        Mods { folder: folder.to_string_lossy().into_owned(), list, program_id }
     }
 
     /// the romfs folders of the mods that are on, in order.
     pub fn romfs(&self) -> Vec<PathBuf> {
-        self.list.iter().filter(|m| m.on).filter_map(|m| child(&root(&m.path)?, "romfs")).filter(|path| path.is_dir()).collect()
+        self.list.iter().filter(|m| m.on).filter_map(|m| child(&root(&m.path, self.program_id)?, "romfs")).filter(|path| path.is_dir()).collect()
     }
 
     pub fn switch(&mut self, index: usize) {
@@ -57,7 +60,7 @@ impl Mods {
     }
 }
 
-static MODS: Mutex<Mods> = Mutex::new(Mods { folder: String::new(), list: Vec::new() });
+static MODS: Mutex<Mods> = Mutex::new(Mods { folder: String::new(), list: Vec::new(), program_id: 0 });
 
 /// the game's mods, for the menu.
 pub fn lock() -> MutexGuard<'static, Mods> {
@@ -74,15 +77,16 @@ mod tests {
 
     #[test]
     fn mods_are_found_switched_and_laid_in_order() {
-        let folder = std::env::temp_dir().join(format!("pn-mods-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&folder);
+        let top = Layout::new(std::env::temp_dir().join(format!("pn-mods-{}", std::process::id())));
+        let _ = std::fs::remove_dir_all(top.root());
+        let folder = top.mods("0004000000055D00");
         std::fs::create_dir_all(folder.join("b translation").join("RomFS")).unwrap();
         std::fs::create_dir_all(folder.join("a luma").join("luma").join("titles").join("0004000000055D00").join("romfs")).unwrap();
         std::fs::create_dir_all(folder.join("c code only")).unwrap();
         std::fs::write(folder.join("c code only").join("code.ips"), b"PATCHEOF").unwrap();
         std::fs::create_dir_all(folder.join("not a mod").join("readme")).unwrap();
 
-        let mut mods = Mods::load(&folder);
+        let mut mods = Mods::load(&top, 0x0004_0000_0005_5D00);
         assert_eq!(mods.list.iter().map(|m| m.name.as_str()).collect::<Vec<_>>(), ["a luma", "b translation", "c code only"]);
         assert_eq!(mods.list.iter().map(|m| m.code).collect::<Vec<_>>(), [false, false, true]);
         let romfs = mods.romfs();
@@ -91,10 +95,10 @@ mod tests {
 
         mods.switch(0);
         assert_eq!(mods.on(), 2);
-        assert!(!Mods::load(&folder).list[0].on);
-        assert_eq!(Mods::load(&folder).romfs().len(), 1);
+        assert!(!Mods::load(&top, 0x0004_0000_0005_5D00).list[0].on);
+        assert_eq!(Mods::load(&top, 0x0004_0000_0005_5D00).romfs().len(), 1);
         mods.switch(0);
-        assert!(Mods::load(&folder).list[0].on);
-        let _ = std::fs::remove_dir_all(folder);
+        assert!(Mods::load(&top, 0x0004_0000_0005_5D00).list[0].on);
+        let _ = std::fs::remove_dir_all(top.root());
     }
 }

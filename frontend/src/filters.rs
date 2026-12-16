@@ -115,12 +115,12 @@ fn marker() -> PathBuf {
     crate::settings::config_dir().join("filter.starting")
 }
 
-/// the folders own filters are in for the game whose data folder this is,
-/// and the filter the last start ended under before it was up for long.
-pub fn load(data: &Path) -> Option<String> {
-    let data = std::path::absolute(data).unwrap_or_else(|_| data.to_path_buf());
+/// the folders own filters are in, the filters folder among the folders
+/// and the config's, and the filter the last start ended under before it
+/// was up for long.
+pub fn load(folders: &zakuro_core::layout::Layout) -> Option<String> {
     let mut shelf = lock();
-    shelf.roots = data.ancestors().nth(3).map(|root| root.join("filters")).into_iter().chain([crate::settings::config_dir().join("filters")]).collect();
+    shelf.roots = vec![std::path::absolute(folders.filters()).unwrap_or_else(|_| folders.filters()), crate::settings::config_dir().join("filters")];
     shelf.roots.dedup();
     let left = std::fs::read_to_string(marker()).ok()?;
     let _ = std::fs::remove_file(marker());

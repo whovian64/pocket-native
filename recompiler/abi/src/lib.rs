@@ -1,12 +1,14 @@
 //! the interface between the code 3dsrecomp generates and the programs that
 //! run it. recomp.h is the C side and this is the same thing in Rust, which
 //! a test holds to the header's layout. docs/interface.md describes it.
-//! mods has the code mods a library is built with and carries, and cheats
+//! mods has the code mods a library is built with and carries, layout the
+//! folders a game's files are in, and cheats
 //! the cheat files that some of them come from, found the patches that
 //! find their place by the game's code.
 
 pub mod cheats;
 pub mod found;
+pub mod layout;
 pub mod live;
 pub mod mods;
 

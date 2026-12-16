@@ -2477,17 +2477,17 @@ mod tests {
     #[test]
     fn the_cheats_page_imports_switches_them_and_goes_back() {
         let _one = CHEATS.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        let root = std::env::temp_dir().join(format!("pn-menu-cheats-{}", std::process::id()));
-        let data = root.join("pocket-native").join("games").join("0004000000055D00").join("data");
+        let root = zakuro_core::layout::Layout::new(std::env::temp_dir().join(format!("pn-menu-cheats-{}", std::process::id())).join("Pocket Native"));
+        let data = root.saves("0004000000055D00");
         std::fs::create_dir_all(&data).unwrap();
-        std::fs::create_dir_all(root.join("pocket-native").join("cheats")).unwrap();
-        std::fs::write(root.join("pocket-native").join("cheats").join("0004000000055D00.txt"), "[Max money]\n*citra_enabled\n08123456 0098967F\n[Code patch]\n00101000 E3A00001\n[Code jump]\nDD000000 00000002\n00101000 E3A00001\nD0000000 00000000\n").unwrap();
-        let (cheats, _) = crate::cheats::Cheats::load(&data, 0x0004_0000_0005_5D00, 0x0010_0000..0x0020_0000, &mut Default::default());
+        let (cheats, _) = crate::cheats::Cheats::load(&root, &data, 0x0004_0000_0005_5D00, 0x0010_0000..0x0020_0000, &mut Default::default());
         crate::cheats::set(cheats);
+        std::fs::create_dir_all(root.cheats_folder()).unwrap();
+        std::fs::write(root.cheats("0004000000055D00"), "[Max money]\n*citra_enabled\n08123456 0098967F\n[Code patch]\n00101000 E3A00001\n[Code jump]\nDD000000 00000002\n00101000 E3A00001\nD0000000 00000000\n").unwrap();
         let (mut settings, mut game, profile) = (Settings::default(), GameSettings::default(), Profile::default());
         let mut menu = Menu { page: Page::Cheats, ..Menu::default() };
         assert_eq!(fields(Page::Cheats, &profile, &settings), [Field::NoCheats, Field::Import, Field::Add, Field::Back]);
-        assert_eq!(label(Field::NoCheats, &settings, &game, &profile).1, "pocket-native/cheats");
+        assert_eq!(label(Field::NoCheats, &settings, &game, &profile).1, "Pocket Native/cheats");
         assert_eq!(label(Field::Import, &settings, &game, &profile).1, "0004000000055D00.txt");
         select(&mut menu, Field::Import, &profile);
         press(&mut menu, A, &mut settings, &mut game, &profile);
@@ -2507,7 +2507,7 @@ mod tests {
         }
         menu.back(&profile, &settings);
         assert_eq!((menu.page, fields(menu.page, &profile, &settings)[menu.cursor]), (Page::Game, Field::Open(Page::Cheats)));
-        std::fs::remove_dir_all(root).unwrap();
+        std::fs::remove_dir_all(root.root().parent().unwrap()).unwrap();
     }
 
     /// a row of the buttons page binds the next key pressed, or stick
@@ -2612,11 +2612,11 @@ mod tests {
     fn add_cheats_shows_what_goes_in_then_adds_them_off() {
         let _one = CHEATS.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         let root = std::env::temp_dir().join(format!("pn-menu-add-{}", std::process::id()));
-        let folder = root.join("pocket-native").join("games").join("0004000000055D00");
-        std::fs::create_dir_all(folder.join("data")).unwrap();
-        std::fs::create_dir_all(folder.join("cheats")).unwrap();
-        std::fs::write(folder.join("cheats").join("0004000000055D00.txt"), "[Max money]\n*citra_enabled\n08123456 0098967F\n").unwrap();
-        let (cheats, _) = crate::cheats::Cheats::load(&folder.join("data"), 0x0004_0000_0005_5D00, 0x0010_0000..0x0020_0000, &mut Default::default());
+        let folder = zakuro_core::layout::Layout::new(&root);
+        std::fs::create_dir_all(folder.saves("0004000000055D00")).unwrap();
+        std::fs::create_dir_all(folder.cheats_folder()).unwrap();
+        std::fs::write(folder.cheats("0004000000055D00"), "[Max money]\n*citra_enabled\n08123456 0098967F\n").unwrap();
+        let (cheats, _) = crate::cheats::Cheats::load(&folder, &folder.saves("0004000000055D00"), 0x0004_0000_0005_5D00, 0x0010_0000..0x0020_0000, &mut Default::default());
         crate::cheats::set(cheats);
         let (mut settings, mut game, profile) = (Settings::default(), GameSettings::default(), Profile::default());
         let mut menu = Menu { page: Page::Cheats, ..Menu::default() };
@@ -2645,7 +2645,7 @@ mod tests {
         assert_eq!((menu.page, fields(menu.page, &profile, &settings)[menu.cursor]), (Page::Cheats, Field::Cheat(1)));
         let labels = [Field::Cheat(0), Field::Cheat(1), Field::Add].map(|field| label(field, &settings, &game, &profile));
         assert_eq!(labels, [("Max money", "On"), ("Moon jump", "Off"), ("Add cheats", "1 added")].map(|(name, value)| (name.to_owned(), value.to_owned())));
-        assert_eq!(std::fs::read_to_string(folder.join("cheats").join("0004000000055D00.txt")).unwrap(), "[Max money]\n*citra_enabled\n08123456 0098967F\n\n[Moon jump]\nDD000000 00000002\n10001000 0000FFFF\n\n");
+        assert_eq!(std::fs::read_to_string(folder.cheats("0004000000055D00")).unwrap(), "[Max money]\n*citra_enabled\n08123456 0098967F\n\n[Moon jump]\nDD000000 00000002\n10001000 0000FFFF\n\n");
         std::fs::remove_dir_all(root).unwrap();
     }
 }

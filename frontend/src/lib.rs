@@ -2,7 +2,12 @@
 //! window system, an R36S under ArkOS: the screens on the panel through KMS,
 //! the buttons from evdev, the sound through ALSA.
 //!
-//! ZAKURO_KMS=1 ZAKURO_RECOMPILED=title.so ZAKURO_DATA=dir pocket-native <rom>
+//! ZAKURO_KMS=1 ZAKURO_ROOT="Pocket Native" ZAKURO_RECOMPILED=title.so pocket-native <rom>
+//!
+//! ZAKURO_ROOT is the folder whose layout recompiler/abi/src/layout.rs
+//! gives, the current one where it isn't set: the game's saves in
+//! saves/<title id> unless ZAKURO_DATA names another folder, its mods,
+//! cheats and texture pack, the amiibo and the filters.
 //!
 //! A tap of FN, or L3 and R2 together, opens the menu, FN+Start quits (Select+Start on the RG351P/M), a tap
 //! of L2 or FN+L1 swaps the screens, FN+R1 shows both or one big, FN+Select
@@ -42,6 +47,7 @@ use std::path::PathBuf;
 use std::sync::{mpsc, Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use zakuro_core::layout::Layout as Folders;
 use zakuro_core::services::hid::{parse_input_script, scripted_input, InputState};
 use zakuro_core::{loader, Config, FrameOutcome, System};
 use zakuro_gpu::Overlay;
@@ -217,7 +223,10 @@ pub fn run(mut args: Vec<String>) {
     };
     // Download Play's folder in place of a game, the children it can start in it
     let download_play = std::path::Path::new(&path).is_dir();
-    let data = PathBuf::from(std::env::var_os("ZAKURO_DATA").unwrap_or_else(|| ".".into()));
+    let folders = Folders::from_env().unwrap_or_else(|| Folders::new("."));
+    // the game's id as its folders go by it
+    let id = if download_play { zakuro_core::layout::DOWNLOAD_PLAY.to_owned() } else { zakuro_core::layout::id(title_id_of(&path)) };
+    let data = std::env::var_os("ZAKURO_DATA").map_or_else(|| folders.saves(&id), PathBuf::from);
     // a child Download Play started, where its host is
     let rebooted: Option<[u8; 16]> = std::fs::read(data.join("wireless-reboot")).ok().and_then(|info| info.try_into().ok());
     let _ = std::fs::remove_file(data.join("wireless-reboot"));
@@ -284,9 +293,8 @@ pub fn run(mut args: Vec<String>) {
         std::env::set_var("ZAKURO_PANEL_ROTATE", rotate);
     }
     // the mods that are on, laid over the game's RomFS
-    let folder = data.parent().unwrap_or(std::path::Path::new("."));
-    let mods = mods::Mods::load(&folder.join("mods"));
-    let (romfs_mods, exheader) = (mods.romfs(), zakuro_core::mods::exheader(folder));
+    let mods = mods::Mods::load(&folders, title_id_of(&path));
+    let (romfs_mods, exheader) = (mods.romfs(), zakuro_core::mods::exheader(&folders, title_id_of(&path)));
     mods::set(mods);
     let config = Config {
         romfs_mods,
@@ -330,9 +338,9 @@ pub fn run(mut args: Vec<String>) {
         system.services.apt.wireless_reboot = info;
     }
 
-    // a Citra or Azahar texture pack in the game's data folder, what the pack
+    // a Citra or Azahar texture pack in textures/<title id>, what the pack
     // puts in load/textures/<title id>/
-    let pack_dir = data.join("textures");
+    let pack_dir = folders.textures(&id);
     let mut pack_note = None;
     if let Some(pack) = zakuro_gpu::pack::Pack::open(&pack_dir) {
         if system.gpu.set_texture_pack(Some(std::sync::Arc::new(pack))) {
@@ -378,9 +386,9 @@ pub fn run(mut args: Vec<String>) {
     };
     let (sound, samples) = mpsc::channel();
     sound::play(samples);
-    // cheats/<title id>.txt in the game's folder, as Citra and Azahar keep them
+    // cheats/<title id>.txt, as Citra and Azahar keep them
     let code = system.title.as_ref().map_or(0..0, |title| title.exheader.text.address..title.exheader.text.address + title.exheader.text.num_pages * 0x1000);
-    let (mut cheats, switched) = cheats::Cheats::load(&data, title_id, code, &mut game.cheats);
+    let (mut cheats, switched) = cheats::Cheats::load(&folders, &data, title_id, code, &mut game.cheats);
     if switched {
         settings::save(&game_path, &game);
     }
@@ -406,9 +414,8 @@ pub fn run(mut args: Vec<String>) {
     // the code mods and code cheats on put in the game's code, which a
     // library from before the engine could runs without, until it is built
     // again with them
-    let folder = std::path::absolute(&data).unwrap_or_else(|_| data.clone());
     let mut mods_note = pack_note;
-    match cheats.code_mods(folder.parent().unwrap_or(&folder)) {
+    match cheats.code_mods(&folders, title_id) {
         Ok(mut now) => {
             let built = system.recompiled.as_ref().and_then(|library| library.code_mods()).map_or(0, |(stamp, _)| stamp);
             let code = !now.patches.is_empty() || !now.cheats.is_empty();
@@ -428,7 +435,7 @@ pub fn run(mut args: Vec<String>) {
         Err(error) => log::warn!("could not read the code mods, {error}"),
     }
     cheats::set(cheats);
-    amiibo::load(&data);
+    amiibo::load(&folders);
 
     let font = Font::load();
     let mut menu = Menu::default();
@@ -438,13 +445,9 @@ pub fn run(mut args: Vec<String>) {
     let mut fetch = menu::Fetch::None;
     let mut hosting = download_play::Host::default();
     let recompiled = PathBuf::from(std::env::var_os("ZAKURO_RECOMPILED").unwrap_or_default());
-    let child_of = |id: u64| {
-        let child = std::path::Path::new(&path).join(format!("{id:016X}"));
-        let code = download_play::code(&recompiled, &child, id);
-        (child, code)
-    };
+    let child_of = |id: u64| download_play::Child::of(&folders, &recompiled, id);
     if download_play {
-        download_play::sweep(std::path::Path::new(&path), &recompiled);
+        download_play::sweep(&folders, &recompiled);
         zakuro_core::services::dlp::search(&mut system);
         menu.download_play();
     }
@@ -454,7 +457,7 @@ pub fn run(mut args: Vec<String>) {
     let mut controls = touch::Controls::load();
     let mut arranging: Option<layout::Editor> = None;
     // a filter that took the last start down stays off
-    let hung = filters::load(&data);
+    let hung = filters::load(&folders);
     if let Some(hung) = &hung {
         log::warn!("the filter {hung} ended the last start, it is off now");
         if settings.screens.filter == *hung {
@@ -811,8 +814,7 @@ pub fn run(mut args: Vec<String>) {
                     let session = zakuro_core::services::dlp::sessions(&system).into_iter().find(|session| session.host == host);
                     let address = zakuro_core::services::uds::found(&system).into_iter().find(|found| found.mac == host).map(|found| found.address);
                     if let (Some(session), Some(address)) = (session, address) {
-                        let (child, code) = child_of(session.child);
-                        let receiver = download_play::fetch(address, session.child, child, code, false);
+                        let receiver = download_play::fetch(address, session.child, child_of(session.child), false);
                         (fetching, fetch) = (Some((session, address, receiver)), menu::Fetch::Asking);
                     } else {
                         menu.say("Can't reach the host");
@@ -821,15 +823,14 @@ pub fn run(mut args: Vec<String>) {
                 }
                 Action::Accept => {
                     if let (Some((session, address, receiver)), menu::Fetch::Offer(size)) = (&mut fetching, fetch) {
-                        let (child, code) = child_of(session.child);
-                        (*receiver, fetch) = (download_play::fetch(*address, session.child, child, code, true), menu::Fetch::Getting(0, size));
+                        (*receiver, fetch) = (download_play::fetch(*address, session.child, child_of(session.child), true), menu::Fetch::Getting(0, size));
                     }
                     menu_drawn = false;
                 }
                 Action::Leave => {
                     joined = None;
                     (fetching, fetch) = (None, menu::Fetch::None);
-                    download_play::sweep(std::path::Path::new(&path), &recompiled);
+                    download_play::sweep(&folders, &recompiled);
                     zakuro_core::services::dlp::search(&mut system);
                     menu_drawn = false;
                 }
@@ -931,12 +932,11 @@ pub fn run(mut args: Vec<String>) {
             if download_play {
                 use zakuro_core::services::dlp::{self, Download};
                 system.run_frame();
-                let folder = std::path::Path::new(&path);
                 let state = dlp::download(&system);
-                let child = |id: u64| folder.join(format!("{id:016X}"));
                 if let (Download::Begun(info), Some(session)) = (state, &joined) {
-                    let (data, next) = (child(session.child).join("data"), format!("{:016X}", session.child));
-                    match std::fs::create_dir_all(&data).and_then(|()| std::fs::write(data.join("wireless-reboot"), info)).and_then(|()| std::fs::write(folder.join("next"), next)) {
+                    let next = zakuro_core::layout::id(session.child);
+                    let data = folders.saves(&next);
+                    match std::fs::create_dir_all(&data).and_then(|()| std::fs::write(data.join("wireless-reboot"), info)).and_then(|()| std::fs::write(std::path::Path::new(&path).join("next"), next)) {
                         Ok(()) => {
                             log::info!("Download Play starts the child of {}", session.title);
                             exit_code = NEXT;
@@ -947,8 +947,7 @@ pub fn run(mut args: Vec<String>) {
                 }
                 if state == Download::Lost {
                     if let Some(session) = joined.take() {
-                        let (child, code) = child_of(session.child);
-                        download_play::forget(&child, &code);
+                        download_play::forget(&child_of(session.child));
                     }
                     dlp::search(&mut system);
                 }
@@ -972,8 +971,8 @@ pub fn run(mut args: Vec<String>) {
                     fetch = menu::Fetch::None;
                 }
                 let sessions = dlp::sessions(&system).into_iter().map(|session| {
-                    let (child, code) = child_of(session.child);
-                    (session, download_play::built(&child, &code))
+                    let built = child_of(session.child).built();
+                    (session, built)
                 });
                 let shown = joined.as_ref().or(fetching.as_ref().map(|(session, _, _)| session)).map_or("", |session| session.title.as_str());
                 menu_drawn &= !menu::set_download(state, sessions.collect(), shown, fetch);
@@ -1339,7 +1338,7 @@ pub fn run(mut args: Vec<String>) {
                     }
                 }
                 if second {
-                    hosting.update(&system, std::path::Path::new(&path));
+                    hosting.update(&system, &folders);
                     for invite in zakuro_core::services::uds::invites(&mut system) {
                         let name = if invite.name.is_empty() { "A player" } else { &invite.name };
                         invited = Some((format!("{name} has invited you to play {}", invite.game), Instant::now() + Duration::from_secs(6)));
@@ -1438,9 +1437,9 @@ pub fn run(mut args: Vec<String>) {
     // thing done: saving the settings would make its folder again
     let leave_copies = || {
         if download_play && exit_code != NEXT {
-            download_play::sweep(std::path::Path::new(&path), &recompiled);
+            download_play::sweep(&folders, &recompiled);
         } else if !download_play && exit_code != RESET {
-            download_play::ended(std::path::Path::new(&path), &data, &recompiled);
+            download_play::ended(&folders, title_id, &data, &recompiled);
         }
     };
     if let Some(probe) = probe {

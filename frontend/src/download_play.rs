@@ -8,9 +8,10 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-/// Download Play's folder among the games, the children in it.
-pub const FOLDER: &str = "download-play";
-/// in a copy from a host, gone once its child ends.
+use zakuro_core::layout::{self, Layout};
+
+/// in a copy from a host, gone once its child ends. It says kept when the
+/// ROM in roms was there before the copy, which then stays.
 const TEMPORARY: &str = ".temporary";
 /// the most a copy may be, MK7's is 117 MB.
 const MAX: u64 = 1 << 30;
@@ -20,32 +21,41 @@ fn kind() -> String {
     format!("{} {}", env!("CARGO_PKG_VERSION"), std::env::consts::ARCH)
 }
 
-/// where a child's code is: in its folder, or beside the code of the one
-/// running where the code lives apart from the games, as on Android.
-pub fn code(recompiled: &Path, child: &Path, id: u64) -> PathBuf {
-    if recompiled.file_name().is_some_and(|name| name == "title.so") {
-        child.join("title.so")
-    } else {
-        recompiled.with_file_name(format!("{id:016X}.so"))
-    }
+/// a child's files: its folder in Download Play's, its ROM in roms, and its
+/// code.
+#[derive(Clone)]
+pub struct Child {
+    pub dir: PathBuf,
+    pub rom: PathBuf,
+    pub code: PathBuf,
 }
 
-/// a child built here or copied, with its code there.
-pub fn built(child: &Path, code: &Path) -> bool {
-    child.join("game.3ds").is_file() && code.is_file()
+impl Child {
+    /// the child id's, its code in its folder, or beside the code of the one
+    /// running where the code lives apart from the games, as on Android.
+    pub fn of(folders: &Layout, recompiled: &Path, id: u64) -> Self {
+        let dir = folders.game(&layout::id(id));
+        let code = if recompiled.file_name().is_some_and(|name| name == "title.so") { dir.join("title.so") } else { recompiled.with_file_name(format!("{id:016X}.so")) };
+        Child { rom: folders.rom(&layout::id(id)), dir, code }
+    }
+
+    /// built here or copied, with its code there.
+    pub fn built(&self) -> bool {
+        self.rom.is_file() && self.code.is_file()
+    }
 }
 
 /// hands the child out to the devices heard from, on the TCP port of the
 /// number local wireless has. Answers the port.
-pub fn serve(port: u16, id: u64, child: PathBuf, code: PathBuf, allowed: Arc<Mutex<Vec<IpAddr>>>) -> std::io::Result<u16> {
+pub fn serve(port: u16, id: u64, child: Child, allowed: Arc<Mutex<Vec<IpAddr>>>) -> std::io::Result<u16> {
     let listener = TcpListener::bind(("0.0.0.0", port))?;
     let port = listener.local_addr()?.port();
     std::thread::Builder::new().name("download play".into()).spawn(move || {
         for stream in listener.incoming().flatten() {
             let nearby = stream.peer_addr().is_ok_and(|peer| allowed.lock().unwrap().contains(&peer.ip()));
-            let (child, code) = (child.clone(), code.clone());
+            let child = child.clone();
             let _ = std::thread::Builder::new().name("download play".into()).spawn(move || {
-                if let Err(error) = answer(stream, nearby, id, &child, &code) {
+                if let Err(error) = answer(stream, nearby, id, &child) {
                     log::warn!("download play: handing the child out, {error}");
                 }
             });
@@ -56,13 +66,13 @@ pub fn serve(port: u16, id: u64, child: PathBuf, code: PathBuf, allowed: Arc<Mut
 }
 
 /// the files of a child as a copy takes them, by name.
-fn files(child: &Path, code: &Path) -> Vec<(String, PathBuf)> {
-    let mut files = vec![("title.so".to_owned(), code.to_owned())];
-    for name in ["game.3ds", "name.txt", "icon.png"] {
-        files.push((name.to_owned(), child.join(name)));
+fn files(child: &Child) -> Vec<(String, PathBuf)> {
+    let mut files = vec![("title.so".to_owned(), child.code.clone()), ("game.3ds".to_owned(), child.rom.clone())];
+    for name in ["name.txt", "icon.png"] {
+        files.push((name.to_owned(), child.dir.join(name)));
     }
     for dir in ["vertex", "sysdata"] {
-        for entry in std::fs::read_dir(child.join(dir)).into_iter().flatten().flatten() {
+        for entry in std::fs::read_dir(child.dir.join(dir)).into_iter().flatten().flatten() {
             let name = format!("{dir}/{}", entry.file_name().to_string_lossy());
             if entry.path().is_file() && fits(&name) {
                 files.push((name, entry.path()));
@@ -83,7 +93,7 @@ fn fits(name: &str) -> bool {
     }
 }
 
-fn answer(stream: TcpStream, nearby: bool, id: u64, child: &Path, code: &Path) -> std::io::Result<()> {
+fn answer(stream: TcpStream, nearby: bool, id: u64, child: &Child) -> std::io::Result<()> {
     stream.set_read_timeout(Some(Duration::from_secs(10)))?;
     let mut line = String::new();
     BufReader::new(stream.try_clone()?).take(256).read_line(&mut line)?;
@@ -93,7 +103,7 @@ fn answer(stream: TcpStream, nearby: bool, id: u64, child: &Path, code: &Path) -
         ["PNDLP", "1", ask, want, theirs @ ..] if u64::from_str_radix(want, 16).ok() == Some(id) => (*ask, theirs.join(" ")),
         _ => return writeln!(out, "NO missing"),
     };
-    let files = files(child, code);
+    let files = files(child);
     let total: u64 = files.iter().map(|(_, path)| path.metadata().map_or(0, |meta| meta.len())).sum();
     if !nearby {
         return writeln!(out, "NO refused");
@@ -150,9 +160,10 @@ pub fn size(host: SocketAddr, id: u64) -> Result<u64, &'static str> {
 }
 
 /// the host's copy of the child into its folder, marked as one to go once
-/// it ends, its code where the child's goes. progress has the bytes come,
-/// and stops it with false.
-pub fn get(host: SocketAddr, id: u64, child: &Path, code: &Path, progress: &dyn Fn(u64, u64) -> bool) -> Result<(), &'static str> {
+/// it ends, its ROM and code where the child's go. progress has the bytes
+/// come, and stops it with false.
+pub fn get(host: SocketAddr, id: u64, to: &Child, progress: &dyn Fn(u64, u64) -> bool) -> Result<(), &'static str> {
+    let (child, code) = (to.dir.as_path(), to.code.as_path());
     let (mut reader, numbers) = ask(host, id, "GET")?;
     let [count, total] = numbers[..] else { return Err("Download failed") };
     if total > MAX || count > 4096 {
@@ -201,10 +212,18 @@ pub fn get(host: SocketAddr, id: u64, child: &Path, code: &Path, progress: &dyn 
         let mut read_only = std::fs::metadata(&code_part).map_err(failed)?.permissions();
         read_only.set_readonly(true);
         std::fs::set_permissions(&code_part, read_only).map_err(failed)?;
+        // a ROM already in roms is never written over, nor gone with the copy
+        if to.rom.exists() {
+            std::fs::write(part.join(TEMPORARY), b"kept\n").map_err(failed)?;
+            std::fs::remove_file(part.join("game.3ds")).map_err(failed)?;
+        }
         let _ = std::fs::remove_dir_all(child);
         std::fs::rename(&part, child).map_err(failed)?;
         if !inside {
             std::fs::rename(&code_part, code).map_err(failed)?;
+        }
+        if !to.rom.exists() {
+            std::fs::create_dir_all(to.rom.parent().unwrap_or(Path::new("."))).and_then(|()| std::fs::rename(child.join("game.3ds"), &to.rom)).map_err(failed)?;
         }
         Ok(())
     })();
@@ -225,11 +244,11 @@ pub enum Fetched {
 
 /// the host's copy's size asked for, or the whole copy, in the background;
 /// dropping the receiver stops it.
-pub fn fetch(host: SocketAddr, id: u64, child: PathBuf, code: PathBuf, whole: bool) -> std::sync::mpsc::Receiver<Fetched> {
+pub fn fetch(host: SocketAddr, id: u64, child: Child, whole: bool) -> std::sync::mpsc::Receiver<Fetched> {
     let (sender, receiver) = std::sync::mpsc::channel();
     let _ = std::thread::Builder::new().name("download play".into()).spawn(move || {
         let said = if whole {
-            get(host, id, &child, &code, &|done, size| sender.send(Fetched::Progress(done, size)).is_ok()).map(|()| Fetched::Done)
+            get(host, id, &child, &|done, size| sender.send(Fetched::Progress(done, size)).is_ok()).map(|()| Fetched::Done)
         } else {
             size(host, id).map(Fetched::Size)
         };
@@ -248,30 +267,31 @@ pub struct Host {
 impl Host {
     /// the devices nearby, the ones a copy may go to, and the child handed
     /// out the first time the game hosts.
-    pub fn update(&mut self, system: &zakuro_core::System, game: &Path) {
+    pub fn update(&mut self, system: &zakuro_core::System, folders: &Layout) {
         use zakuro_core::services::{dlp, uds};
         let Some(id) = dlp::hosting(system) else { return };
         *self.allowed.lock().unwrap() = uds::found(system).iter().map(|found| found.address.ip()).collect();
-        let (Some(port), Some(games), false) = (uds::port(system), game.parent().and_then(Path::parent), self.tried) else { return };
+        let (Some(port), false) = (uds::port(system), self.tried) else { return };
         self.tried = true;
-        let child = games.join(FOLDER).join(format!("{id:016X}"));
-        let code = code(&PathBuf::from(std::env::var_os("ZAKURO_RECOMPILED").unwrap_or_default()), &child, id);
-        if !built(&child, &code) {
+        let child = Child::of(folders, &PathBuf::from(std::env::var_os("ZAKURO_RECOMPILED").unwrap_or_default()), id);
+        if !child.built() {
             log::info!("download play: no child {id:016X} here to hand out");
-        } else if let Err(error) = serve(port, id, child, code, self.allowed.clone()) {
+        } else if let Err(error) = serve(port, id, child, self.allowed.clone()) {
             log::warn!("download play: can't hand the child out, {error}");
         }
     }
 }
 
 /// a child copied from a host ended: the copy goes, its log kept in
-/// Download Play's folder.
-pub fn ended(game: &Path, data: &Path, recompiled: &Path) {
-    let Some(child) = game.parent().filter(|child| child.join(TEMPORARY).exists()) else { return };
-    if let Some(folder) = child.parent() {
-        let _ = std::fs::create_dir_all(folder.join("data")).and_then(|()| std::fs::copy(data.join("log.txt"), folder.join("data").join("child-log.txt")));
+/// Download Play's saves.
+pub fn ended(folders: &Layout, id: u64, data: &Path, recompiled: &Path) {
+    let child = Child::of(folders, recompiled, id);
+    if !layout::is_child(&layout::id(id)) || !child.dir.join(TEMPORARY).exists() {
+        return;
     }
-    forget(child, recompiled);
+    let kept = folders.saves(layout::DOWNLOAD_PLAY);
+    let _ = std::fs::create_dir_all(&kept).and_then(|()| std::fs::copy(data.join("log.txt"), kept.join("child-log.txt")));
+    forget(&child);
 }
 
 /// whether code is a library for this processor.
@@ -285,26 +305,35 @@ fn runs_here(code: &Path) -> bool {
     std::fs::File::open(code).and_then(|mut file| file.read_exact(&mut head)).is_ok() && head[..4] == *b"\x7FELF" && u16::from_le_bytes([head[18], head[19]]) == machine
 }
 
-/// a copy from a host gone, once its child ended or was left: its folder
-/// and its code. A child built here stays.
-pub fn forget(child: &Path, code: &Path) {
-    if child.join(TEMPORARY).exists() {
-        log::info!("download play: the copy of {} goes", child.display());
-        let _ = std::fs::remove_file(code);
-        let _ = std::fs::remove_dir_all(child);
+/// a copy from a host gone, once its child ended or was left: its code, its
+/// ROM unless one was there before, and its folder, the mark last. A child
+/// built here stays, and so do its saves.
+pub fn forget(child: &Child) {
+    let marked = child.dir.join(TEMPORARY);
+    let Ok(mark) = std::fs::read(&marked) else { return };
+    log::info!("download play: the copy of {} goes", child.dir.display());
+    let _ = std::fs::remove_file(&child.code);
+    if !mark.starts_with(b"kept") {
+        let _ = std::fs::remove_file(&child.rom);
     }
+    for entry in std::fs::read_dir(&child.dir).into_iter().flatten().flatten().filter(|entry| entry.path() != marked) {
+        let _ = if entry.path().is_dir() { std::fs::remove_dir_all(entry.path()) } else { std::fs::remove_file(entry.path()) };
+    }
+    let _ = std::fs::remove_file(&marked);
+    let _ = std::fs::remove_dir(&child.dir);
 }
 
 /// the copies a child that never ended left, and the ones cut short.
-pub fn sweep(folder: &Path, recompiled: &Path) {
-    for entry in std::fs::read_dir(folder).into_iter().flatten().flatten() {
+pub fn sweep(folders: &Layout, recompiled: &Path) {
+    let folder = folders.download_play();
+    for entry in std::fs::read_dir(&folder).into_iter().flatten().flatten() {
         let path = entry.path();
         let name = entry.file_name().to_string_lossy().into_owned();
         if let Some(id) = name.strip_suffix(".part").and_then(|id| u64::from_str_radix(id, 16).ok()) {
             let _ = std::fs::remove_dir_all(&path);
-            let _ = std::fs::remove_file(code(recompiled, &folder.join(format!("{id:016X}")), id).with_extension("part"));
-        } else if let Ok(id) = u64::from_str_radix(&name, 16) {
-            forget(&path, &code(recompiled, &path, id));
+            let _ = std::fs::remove_file(Child::of(folders, recompiled, id).code.with_extension("part"));
+        } else if let Some(id) = u64::from_str_radix(&name, 16).ok().filter(|&id| layout::is_child(&layout::id(id))) {
+            forget(&Child::of(folders, recompiled, id));
         }
     }
 }
@@ -328,48 +357,62 @@ mod tests {
     fn a_child_is_copied_to_one_nearby_and_goes_after() {
         let dir = std::env::temp_dir().join(format!("dlp-copy-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
-        let (host, joiner) = (dir.join("host"), dir.join("joiner"));
+        let (host, joiner) = (Layout::new(dir.join("host")), Layout::new(dir.join("joiner")));
         let id = 0x0004_0001_0003_0800;
-        let child = host.join(format!("{id:016X}"));
-        std::fs::create_dir_all(child.join("vertex")).unwrap();
-        std::fs::write(child.join("title.so"), elf()).unwrap();
-        std::fs::write(child.join("game.3ds"), b"game").unwrap();
-        std::fs::write(child.join("vertex").join("vertex.txt"), b"shaders").unwrap();
-        std::fs::write(child.join("vertex").join("..hidden"), b"no").unwrap();
+        let child = Child::of(&host, &host.game("0004000000030800").join("title.so"), id);
+        assert_eq!(child.dir, host.root().join("games").join("download-play").join("0004000100030800"));
+        std::fs::create_dir_all(child.dir.join("vertex")).unwrap();
+        std::fs::create_dir_all(host.roms()).unwrap();
+        std::fs::write(&child.code, elf()).unwrap();
+        std::fs::write(&child.rom, b"game").unwrap();
+        std::fs::write(child.dir.join("vertex").join("vertex.txt"), b"shaders").unwrap();
+        std::fs::write(child.dir.join("vertex").join("..hidden"), b"no").unwrap();
         let allowed = Arc::new(Mutex::new(Vec::new()));
-        let port = serve(0, id, child.clone(), child.join("title.so"), allowed.clone()).unwrap();
+        let port = serve(0, id, child.clone(), allowed.clone()).unwrap();
         let at: SocketAddr = ([127, 0, 0, 1], port).into();
         assert_eq!(size(at, id), Err("The host didn't send it"));
         allowed.lock().unwrap().push([127, 0, 0, 1].into());
         assert_eq!(size(at, id + 1), Err("The host has no copy to send"));
         assert_eq!(size(at, id), Ok(1020 + 4 + 7));
 
-        let copy = joiner.join(format!("{id:016X}"));
-        let code = code(&joiner.join("title.so"), &copy, id);
+        let copy = Child::of(&joiner, &joiner.game("0004000000030800").join("title.so"), id);
         let seen = Mutex::new(0);
-        get(at, id, &copy, &code, &|done, _| {
+        get(at, id, &copy, &|done, _| {
             *seen.lock().unwrap() = done;
             true
         })
         .unwrap();
         assert_eq!(*seen.lock().unwrap(), 1031);
-        assert_eq!(std::fs::read(copy.join("vertex").join("vertex.txt")).unwrap(), b"shaders");
-        assert!(!copy.join("vertex").join("..hidden").exists());
-        assert!(built(&copy, &code) && std::fs::metadata(&code).unwrap().permissions().readonly());
+        assert_eq!(std::fs::read(copy.dir.join("vertex").join("vertex.txt")).unwrap(), b"shaders");
+        assert_eq!(std::fs::read(&copy.rom).unwrap(), b"game");
+        assert!(!copy.dir.join("vertex").join("..hidden").exists() && !copy.dir.join("game.3ds").exists());
+        assert!(copy.built() && std::fs::metadata(&copy.code).unwrap().permissions().readonly());
 
-        forget(&child, &child.join("title.so"));
-        assert!(child.exists(), "a child built here stays");
-        forget(&copy, &code);
-        assert!(!copy.exists());
+        // the child's log goes to Download Play's saves, its own saves stay
+        let data = joiner.saves("0004000100030800");
+        std::fs::create_dir_all(&data).unwrap();
+        std::fs::write(data.join("log.txt"), b"log").unwrap();
+        forget(&child);
+        assert!(child.dir.exists() && child.rom.exists(), "a child built here stays");
+        ended(&joiner, id, &data, &joiner.game("0004000000030800").join("title.so"));
+        assert!(!copy.dir.exists() && !copy.rom.exists() && data.join("log.txt").exists());
+        assert_eq!(std::fs::read(joiner.saves("download-play").join("child-log.txt")).unwrap(), b"log");
 
         // the code apart from the games, as on Android
-        let apart = super::code(&joiner.join("code").join("download-play.so"), &copy, id);
-        assert_eq!(get(at, id, &copy, &apart, &|_, _| false), Err("Cancelled"));
-        assert!(!copy.exists() && !copy.with_extension("part").exists());
-        get(at, id, &copy, &apart, &|_, _| true).unwrap();
-        assert!(built(&copy, &apart) && !copy.join("title.so").exists());
-        sweep(&joiner, &joiner.join("code").join("download-play.so"));
-        assert!(!copy.exists() && !apart.exists());
+        let apart = Child::of(&joiner, &joiner.root().join("code").join("0004000000030800.so"), id);
+        assert_eq!(get(at, id, &apart, &|_, _| false), Err("Cancelled"));
+        assert!(!apart.dir.exists() && !apart.dir.with_extension("part").exists() && !apart.rom.exists());
+        get(at, id, &apart, &|_, _| true).unwrap();
+        assert!(apart.built() && !apart.dir.join("title.so").exists());
+        sweep(&joiner, &joiner.root().join("code").join("0004000000030800.so"));
+        assert!(!apart.dir.exists() && !apart.code.exists() && !apart.rom.exists());
+
+        // a ROM there before the copy is kept, and stays when the copy goes
+        std::fs::write(&apart.rom, b"mine").unwrap();
+        get(at, id, &apart, &|_, _| true).unwrap();
+        assert_eq!(std::fs::read(&apart.rom).unwrap(), b"mine");
+        forget(&apart);
+        assert!(!apart.dir.exists() && !apart.code.exists() && apart.rom.exists());
         let _ = std::fs::remove_dir_all(&dir);
     }
 

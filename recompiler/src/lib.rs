@@ -27,6 +27,7 @@ pub mod decrypt;
 pub mod discover;
 pub mod image;
 pub mod kit;
+pub mod migrate;
 pub mod overrides;
 pub mod phone;
 pub mod port;
