@@ -26,6 +26,13 @@ pub enum Hashing {
 }
 
 /// a texture pack, its pictures by the hash of the texture each replaces.
+/// the DDS and KTX pictures of the last pack opened, which aren't read.
+static UNREAD: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+pub fn unread() -> usize {
+    UNREAD.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 pub struct Pack {
     hashing: Hashing,
     materials: HashMap<u64, Arc<Material>>,
@@ -113,6 +120,7 @@ impl Pack {
                 }
             }
         }
+        UNREAD.store(other_formats, std::sync::atomic::Ordering::Relaxed);
         if other_formats > 0 {
             log::warn!("{other_formats} pictures of the texture pack in {} are DDS or KTX, which are not read, only PNG", dir.display());
         }

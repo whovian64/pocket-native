@@ -333,12 +333,17 @@ pub fn run(mut args: Vec<String>) {
     // a Citra or Azahar texture pack in the game's data folder, what the pack
     // puts in load/textures/<title id>/
     let pack_dir = data.join("textures");
+    let mut pack_note = None;
     if let Some(pack) = zakuro_gpu::pack::Pack::open(&pack_dir) {
         if system.gpu.set_texture_pack(Some(std::sync::Arc::new(pack))) {
             log::info!("texture pack from {}", pack_dir.display());
         } else {
             log::warn!("a texture pack in {} needs the GPU drawing", pack_dir.display());
+            pack_note = Some("Texture packs need GPU drawing");
         }
+    }
+    if zakuro_gpu::pack::unread() > 0 {
+        pack_note = Some("Texture pack: only PNG loads, not DDS or KTX");
     }
 
     let title_id = system.title.as_ref().map_or(0, |title| title.program_id());
@@ -402,7 +407,7 @@ pub fn run(mut args: Vec<String>) {
     // library from before the engine could runs without, until it is built
     // again with them
     let folder = std::path::absolute(&data).unwrap_or_else(|_| data.clone());
-    let mut mods_note = None;
+    let mut mods_note = pack_note;
     match cheats.code_mods(folder.parent().unwrap_or(&folder)) {
         Ok(mut now) => {
             let built = system.recompiled.as_ref().and_then(|library| library.code_mods()).map_or(0, |(stamp, _)| stamp);

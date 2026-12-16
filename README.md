@@ -280,7 +280,8 @@ A filter that takes a game down at the start is off the next time.
 
 **Texture packs.** A Citra or Azahar texture pack goes in a `textures`
 folder in the game's `data` folder, next to its `log.txt`: what the pack
-puts in `load/textures/<title id>/`, its PNGs and `pack.json`. It needs
+puts in `load/textures/<title id>/`, its PNGs and `pack.json`. Only PNG
+pictures load for now, not DDS or KTX. It needs
 the GPU drawing, and its pictures take memory, so a big pack may be too
 much for a handheld with 1 GB. On Android the game's folder is in the
 app's own storage, out of a file manager's reach: Import texture pack on
