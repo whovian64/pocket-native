@@ -51,13 +51,17 @@ case "${rom,,}" in
 esac
 id=$(python3 tools/title_id.py "$game")
 name=$(sed -n '/^name = "/{s/^name = "\(.*\)"$/\1/p;q}' "titles/$id/profile.toml" 2>/dev/null || true)
-# a Download Play child goes in Download Play's folder, which starts it
-folder="/out/Pocket Native/pocket-native/games/$id"
-case "$id" in 00040001*) folder="/out/Pocket Native/pocket-native/games/download-play/$id"; name=${name:-Download Play} ;; esac
+# the folders as recompiler/abi/src/layout.rs lays them out, a Download Play
+# child in Download Play's folder, which starts it
+top="/out/Pocket Native"
+folder="$top/games/$id"
+case "$id" in 00040001*) folder="$top/games/download-play/$id"; name=${name:-Download Play} ;; esac
 echo "== $id ${name:-(no profile yet)}"
 
 echo "== building the recompiler and Pocket Native"
 cargo build --release --locked -p recomp3ds --bin 3dsrecomp
+# a Pocket Native folder from before 0.7.0 into the layout of now
+"$CARGO_TARGET_DIR/release/3dsrecomp" migrate /out
 # what the game hands out through Download Play, built after it
 rm -f /work/child.cci
 case "$id" in 00040001*) ;; *) "$CARGO_TARGET_DIR/release/3dsrecomp" child "$game" /work ${keys:+--keys "$keys"} || echo "== its Download Play child is left out" ;; esac
@@ -77,8 +81,8 @@ if [ -s "$folder/title.hints" ]; then
 fi
 overrides=()
 [ -d "titles/$id/overrides" ] && overrides=(--overrides "titles/$id/overrides")
-# the code mods and code cheats on in the game's folder go into its code
-RECOMP_CFLAGS=-DRECOMP_FASTMEM RECOMP_A64=1 CC=aarch64-linux-gnu-gcc-8 "$CARGO_TARGET_DIR/release/3dsrecomp" build "$game" "/work/recomp/$id" "${overrides[@]}" --mods "$folder"
+# the game's code mods and code cheats on go into its code
+RECOMP_CFLAGS=-DRECOMP_FASTMEM RECOMP_A64=1 CC=aarch64-linux-gnu-gcc-8 "$CARGO_TARGET_DIR/release/3dsrecomp" build "$game" "/work/recomp/$id" "${overrides[@]}" --mods "$top"
 
 echo "== finding the game's shaders"
 rm -rf /work/vertex
@@ -88,14 +92,14 @@ rm -rf /work/vertex
 titled=()
 if [ -n "${PN_PRECACHE:-}" ]; then
     own="titles/$id/shaders.txt"
-    played="$folder/data/shaders.txt"
+    played="$top/saves/$id/shaders.txt"
     if [ -f "$played" ]; then
         rm -f "/work/played-$id.txt"
         "$CARGO_TARGET_DIR/release/3dsrecomp" learn "$game" "$played" "/work/played-$id.txt" | tail -1 || true
         if [ -f "/work/played-$id.txt" ]; then
             # the list to share, its vertex shaders by key and no game data
-            mkdir -p "/out/Pocket Native/shaders to share"
-            cp "/work/played-$id.txt" "/out/Pocket Native/shaders to share/$id.txt"
+            mkdir -p "$top/shaders to share"
+            cp "/work/played-$id.txt" "$top/shaders to share/$id.txt"
             ours=()
             if [ -f "$own" ]; then ours=("$own"); fi
             { head -1 "/work/played-$id.txt"; tail -q -n +2 "/work/played-$id.txt" "${ours[@]}" | sort -u; } > "/work/own-$id.txt"
@@ -116,18 +120,18 @@ if [ ! -f /work/shared_font.bin ]; then
 fi
 
 echo "== putting Pocket Native together"
-top="/out/Pocket Native"
-pn="$top/pocket-native"
+engine="$top/engine"
 mkdir -p "$folder/sysdata"
 # Pocket Native itself, unless only the game is wanted, for a card or the
 # Android app that has it already
 if [ -z "${PN_GAME_ONLY:-}" ]; then
-    aarch64-linux-gnu-strip -o "$pn/pocket-native" "$CARGO_TARGET_DIR/aarch64-unknown-linux-gnu/release/pocket-native"
-    rm -rf "$pn/titles" && cp -r titles "$pn/titles"
-    cp scripts/device/run.sh scripts/device/power.sh scripts/device/3ds.sh "$pn/"
-    cp LICENSE CREDITS.md assets/fonts/OFL.txt "$pn/"
-    python3 tools/third_party.py "$pn/THIRD_PARTY_LICENSES.txt" >/dev/null
-    chmod +x "$pn/run.sh" "$pn/power.sh" "$pn/3ds.sh" "$pn/pocket-native"
+    mkdir -p "$engine"
+    aarch64-linux-gnu-strip -o "$engine/pocket-native" "$CARGO_TARGET_DIR/aarch64-unknown-linux-gnu/release/pocket-native"
+    rm -rf "$engine/titles" && cp -r titles "$engine/titles"
+    cp scripts/device/run.sh scripts/device/migrate.sh scripts/device/power.sh scripts/device/3ds.sh "$engine/"
+    cp LICENSE CREDITS.md assets/fonts/OFL.txt "$engine/"
+    python3 tools/third_party.py "$engine/THIRD_PARTY_LICENSES.txt" >/dev/null
+    chmod +x "$engine/run.sh" "$engine/migrate.sh" "$engine/power.sh" "$engine/3ds.sh" "$engine/pocket-native"
 fi
 aarch64-linux-gnu-strip -o "$folder/title.so" "/work/recomp/$id/$id.so"
 cp /work/shared_font.bin "$folder/sysdata/shared_font.bin"
@@ -145,7 +149,7 @@ fi
 if [ ! -f /work/mii_parts.dat ] && [ ! -f /work/mii_placeholder.dat ]; then
     get "$MII_URL" /work/mii.app.romfs.h && python3 tools/mii_parts.py /work/mii.app.romfs.h /work/mii_placeholder.dat || echo "== no Mii placeholder, Mii heads stay blank"
 fi
-for sysdata in "$pn"/games/*/sysdata "$pn"/games/download-play/*/sysdata; do
+for sysdata in "$top"/games/*/sysdata "$top"/games/download-play/*/sysdata; do
     [ -d "$sysdata" ] || continue
     if [ -f /work/mii_parts.dat ]; then
         cp /work/mii_parts.dat "$sysdata/CFL_Res.dat"
@@ -166,9 +170,17 @@ if [ "$(dd if="$game" bs=4 skip=64 count=1 2>/dev/null)" = NCSD ]; then
     done
     (( end > 0 && end * unit < size )) && size=$(( end * unit ))
 fi
-# beside it first, a build from a built folder's own copy reading it whole
-head -c "$size" "$game" > "$folder/game.3ds.part"
-mv "$folder/game.3ds.part" "$folder/game.3ds"
+# one the same as before is left as it is, its time with it, for a copy to
+# the card to skip; else beside it first, a build from the copy in roms
+# reading it whole
+target="$top/roms/$id.3ds"
+if [ -f "$target" ] && [ "$(stat -c %s "$target")" = "$size" ] && cmp -s -n "$size" "$game" "$target"; then
+    echo "== the game is in roms already"
+else
+    mkdir -p "$top/roms"
+    head -c "$size" "$game" > "$target.part"
+    mv "$target.part" "$target"
+fi
 # its HOME Menu icon, name, 3D banner and jingle, for frontends
 python3 tools/banner.py "$game" "$folder" || echo "== no icon or banner taken from the game"
 rm -rf "${folder:?}/vertex"
@@ -182,14 +194,17 @@ rm -rf /work/game.* "/work/recomp/${id:?}"
 named=$(printf %s "$name" | sed 's/: / - /g' | tr -d '\\/:*?"<>|'"'"'!$`' | sed 's/^ *//; s/ *$//')
 # Download Play, beside every build: a host hands its child to one with
 # none. A child has no launcher of its own, Download Play starts it
-mkdir -p "$pn/games/download-play" && printf 'Download Play\n' > "$pn/games/download-play/name.txt"
-printf '#!/bin/bash\nexec "$(dirname "$0")/pocket-native/run.sh" download-play\n' > "$top/Download Play.sh"
+# the launcher as layout.rs writes it: the engine beside it, or in the
+# Pocket Native folder beside it where only the launchers were moved up
+launcher() { printf '#!/bin/bash\nd="$(dirname "$0")"; [ -f "$d/engine/run.sh" ] || d="$d/Pocket Native"\nexec "$d/engine/run.sh" %s\n' "$1"; }
+mkdir -p "$top/games/download-play" && printf 'Download Play\n' > "$top/games/download-play/name.txt"
+launcher download-play > "$top/Download Play.sh"
 chmod +x "$top/Download Play.sh"
 case "$id" in 00040001*) ;; *)
     launcher="$top/${named:-$id}.sh"
     # two games of one name, a USA and a European copy, each keep their own
     [ -f "$launcher" ] && ! grep -q "run.sh\" $id\$" "$launcher" && launcher="$top/${named:-$id} ($id).sh"
-    printf '#!/bin/bash\nexec "$(dirname "$0")/pocket-native/run.sh" %s\n' "$id" > "$launcher"
+    launcher "$id" > "$launcher"
     chmod +x "$launcher"
     # the one an earlier build named by the title id
     [ "$launcher" = "$top/$id.sh" ] || ! cmp -s "$launcher" "$top/$id.sh" || rm -f "$top/$id.sh"
