@@ -603,6 +603,9 @@ pub enum Download {
 /// Download Play's own client, the system's in place of a title's: it
 /// looks for every session around.
 pub fn search(system: &mut System) {
+    // its node is the console's, as its child's will be, so the radio is up
+    // before it takes part
+    uds::open_link(system);
     let name = config_name(system);
     begin(system, name, 0);
     uds::take_beacons(system);
@@ -1119,6 +1122,20 @@ mod tests {
         let mut told = [0u8; 16];
         guest.system.memory.read_bytes(out, &mut told);
         assert_eq!(told, info);
+    }
+
+    /// Download Play takes part with the console's own address, the one its
+    /// child joins the title's network with.
+    #[test]
+    fn download_play_takes_part_as_its_console() {
+        let (mut system, _) = system_with_thread();
+        system.config.wireless = Some(wireless::Settings { port: 24930, mac: Some([0x40, 0xF4, 0x07, 1, 2, 3]), ..wireless::Settings::default() });
+        if wireless::Lan::open(&wireless::Settings { port: 24930, ..wireless::Settings::default() }, [9; 6]).is_err() {
+            eprintln!("no UDP sockets here, skipped");
+            return;
+        }
+        search(&mut system);
+        assert!(uds::port(&system).is_some(), "the radio is up before it takes part");
     }
 
     #[test]
