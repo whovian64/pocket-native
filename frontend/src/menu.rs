@@ -2020,7 +2020,8 @@ mod tests {
     /// the tests that set the game's cheats, one at a time.
     static CHEATS: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
-    /// the tests that set the drivers listed or the picker's, one at a time.
+    /// the tests that set the drivers listed or the picker's, or read its
+    /// news through the menu's input, one at a time.
     static PICKER: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
     /// every field each page can have, on any handheld.
@@ -2030,6 +2031,7 @@ mod tests {
 
     /// a button pressed and let go.
     fn press(menu: &mut Menu, key: u16, settings: &mut Settings, game: &mut GameSettings, profile: &Profile) -> Action {
+        let _one = PICKER.lock().unwrap_or_else(PoisonError::into_inner);
         let action = menu.input(&HashSet::from([key]), settings, game, profile);
         menu.input(&HashSet::new(), settings, game, profile);
         action
@@ -2561,7 +2563,10 @@ mod tests {
         let mut menu = Menu { open: true, page: Page::Shortcuts, ..Menu::default() };
         select(&mut menu, Field::Shortcut(2), &profile);
         press(&mut menu, A, &mut settings, &mut game, &profile);
-        let mut hold = |keys: &[u16], menu: &mut Menu| menu.input(&keys.iter().copied().collect(), &mut settings, &mut game, &profile);
+        let mut hold = |keys: &[u16], menu: &mut Menu| {
+            let _one = PICKER.lock().unwrap_or_else(PoisonError::into_inner);
+            menu.input(&keys.iter().copied().collect(), &mut settings, &mut game, &profile)
+        };
         hold(&[input::SELECT], &mut menu);
         hold(&[input::SELECT, input::R1], &mut menu);
         hold(&[input::R1], &mut menu);
@@ -2574,6 +2579,7 @@ mod tests {
         assert_eq!((settings.shortcuts.get("Swap").map(Vec::len), menu.binding()), (Some(1), false));
         press(&mut menu, A, &mut settings, &mut game, &profile);
         for keys in [&[input::L3][..], &[input::L3, input::R2], &[]] {
+            let _one = PICKER.lock().unwrap_or_else(PoisonError::into_inner);
             menu.input(&keys.iter().copied().collect(), &mut settings, &mut game, &profile);
         }
         assert_eq!(settings.shortcuts.get("Swap"), Some(&vec!["Select+R1".to_owned()]));

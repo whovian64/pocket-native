@@ -133,7 +133,7 @@ Sway, ROCKNIX's desktop, keeps running while you play: the launcher
 switches the console away from it, which hands the panels to the game,
 and switches back when you quit.
 
-If something comes out wrong, these go in `run.sh` next to the other
+If something comes out wrong, these go in `engine/run.sh` next to the other
 `export` lines:
 
 | Setting | Does |
