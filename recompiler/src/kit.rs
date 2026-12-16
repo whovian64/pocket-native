@@ -217,6 +217,12 @@ pub fn prepare(kit: &Kit, events: &(dyn Fn(Event) + Sync)) -> Result<Prepared, S
     if std::fs::metadata(&played).is_ok_and(|meta| meta.len() > 0) {
         say("== with the places the handheld interpreted".to_owned());
     }
+    // what a build of another game cut short left, this game's kept for it
+    for entry in std::fs::read_dir(kit.work.join("recomp")).into_iter().flatten().flatten() {
+        if entry.file_name() != id.as_str() {
+            let _ = std::fs::remove_dir_all(entry.path());
+        }
+    }
     let recomp = kit.work.join("recomp").join(&id);
     let overrides = kit.kit.join("titles").join(&id).join("overrides");
     let generated = build::generate(&game, |_| recomp.clone(), overrides.is_dir().then_some(overrides.as_path()), Some(&root), events)?;

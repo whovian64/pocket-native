@@ -191,9 +191,9 @@ public final class Builder extends Service {
         File out = new File(games, ".building");
         File kit = new File(out, Folders.FOLDER);
         try {
-            Launcher.deleteAll(work);
+            long kept = keepCompiled(work);
             Launcher.deleteAll(out);
-            if (!work.mkdirs() || !out.mkdirs()) {
+            if (!(work.isDirectory() || work.mkdirs()) || !out.mkdirs()) {
                 return "could not make the folders to build in";
             }
             File game;
@@ -214,7 +214,7 @@ public final class Builder extends Service {
                         }
                     }
                 }
-                if (new StatFs(work.getPath()).getAvailableBytes() < (3L << 30) + game.length()) {
+                if (new StatFs(work.getPath()).getAvailableBytes() + kept < (3L << 30) + game.length()) {
                     return "not enough free storage, building it again needs " + ((3L << 30) + game.length()) / (1 << 30) + " GB";
                 }
             } else {
@@ -227,7 +227,7 @@ public final class Builder extends Service {
                     // game copied out
                     long size = fd.getStatSize();
                     long needed = 2 * size + (3L << 30);
-                    if (new StatFs(work.getPath()).getAvailableBytes() < needed || new StatFs(out.getPath()).getAvailableBytes() < size) {
+                    if (new StatFs(work.getPath()).getAvailableBytes() + kept < needed || new StatFs(out.getPath()).getAvailableBytes() < size) {
                         return "not enough free storage, building it needs " + (needed + size) / (1 << 30) + " GB";
                     }
                     // a copy of its own to build from, by a name that keeps
@@ -282,6 +282,33 @@ public final class Builder extends Service {
             Launcher.deleteAll(out);
             Launcher.deleteAll(work);
         }
+    }
+
+    /**
+     * work emptied but for kit/recomp, what a build the app was stopped in
+     * compiled, for the kit to take up where it was; its size, which the
+     * build takes again or frees.
+     */
+    private static long keepCompiled(File work) {
+        File kit = new File(work, "kit"), recomp = new File(kit, "recomp");
+        for (File dir : new File[] {work, kit}) {
+            File[] parts = dir.listFiles();
+            for (File part : parts == null ? new File[0] : parts) {
+                if (!part.equals(kit) && !part.equals(recomp)) {
+                    Launcher.deleteAll(part);
+                }
+            }
+        }
+        return size(recomp);
+    }
+
+    private static long size(File file) {
+        File[] parts = file.listFiles();
+        long size = parts == null ? file.length() : 0;
+        for (File part : parts == null ? new File[0] : parts) {
+            size += size(part);
+        }
+        return size;
     }
 
     /** a game the kit built as games/.built-<id> for the launcher to take in, its ROM in it as game.3ds. */

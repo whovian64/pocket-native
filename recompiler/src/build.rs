@@ -126,7 +126,7 @@ pub fn generate(
     let fresh: std::collections::BTreeSet<&str> = generated.iter().map(|(name, _)| name.as_str()).collect();
     for entry in std::fs::read_dir(&dir).into_iter().flatten().flatten() {
         let file = entry.file_name().to_string_lossy().into_owned();
-        let stem = file.strip_suffix(".o").or_else(|| file.strip_suffix(".c")).or_else(|| file.strip_suffix(".S")).unwrap_or("");
+        let stem = file.strip_suffix(".o").or_else(|| file.strip_suffix(".c")).or_else(|| file.strip_suffix(".S")).or_else(|| file.strip_suffix(".key")).unwrap_or("");
         let ours = (stem.starts_with("code") || stem.starts_with("a64_")) && stem.len() > 4 && stem[4..].bytes().all(|b| b.is_ascii_digit() || b == b'_');
         if ours && !fresh.contains(format!("{stem}.c").as_str()) && !fresh.contains(format!("{stem}.S").as_str()) {
             let _ = std::fs::remove_file(entry.path());
