@@ -38,6 +38,9 @@ pub struct CroManager {
     /// buffer the title loaded them from, the memory and how much of the
     /// module fixing left.
     pub copies: HashMap<VAddr, Copy>,
+    /// the modules the recompiled code runs, and where.
+    #[serde(default)]
+    pub placed: Vec<(String, VAddr)>,
 }
 
 /// a module running from memory of its own rather than from the title's

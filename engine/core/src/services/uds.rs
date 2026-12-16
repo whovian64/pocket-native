@@ -144,6 +144,11 @@ impl UdsState {
         self.link = Some(link);
     }
 
+    /// the link before's.
+    pub(crate) fn take_host(&mut self, before: &mut UdsState) {
+        self.link = before.link.take();
+    }
+
     fn connected(&self) -> bool {
         matches!(self.status.status, HOST | CLIENT | SPECTATOR)
     }

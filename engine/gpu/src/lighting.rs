@@ -101,6 +101,13 @@ impl Tables {
         self.generation
     }
 
+    /// every table changed, counted on from after, for tables taking the
+    /// place of ones a copy elsewhere was made from.
+    pub(crate) fn renew(&mut self, after: u64) {
+        self.generation = self.generation.max(after) + 1;
+        self.changed = [self.generation; TABLES];
+    }
+
     /// the generation each table last changed at.
     pub(crate) fn changed(&self) -> &[u64; TABLES] {
         &self.changed

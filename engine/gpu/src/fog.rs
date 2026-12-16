@@ -55,6 +55,12 @@ impl Table {
     pub(crate) fn generation(&self) -> u64 {
         self.generation
     }
+
+    /// counted on from after, for a table taking the place of one a copy
+    /// elsewhere was made from.
+    pub(crate) fn renew(&mut self, after: u64) {
+        self.generation = self.generation.max(after) + 1;
+    }
 }
 
 /// a draw's fog, when its mode mixes it in.

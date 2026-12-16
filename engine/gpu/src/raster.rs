@@ -1009,6 +1009,24 @@ pub struct Resources {
     layout: Box<LayoutCache>,
 }
 
+impl Resources {
+    /// a loaded state's in place of before: the host's GPU and the texture
+    /// pack kept, what was read from memory let go of, and the counts the
+    /// host's GPU keeps copies by moved past any before had.
+    pub(crate) fn take_host(&mut self, before: &mut Resources) {
+        self.textures = std::mem::take(&mut before.textures);
+        self.textures.forget();
+        self.fragment_state = before.fragment_state + 1;
+        #[cfg(feature = "gles")]
+        {
+            self.hardware = before.hardware.take();
+        }
+        self.light_tables.renew(before.light_tables.generation());
+        self.proctex_tables.renew(before.proctex_tables.generation());
+        self.fog_table.renew(before.fog_table.generation());
+    }
+}
+
 /// in fast mode, index buffers and vertex arrays as draws read them, kept
 /// for a few command lists before they are read again, the scenery's meshes
 /// stay the same from frame to frame.
@@ -1195,6 +1213,11 @@ const TEXTURE_TRUSTED_LISTS: u64 = 600;
 const TEXTURE_FLUSHED_LISTS: u64 = 64;
 
 impl TextureCache {
+    /// lets go of every texture, memory having changed whole, the pack kept.
+    fn forget(&mut self) {
+        *self = TextureCache { pack: self.pack.take(), list: self.list, ..TextureCache::default() };
+    }
+
     /// replaces textures with the pack's pictures from now on, or with none.
     pub fn set_pack(&mut self, pack: Option<Arc<crate::pack::Pack>>) {
         self.pack = pack;

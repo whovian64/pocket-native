@@ -64,6 +64,16 @@ pub fn note(addr: u32, len: u32) {
     NOW.store(now, Ordering::Release);
 }
 
+/// everything counts as written since any stamp taken before, for memory
+/// replaced whole.
+pub fn forget() {
+    let mut log = LOG.lock().unwrap();
+    log.start += log.writes.len() as u64 + 1;
+    log.writes.clear();
+    log.bulk.clear();
+    NOW.store(log.start, Ordering::Release);
+}
+
 /// the stamp of now, to take before reading what it is to cover.
 pub fn now() -> u64 {
     NOW.load(Ordering::Acquire)

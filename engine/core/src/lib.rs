@@ -13,6 +13,7 @@ pub use recomp_abi::{found, mods};
 pub mod replay;
 pub mod recompiled;
 pub mod services;
+pub mod state;
 pub mod wireless;
 
 use std::collections::{BTreeMap, BTreeSet};

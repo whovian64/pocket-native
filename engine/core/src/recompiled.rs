@@ -458,6 +458,11 @@ impl Library {
         }
     }
 
+    /// forgets the code found for addresses, for memory replaced whole.
+    pub fn forget(&self) {
+        self.placings.fetch_add(1, Ordering::Release);
+    }
+
     /// runs recompiled code from the cpu's pc for about budget instructions,
     /// returning how many ran, why it stopped and the tick of the event its
     /// budget last stopped at. the code runs the svcs it can in place, going

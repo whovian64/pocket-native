@@ -623,6 +623,11 @@ pub fn sessions(system: &System) -> Vec<Session> {
         .collect()
 }
 
+/// whether Download Play hosts or takes part.
+pub fn busy(system: &System) -> bool {
+    system.services.dlp.server || system.services.dlp.client
+}
+
 /// the child of the title hosting Download Play, while it hosts.
 pub fn hosting(system: &System) -> Option<u64> {
     system.services.dlp.server.then_some(system.kernel.program_id & 0xFFFF_FFFF | CHILD_HIGH)

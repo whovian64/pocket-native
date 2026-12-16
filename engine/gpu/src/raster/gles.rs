@@ -5302,6 +5302,16 @@ impl Gles {
         self.surfaces.iter().filter(|s| s.dirty.is_some()).map(|s| (s.addr, s.size())).filter(|range| ranges.contains(range)).collect()
     }
 
+    /// memory replaced whole, as by a loaded state: the surfaces go without
+    /// being written back, with the copies made from them.
+    pub(crate) fn forget<M: GpuMemory>(&mut self, memory: &mut M) -> Result<(), String> {
+        self.surfaces.iter_mut().for_each(|s| s.dirty = None);
+        let all: Vec<usize> = (0..self.surfaces.len()).collect();
+        self.let_go_of(memory, &all)?;
+        (self.fragment, self.stamped, self.tables) = (None, None, None);
+        Ok(())
+    }
+
     pub(crate) fn before_overwrite<M: GpuMemory>(&mut self, memory: &mut M, addr: u32, len: u32) -> Result<(), String> {
         let end = addr as u64 + len as u64;
         for s in &mut self.surfaces {

@@ -89,6 +89,8 @@ enum Field {
     EditControls,
     EditLayout,
     Resume,
+    SaveState,
+    LoadState,
     Reset,
     Quit,
     Toggle(usize),
@@ -255,7 +257,7 @@ impl Page {
 impl Field {
     /// picked with A rather than changed with left and right.
     fn action(self) -> bool {
-        matches!(self, Field::Resume | Field::Reset | Field::Quit | Field::Restart | Field::Compatible | Field::Defaults | Field::Back | Field::EditControls | Field::EditLayout | Field::BuiltIn(_) | Field::Filter(_) | Field::AboveFilters | Field::NoFilters | Field::SetDefault | Field::Name | Field::Open(_) | Field::Unmap | Field::Import | Field::NoCheats | Field::Shortcut(_) | Field::Unbind | Field::Add | Field::Adding(_) | Field::NotCode(_) | Field::Save | Field::Edit | Field::ImportDriver | Field::WirelessStatus | Field::Peer(_) | Field::AddPeer | Field::Identity | Field::Found(_) | Field::NoPlayers | Field::Favorite(_) | Field::Blocked(_) | Field::Player | Field::Invite | Field::Favorited | Field::Kick | Field::Block | Field::Session(_) | Field::NoSessions | Field::Joining | Field::Leave)
+        matches!(self, Field::Resume | Field::SaveState | Field::LoadState | Field::Reset | Field::Quit | Field::Restart | Field::Compatible | Field::Defaults | Field::Back | Field::EditControls | Field::EditLayout | Field::BuiltIn(_) | Field::Filter(_) | Field::AboveFilters | Field::NoFilters | Field::SetDefault | Field::Name | Field::Open(_) | Field::Unmap | Field::Import | Field::NoCheats | Field::Shortcut(_) | Field::Unbind | Field::Add | Field::Adding(_) | Field::NotCode(_) | Field::Save | Field::Edit | Field::ImportDriver | Field::WirelessStatus | Field::Peer(_) | Field::AddPeer | Field::Identity | Field::Found(_) | Field::NoPlayers | Field::Favorite(_) | Field::Blocked(_) | Field::Player | Field::Invite | Field::Favorited | Field::Kick | Field::Block | Field::Session(_) | Field::NoSessions | Field::Joining | Field::Leave)
     }
 }
 
@@ -265,6 +267,9 @@ pub enum Action {
     /// a setting changed, which the game takes up at once.
     Changed,
     Resume,
+    /// the game's state to save in its slot, or to load from it.
+    SaveState,
+    LoadState,
     Reset,
     Quit,
     /// the touch controls to move and size.
@@ -433,6 +438,7 @@ fn every(page: Page, profile: &Profile, settings: &Settings) -> Vec<(&'static st
     match page {
         Page::Main => vec![
             ("", vec![Field::Resume, Field::Open(Page::Settings), Field::Open(Page::Device), Field::Open(Page::Controls), Field::Open(Page::Multiplayer), Field::Open(Page::Game), Field::Open(Page::Advanced)]),
+            ("", vec![Field::SaveState, Field::LoadState]),
             ("", vec![Field::Reset, Field::Quit]),
         ],
         Page::Settings => vec![
@@ -714,6 +720,8 @@ fn label(field: Field, settings: &Settings, game: &GameSettings, profile: &Profi
         Field::SmallSize => ("Small screen size", format!("{}%", settings.screens.small_size)),
         Field::SmallSolid => ("Small screen opacity", format!("{}%", settings.screens.small_solid)),
         Field::Resume => ("Resume", String::new()),
+        Field::SaveState => ("Save state", String::new()),
+        Field::LoadState => ("Load state", String::new()),
         Field::Reset => ("Reset", String::new()),
         Field::Quit => ("Quit", String::new()),
         Field::Toggle(index) => {
@@ -992,7 +1000,7 @@ fn change(field: Field, by: isize, settings: &mut Settings, game: &mut GameSetti
         }
         Field::NoCheats | Field::NoMods | Field::Add | Field::Adding(_) | Field::NotCode(_) | Field::Save | Field::Edit | Field::ImportDriver | Field::WirelessStatus | Field::Peer(_) | Field::AddPeer => {}
         Field::Found(_) | Field::NoPlayers | Field::Favorite(_) | Field::Blocked(_) | Field::Player | Field::Invite | Field::Kick | Field::Session(_) | Field::NoSessions | Field::Joining | Field::Leave | Field::Accept => {}
-        Field::Resume | Field::Reset | Field::Quit | Field::Restart | Field::Back | Field::EditControls | Field::EditLayout | Field::AboveFilters | Field::NoFilters | Field::Name | Field::Open(_) | Field::Layer | Field::Shortcut(_) => {}
+        Field::Resume | Field::SaveState | Field::LoadState | Field::Reset | Field::Quit | Field::Restart | Field::Back | Field::EditControls | Field::EditLayout | Field::AboveFilters | Field::NoFilters | Field::Name | Field::Open(_) | Field::Layer | Field::Shortcut(_) => {}
     }
     settings.keep_screens(game);
 }
@@ -1041,6 +1049,8 @@ fn help(field: Field, profile: &Profile) -> &str {
         Field::SmallSolid => "Lower shows more of the game behind it.",
         Field::EditControls => "Add, remove, move and resize controls for this orientation.",
         Field::Resume => "Return to the game.",
+        Field::SaveState => "Experimental. Saves the game exactly as it is now, one slot per game.",
+        Field::LoadState => "Experimental. Goes back to the saved state. Unsaved progress is lost.",
         Field::Reset => "Restart the game from the beginning.",
         Field::Quit => if cfg!(target_os = "android") { "Return to the game list." } else { "Return to EmulationStation." },
         Field::Toggle(index) => TOGGLES[index].3,
@@ -1474,6 +1484,8 @@ impl Menu {
                 Action::Redraw
             }
             Field::Reset | Field::Restart => Action::Reset,
+            Field::SaveState => Action::SaveState,
+            Field::LoadState => Action::LoadState,
             Field::Name => Action::EditName,
             Field::AddPeer => Action::AddPlayer,
             Field::Found(index) | Field::Favorite(index) => {
@@ -2025,7 +2037,7 @@ mod tests {
         let settings = [
             Field::Layout, Field::Aspect, Field::Resolution, Field::Smooth, Field::OwnScreens, Field::SetDefault, Field::SmallCorner, Field::SmallSize, Field::SmallSolid, Field::EditLayout, Field::Stretch, Field::Interpolate, Field::ShowFps, Field::ShowClock, Field::ShowBuilding, Field::ShowSaving, Field::Rotation,
             Field::FrameCap, Field::FastForward, Field::Power, Field::FrameSkip, Field::TouchSpeed, Field::Cursor, Field::Buttons, Field::LeftStick, Field::Dpad, Field::RightStick, Field::ReverseTiltX, Field::ReverseTiltY,
-            Field::TouchControls, Field::EditControls, Field::Language, Field::Region, Field::Name, Field::PlayCoins, Field::Wireless, Field::WirelessStatus, Field::Port, Field::AddPeer, Field::Identity, Field::Amiibo, Field::Renderer, Field::GpuDriver, Field::ImportDriver, Field::Resume, Field::Reset, Field::Quit, Field::Restart, Field::Compatible, Field::Defaults, Field::Unmap,
+            Field::TouchControls, Field::EditControls, Field::Language, Field::Region, Field::Name, Field::PlayCoins, Field::Wireless, Field::WirelessStatus, Field::Port, Field::AddPeer, Field::Identity, Field::Amiibo, Field::Renderer, Field::GpuDriver, Field::ImportDriver, Field::Resume, Field::SaveState, Field::LoadState, Field::Reset, Field::Quit, Field::Restart, Field::Compatible, Field::Defaults, Field::Unmap,
         ];
         for setting in settings {
             assert_eq!(fields.iter().filter(|&&field| field == setting).count(), 1, "{setting:?}");

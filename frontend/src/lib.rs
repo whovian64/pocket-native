@@ -566,6 +566,10 @@ pub fn run(mut args: Vec<String>) {
     let (mut counted, mut rendered, mut since) = (0u32, 0u32, Instant::now());
     let mut busy = busy::Busy::start();
     let mut logs = 0u32;
+    // ZAKURO_STATE_SAVE_AT=frame and ZAKURO_STATE_LOAD_AT=frame save and
+    // load the game's state as those frames begin
+    let state_at = |name: &str| std::env::var(name).ok().and_then(|frame| frame.parse::<u64>().ok());
+    let (save_at, load_at) = (state_at("ZAKURO_STATE_SAVE_AT"), state_at("ZAKURO_STATE_LOAD_AT"));
     // ZAKURO_SLOW_FRAMES=ms logs every frame that took longer to run
     let slow: Option<f64> = std::env::var("ZAKURO_SLOW_FRAMES").ok().and_then(|ms| ms.parse().ok());
     prepare_shaders(&mut system, &font, &settings, &pad);
@@ -850,6 +854,24 @@ pub fn run(mut args: Vec<String>) {
                     settings::save(&game_path, &game);
                     (overlay, status, next) = (None, None, Instant::now());
                 }
+                Action::SaveState => {
+                    match save_state(&mut system, &data) {
+                        Ok(()) => menu.say("State saved"),
+                        Err(error) => menu.say(Box::leak(error.into_boxed_str())),
+                    }
+                    menu_drawn = false;
+                }
+                Action::LoadState => match load_state(&mut system, &data) {
+                    Ok(()) => {
+                        menu.open = false;
+                        (overlay, status, next, note) = (None, None, Instant::now(), Some(("State loaded", Instant::now())));
+                        (counted_transfers, counted_top, counted_bottom, counted_shown) = (system.transfers(), system.top_pictures(), system.bottom_pictures(), system.shown());
+                    }
+                    Err(error) => {
+                        menu.say(Box::leak(error.into_boxed_str()));
+                        menu_drawn = false;
+                    }
+                },
                 Action::Reset => {
                     exit_code = RESET;
                     break;
@@ -1113,6 +1135,20 @@ pub fn run(mut args: Vec<String>) {
         // a frame the panel will not show, which a title making a picture
         // every frame need not draw
         let unshown = shown_only && as_played && frame_number + 1 < presented + every;
+        if save_at == Some(frame_number) {
+            if let Err(error) = save_state(&mut system, &data) {
+                log::warn!("state: {error}");
+            }
+        }
+        if load_at == Some(frame_number) {
+            match load_state(&mut system, &data) {
+                Ok(()) => {
+                    next = Instant::now();
+                    (counted_transfers, counted_top, counted_bottom, counted_shown) = (system.transfers(), system.top_pictures(), system.bottom_pictures(), system.shown());
+                }
+                Err(error) => log::warn!("state: {error}"),
+            }
+        }
         system.skip_frames(skip, unshown, most_skipped);
         system.frame_due = if fast.is_some() { None } else if paced { Some(next) } else { Some(Instant::now()) };
         // FN or L3 held keeps every key from the game, as do the keys of a
@@ -1474,6 +1510,34 @@ fn prepare_shaders(system: &mut System, font: &Font, settings: &Settings, pad: &
         std::thread::sleep(Duration::from_millis(20));
     }
     log::info!("prepared {} shaders in {:.1} s", zakuro_gpu::preparing().0, started.elapsed().as_secs_f64());
+}
+
+/// saves the game's state in its slot beside its saves, the old one kept
+/// until the new one is written whole.
+fn save_state(system: &mut System, data: &std::path::Path) -> Result<(), String> {
+    use std::io::Write;
+    let began = Instant::now();
+    let state = system.save_state()?;
+    let made = began.elapsed();
+    let (path, written) = (data.join("state.bin"), data.join("state.bin.new"));
+    let wrote = std::fs::File::create(&written).and_then(|mut file| file.write_all(&state).and_then(|()| file.sync_all())).and_then(|()| std::fs::rename(&written, &path));
+    if let Err(error) = wrote {
+        log::warn!("state: {} could not be written, {error}", path.display());
+        let _ = std::fs::remove_file(&written);
+        return Err("The state could not be written".into());
+    }
+    log::info!("state: saved at frame {}, {} KiB, made in {} ms, {} ms in all", system.frames, state.len() / 1024, made.as_millis(), began.elapsed().as_millis());
+    Ok(())
+}
+
+/// loads the state in the game's slot.
+fn load_state(system: &mut System, data: &std::path::Path) -> Result<(), String> {
+    let began = Instant::now();
+    let state = std::fs::read(data.join("state.bin")).map_err(|_| "No saved state".to_owned())?;
+    let read = began.elapsed();
+    system.load_state(&state)?;
+    log::info!("state: loaded frame {}, {} KiB, read in {} ms, {} ms in all", system.frames, state.len() / 1024, read.as_millis(), began.elapsed().as_millis());
+    Ok(())
 }
 
 fn overlays(overlay: &Option<Arc<Overlay>>, controls: &Option<Arc<Overlay>>) -> Vec<Arc<Overlay>> {

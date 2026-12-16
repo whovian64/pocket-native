@@ -157,6 +157,11 @@ fn play(dsp: &mut DspState, frame: &super::dsp_voices::Frame) {
 }
 
 impl DspState {
+    /// the sound thread before's, with no frame in flight.
+    pub(crate) fn take_host(&mut self, before: &mut DspState) {
+        self.sound_thread = before.sound_thread.take();
+    }
+
     fn reset_pipes(&mut self) {
         for pipe in &mut self.pipes {
             pipe.clear();

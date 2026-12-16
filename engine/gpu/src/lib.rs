@@ -316,6 +316,7 @@ pub struct Gpu {
     /// where a command list asked execution to continue, as (physical
     /// address, size in bytes), taken once the current command finishes.
     pending_jump: Option<(u32, u32)>,
+    #[serde(skip)]
     list: Vec<u32>,
 
     /// one config per screen, index 0 is the top screen, 1 the bottom.
@@ -1383,6 +1384,46 @@ impl Gpu {
         }
         #[cfg(not(feature = "gles"))]
         let _ = (memory, flushed);
+    }
+
+    /// writes back everything the host's GPU drew, so that memory holds
+    /// the pictures, as a saved state needs.
+    pub fn write_back_all<M: GpuMemory>(&mut self, memory: &mut M) {
+        #[cfg(feature = "gles")]
+        if let Some(hardware) = self.resources.hardware.as_mut() {
+            if let Err(error) = hardware.flush(memory) {
+                log::error!("the GPU could not write back its buffers, {error}");
+            }
+        }
+        #[cfg(not(feature = "gles"))]
+        let _ = memory;
+    }
+
+    /// takes the place of before, a loaded state's, keeping what is the
+    /// host's: its GPU, the panel, the texture pack.
+    pub fn take_host(&mut self, before: &mut Gpu) {
+        self.resources.take_host(&mut before.resources);
+        #[cfg(feature = "gles")]
+        {
+            self.panel = before.panel.take();
+        }
+        self.list_stats = before.list_stats.take();
+        self.busy = before.busy;
+    }
+
+    /// memory replaced whole, as by a loaded state: what the host's GPU
+    /// drew goes without being written back, and every write since any
+    /// stamp counts.
+    pub fn forget_memory<M: GpuMemory>(&mut self, memory: &mut M) {
+        #[cfg(feature = "gles")]
+        if let Some(hardware) = self.resources.hardware.as_mut() {
+            if let Err(error) = hardware.forget(memory) {
+                log::error!("the GPU could not let go of its buffers, {error}");
+            }
+        }
+        #[cfg(not(feature = "gles"))]
+        let _ = memory;
+        journal::forget();
     }
 
     pub fn before_overwrite<M: GpuMemory>(&mut self, memory: &mut M, addr: u32, len: u32) {

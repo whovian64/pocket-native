@@ -102,6 +102,12 @@ impl Tables {
         self.generation
     }
 
+    /// counted on from after, for tables taking the place of ones a copy
+    /// elsewhere was made from.
+    pub(crate) fn renew(&mut self, after: u64) {
+        self.generation = self.generation.max(after) + 1;
+    }
+
     /// a map table read at a coordinate from 0 to 1, between its entries.
     fn lookup(&self, map: usize, coordinate: f32) -> f32 {
         let at = coordinate * MAP_ENTRIES as f32;

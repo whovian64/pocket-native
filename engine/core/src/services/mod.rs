@@ -91,6 +91,17 @@ pub struct ServiceState {
     pub unimplemented: BTreeMap<(String, u16), u32>,
 }
 
+impl ServiceState {
+    /// takes the place of before, a loaded state's, keeping what is the
+    /// host's: where saves go, the mods, the sound thread and the link.
+    pub(crate) fn take_host(&mut self, before: &mut ServiceState) {
+        self.fs.user_dir = std::mem::take(&mut before.fs.user_dir);
+        self.fs.mods = before.fs.mods.take();
+        self.dsp.take_host(&mut before.dsp);
+        self.uds.take_host(&mut before.uds);
+    }
+}
+
 /// entry point from svcSendSyncRequest.
 pub fn handle_request(system: &mut System, target: Target) {
     let Some(thread) = system.kernel.current() else {
