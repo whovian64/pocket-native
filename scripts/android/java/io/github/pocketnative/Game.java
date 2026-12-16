@@ -7,6 +7,7 @@ import android.content.pm.ActivityInfo;
 import android.net.Uri;
 import android.net.wifi.WifiManager;
 import android.os.Bundle;
+import android.view.Display;
 import android.view.WindowInsets;
 import android.view.WindowInsetsController;
 import android.view.WindowManager;
@@ -67,6 +68,40 @@ public final class Game extends NativeActivity {
             bars.hide(WindowInsets.Type.systemBars());
             bars.setSystemBarsBehavior(WindowInsetsController.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE);
         }
+    }
+
+    /**
+     * the display's mode at its size refreshing at least so many times a
+     * second, the fastest where none does, from the game's thread; 0 for the
+     * one the system picks. A rate the window only asks for, some displays
+     * keep at 60.
+     */
+    public void refreshAt(float rate) {
+        runOnUiThread(() -> {
+            Display display = getDisplay();
+            if (display == null) {
+                return;
+            }
+            Display.Mode current = display.getMode();
+            Display.Mode chosen = null;
+            for (Display.Mode mode : rate > 0 ? display.getSupportedModes() : new Display.Mode[0]) {
+                if (mode.getPhysicalWidth() != current.getPhysicalWidth() || mode.getPhysicalHeight() != current.getPhysicalHeight()) {
+                    continue;
+                }
+                boolean enough = mode.getRefreshRate() >= rate - 1;
+                if (chosen == null
+                        || enough && (chosen.getRefreshRate() < rate - 1 || mode.getRefreshRate() < chosen.getRefreshRate())
+                        || !enough && chosen.getRefreshRate() < rate - 1 && mode.getRefreshRate() > chosen.getRefreshRate()) {
+                    chosen = mode;
+                }
+            }
+            WindowManager.LayoutParams attributes = getWindow().getAttributes();
+            int id = chosen == null ? 0 : chosen.getModeId();
+            if (attributes.preferredDisplayModeId != id) {
+                attributes.preferredDisplayModeId = id;
+                getWindow().setAttributes(attributes);
+            }
+        });
     }
 
     /**

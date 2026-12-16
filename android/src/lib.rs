@@ -149,6 +149,7 @@ fn android_main(app: AndroidApp) {
                 // ours; 0 is the default compatibility
                 let result = unsafe { ANativeWindow_setFrameRate(wanted.1, wanted.0 as f32, 0) };
                 log::info!("asked the display for {} fps, {result}", wanted.0);
+                refresh_at(wanted.0 as f32);
             }
             asked = wanted;
         }
@@ -532,6 +533,24 @@ fn wireless(on: bool) {
     if env.call_method(&activity, "wireless", "(Z)V", &[JValue::Bool(on.into())]).is_err() || env.exception_check().unwrap_or(false) {
         let _ = env.exception_clear();
         log::warn!("wireless: no lock for broadcasts");
+    }
+}
+
+/// the display's mode set to refresh so many times a second, 0 for the one
+/// the system picks, where a window's frame rate alone leaves it at 60.
+fn refresh_at(rate: f32) {
+    let (vm, activity) = (VM.load(Ordering::Relaxed), ACTIVITY.load(Ordering::Relaxed));
+    if vm.is_null() || activity.is_null() {
+        return;
+    }
+    // SAFETY: the VM and activity android_main was given, which live as long
+    // as the app
+    let Ok(vm) = (unsafe { JavaVM::from_raw(vm.cast()) }) else { return };
+    let Ok(mut env) = vm.attach_current_thread_permanently() else { return };
+    let activity = unsafe { JObject::from_raw(activity.cast()) };
+    let _ = env.call_method(&activity, "refreshAt", "(F)V", &[rate.into()]);
+    if env.exception_check().unwrap_or(false) {
+        let _ = env.exception_clear();
     }
 }
 

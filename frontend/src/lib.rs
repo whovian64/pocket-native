@@ -1061,10 +1061,12 @@ pub fn run(mut args: Vec<String>) {
         if skip {
             last_skip = frame_number;
         }
-        let interpolating = settings.interpolation && frame_number > last_skip + 60 && fast.is_none();
         // the pictures a second shown, and every how many frames one goes
         // up: going fast, as many as go by in a present's time
         let shown = fixed_cap.unwrap_or_else(|| pacing::shown(game.frame_cap(&settings), zakuro_gpu::refresh_rate()));
+        // above 60 the frames between are filled in with interpolation off too,
+        // unless the game itself goes faster
+        let interpolating = (settings.interpolation || shown > 60.0) && frame_number > last_skip + 60 && fast.is_none();
         let every = match speed {
             None => pacing::every(shown),
             Some(speed) => pacing::fast_every(speed.map_or(1.0 / fast_frame, |speed| 60.0 * speed), shown),
@@ -1073,7 +1075,7 @@ pub fn run(mut args: Vec<String>) {
         // the screens going up every frame
         let filling = interpolating && shown < 60.0;
         // an app's display asked to refresh as fast as interpolation fills in
-        zakuro_gpu::ask_frame_rate(if settings.interpolation && shown > 60.0 { shown } else { 0.0 });
+        zakuro_gpu::ask_frame_rate(if shown > 60.0 { shown } else { 0.0 });
         // a frame the panel will not show, which a title making a picture
         // every frame need not draw
         let unshown = shown_only && as_played && frame_number + 1 < presented + every;
