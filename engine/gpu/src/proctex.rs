@@ -3,6 +3,8 @@
 //! tables. how each step comes out follows what Citra worked out against
 //! the hardware.
 
+use serde::{Deserialize, Serialize};
+
 pub const REG_CONFIG: usize = 0x0A8;
 const REG_NOISE_U: usize = 0x0A9;
 const REG_NOISE_V: usize = 0x0AA;
@@ -25,12 +27,16 @@ pub const MAP_ENTRIES: usize = 128;
 pub const COLOR_ENTRIES: usize = 256;
 
 /// the lookup tables, each entry decoded as it arrives.
+#[derive(Serialize, Deserialize)]
 pub struct Tables {
     /// the noise, color map and alpha map, a value and the step to the
     /// next entry each.
+    #[serde(with = "zakuro_common::serial::big")]
     maps: Box<[[[f32; 2]; MAP_ENTRIES]; 3]>,
     /// the colors, 0 to 255 a channel, and the steps to the next ones.
+    #[serde(with = "zakuro_common::serial::big")]
     colors: Box<[[f32; 4]; COLOR_ENTRIES]>,
+    #[serde(with = "zakuro_common::serial::big")]
     steps: Box<[[f32; 4]; COLOR_ENTRIES]>,
     /// goes up with every write that changes an entry, so a copy elsewhere
     /// knows it is stale. titles send the same tables over and over.

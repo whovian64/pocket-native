@@ -3,12 +3,14 @@
 //! the console's would, the offset in its last word moving on, and gain,
 //! power and clamp are kept as the title sets them.
 
+use serde::{Deserialize, Serialize};
+
 use crate::kernel::ipc::{CommandBuffer, Header};
 use crate::kernel::object::{KObject, ObjectId};
 use crate::kernel::sync::{Event, ResetType};
 use crate::System;
 
-#[derive(Default)]
+#[derive(Default, Serialize, Deserialize)]
 pub struct MicState {
     /// the event a full buffer would signal, the service's to keep.
     event: Option<ObjectId>,

@@ -5,6 +5,7 @@ pub mod config;
 pub mod fastmem;
 pub mod physical;
 
+use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
 use zakuro_common::memory_map::*;
@@ -29,7 +30,7 @@ impl Permission {
 }
 
 /// MemoryState as the kernel reports it through svcQueryMemory.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[repr(u32)]
 pub enum MemoryState {
     Free = 0,
@@ -47,11 +48,12 @@ pub enum MemoryState {
 }
 
 /// one contiguous virtual mapping.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
 pub struct Mapping {
     pub base: VAddr,
     pub size: u32,
     pub paddr: u32,
+    #[serde(with = "zakuro_common::serial::flags")]
     pub permission: Permission,
     pub state: MemoryState,
 }

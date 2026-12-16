@@ -1,5 +1,7 @@
 //! high-level service emulation.
 
+use serde::{Deserialize, Serialize};
+
 pub mod ac;
 pub mod apt;
 pub mod boss;
@@ -65,7 +67,7 @@ impl Target {
 }
 
 /// per-service state that outlives a single request.
-#[derive(Default)]
+#[derive(Default, Serialize, Deserialize)]
 pub struct ServiceState {
     pub srv: srv::SrvState,
     pub apt: apt::AptState,
@@ -85,6 +87,7 @@ pub struct ServiceState {
     pub dlp: dlp::DlpState,
     /// commands we logged as unimplemented, so the log stays readable and the
     /// diagnostics overlay can show what a title is actually asking for.
+    #[serde(with = "zakuro_common::serial::pairs")]
     pub unimplemented: BTreeMap<(String, u16), u32>,
 }
 

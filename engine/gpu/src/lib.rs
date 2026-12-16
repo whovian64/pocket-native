@@ -1,5 +1,7 @@
 //! PICA200 GPU emulation.
 
+use serde::{Deserialize, Serialize};
+
 mod overlay;
 pub mod blend;
 pub mod fog;
@@ -83,7 +85,7 @@ type Span = (u32, u32);
 /// the buffers the pair was first found drawing into, and the other eye's
 /// take a copy of those before anything else touches them. Metroid: Samus
 /// Returns draws its whole scene so.
-#[derive(Default, Clone)]
+#[derive(Default, Clone, Serialize, Deserialize)]
 struct Twins {
     /// buffers filled since anything drew into them, with the value.
     fresh: Vec<(Span, u32)>,
@@ -98,6 +100,7 @@ struct Twins {
     off: bool,
     seen: bool,
     /// twin_ahead's lists, kept from draw to draw rather than made for each
+    #[serde(skip)]
     scratch: (Vec<(usize, u32)>, Vec<u32>, Vec<u16>),
 }
 
@@ -124,7 +127,7 @@ fn fold(hash: u64, words: &[u32]) -> u64 {
 }
 
 /// what one LCD controller holds.
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize)]
 pub struct FramebufferConfig {
     pub address_a_left: u32,
     pub address_a_right: u32,
@@ -169,7 +172,7 @@ impl FramebufferConfig {
 
 /// vertices a title sends one attribute at a time, by selecting fixed attribute
 /// 15 and writing to the fixed attribute data registers.
-#[derive(Default, Clone)]
+#[derive(Default, Clone, Serialize, Deserialize)]
 struct Immediate {
     /// the vertex being assembled.
     attributes: [shader::Vec4; 16],
@@ -293,6 +296,7 @@ fn turned_off(speedup: u32) -> bool {
     off & speedup != 0
 }
 
+#[derive(Serialize, Deserialize)]
 pub struct Gpu {
     /// external registers, 0x1EF00000 upwards, indexed by word.
     pub external: Box<[u32]>,
@@ -330,6 +334,7 @@ pub struct Gpu {
     /// through, the pictures of the title's that are shown.
     pub top_pictures: u64,
 
+    #[serde(skip)]
     list_stats: Option<Box<ListStats>>,
     /// counters for the diagnostics overlay.
     pub command_lists: u64,
@@ -354,6 +359,7 @@ pub struct Gpu {
     /// draw call with a degenerate vertex count still counts as a call.
     pub vertices_drawn: u64,
     /// host time spent running command lists and display transfers.
+    #[serde(skip)]
     pub busy: std::time::Duration,
     /// skips the next frames the title draws while set, their draws and the
     /// display transfers that would show them, for a frontend that cannot
@@ -441,6 +447,7 @@ pub struct Gpu {
     /// the host's GPU showing the screens on the panel while the software
     /// rasterizer draws them.
     #[cfg(feature = "gles")]
+    #[serde(skip)]
     panel: Option<raster::HostRenderer>,
     /// the transfer count when the frontend last skipped a picture, behind
     /// real time.
@@ -451,6 +458,7 @@ pub struct Gpu {
     /// bottom pictures drawn.
     pub bottom_pictures: u64,
     /// geometry interpolation, while the panel interpolates
+    #[serde(skip)]
     mid: Option<Box<mid::Mid>>,
     /// decoded textures and the lighting tables, kept across draws.
     resources: raster::Resources,

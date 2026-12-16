@@ -34,6 +34,7 @@ rayon = "1"
 memmap2 = "0.9"
 bytemuck = { version = "1", features = ["derive"] }
 parking_lot = "0.12"
+serde = { version = "1.0.229", features = ["derive"] }
 
 [profile.dev]
 opt-level = 1

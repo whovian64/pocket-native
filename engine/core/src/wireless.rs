@@ -4,6 +4,8 @@
 //! broadcasts miss; a frame to everyone, a beacon among them, goes to every
 //! device heard from, one to a console to the device it came from.
 
+use serde::{Deserialize, Serialize};
+
 use std::collections::{HashMap, VecDeque};
 use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4, UdpSocket};
 use std::sync::{Arc, Mutex};
@@ -13,7 +15,7 @@ pub type Mac = [u8; 6];
 pub const BROADCAST: Mac = [0xFF; 6];
 
 /// the kinds of frame, numbered as Azahar's rooms number them.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum FrameKind {
     Beacon = 0,
     Data = 1,
@@ -30,7 +32,7 @@ impl FrameKind {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Frame {
     pub kind: FrameKind,
     pub channel: u8,

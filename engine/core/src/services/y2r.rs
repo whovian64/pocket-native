@@ -3,6 +3,8 @@
 //! signals its end at once, the arithmetic being the hardware's own as
 //! Citra worked it out.
 
+use serde::{Deserialize, Serialize};
+
 use crate::kernel::ipc::{CommandBuffer, Descriptor, Header};
 use crate::kernel::object::ObjectId;
 use crate::kernel::sync::ResetType;
@@ -20,13 +22,14 @@ const STANDARD: [[i32; 8]; 4] = [
 
 /// a buffer a conversion reads from or writes to, in pieces of transfer
 /// bytes with gap bytes skipped after each.
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize)]
 struct Buffer {
     address: u32,
     transfer: u16,
     gap: u16,
 }
 
+#[derive(Serialize, Deserialize)]
 pub struct Y2rState {
     input_format: u32,
     output_format: u32,

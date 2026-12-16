@@ -1,6 +1,8 @@
 //! the fog the PICA200 mixes into a fragment after the combiners, by its
 //! depth, through a table of 128 entries.
 
+use serde::{Deserialize, Serialize};
+
 /// the fog's mode, in the bits under the combiner buffer's update, and
 /// whether the depth goes into the table from the far end, bit 16.
 pub const REG_MODE: usize = 0x0E0;
@@ -17,7 +19,9 @@ pub const ENTRIES: usize = 128;
 const MODE_FOG: u32 = 5;
 
 /// the table, each entry the fog's factor at it and the step to the next.
+#[derive(Serialize, Deserialize)]
 pub struct Table {
+    #[serde(with = "zakuro_common::serial::big")]
     entries: Box<[[f32; 2]; ENTRIES]>,
     /// goes up with every write that changes an entry, so a copy elsewhere
     /// knows it is stale.

@@ -3,6 +3,7 @@
 pub mod bits;
 pub mod memory_map;
 pub mod result;
+pub mod serial;
 
 pub use result::{ResultCode, ResultValue};
 

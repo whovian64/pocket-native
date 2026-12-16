@@ -1,5 +1,7 @@
 //! APT:U, the applet manager.
 
+use serde::{Deserialize, Serialize};
+
 use crate::kernel::ipc::{CommandBuffer, Descriptor, Header};
 use crate::kernel::object::{KObject, ObjectId, SharedMemory};
 use crate::kernel::sync::ResetType;
@@ -17,7 +19,7 @@ pub const SIGNAL_WAKEUP_BY_EXIT: u32 = 10;
 /// the running title's own applet id.
 pub(crate) const APPLICATION: u32 = 0x300;
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Parameter {
     pub sender: u32,
     pub destination: u32,
@@ -27,7 +29,7 @@ pub struct Parameter {
     pub object: Option<ObjectId>,
 }
 
-#[derive(Default)]
+#[derive(Default, Serialize, Deserialize)]
 pub struct AptState {
     pub lock: Option<ObjectId>,
     pub notification_event: Option<u32>,

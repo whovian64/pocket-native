@@ -1,5 +1,7 @@
 //! the PICA200's shader units, which run both vertex and geometry shaders.
 
+use serde::{Deserialize, Serialize};
+
 pub mod isa;
 mod batch;
 #[cfg(feature = "gles")]
@@ -49,10 +51,13 @@ pub const ZERO: Vec4 = [0.0; 4];
 pub const TEMP_START: Vec4 = [0.0, 0.0, 0.0, 1.0];
 
 /// shader state that persists between vertices.
-#[derive(Clone)]
+#[derive(Clone, Serialize, Deserialize)]
 pub struct ShaderUnit {
+    #[serde(with = "zakuro_common::serial::big")]
     pub program: Box<[u32; PROGRAM_SIZE]>,
+    #[serde(with = "zakuro_common::serial::big")]
     pub descriptors: Box<[u32; DESCRIPTOR_SIZE]>,
+    #[serde(with = "zakuro_common::serial::big")]
     pub float_uniforms: Box<[Vec4; FLOAT_UNIFORMS]>,
     pub int_uniforms: [[u8; 4]; 4],
     pub bool_uniforms: u16,
@@ -70,9 +75,11 @@ pub struct ShaderUnit {
     float_uniform_wide: bool,
     float_uniform_staging: [u32; 4],
     /// the program decoded, none since it or its descriptors changed.
+    #[serde(skip)]
     decoded: Option<Arc<Program>>,
     /// programs decoded before, by fingerprint. titles upload the program
     /// again each time they switch shaders, often the same few.
+    #[serde(skip)]
     decoded_before: HashMap<u64, Arc<Program>>,
 }
 

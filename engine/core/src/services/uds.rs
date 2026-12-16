@@ -3,6 +3,8 @@
 //! wireless's link, to other Pocket Native devices on the LAN, laid out as
 //! Azahar lays them out. nothing here knows any game.
 
+use serde::{Deserialize, Serialize};
+
 use std::collections::{BTreeMap, VecDeque};
 
 use crate::kernel::ipc::{CommandBuffer, Descriptor, Header};
@@ -57,7 +59,7 @@ const TIMEOUT: u32 = uds(Level::Status, Summary::Canceled, 1022);
 const WRONG_STATUS: u32 = uds(Level::Status, Summary::InvalidState, 490);
 
 /// what GetConnectionStatus answers.
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 struct ConnectionStatus {
     status: u32,
     reason: u32,
@@ -84,7 +86,7 @@ impl ConnectionStatus {
 }
 
 /// a console the host knows, by its address.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
 struct Station {
     connected: bool,
     spectator: bool,
@@ -92,6 +94,7 @@ struct Station {
 }
 
 /// where a title takes the data of a channel from.
+#[derive(Serialize, Deserialize)]
 struct Bind {
     id: u32,
     channel: u8,
@@ -104,8 +107,9 @@ struct Bind {
     waiting: VecDeque<(u16, Vec<u8>)>,
 }
 
-#[derive(Default)]
+#[derive(Default, Serialize, Deserialize)]
 pub struct UdsState {
+    #[serde(skip)]
     link: Option<Box<dyn wireless::Link>>,
     initialized: bool,
     memory: Option<ObjectId>,
@@ -114,6 +118,7 @@ pub struct UdsState {
     status: ConnectionStatus,
     network: Vec<u8>,
     nodes: Vec<NodeInfo>,
+    #[serde(with = "zakuro_common::serial::pairs")]
     stations: BTreeMap<Mac, Station>,
     binds: Vec<Bind>,
     beacons: VecDeque<Frame>,

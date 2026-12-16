@@ -1,5 +1,7 @@
 //! writable archives, kept as directories on the host.
 
+use serde::{Deserialize, Serialize};
+
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -37,7 +39,7 @@ impl FormatInfo {
 }
 
 /// one entry of a directory listing.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DirectoryEntry {
     pub name: String,
     pub is_directory: bool,
@@ -46,7 +48,7 @@ pub struct DirectoryEntry {
 
 /// a writable archive, a host directory standing in for one of the
 /// console's save filesystems.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HostArchive {
     root: PathBuf,
     missing_file: ResultCode,

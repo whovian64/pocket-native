@@ -1,9 +1,11 @@
 //! physical memory and the FCRAM page allocator.
 
+use serde::{Deserialize, Serialize};
+
 use zakuro_common::memory_map::*;
 
 /// which of the kernel's three FCRAM regions an allocation comes from.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum MemoryRegion {
     Application,
     System,
@@ -11,7 +13,7 @@ pub enum MemoryRegion {
 }
 
 /// a contiguous run of physical pages.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PhysicalBlock {
     pub addr: u32,
     pub size: u32,

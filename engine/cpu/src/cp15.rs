@@ -1,6 +1,8 @@
 //! system control coprocessor.
 
-#[derive(Debug, Clone, Default)]
+use serde::{Deserialize, Serialize};
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct Cp15 {
     /// c13,c0,2, user read/write thread ID.
     pub thread_id_rw: u32,

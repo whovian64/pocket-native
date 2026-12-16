@@ -4,6 +4,8 @@
 //! passphrase of the network it plays on. it runs on nwm::UDS, its packets
 //! laid out as Azahar's. nothing here knows any game.
 
+use serde::{Deserialize, Serialize};
+
 use crate::kernel::ipc::{CommandBuffer, Descriptor, Header};
 use crate::kernel::thread::nanos_to_ticks;
 use crate::services::uds::{self, CLIENT, CLIENT_CONNECTION, CONNECTING, EVERY_NODE, HOST, HOST_NODE};
@@ -54,7 +56,7 @@ const WRONG_STATE: u32 = dlp(Level::Usage, Summary::InvalidState, 1);
 const NO_DATA: u32 = dlp(Level::Status, Summary::NotFound, 1007);
 const OUT_OF_RANGE: u32 = dlp(Level::Permanent, Summary::InvalidArgument, 1021);
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 enum Guest {
     #[default]
     Absent,
@@ -68,7 +70,7 @@ enum Guest {
 }
 
 /// a client of the session, as its host sees it.
-#[derive(Default, Clone, Copy)]
+#[derive(Default, Clone, Copy, Serialize, Deserialize)]
 struct GuestState {
     phase: Guest,
     sequence: u8,
@@ -92,6 +94,7 @@ impl GuestState {
 }
 
 /// a session a scan found, its title known once its broadcast is all in.
+#[derive(Serialize, Deserialize)]
 struct Found {
     mac: Mac,
     network: Vec<u8>,
@@ -101,7 +104,7 @@ struct Found {
     ignored: bool,
 }
 
-#[derive(Default)]
+#[derive(Default, Serialize, Deserialize)]
 pub struct DlpState {
     server: bool,
     client: bool,

@@ -1,6 +1,8 @@
 //! fs:USER, the filesystem service, plus the file and directory sessions it
 //! hands out.
 
+use serde::{Deserialize, Serialize};
+
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
@@ -44,7 +46,7 @@ const SYSTEM_FILE_TLS_ROOT_CERTIFICATES: u32 = 0x0001_0602;
 const SYSTEM_FILE_SHARED_FONT: u32 = 0x0001_4002;
 
 /// which title an NCCH-archive path points at.
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize)]
 pub struct NcchArchivePath {
     pub low_program_id: u32,
     pub high_program_id: u32,
@@ -103,7 +105,7 @@ const OPEN_CREATE: u32 = 1 << 2;
 const DIRECTORY_ENTRY_SIZE: u32 = 0x228;
 
 /// an open file, and where its bytes come from.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum FileBacking {
     /// a window into the loaded ROM image.
     RomImage { offset: u64, size: u64 },
@@ -126,13 +128,13 @@ impl FileBacking {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct OpenFile {
     pub path: String,
     pub backing: FileBacking,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct OpenArchive {
     pub id: u32,
     /// for [ARCHIVE_NCCH], which title the archive was opened on, a file
@@ -144,14 +146,16 @@ pub struct OpenArchive {
 
 /// an open directory, its listing, taken when it was opened, and how much
 /// of it has been read.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct OpenDirectory {
     entries: Vec<DirectoryEntry>,
     cursor: usize,
 }
 
+#[derive(Serialize, Deserialize)]
 pub struct FsState {
     /// where the writable archives live on the host.
+    #[serde(skip)]
     pub user_dir: PathBuf,
     pub archives: HashMap<u64, OpenArchive>,
     pub next_archive: u64,
@@ -164,6 +168,7 @@ pub struct FsState {
     /// medium reads one request after another.
     pub busy_until: [u64; 2],
     /// the game's RomFS with the mods over it, when there are mods.
+    #[serde(skip)]
     pub mods: Option<std::sync::Arc<zakuro_fs::overlay::Overlay>>,
 }
 

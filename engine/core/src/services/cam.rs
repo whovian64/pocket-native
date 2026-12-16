@@ -2,6 +2,8 @@
 //! that is capturing fills what it was asked to receive and signals the end
 //! of it, and its vsync, with the transfer sizes worked out as Citra does.
 
+use serde::{Deserialize, Serialize};
+
 use crate::kernel::ipc::{CommandBuffer, Descriptor, Header};
 use crate::kernel::object::{KObject, ObjectId};
 use crate::kernel::sync::ResetType;
@@ -11,7 +13,7 @@ use crate::System;
 const MIN_TRANSFER: u32 = 256;
 const MAX_TRANSFER: u32 = 5120;
 
-#[derive(Default, Clone, Copy)]
+#[derive(Default, Clone, Copy, Serialize, Deserialize)]
 struct Port {
     capturing: bool,
     /// where the next picture goes and its size, until it came.
@@ -22,7 +24,7 @@ struct Port {
     events: Option<[ObjectId; 3]>,
 }
 
-#[derive(Default)]
+#[derive(Default, Serialize, Deserialize)]
 pub struct CamState {
     ports: [Port; 2],
     /// pictures come as RGB565 rather than YUV422.

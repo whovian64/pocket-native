@@ -1,5 +1,7 @@
 //! software rasterization of PICA200 draw calls.
 
+use serde::{Deserialize, Serialize};
+
 use std::ops::Range;
 use std::sync::Arc;
 
@@ -979,18 +981,22 @@ fn texture_levels(format: TextureFormat, width: u32, height: u32, levels: u32) -
 }
 
 /// what draws keep from one to the next.
-#[derive(Default)]
+#[derive(Default, Serialize, Deserialize)]
 pub struct Resources {
+    #[serde(skip)]
     pub textures: TextureCache,
+    #[serde(skip)]
     meshes: MeshCache,
     pub light_tables: Tables,
     pub proctex_tables: crate::proctex::Tables,
     pub fog_table: crate::fog::Table,
     /// counts changes to the registers the fragment stages read, a draw's
     /// colour words and program stay the last one's while it holds.
+    #[serde(skip)]
     pub(crate) fragment_state: u64,
     /// the host GPU, when draws go to it rather than to the software path.
     #[cfg(feature = "gles")]
+    #[serde(skip)]
     pub(crate) hardware: Option<HostRenderer>,
     /// the colour buffers the top screen's last pictures came from.
     #[cfg(feature = "gles")]
@@ -999,6 +1005,7 @@ pub struct Resources {
     /// again for every picture.
     #[cfg(feature = "gles")]
     pub(crate) redrawn_bottom: Option<(u32, u32)>,
+    #[serde(skip)]
     layout: Box<LayoutCache>,
 }
 

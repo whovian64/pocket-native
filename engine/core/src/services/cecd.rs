@@ -3,6 +3,8 @@
 //! nothing arrives in an inbox and nothing leaves an outbox. a title that
 //! turns StreetPass on reads back the box list and boxes it wrote.
 
+use serde::{Deserialize, Serialize};
+
 use std::path::PathBuf;
 
 use zakuro_common::result::{errors, Level, Module, ResultCode, Summary};
@@ -55,6 +57,7 @@ const EULA_VERSION_INFO: u32 = 1;
 const EULA_INFO: u32 = 2;
 const PARENTAL_CONTROLS_INFO: u32 = 3;
 
+#[derive(Serialize, Deserialize)]
 pub struct CecdState {
     state: u32,
     /// the info changed and state changed events.

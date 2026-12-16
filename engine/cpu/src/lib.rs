@@ -1,5 +1,7 @@
 //! ARM11 MPCore (ARMv6K) CPU emulation.
 
+use serde::{Deserialize, Serialize};
+
 pub mod arm;
 pub mod cp15;
 pub mod psr;
@@ -80,7 +82,7 @@ pub const PC: usize = 15;
 pub const LR: usize = 14;
 pub const SP: usize = 13;
 
-#[derive(Clone)]
+#[derive(Clone, Serialize, Deserialize)]
 pub struct Cpu {
     /// r0-r15 for the current mode.
     pub regs: [u32; 16],

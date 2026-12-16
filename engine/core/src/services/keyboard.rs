@@ -2,6 +2,8 @@
 //! or some other text typed in. the title waits while it is open, the
 //! frontend shows it and answers with the text and the button pressed.
 
+use serde::{Deserialize, Serialize};
+
 use crate::kernel::object::{KObject, ObjectId};
 use crate::services::apt::{self, Parameter};
 use crate::System;
@@ -32,7 +34,7 @@ const TEXT_LENGTH: usize = 0x148;
 const CONFIG_SIZE: usize = 0x14C;
 
 /// what a title asks the keyboard for.
-#[derive(Debug, Clone, PartialEq, Default)]
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
 pub struct Request {
     pub hint: String,
     /// the text the keyboard starts with.
@@ -53,7 +55,7 @@ pub struct Request {
     pub max_digits: Option<usize>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub enum Valid {
     #[default]
     Anything,
@@ -107,6 +109,7 @@ impl Request {
 }
 
 /// a keyboard a title started and waits on.
+#[derive(Serialize, Deserialize)]
 pub struct Pending {
     pub request: Request,
     config: Vec<u8>,

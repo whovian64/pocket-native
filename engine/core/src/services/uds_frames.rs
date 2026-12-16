@@ -2,6 +2,8 @@
 //! Azahar lay them out: the beacon a network is found by, the handshake a
 //! console joins with, and the data frames after.
 
+use serde::{Deserialize, Serialize};
+
 use crate::wireless::Mac;
 
 /// what a title knows a network by, as it gives and takes it.
@@ -49,7 +51,7 @@ const BEACON_NODE_SIZE: usize = 0x1E;
 
 /// a console in a network: its friend code seed, its owner's name and
 /// the number it has there.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct NodeInfo {
     pub seed: u64,
     pub name: [u16; 10],

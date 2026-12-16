@@ -4217,6 +4217,7 @@ version = "0.6.6"
 dependencies = [
  "bitflags 2.13.2",
  "log",
+ "serde",
  "thiserror 2.0.20",
 ]
 
@@ -4234,6 +4235,7 @@ dependencies = [
  "rayon",
  "recomp-abi",
  "rustc-hash 1.1.0",
+ "serde",
  "symphonia-codec-aac",
  "symphonia-core",
  "thiserror 2.0.20",
@@ -4248,6 +4250,7 @@ name = "zakuro-cpu"
 version = "0.6.6"
 dependencies = [
  "log",
+ "serde",
  "zakuro-common",
 ]
 
@@ -4277,6 +4280,7 @@ dependencies = [
  "png",
  "rayon",
  "rustc-hash 1.1.0",
+ "serde",
  "serde_json",
  "thiserror 2.0.20",
  "wide",

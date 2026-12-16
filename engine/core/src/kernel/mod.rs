@@ -6,6 +6,7 @@ pub mod svc;
 pub mod sync;
 pub mod thread;
 
+use serde::{Deserialize, Serialize};
 use zakuro_common::memory_map::{TLS_AREA_VADDR, TLS_ENTRY_SIZE};
 use zakuro_common::VAddr;
 use zakuro_cpu::Cpu;
@@ -27,7 +28,7 @@ const SPIN_SAMPLES: u32 = 4;
 const SPIN_SHARE: u32 = 8;
 
 /// the threads, counting each time one could have changed.
-#[derive(Default)]
+#[derive(Default, Serialize, Deserialize)]
 pub struct Threads {
     list: Vec<Thread>,
     changes: u64,
@@ -56,13 +57,16 @@ impl std::fmt::Debug for Threads {
 type Outlook = (Option<u64>, bool, bool, bool);
 type OutlookFrom = (u64, Option<ThreadId>, u8, bool, usize, bool, u64, usize);
 
+#[derive(Serialize, Deserialize)]
 pub struct Kernel {
     pub objects: ObjectStore,
     pub handles: HandleTable,
     pub threads: Threads,
     /// what outlook found, and what it found it from.
+    #[serde(skip)]
     outlook: std::cell::Cell<Option<(OutlookFrom, Outlook)>>,
     /// what core1_ready found, and from what.
+    #[serde(skip)]
     core1: std::cell::Cell<Option<((u64, usize, bool), bool)>>,
     /// the threads not dead yet, in the order they were made.
     live: Vec<ThreadId>,

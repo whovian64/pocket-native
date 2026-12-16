@@ -1,6 +1,8 @@
 //! the audio DSP's voices, which play their buffers, report on them, and
 //! give the mixer what they sound like.
 
+use serde::{Deserialize, Serialize};
+
 use zakuro_cpu::Bus;
 
 use crate::memory::Memory;
@@ -97,14 +99,14 @@ impl SampleMemory for Memory {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 enum Format {
     Pcm8,
     Pcm16,
     Adpcm,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 enum Interpolation {
     /// the firmware's polyphase filter, played as linear.
     Polyphase,
@@ -112,7 +114,7 @@ enum Interpolation {
     None,
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
 struct Buffer {
     address: u32,
     length: u32,
@@ -129,7 +131,7 @@ struct Buffer {
 }
 
 /// the first order filter, y = b0 x + a1 y1, with 15 fraction bits.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
 struct SimpleFilter {
     b0: i32,
     a1: i32,
@@ -143,7 +145,7 @@ impl Default for SimpleFilter {
 }
 
 /// the second order filter, with 14 fraction bits and its feedback negated.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
 struct BiquadFilter {
     b: [i32; 3],
     a: [i32; 2],
@@ -157,7 +159,7 @@ impl Default for BiquadFilter {
     }
 }
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 struct Filters {
     simple: SimpleFilter,
     biquad: BiquadFilter,
@@ -210,7 +212,7 @@ impl BiquadFilter {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 struct Voice {
     enabled: bool,
     sync_count: u16,
@@ -248,6 +250,7 @@ struct Voice {
     /// where in its buffer the voice was at the start of the frame.
     position: u32,
     /// what the voice played this frame.
+    #[serde(with = "zakuro_common::serial::big")]
     frame: Frame,
     /// the buffer ran out on the frame's last sample, so the next one
     /// waiting follows on from the next frame's first, as on the console,
@@ -602,7 +605,7 @@ fn decode_adpcm(data: &[u8], count: usize, coefficients: &[i16; 16], history: &m
     samples
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Voices {
     voices: Vec<Voice>,
 }

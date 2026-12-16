@@ -5,6 +5,8 @@
 //! the block the title shares. anything else a title connects to is never
 //! there.
 
+use serde::{Deserialize, Serialize};
+
 use crate::kernel::ipc::{CommandBuffer, Descriptor, Header};
 use crate::kernel::object::{KObject, ObjectId};
 use crate::kernel::sync::ResetType;
@@ -51,7 +53,7 @@ const STICK_CENTER: f32 = 2048.0;
 const STICK_REACH: f32 = 0x9C as f32 * 8.0 / CALIBRATION_SCALE;
 const CALIBRATION_SCALE: f32 = 0.625;
 
-#[derive(Default)]
+#[derive(Default, Serialize, Deserialize)]
 pub struct IrState {
     /// the block a title shares for the link's state and data.
     pub memory: Option<ObjectId>,
@@ -68,7 +70,7 @@ pub struct IrState {
 }
 
 /// the receive buffer's room and the packets in it.
-#[derive(Debug, Default, Clone, Copy, PartialEq)]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Serialize, Deserialize)]
 struct Receive {
     /// its size, the table of packets included, and how many the table holds.
     size: u32,
