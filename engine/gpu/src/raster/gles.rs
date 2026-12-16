@@ -2140,10 +2140,22 @@ type VertexProgram = (u64, u32, [u32; SEMANTICS]);
 /// lists or drawn, before draws take it whole.
 const SWITCH_SETS: u8 = 8;
 
-/// vertex programs built whole as before, ZAKURO_SWITCHES_KEPT=1.
+/// vertex programs built whole as before, on Panfrost too: Mesa 25.0.7 drew
+/// Mario Kart 7's track black from its program built with them set.
+/// ZAKURO_SWITCHES_KEPT=1 or 0 to choose.
 fn switches_kept() -> bool {
     static KEPT: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *KEPT.get_or_init(|| crate::switch("ZAKURO_SWITCHES_KEPT", "vertex programs keep their on/off uniforms"))
+    *KEPT.get_or_init(|| {
+        let kept = match std::env::var("ZAKURO_SWITCHES_KEPT").as_deref() {
+            Ok("0") => false,
+            Ok(_) => true,
+            Err(_) => programs::RENDERER.get().is_some_and(|renderer| renderer.contains("Panfrost")),
+        };
+        if kept {
+            log::info!("switch: vertex programs keep their on/off uniforms, ZAKURO_SWITCHES_KEPT");
+        }
+        kept
+    })
 }
 
 struct AssertSend<T>(T);

@@ -105,6 +105,7 @@ impl Gles {
                 Some("0") => 0,
                 Some(field) => {
                     let Some((field, switches)) = switched(field) else { continue };
+                    let switches = switches.filter(|_| !switches_kept());
                     let Ok(parts) = field.split(':').map(|part| u64::from_str_radix(part, 16)).collect::<Result<Vec<u64>, _>>() else { continue };
                     let Some((&[fingerprint, entry], rest)) = parts.split_first_chunk::<2>() else { continue };
                     // the key of the binary the title uploaded may follow, for the kit
