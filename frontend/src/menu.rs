@@ -89,6 +89,7 @@ enum Field {
     EditControls,
     EditLayout,
     Resume,
+    StateSlot,
     SaveState,
     LoadState,
     Reset,
@@ -328,7 +329,12 @@ pub struct Menu {
     binding: Option<Binding>,
     /// what the help line says in place of the help, until the next key.
     said: Option<&'static str>,
+    /// the save state slot picked, from 0, and when each was saved.
+    slot: usize,
+    slots: [Option<std::time::SystemTime>; STATE_SLOTS],
 }
+
+pub const STATE_SLOTS: usize = 3;
 
 /// a row of the buttons or shortcuts page waiting for a key, or a combo.
 struct Binding {
@@ -438,7 +444,7 @@ fn every(page: Page, profile: &Profile, settings: &Settings) -> Vec<(&'static st
     match page {
         Page::Main => vec![
             ("", vec![Field::Resume, Field::Open(Page::Settings), Field::Open(Page::Device), Field::Open(Page::Controls), Field::Open(Page::Multiplayer), Field::Open(Page::Game), Field::Open(Page::Advanced)]),
-            ("", vec![Field::SaveState, Field::LoadState]),
+            ("", vec![Field::StateSlot, Field::SaveState, Field::LoadState]),
             ("", vec![Field::Reset, Field::Quit]),
         ],
         Page::Settings => vec![
@@ -720,6 +726,7 @@ fn label(field: Field, settings: &Settings, game: &GameSettings, profile: &Profi
         Field::SmallSize => ("Small screen size", format!("{}%", settings.screens.small_size)),
         Field::SmallSolid => ("Small screen opacity", format!("{}%", settings.screens.small_solid)),
         Field::Resume => ("Resume", String::new()),
+        Field::StateSlot => ("State slot", String::new()),
         Field::SaveState => ("Save state", String::new()),
         Field::LoadState => ("Load state", String::new()),
         Field::Reset => ("Reset", String::new()),
@@ -1000,7 +1007,7 @@ fn change(field: Field, by: isize, settings: &mut Settings, game: &mut GameSetti
         }
         Field::NoCheats | Field::NoMods | Field::Add | Field::Adding(_) | Field::NotCode(_) | Field::Save | Field::Edit | Field::ImportDriver | Field::WirelessStatus | Field::Peer(_) | Field::AddPeer => {}
         Field::Found(_) | Field::NoPlayers | Field::Favorite(_) | Field::Blocked(_) | Field::Player | Field::Invite | Field::Kick | Field::Session(_) | Field::NoSessions | Field::Joining | Field::Leave | Field::Accept => {}
-        Field::Resume | Field::SaveState | Field::LoadState | Field::Reset | Field::Quit | Field::Restart | Field::Back | Field::EditControls | Field::EditLayout | Field::AboveFilters | Field::NoFilters | Field::Name | Field::Open(_) | Field::Layer | Field::Shortcut(_) => {}
+        Field::Resume | Field::StateSlot | Field::SaveState | Field::LoadState | Field::Reset | Field::Quit | Field::Restart | Field::Back | Field::EditControls | Field::EditLayout | Field::AboveFilters | Field::NoFilters | Field::Name | Field::Open(_) | Field::Layer | Field::Shortcut(_) => {}
     }
     settings.keep_screens(game);
 }
@@ -1049,8 +1056,9 @@ fn help(field: Field, profile: &Profile) -> &str {
         Field::SmallSolid => "Lower shows more of the game behind it.",
         Field::EditControls => "Add, remove, move and resize controls for this orientation.",
         Field::Resume => "Return to the game.",
-        Field::SaveState => "Experimental. Saves the game exactly as it is now, one slot per game.",
-        Field::LoadState => "Experimental. Goes back to the saved state. Unsaved progress is lost.",
+        Field::StateSlot => "Experimental. The slot Save state and Load state use.",
+        Field::SaveState => "Experimental. Saves the game exactly as it is now in the slot.",
+        Field::LoadState => "Experimental. Goes back to the state in the slot. Unsaved progress is lost.",
         Field::Reset => "Restart the game from the beginning.",
         Field::Quit => if cfg!(target_os = "android") { "Return to the game list." } else { "Return to EmulationStation." },
         Field::Toggle(index) => TOGGLES[index].3,
@@ -1356,6 +1364,16 @@ impl Menu {
     }
 
     /// whether a row waits for a key to bind, which the shortcuts leave be.
+    /// the save state slot picked, from 0.
+    pub fn slot(&self) -> usize {
+        self.slot
+    }
+
+    /// when each save state slot was saved.
+    pub fn set_slots(&mut self, slots: [Option<std::time::SystemTime>; STATE_SLOTS]) {
+        self.slots = slots;
+    }
+
     pub fn binding(&self) -> bool {
         self.open && self.binding.is_some()
     }
@@ -1576,6 +1594,7 @@ impl Menu {
     fn change(&mut self, field: Field, by: isize, settings: &mut Settings, game: &mut GameSettings, profile: &Profile) {
         match field {
             Field::Layer => self.all_games = !self.all_games,
+            Field::StateSlot => self.slot = (self.slot as isize + by).rem_euclid(STATE_SLOTS as isize) as usize,
             Field::Map(index) if self.all_games => map_step(&mut settings.mapping, MAPPED[index].0, by),
             Field::Unmap if self.all_games => settings.mapping.clear(),
             field => change(field, by, settings, game, profile),
@@ -1658,6 +1677,10 @@ impl Menu {
                 (SHORTCUTS[index].0.to_owned(), combos, !set)
             }
             Field::Layer => ("Apply to".into(), if self.all_games { "All games" } else { "This game" }.into(), false),
+            Field::StateSlot => {
+                let saved = self.slots[self.slot].map_or_else(|| "Empty".to_owned(), saved_at);
+                ("State slot".into(), format!("{} \u{b7} {saved}", self.slot + 1), false)
+            }
             Field::Unmap if self.all_games => ("Reset to defaults".into(), String::new(), false),
             field => {
                 let (name, value) = label(field, settings, game, profile);
@@ -1963,6 +1986,19 @@ fn battery() -> Option<i64> {
     std::fs::read_to_string(capacity.as_ref()?).ok()?.trim().parse().ok()
 }
 
+/// a save state's time, as "Dec 16 11:52 AM".
+fn saved_at(time: std::time::SystemTime) -> String {
+    let at = time.duration_since(std::time::UNIX_EPOCH).map_or(0, |since| since.as_secs()) as libc::time_t;
+    // SAFETY: localtime_r fills a tm of this function's
+    let tm = unsafe {
+        let mut tm: libc::tm = std::mem::zeroed();
+        libc::localtime_r(&at, &mut tm);
+        tm
+    };
+    const MONTHS: [&str; 12] = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+    format!("{} {} {}:{:02} {}", MONTHS[tm.tm_mon.clamp(0, 11) as usize], tm.tm_mday, (tm.tm_hour + 11) % 12 + 1, tm.tm_min, if tm.tm_hour < 12 { "AM" } else { "PM" })
+}
+
 fn clock() -> String {
     // SAFETY: time and localtime_r fill a tm of this function's
     let tm = unsafe {
@@ -2037,7 +2073,7 @@ mod tests {
         let settings = [
             Field::Layout, Field::Aspect, Field::Resolution, Field::Smooth, Field::OwnScreens, Field::SetDefault, Field::SmallCorner, Field::SmallSize, Field::SmallSolid, Field::EditLayout, Field::Stretch, Field::Interpolate, Field::ShowFps, Field::ShowClock, Field::ShowBuilding, Field::ShowSaving, Field::Rotation,
             Field::FrameCap, Field::FastForward, Field::Power, Field::FrameSkip, Field::TouchSpeed, Field::Cursor, Field::Buttons, Field::LeftStick, Field::Dpad, Field::RightStick, Field::ReverseTiltX, Field::ReverseTiltY,
-            Field::TouchControls, Field::EditControls, Field::Language, Field::Region, Field::Name, Field::PlayCoins, Field::Wireless, Field::WirelessStatus, Field::Port, Field::AddPeer, Field::Identity, Field::Amiibo, Field::Renderer, Field::GpuDriver, Field::ImportDriver, Field::Resume, Field::SaveState, Field::LoadState, Field::Reset, Field::Quit, Field::Restart, Field::Compatible, Field::Defaults, Field::Unmap,
+            Field::TouchControls, Field::EditControls, Field::Language, Field::Region, Field::Name, Field::PlayCoins, Field::Wireless, Field::WirelessStatus, Field::Port, Field::AddPeer, Field::Identity, Field::Amiibo, Field::Renderer, Field::GpuDriver, Field::ImportDriver, Field::Resume, Field::StateSlot, Field::SaveState, Field::LoadState, Field::Reset, Field::Quit, Field::Restart, Field::Compatible, Field::Defaults, Field::Unmap,
         ];
         for setting in settings {
             assert_eq!(fields.iter().filter(|&&field| field == setting).count(), 1, "{setting:?}");

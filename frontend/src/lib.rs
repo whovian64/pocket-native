@@ -776,6 +776,7 @@ pub fn run(mut args: Vec<String>) {
                     menu.download_play();
                 } else {
                     menu.show();
+                    menu.set_slots(saved_slots(&data));
                 }
                 Action::Redraw
             } else if tapped && !download_play {
@@ -855,13 +856,16 @@ pub fn run(mut args: Vec<String>) {
                     (overlay, status, next) = (None, None, Instant::now());
                 }
                 Action::SaveState => {
-                    match save_state(&mut system, &data) {
-                        Ok(()) => menu.say("State saved"),
+                    match save_state(&mut system, &state_path(&data, menu.slot())) {
+                        Ok(()) => {
+                            menu.say("State saved");
+                            menu.set_slots(saved_slots(&data));
+                        }
                         Err(error) => menu.say(Box::leak(error.into_boxed_str())),
                     }
                     menu_drawn = false;
                 }
-                Action::LoadState => match load_state(&mut system, &data) {
+                Action::LoadState => match load_state(&mut system, &state_path(&data, menu.slot())) {
                     Ok(()) => {
                         menu.open = false;
                         (overlay, status, next, note) = (None, None, Instant::now(), Some(("State loaded", Instant::now())));
@@ -1136,12 +1140,12 @@ pub fn run(mut args: Vec<String>) {
         // every frame need not draw
         let unshown = shown_only && as_played && frame_number + 1 < presented + every;
         if save_at == Some(frame_number) {
-            if let Err(error) = save_state(&mut system, &data) {
+            if let Err(error) = save_state(&mut system, &state_path(&data, 0)) {
                 log::warn!("state: {error}");
             }
         }
         if load_at == Some(frame_number) {
-            match load_state(&mut system, &data) {
+            match load_state(&mut system, &state_path(&data, 0)) {
                 Ok(()) => {
                     next = Instant::now();
                     (counted_transfers, counted_top, counted_bottom, counted_shown) = (system.transfers(), system.top_pictures(), system.bottom_pictures(), system.shown());
@@ -1512,15 +1516,25 @@ fn prepare_shaders(system: &mut System, font: &Font, settings: &Settings, pad: &
     log::info!("prepared {} shaders in {:.1} s", zakuro_gpu::preparing().0, started.elapsed().as_secs_f64());
 }
 
-/// saves the game's state in its slot beside its saves, the old one kept
-/// until the new one is written whole.
-fn save_state(system: &mut System, data: &std::path::Path) -> Result<(), String> {
+/// a save state slot's file beside the game's saves, slots from 0.
+fn state_path(data: &std::path::Path, slot: usize) -> std::path::PathBuf {
+    data.join(format!("state-{}.bin", slot + 1))
+}
+
+/// when each save state slot was saved.
+fn saved_slots(data: &std::path::Path) -> [Option<std::time::SystemTime>; menu::STATE_SLOTS] {
+    std::array::from_fn(|slot| std::fs::metadata(state_path(data, slot)).and_then(|meta| meta.modified()).ok())
+}
+
+/// saves the game's state to path, the old one kept until the new one is
+/// written whole.
+fn save_state(system: &mut System, path: &std::path::Path) -> Result<(), String> {
     use std::io::Write;
     let began = Instant::now();
     let state = system.save_state()?;
     let made = began.elapsed();
-    let (path, written) = (data.join("state.bin"), data.join("state.bin.new"));
-    let wrote = std::fs::File::create(&written).and_then(|mut file| file.write_all(&state).and_then(|()| file.sync_all())).and_then(|()| std::fs::rename(&written, &path));
+    let written = path.with_extension("bin.new");
+    let wrote = std::fs::File::create(&written).and_then(|mut file| file.write_all(&state).and_then(|()| file.sync_all())).and_then(|()| std::fs::rename(&written, path));
     if let Err(error) = wrote {
         log::warn!("state: {} could not be written, {error}", path.display());
         let _ = std::fs::remove_file(&written);
@@ -1530,10 +1544,10 @@ fn save_state(system: &mut System, data: &std::path::Path) -> Result<(), String>
     Ok(())
 }
 
-/// loads the state in the game's slot.
-fn load_state(system: &mut System, data: &std::path::Path) -> Result<(), String> {
+/// loads the state saved to path.
+fn load_state(system: &mut System, path: &std::path::Path) -> Result<(), String> {
     let began = Instant::now();
-    let state = std::fs::read(data.join("state.bin")).map_err(|_| "No saved state".to_owned())?;
+    let state = std::fs::read(path).map_err(|_| "No saved state".to_owned())?;
     let read = began.elapsed();
     system.load_state(&state)?;
     log::info!("state: loaded frame {}, {} KiB, read in {} ms, {} ms in all", system.frames, state.len() / 1024, read.as_millis(), began.elapsed().as_millis());
