@@ -2655,6 +2655,8 @@ pub struct Gles {
     /// the console's resolution times this over 4 is what the surfaces are
     /// drawn at, 4 native.
     quarters: u32,
+    /// the quarters set, or fewer after Vulkan ran out of memory.
+    set_quarters: u32,
     /// the longest side the driver takes for a texture, a renderbuffer and
     /// the viewport.
     largest: u32,
@@ -2833,6 +2835,7 @@ impl Gles {
                 precache_stamp: None,
                 precache: None,
                 quarters: 4,
+                set_quarters: 4,
                 largest,
                 natives: Default::default(),
             };
@@ -2939,6 +2942,7 @@ impl Gles {
         let budget = None;
         let room = budget.or_else(|| memory_total_mib().map(|mib| mib / 4));
         self.quarters = asked.min(most_quarters(self.largest, room));
+        self.set_quarters = self.quarters;
         if self.quarters < asked {
             let memory = room.map_or(String::new(), |mib| format!(" and {mib} MiB of memory for them"));
             log::warn!("{}x is more than {} pixels a side{memory} take, drawing at {}x", asked as f32 / 4.0, self.largest, self.quarters / 4);
@@ -3323,9 +3327,94 @@ impl Gles {
         Ok(())
     }
 
+    /// a quarter step under the set resolution while smaller() asks for it.
+    pub(crate) fn follow_scale<M: GpuMemory>(&mut self, memory: &mut M) -> Result<(), String> {
+        let quarters = if crate::SMALLER.load(std::sync::atomic::Ordering::Relaxed) { (self.set_quarters - 1).max(4) } else { self.set_quarters };
+        if quarters == self.quarters {
+            return Ok(());
+        }
+        log::info!("drawing at {}x from now on", quarters as f32 / 4.0);
+        if vulkan() {
+            return self.rescale(memory, quarters);
+        }
+        self.resize_surfaces(quarters)
+    }
+
+    /// every surface copied on the GPU to its size at quarters, nothing read back.
+    fn resize_surfaces(&mut self, quarters: u32) -> Result<(), String> {
+        let (mut textures, mut framebuffers): (Vec<_>, Vec<_>) = self.copies.drain().map(|(_, made)| made).unzip();
+        framebuffers.extend(self.framebuffers.drain().map(|(_, framebuffer)| framebuffer));
+        self.copied.clear();
+        self.over_drawing.clear();
+        let mut jobs = Vec::new();
+        for s in &mut self.surfaces {
+            for (texture, framebuffer) in [s.upright.take(), s.packed.take()].into_iter().flatten() {
+                textures.push(texture);
+                framebuffers.push(framebuffer);
+            }
+            s.version = next_version();
+            let size = |quarters: u32| ((s.width * quarters / 4) as i32, (s.height * quarters / 4) as i32);
+            jobs.push((s.texture, s.kind, size(self.quarters), size(quarters)));
+        }
+        let gl = self.gl;
+        let worker = self.worker.clone();
+        let made = worker.run(|| -> Result<Vec<glow::Texture>, String> {
+            disturb();
+            // SAFETY: on the GL thread after every draw into the surfaces,
+            // each blit inside both textures
+            unsafe {
+                let (read, draw) = (gl.create_framebuffer()?, gl.create_framebuffer()?);
+                gl.bind_framebuffer(glow::READ_FRAMEBUFFER, Some(read));
+                gl.bind_framebuffer(glow::DRAW_FRAMEBUFFER, Some(draw));
+                gl.disable(glow::SCISSOR_TEST);
+                gl.color_mask(true, true, true, true);
+                gl.depth_mask(true);
+                gl.stencil_mask(0xFF);
+                let mut made = Vec::new();
+                for (old, kind, from, to) in jobs {
+                    let (format, attachment, mask, filter) = match kind {
+                        Kind::Color(_) => (glow::RGBA8, glow::COLOR_ATTACHMENT0, glow::COLOR_BUFFER_BIT, glow::LINEAR),
+                        Kind::Depth(_) => (glow::DEPTH24_STENCIL8, glow::DEPTH_STENCIL_ATTACHMENT, glow::DEPTH_BUFFER_BIT | glow::STENCIL_BUFFER_BIT, glow::NEAREST),
+                    };
+                    let texture = gl.create_texture()?;
+                    gl.bind_texture(glow::TEXTURE_2D, Some(texture));
+                    gl.tex_storage_2d(glow::TEXTURE_2D, 1, format, to.0, to.1);
+                    gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_MIN_FILTER, glow::NEAREST as i32);
+                    gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_MAG_FILTER, glow::NEAREST as i32);
+                    gl.framebuffer_texture_2d(glow::READ_FRAMEBUFFER, attachment, glow::TEXTURE_2D, Some(old), 0);
+                    gl.framebuffer_texture_2d(glow::DRAW_FRAMEBUFFER, attachment, glow::TEXTURE_2D, Some(texture), 0);
+                    gl.blit_framebuffer(0, 0, from.0, from.1, 0, 0, to.0, to.1, mask, filter);
+                    gl.framebuffer_texture_2d(glow::READ_FRAMEBUFFER, attachment, glow::TEXTURE_2D, None, 0);
+                    gl.framebuffer_texture_2d(glow::DRAW_FRAMEBUFFER, attachment, glow::TEXTURE_2D, None, 0);
+                    made.push(texture);
+                }
+                gl.bind_framebuffer(glow::FRAMEBUFFER, None);
+                gl.delete_framebuffer(read);
+                gl.delete_framebuffer(draw);
+                Ok(made)
+            }
+        })?;
+        for (s, texture) in self.surfaces.iter_mut().zip(made) {
+            textures.push(std::mem::replace(&mut s.texture, texture));
+        }
+        self.quarters = quarters;
+        self.worker.post_keeping(move || {
+            disturb();
+            // SAFETY: on the GL thread, after every draw that used them
+            unsafe {
+                for framebuffer in framebuffers {
+                    delete_framebuffer(&gl, framebuffer);
+                }
+                for texture in textures {
+                    delete_texture(&gl, texture);
+                }
+            }
+        });
+        Ok(())
+    }
+
     /// every surface written back and let go of, and from the next draw on
     /// drawn at quarters.
-    #[cfg(feature = "vulkan")]
     fn rescale<M: GpuMemory>(&mut self, memory: &mut M, quarters: u32) -> Result<(), String> {
         let all: Vec<usize> = (0..self.surfaces.len()).collect();
         self.let_go_of(memory, &all)?;
@@ -3340,6 +3429,7 @@ impl Gles {
         if self.scaled() && self.room_made.is_some_and(|at| self.flushes - at < RETIRE_EVERY) {
             let quarters = ((self.quarters - 1) / 4 * 4).max(4);
             log::warn!("Vulkan ran out of memory drawing at {}x, drawing at {}x from now on", self.quarters as f32 / 4.0, quarters / 4);
+            self.set_quarters = quarters;
             return self.rescale(memory, quarters);
         }
         self.make_room("Vulkan ran out of memory");

@@ -21,6 +21,13 @@ use format::ColorFormat;
 use registers::*;
 pub use overlay::{fitted, Overlay, OverlayMesh, OverlayTexture, OverlayVertex};
 pub use renderer::{DrawCall, Renderer, SoftwareRenderer};
+/// draw a quarter step under the set resolution, the GPU falling behind.
+static SMALLER: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+pub fn smaller(smaller: bool) {
+    SMALLER.store(smaller, std::sync::atomic::Ordering::Relaxed);
+}
+
 #[cfg(feature = "gles")]
 pub use raster::gles::{set_filter, set_filter_failed, filter_failed, set_look, Look, clipboard, compiling, compiling_stand_ins, preparing, skip_preparing, waited_draws, layout_scale, layout_size, note_compiler_crash, panel_timing, paste, second_window, set_drops, set_second_shows_top, set_second_stretched, set_second_window, set_stacked, set_top_crop, set_typing, set_window, stacked, typed, vulkan_note, vulkan_usable, adreno, choose_vulkan, shown, Typed, VULKAN_BUILT, ask_frame_rate, asked_frame_rate, refresh_rate, set_refresh_rate};
 
@@ -1206,6 +1213,12 @@ impl Gpu {
             let mut words = Vec::new();
             read_command_buffer(memory, paddr, size, &mut words);
             self.mid_record(mid::Op::List(paddr, size, words));
+        }
+        #[cfg(feature = "gles")]
+        if let Some(hardware) = self.resources.hardware.as_mut() {
+            if let Err(error) = hardware.follow_scale(memory) {
+                log::error!("could not change the resolution, {error}");
+            }
         }
         let start = std::time::Instant::now();
         self.resources.textures.begin_list();

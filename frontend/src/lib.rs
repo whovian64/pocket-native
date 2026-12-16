@@ -61,6 +61,8 @@ const NEXT: i32 = 4;
 const DOWNLOAD_PLAY_NAME: &str = "Download Play";
 static DOWNLOAD_PLAY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 const PANEL: (u32, u32) = (640, 480);
+/// frames drawn a quarter step smaller before the set resolution is tried again.
+const SMALLER_FRAMES: u64 = 1800;
 
 /// takes up the game's options: the draws they leave out, on top of
 /// ZAKURO_DROP_DRAWS, the bottom screen's rate and skipping, and the right
@@ -507,6 +509,9 @@ pub fn run(mut args: Vec<String>) {
     let mut gpu_share = 1.0;
     // interpolation waits for a second without skipping, it has no time then
     let mut last_skip = 0u64;
+    // skips before counts_from (shader builds, a change just made) don't count
+    let (mut smaller_at, mut bigger_at, mut smaller_for, mut counts_from) = (None::<u64>, 0u64, SMALLER_FRAMES, 300u64);
+    zakuro_gpu::smaller(false);
     // fast forward, since when, and the sound kept of it; the frames run
     // in the second the fps counter counts, and how fast they went
     let mut fast: Option<(Instant, pacing::Skipping)> = None;
@@ -1058,8 +1063,22 @@ pub fn run(mut args: Vec<String>) {
         }
         let skip = behind && (probe.is_some() || !async_gpu || gpu_share >= 0.15) && skipped < most_skipped;
         skipped = if skip { skipped + 1 } else { 0 };
+        if zakuro_gpu::compiling() > 0 || zakuro_gpu::preparing().1 > 0 {
+            counts_from = counts_from.max(frame_number + 120);
+        }
         if skip {
+            // two skips in two seconds waiting on the GPU: a quarter step smaller,
+            // for longer each time going back up brings it straight back
+            if smaller_at.is_none() && probe.is_none() && frame_number >= counts_from && last_skip >= counts_from && frame_number < last_skip + 120 && gpu_share >= 0.2 {
+                smaller_for = if frame_number < bigger_at + 600 { (smaller_for * 2).min(SMALLER_FRAMES * 8) } else { SMALLER_FRAMES };
+                zakuro_gpu::smaller(true);
+                (smaller_at, counts_from) = (Some(frame_number), frame_number + 180);
+            }
             last_skip = frame_number;
+        }
+        if smaller_at.is_some_and(|at| frame_number >= at + smaller_for) {
+            zakuro_gpu::smaller(false);
+            (smaller_at, bigger_at, counts_from) = (None, frame_number, frame_number + 180);
         }
         // the pictures a second shown, and every how many frames one goes
         // up: going fast, as many as go by in a present's time
