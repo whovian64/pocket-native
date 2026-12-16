@@ -1425,7 +1425,8 @@ pub(super) fn show(gl: GlRef, parts: Vec<Part>, frames: u32) -> Result<(), Strin
             };
             draw_parts(&gl, panel, program, linear, framebuffer, height, fit, layout, parts)?;
             if let Output::Offscreen(_) = panel.output {
-                if let Some(path) = std::env::var_os("ZAKURO_PANEL_SHOT") {
+                // - for the panel without its pictures, timings not slowed by reading them
+                if let Some(path) = std::env::var_os("ZAKURO_PANEL_SHOT").filter(|path| path != "-") {
                     let mut data = vec![0u8; (width * height * 4) as usize];
                     gl.read_pixels(0, 0, width, height, glow::RGBA, glow::UNSIGNED_BYTE, glow::PixelPackData::Slice(Some(&mut data)));
                     let mut ppm = format!("P6\n{width} {height}\n255\n").into_bytes();
