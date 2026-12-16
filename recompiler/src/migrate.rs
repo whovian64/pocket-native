@@ -1,4 +1,4 @@
-//! a folder from before 0.7.0 put in the layout of now, as run.sh does a
+//! a folder from before 0.7.0 put in the layout of now, as engine/run does a
 //! card's and the Android app its own storage: Pocket Native/pocket-native/
 //! held the engine, and games/<id>/ the game's ROM, its data/, mods/ and
 //! cheats/ with its build. Everything moves by rename, nothing is written

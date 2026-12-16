@@ -176,7 +176,7 @@ fn android_main(app: AndroidApp) {
     }
 }
 
-/// the frontend's places and switches, as run.sh gives them on ArkOS.
+/// the frontend's places and switches, as engine/run gives them on ArkOS.
 fn set_up(own: &Path, folder: &Path, root: &Folders, data: &Path) {
     let _ = std::env::set_current_dir(folder);
     std::env::set_var("POCKET_NATIVE_LOG", data.join("log.txt"));

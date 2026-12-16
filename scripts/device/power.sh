@@ -1,5 +1,5 @@
 #!/bin/sh
-# power.sh saver|balanced|performance|normal: the CPU, GPU and memory speeds
+# engine/power saver|balanced|performance|normal: the CPU, GPU and memory speeds
 # for Pocket Native's Power setting, normal as the system keeps them, for after
 # a game
 cpu=/sys/devices/system/cpu/cpufreq/policy0

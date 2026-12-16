@@ -298,8 +298,8 @@ pub fn finish(kit: &Kit, prepared: &Prepared, events: &(dyn Fn(Event) + Sync)) -
         let titles = engine.join("titles");
         let _ = std::fs::remove_dir_all(&titles);
         copy_tree(&kit.kit.join("titles"), &titles)?;
-        for script in ["run.sh", "migrate.sh", "power.sh", "3ds.sh"] {
-            copy(&kit.kit.join("scripts").join("device").join(script), &engine.join(script))?;
+        for script in ["run", "migrate", "power", "3ds"] {
+            copy(&kit.kit.join("scripts").join("device").join(format!("{script}.sh")), &engine.join(script))?;
         }
         for licence in ["LICENSE", "CREDITS.md", "assets/fonts/OFL.txt", "bin/aarch64/THIRD_PARTY_LICENSES.txt"] {
             let from = kit.kit.join(licence);
@@ -338,7 +338,7 @@ pub fn finish(kit: &Kit, prepared: &Prepared, events: &(dyn Fn(Event) + Sync)) -
         let script = folders::launcher(&target);
         // two games of one name, a USA and a European copy, each keep their own
         let mut launcher = top.join(format!("{named}.sh"));
-        if std::fs::read(&launcher).is_ok_and(|other| !String::from_utf8_lossy(&other).contains(&format!("run.sh\" {target}\n"))) {
+        if std::fs::read(&launcher).is_ok_and(|other| !String::from_utf8_lossy(&other).contains(&format!("\" {target}\n"))) {
             launcher = top.join(format!("{named} ({target}).sh"));
         }
         std::fs::write(&launcher, &script).map_err(|e| at(&launcher, e))?;

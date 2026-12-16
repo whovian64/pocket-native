@@ -1,14 +1,14 @@
 #!/bin/bash
-# run.sh <title id> [rom]: plays a game Pocket Native was built with, from the
+# engine/run <title id> [rom]: plays a game Pocket Native was built with, from the
 # launcher scripts/build.sh puts in the Pocket Native folder this engine
-# folder is in, or from 3ds.sh with the ROM it was given. EmulationStation
+# folder is in, or from engine/3ds with the ROM it was given. EmulationStation
 # waits, stopped, while the game runs, and the game starts again when its
 # menu's Reset asks for it. The folders are as recompiler/abi/src/folders.rs
 # lays them out.
 dir="$(cd "$(dirname "$0")" && pwd)"
 root="$(dirname "$dir")"
 # a card from before 0.7.0, its pocket-native folder in this one or beside it
-bash "$dir/migrate.sh" "$root"
+bash "$dir/migrate" "$root"
 
 # a game's build folder, a Download Play child's in Download Play's
 folder() {
@@ -30,14 +30,14 @@ mkdir -p "$data" "$root/config"
 for top in "$root" "$(dirname "$root")"; do
     for old in "$top"/000400??????????.sh; do
         id="$(basename "$old" .sh)"
-        ours="exec \"\$d/engine/run.sh\" $id"
-        [ -f "$old" ] && [ "$(cat "$old")" = "#!/bin/bash"$'\n'"d=\"\$(dirname \"\$0\")\"; [ -f \"\$d/engine/run.sh\" ] || d=\"\$d/Pocket Native\""$'\n'"$ours" ] || continue
+        ours="exec \"\$d/engine/run\" $id"
+        [ -f "$old" ] && [ "$(cat "$old")" = "#!/bin/bash"$'\n'"d=\"\$(dirname \"\$0\")\"; [ -f \"\$d/engine/run\" ] || d=\"\$d/Pocket Native\""$'\n'"$ours" ] || continue
         grep -lxF "$ours" "$top"/*.sh 2>/dev/null | grep -qvxF "$old" && rm -f "$old"
     done
 done
 
 export ZAKURO_FAST=1 ZAKURO_KMS=1 ZAKURO_ROOT="$root" ZAKURO_DATA="$data" ZAKURO_RECOMPILED="$game/title.so" ZAKURO_SHADER_MANIFEST="$data/shaders.txt" ZAKURO_VERTEX_LIST="$game/vertex/vertex.txt"
-export POCKET_NATIVE_TITLES="$dir/titles" POCKET_NATIVE_POWER="$dir/power.sh" POCKET_NATIVE_CONFIG="$root/config"
+export POCKET_NATIVE_TITLES="$dir/titles" POCKET_NATIVE_POWER="$dir/power" POCKET_NATIVE_CONFIG="$root/config"
 # BananaOS: its launcher names the top panel and keeps Mesa's shaders on the
 # card, and runs this one in its place for Download Play and for launchers it
 # doesn't read, which all are from 0.7.0 on
@@ -101,7 +101,7 @@ if [ $status -ne 0 ]; then
     echo "exit status $status" >> "$data/log.txt"
     { dmesg | grep -iE "pocket|segv|sigsegv|fault|Oops|killed" | tail -20; dmesg | tail -10; } >> "$data/log.txt"
 fi
-"$dir/power.sh" normal
+"$dir/power" normal
 for c in $offline; do echo 0 > "$c" 2>/dev/null; done
 if [ -n "$vt" ]; then
     chvt "$vt"

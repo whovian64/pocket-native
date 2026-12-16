@@ -1,5 +1,5 @@
 #!/bin/bash
-# migrate.sh <Pocket Native folder>: a card from before 0.7.0 moved into the
+# engine/migrate <Pocket Native folder>: a card from before 0.7.0 moved into the
 # layout of now, as recompiler/src/migrate.rs moves the kit's. The old
 # pocket-native folder, in the Pocket Native folder or beside it where it was
 # moved up, had the engine, and games/<id>/ the game's ROM, its data/, mods/
@@ -135,7 +135,7 @@ launchers() {
         id="$(tail -n 1 "$launcher")" id="${id##* }"
         case "$id" in ''|*[!0-9A-Za-z-]*) continue ;; esac
         [ "$(cat "$launcher")" = "#!/bin/bash"$'\n'"exec \"\$(dirname \"\$0\")/pocket-native/run.sh\" $id" ] || continue
-        printf '#!/bin/bash\nd="$(dirname "$0")"; [ -f "$d/engine/run.sh" ] || d="$d/Pocket Native"\nexec "$d/engine/run.sh" %s\n' "$id" > "$launcher.part" &&
+        printf '#!/bin/bash\nd="$(dirname "$0")"; [ -f "$d/engine/run" ] || d="$d/Pocket Native"\nexec "$d/engine/run" %s\n' "$id" > "$launcher.part" &&
             chmod +x "$launcher.part" && mv "$launcher.part" "$launcher" && say "$(basename "$launcher") starts the engine in engine now"
     done
 }

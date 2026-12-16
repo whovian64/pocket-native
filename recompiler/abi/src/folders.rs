@@ -4,7 +4,7 @@
 //! everything playing made alone.
 //!
 //! ```text
-//! <root>/engine/                      the program, run.sh, power.sh, 3ds.sh, titles/, the licences
+//! <root>/engine/                      the program, run, migrate, power, 3ds, titles/, the licences
 //! <root>/games/<id>/                  a game's build: title.so, title.hints, vertex/, sysdata/, name.txt, icon.png, banner.*
 //! <root>/games/download-play/<id>/    Download Play's children, built the same
 //! <root>/roms/<id>.3ds                the game decrypted and trimmed, a child's too
@@ -16,7 +16,8 @@
 //! ```
 //!
 //! scripts/device/run.sh, the kit's scripts and the Android app keep the
-//! same names.
+//! same names. The engine's scripts go without .sh, which BananaOS's shelf
+//! and the ports lists take for games: run.sh is engine/run.
 
 use std::path::{Path, PathBuf};
 
@@ -44,7 +45,7 @@ pub fn is_child(id: &str) -> bool {
 /// beside it, or in the Pocket Native folder beside it where only the
 /// launchers were moved up, as ArkOS lists them.
 pub fn launcher(id: &str) -> String {
-    format!("#!/bin/bash\nd=\"$(dirname \"$0\")\"; [ -f \"$d/{ENGINE}/run.sh\" ] || d=\"$d/{FOLDER}\"\nexec \"$d/{ENGINE}/run.sh\" {id}\n")
+    format!("#!/bin/bash\nd=\"$(dirname \"$0\")\"; [ -f \"$d/{ENGINE}/run\" ] || d=\"$d/{FOLDER}\"\nexec \"$d/{ENGINE}/run\" {id}\n")
 }
 
 /// a title id as the folders and files go by it.
@@ -63,7 +64,7 @@ impl Folders {
         Folders { root: root.into() }
     }
 
-    /// ZAKURO_ROOT, which run.sh and the Android app give the engine.
+    /// ZAKURO_ROOT, which engine/run and the Android app give the engine.
     pub fn from_env() -> Option<Folders> {
         std::env::var_os("ZAKURO_ROOT").filter(|root| !root.is_empty()).map(Folders::new)
     }
@@ -161,6 +162,6 @@ mod tests {
         assert_eq!(at(folders.config()), "/card/Pocket Native/config");
         assert_eq!(id(0x0004_0000_0003_0800), "0004000000030800");
         assert!(is_child("0004000100030800") && !is_child("0004000000030800"));
-        assert_eq!(launcher("0004000000030800"), "#!/bin/bash\nd=\"$(dirname \"$0\")\"; [ -f \"$d/engine/run.sh\" ] || d=\"$d/Pocket Native\"\nexec \"$d/engine/run.sh\" 0004000000030800\n");
+        assert_eq!(launcher("0004000000030800"), "#!/bin/bash\nd=\"$(dirname \"$0\")\"; [ -f \"$d/engine/run\" ] || d=\"$d/Pocket Native\"\nexec \"$d/engine/run\" 0004000000030800\n");
     }
 }

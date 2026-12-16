@@ -37,11 +37,12 @@ rm -f "$out/pocket-native-bin-$version-windows.zip" && (cd "$work/bin/windows" &
 # what BananaOS's Store puts in its app folder
 h="$work/handheld/engine"
 rm -rf "$work/handheld" && mkdir -p "$h"
-cp "$work/bin/linux/aarch64/pocket-native" "$work/bin/linux/aarch64/THIRD_PARTY_LICENSES.txt" "$repo/scripts/device/run.sh" "$repo/scripts/device/migrate.sh" "$repo/scripts/device/power.sh" "$repo/scripts/device/3ds.sh" "$repo/LICENSE" "$repo/CREDITS.md" "$repo/assets/fonts/OFL.txt" "$h/"
+cp "$work/bin/linux/aarch64/pocket-native" "$work/bin/linux/aarch64/THIRD_PARTY_LICENSES.txt" "$repo/LICENSE" "$repo/CREDITS.md" "$repo/assets/fonts/OFL.txt" "$h/"
 cp -r "$repo/titles" "$h/titles"
 echo "$version" > "$h/VERSION"
 echo "Pocket Native $version (github.com/whovian64/pocket-native, MIT), commit $(git -C "$repo" rev-parse HEAD)" > "$h/SOURCE.txt"
-chmod 755 "$h/pocket-native" "$h/run.sh" "$h/migrate.sh" "$h/power.sh" "$h/3ds.sh"
+for script in run migrate power 3ds; do cp "$repo/scripts/device/$script.sh" "$h/$script"; done
+chmod 755 "$h/pocket-native" "$h/run" "$h/migrate" "$h/power" "$h/3ds"
 rm -f "$out/pocket-native-handheld-$version-aarch64.zip" && (cd "$work/handheld" && find engine | LC_ALL=C sort | zip -q -X -@ "$out/pocket-native-handheld-$version-aarch64.zip")
 
 # the kit as git has it with that system's programs in bin/, carried in the

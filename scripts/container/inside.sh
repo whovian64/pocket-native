@@ -128,10 +128,10 @@ if [ -z "${PN_GAME_ONLY:-}" ]; then
     mkdir -p "$engine"
     aarch64-linux-gnu-strip -o "$engine/pocket-native" "$CARGO_TARGET_DIR/aarch64-unknown-linux-gnu/release/pocket-native"
     rm -rf "$engine/titles" && cp -r titles "$engine/titles"
-    cp scripts/device/run.sh scripts/device/migrate.sh scripts/device/power.sh scripts/device/3ds.sh "$engine/"
+    for script in run migrate power 3ds; do cp "scripts/device/$script.sh" "$engine/$script"; done
     cp LICENSE CREDITS.md assets/fonts/OFL.txt "$engine/"
     python3 tools/third_party.py "$engine/THIRD_PARTY_LICENSES.txt" >/dev/null
-    chmod +x "$engine/run.sh" "$engine/migrate.sh" "$engine/power.sh" "$engine/3ds.sh" "$engine/pocket-native"
+    chmod +x "$engine/run" "$engine/migrate" "$engine/power" "$engine/3ds" "$engine/pocket-native"
 fi
 aarch64-linux-gnu-strip -o "$folder/title.so" "/work/recomp/$id/$id.so"
 cp /work/shared_font.bin "$folder/sysdata/shared_font.bin"
@@ -194,16 +194,16 @@ rm -rf /work/game.* "/work/recomp/${id:?}"
 named=$(printf %s "$name" | sed 's/: / - /g' | tr -d '\\/:*?"<>|'"'"'!$`' | sed 's/^ *//; s/ *$//')
 # Download Play, beside every build: a host hands its child to one with
 # none. A child has no launcher of its own, Download Play starts it
-# the launcher as layout.rs writes it: the engine beside it, or in the
+# the launcher as folders.rs writes it: the engine beside it, or in the
 # Pocket Native folder beside it where only the launchers were moved up
-launcher() { printf '#!/bin/bash\nd="$(dirname "$0")"; [ -f "$d/engine/run.sh" ] || d="$d/Pocket Native"\nexec "$d/engine/run.sh" %s\n' "$1"; }
+launcher() { printf '#!/bin/bash\nd="$(dirname "$0")"; [ -f "$d/engine/run" ] || d="$d/Pocket Native"\nexec "$d/engine/run" %s\n' "$1"; }
 mkdir -p "$top/games/download-play" && printf 'Download Play\n' > "$top/games/download-play/name.txt"
 launcher download-play > "$top/Download Play.sh"
 chmod +x "$top/Download Play.sh"
 case "$id" in 00040001*) ;; *)
     launcher="$top/${named:-$id}.sh"
     # two games of one name, a USA and a European copy, each keep their own
-    [ -f "$launcher" ] && ! grep -q "run.sh\" $id\$" "$launcher" && launcher="$top/${named:-$id} ($id).sh"
+    [ -f "$launcher" ] && ! grep -q "\" $id\$" "$launcher" && launcher="$top/${named:-$id} ($id).sh"
     launcher "$id" > "$launcher"
     chmod +x "$launcher"
     # the one an earlier build named by the title id
