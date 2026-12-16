@@ -1,30 +1,46 @@
 #!/bin/bash
 # run.sh <title id> [rom]: plays a game Pocket Native was built with, from the
-# launcher scripts/build.sh puts beside this folder, or from 3ds.sh with the
-# ROM it was given. EmulationStation waits, stopped, while the game runs, and
-# the game starts again when its menu's Reset asks for it.
+# launcher scripts/build.sh puts in the Pocket Native folder this engine
+# folder is in, or from 3ds.sh with the ROM it was given. EmulationStation
+# waits, stopped, while the game runs, and the game starts again when its
+# menu's Reset asks for it. The folders are as recompiler/abi/src/layout.rs
+# lays them out.
 dir="$(cd "$(dirname "$0")" && pwd)"
-game="$dir/games/$1"
-rom="${2:-$game/game.3ds}"
+root="$(dirname "$dir")"
+# a card from before 0.7.0, its pocket-native folder in this one or beside it
+bash "$dir/migrate.sh" "$root"
+
+# a game's build folder, a Download Play child's in Download Play's
+folder() {
+    case "$1" in
+        download-play) echo "$root/games/download-play" ;;
+        00040001*) echo "$root/games/download-play/$1" ;;
+        *) echo "$root/games/$1" ;;
+    esac
+}
+game="$(folder "$1")"
+rom="${2:-$root/roms/$1.3ds}"
 # Download Play's folder has no game of its own, its children are in it
 [ -e "$rom" ] || rom="$game"
-data="$game/data"
-mkdir -p "$data" "$dir/config"
+data="$root/saves/$1"
+mkdir -p "$data" "$root/config"
 
 # launchers an earlier build named by the title id, beside the one named as the
 # game: the ports list would have it twice. Only one as we wrote it goes
-top="$(dirname "$dir")"
-for old in "$top"/000400??????????.sh; do
-    id="$(basename "$old" .sh)"
-    ours="exec \"\$(dirname \"\$0\")/pocket-native/run.sh\" $id"
-    [ -f "$old" ] && [ "$(cat "$old")" = "#!/bin/bash"$'\n'"$ours" ] || continue
-    grep -lxF "$ours" "$top"/*.sh 2>/dev/null | grep -qvxF "$old" && rm -f "$old"
+for top in "$root" "$(dirname "$root")"; do
+    for old in "$top"/000400??????????.sh; do
+        id="$(basename "$old" .sh)"
+        ours="exec \"\$d/engine/run.sh\" $id"
+        [ -f "$old" ] && [ "$(cat "$old")" = "#!/bin/bash"$'\n'"d=\"\$(dirname \"\$0\")\"; [ -f \"\$d/engine/run.sh\" ] || d=\"\$d/Pocket Native\""$'\n'"$ours" ] || continue
+        grep -lxF "$ours" "$top"/*.sh 2>/dev/null | grep -qvxF "$old" && rm -f "$old"
+    done
 done
 
-export ZAKURO_FAST=1 ZAKURO_KMS=1 ZAKURO_DATA="$data" ZAKURO_RECOMPILED="$game/title.so" ZAKURO_SHADER_MANIFEST="$data/shaders.txt" ZAKURO_VERTEX_LIST="$game/vertex/vertex.txt"
-export POCKET_NATIVE_TITLES="$dir/titles" POCKET_NATIVE_POWER="$dir/power.sh" POCKET_NATIVE_CONFIG="$dir/config"
+export ZAKURO_FAST=1 ZAKURO_KMS=1 ZAKURO_ROOT="$root" ZAKURO_DATA="$data" ZAKURO_RECOMPILED="$game/title.so" ZAKURO_SHADER_MANIFEST="$data/shaders.txt" ZAKURO_VERTEX_LIST="$game/vertex/vertex.txt"
+export POCKET_NATIVE_TITLES="$dir/titles" POCKET_NATIVE_POWER="$dir/power.sh" POCKET_NATIVE_CONFIG="$root/config"
 # BananaOS: its launcher names the top panel and keeps Mesa's shaders on the
-# card, and runs this one in its place for Download Play
+# card, and runs this one in its place for Download Play and for launchers it
+# doesn't read, which all are from 0.7.0 on
 if [ -d /usr/libexec/banana ]; then
     export ZAKURO_KMS_TOP=${ZAKURO_KMS_TOP:-${BANANA_TOP:-DSI-2}} HOME=/data/home MESA_SHADER_CACHE_DIR=/data/cache/pocket-native/mesa MESA_SHADER_CACHE_MAX_SIZE=512M
     mkdir -p "$HOME" "$MESA_SHADER_CACHE_DIR"
@@ -71,9 +87,9 @@ while true; do
     status=$?
     # Download Play started a child, which plays from its own folder
     if [ $status -eq 4 ] && [ -f "$game/next" ]; then
-        next="$game/$(cat "$game/next")"
+        next="$(cat "$game/next")"
         rm -f "$game/next"
-        game="$next" rom="$next/game.3ds" data="$next/data"
+        game="$(folder "$next")" rom="$root/roms/$next.3ds" data="$root/saves/$next"
         mkdir -p "$data"
         export ZAKURO_DATA="$data" ZAKURO_RECOMPILED="$game/title.so" ZAKURO_SHADER_MANIFEST="$data/shaders.txt" ZAKURO_VERTEX_LIST="$game/vertex/vertex.txt"
         cd "$game"
