@@ -444,6 +444,8 @@ pub fn run(mut args: Vec<String>) {
         menu.download_play();
     }
     let mut overlay: Option<Arc<Overlay>> = None;
+    // the menu over a game that runs on under it
+    let mut menu_shown: Option<Arc<Overlay>> = None;
     let mut controls = touch::Controls::load();
     let mut arranging: Option<layout::Editor> = None;
     // a filter that took the last start down stays off
@@ -950,7 +952,19 @@ pub fn run(mut args: Vec<String>) {
                 zakuro_core::services::uds::listen(&mut system);
                 menu_drawn &= !menu::set_wireless(zakuro_core::services::uds::activity(&system), zakuro_core::services::uds::found(&system), zakuro_core::services::uds::room(&system), &settings);
             }
-            if menu.open {
+            // with others in its room the game goes on under the menu, as
+            // they would lose it paused
+            if menu.open && !download_play && !zakuro_core::services::uds::room(&system).is_empty() {
+                if !menu_drawn || menu_shown.is_none() {
+                    let mut canvas = Canvas::new(&font, PANEL);
+                    menu::set_wireless(zakuro_core::services::uds::activity(&system), zakuro_core::services::uds::found(&system), zakuro_core::services::uds::room(&system), &settings);
+                    menu.draw(&mut canvas, &settings, &game, &profile, &title);
+                    (menu_shown, menu_drawn) = (Some(Arc::new(canvas.finish())), true);
+                }
+            } else if menu.open {
+                if menu_shown.take().is_some() {
+                    menu_drawn = false;
+                }
                 let drawn_controls = controls_overlay.as_ref().map(|overlay| Arc::as_ptr(overlay) as usize);
                 if !menu_drawn || drawn_controls != menu_controls {
                     if !menu_drawn {
@@ -967,6 +981,7 @@ pub fn run(mut args: Vec<String>) {
             }
         }
 
+        let shortcuts = if menu.open { Vec::new() } else { shortcuts };
         if shortcuts.contains(&Shortcut::Quit) {
             break;
         }
@@ -1134,7 +1149,9 @@ pub fn run(mut args: Vec<String>) {
                 }
             }
         }
-        let input = if probe.is_some() && script.is_empty() {
+        let input = if menu.open {
+            InputState::default()
+        } else if probe.is_some() && script.is_empty() {
             InputState { buttons: probe::Probe::buttons(console as u64), ..Default::default() }
         } else if script.is_empty() {
             InputState { buttons, circle_x, circle_y, c_stick_x, c_stick_y, touch: touching.then_some((cursor.0 as u16, cursor.1 as u16)), tilt, motion: motion.filter(|_| tilt == (0.0, 0.0)), blow: !hotkeys.holding() && input::blowing(&game_keys, &settings, &game.buttons) }
@@ -1312,7 +1329,8 @@ pub fn run(mut args: Vec<String>) {
                 };
                 let pointer = areas[1].filter(|_| cursor_shown).map(|[x, y, width, height]| (x + (cursor.0 * width as f32 / 320.0) as i32, y + (cursor.1 * height as f32 / 240.0) as i32));
                 let timing = interpolating.then(|| zakuro_gpu::Timing { at: frame_number as f64 + at, step: if per_frame > 1.0 { 1.0 / per_frame } else if filling { 1.0 } else { every as f64 } });
-                system.present_panel(areas, pointer, overlays(&overlay, &controls_overlay), settings.smooth, timing);
+                let shown_over = if menu.open && menu_shown.is_some() { &menu_shown } else { &overlay };
+                system.present_panel(areas, pointer, overlays(shown_over, &controls_overlay), settings.smooth, timing);
                 filters::lasted();
                 if starting.is_some_and(|before| zakuro_gpu::shown() > before) {
                     settings::started_in(&config_dir);
