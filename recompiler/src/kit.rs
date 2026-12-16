@@ -835,7 +835,10 @@ fn mii_parts_everywhere(kit: &Kit, keys: Option<&Keys>, recomp: &Path, pn: &Path
         }
     }
     let (parts, placeholder) = (std::fs::read(&kept).ok(), std::fs::read(&placeholder).ok());
-    for sysdata in std::fs::read_dir(pn.join("games")).into_iter().flatten().flatten().map(|entry| entry.path().join("sysdata")).filter(|dir| dir.is_dir()) {
+    // Download Play's children draw the console's Miis too
+    let games = pn.join("games");
+    let folders = [games.join(DOWNLOAD_PLAY), games];
+    for sysdata in folders.iter().flat_map(std::fs::read_dir).flatten().flatten().map(|entry| entry.path().join("sysdata")).filter(|dir| dir.is_dir()) {
         if let Some(parts) = &parts {
             write(&sysdata.join("CFL_Res.dat"), parts)?;
             let _ = std::fs::remove_file(sysdata.join("CFL_Res.placeholder.dat"));
@@ -960,6 +963,27 @@ mod tests {
         let kit = Kit { rom: none, out: none, kit: none, work: none, precache: false, keys: None, game_only: true, fetch: None };
         assert_eq!(folder(&kit, "0004000100012300"), Path::new("/out/Pocket Native/pocket-native/games/download-play/0004000100012300"));
         assert_eq!(folder(&kit, "0004000000012300"), Path::new("/out/Pocket Native/pocket-native/games/0004000000012300"));
+    }
+
+    /// the console's Mii parts go to every game's sysdata, Download Play's
+    /// children's too.
+    #[test]
+    fn mii_parts_go_to_the_children_too() {
+        let dir = std::env::temp_dir().join(format!("mii-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let games = dir.join("out").join("Pocket Native").join("pocket-native").join("games");
+        let (game, child) = (games.join("0004000000012300").join("sysdata"), games.join(DOWNLOAD_PLAY).join("0004000100012300").join("sysdata"));
+        for path in [&game, &child, &dir.join("kit"), &dir.join("work")] {
+            std::fs::create_dir_all(path).unwrap();
+        }
+        let mut parts: Vec<u8> = [0x0509_0014u32].into_iter().chain([0x54; 20]).flat_map(u32::to_le_bytes).collect();
+        parts.resize(0x100, 7);
+        std::fs::write(dir.join("kit").join("CFL_Res.dat"), &parts).unwrap();
+        let kit = Kit { rom: &dir, out: &dir.join("out"), kit: &dir.join("kit"), work: &dir.join("work"), precache: false, keys: None, game_only: false, fetch: None };
+        mii_parts_everywhere(&kit, None, &dir, &dir.join("out").join("Pocket Native").join("pocket-native"), &|_| {}).unwrap();
+        assert_eq!(std::fs::read(game.join("CFL_Res.dat")).unwrap(), parts);
+        assert_eq!(std::fs::read(child.join("CFL_Res.dat")).unwrap(), parts);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
