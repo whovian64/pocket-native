@@ -250,9 +250,10 @@ top screen fills it.
 
 **Frame interpolation** draws in-between pictures for a game running
 below the frame cap: a 30 fps game at 60, or a 60 fps game at 90 or 120
-on a display that fast. It follows motion in 16 pixel blocks, so slow
-scenes come out smooth and fast ones can smear thin details. It's off by
-default.
+on a display that fast. With the frame cap under 60 the game is drawn at
+the cap and filled up to 60, which looks smooth while the GPU does less.
+It follows motion in 16 pixel blocks, so slow scenes come out smooth and
+fast ones can smear thin details. It's off by default.
 
 **Fast forward** has no buttons until you set some under **Controls >
 Shortcuts**. It runs the game at 2x, 3x, 4x or as fast as it goes, set

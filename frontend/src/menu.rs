@@ -1005,7 +1005,7 @@ fn help(field: Field, profile: &Profile) -> &str {
         Field::Resolution => "Internal resolution. Higher is sharper but heavier. Needs a restart.",
         Field::Smooth => "Smooths the image when scaling. Off is sharper, pixels may be uneven.",
         Field::Stretch => "On two displays, stretches each screen to fill its display.",
-        Field::Interpolate => "Adds in-between frames, up to the frame cap.",
+        Field::Interpolate => "Adds in-between frames. Under a cap of 60, fills up to 60.",
         Field::ShowFps => "Shows fps and temperatures.",
         Field::ShowClock => "Shows battery and time in the bottom left.",
         Field::ShowBuilding => "Shows a notice while shaders build.",

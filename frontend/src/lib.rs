@@ -1069,11 +1069,14 @@ pub fn run(mut args: Vec<String>) {
             None => pacing::every(shown),
             Some(speed) => pacing::fast_every(speed.map_or(1.0 / fast_frame, |speed| 60.0 * speed), shown),
         };
+        // below 60 interpolation fills the frames between the cap's pictures,
+        // the screens going up every frame
+        let filling = interpolating && shown < 60.0;
         // an app's display asked to refresh as fast as interpolation fills in
         zakuro_gpu::ask_frame_rate(if settings.interpolation && shown > 60.0 { shown } else { 0.0 });
         // a frame the panel will not show, which a title making a picture
         // every frame need not draw
-        let unshown = shown_only && as_played && (!settings.interpolation || fast.is_some()) && frame_number + 1 < presented + every;
+        let unshown = shown_only && as_played && frame_number + 1 < presented + every;
         system.skip_frames(skip, unshown, most_skipped);
         system.frame_due = if fast.is_some() { None } else if paced { Some(next) } else { Some(Instant::now()) };
         // FN or L3 held keeps every key from the game, as do the keys of a
@@ -1219,8 +1222,11 @@ pub fn run(mut args: Vec<String>) {
         }
         // the time the thread slept between presents, which is no work
         let mut slept = Duration::ZERO;
-        if frame_number >= presented + every && (!skip || waiting) {
-            (presented, waiting) = (frame_number, false);
+        let due = frame_number >= presented + every && (!skip || waiting);
+        if due || (filling && !skip) {
+            if due {
+                (presented, waiting) = (frame_number, false);
+            }
             // above 60 a second the presents go up evenly through the
             // game's frames, sleeping between, one too late left out
             let per_frame = shown / 60.0;
@@ -1284,7 +1290,7 @@ pub fn run(mut args: Vec<String>) {
                     Cursor::Auto => !two_screens || cursor_moved.is_some_and(|moved| moved.elapsed() < Duration::from_secs(2)),
                 };
                 let pointer = areas[1].filter(|_| cursor_shown).map(|[x, y, width, height]| (x + (cursor.0 * width as f32 / 320.0) as i32, y + (cursor.1 * height as f32 / 240.0) as i32));
-                let timing = interpolating.then(|| zakuro_gpu::Timing { at: frame_number as f64 + at, step: if per_frame > 1.0 { 1.0 / per_frame } else { every as f64 } });
+                let timing = interpolating.then(|| zakuro_gpu::Timing { at: frame_number as f64 + at, step: if per_frame > 1.0 { 1.0 / per_frame } else if filling { 1.0 } else { every as f64 } });
                 system.present_panel(areas, pointer, overlays(&overlay, &controls_overlay), settings.smooth, timing);
                 filters::lasted();
                 if starting.is_some_and(|before| zakuro_gpu::shown() > before) {

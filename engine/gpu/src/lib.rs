@@ -1260,10 +1260,11 @@ impl Gpu {
     pub fn present_panel(&mut self, shown: [Option<(PanelImage, [i32; 4])>; 2], cursor: Option<(i32, i32)>, overlays: Vec<std::sync::Arc<Overlay>>, smooth: bool, interpolate: Option<Timing>, frames: u32) {
         #[cfg(feature = "gles")]
         {
-            static FLAT: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-            let flat = *FLAT.get_or_init(|| switch("ZAKURO_FLAT_BETWEEN", "frame interpolation by motion search only"));
+            // the geometry drawn twice more a picture costs more than the frames it fills, so only when asked for
+            static GEOMETRY: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+            let geometry = *GEOMETRY.get_or_init(|| switch("ZAKURO_GEOMETRY_BETWEEN", "frame interpolation may draw the pictures between from the geometry"));
             match self.mid.as_mut() {
-                _ if interpolate.is_some() && self.resources.hardware.as_ref().is_some_and(|hardware| hardware.keeps_mid()) && !flat => {
+                _ if interpolate.is_some() && self.resources.hardware.as_ref().is_some_and(|hardware| hardware.keeps_mid()) && geometry => {
                     let mid = self.mid.get_or_insert_with(Default::default);
                     (mid.idle, mid.presents) = (0, mid.presents + 1);
                 }
