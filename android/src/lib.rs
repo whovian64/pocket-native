@@ -3,9 +3,10 @@
 //! whose key and motion events become the pad's buttons, sticks and touch.
 //! Quitting ends the process, which leaves the launcher showing again.
 //!
-//! The launcher names the game's folder in the intent's "game" extra: its
-//! game.3ds, sysdata/ and data/ (saves, the log), in the app's folder on
-//! shared storage. The game's code is code/<title id>.so in the app's own
+//! The launcher names the game's build folder in the intent's "game" extra,
+//! its sysdata/ and vertex/, and the folder on shared storage it is in, laid
+//! out as recompiler/abi/src/layout.rs says, in "root": the ROM in roms/, the
+//! saves and the log in saves/<title id>/. The game's code is code/<title id>.so in the app's own
 //! storage, the one place Android loads code from, and the profiles,
 //! settings and the shader cache are beside it.
 //!
@@ -31,6 +32,7 @@ use android_activity::input::{Axis, InputEvent, KeyAction, Keycode, MotionAction
 use android_activity::{AndroidApp, InputStatus, MainEvent, PollEvent};
 use jni::objects::{JClass, JObject, JObjectArray, JString, JValue};
 use jni::sys::{jboolean, jfloat, jint, JNI_TRUE};
+use recomp3ds::abi::layout::Layout;
 use jni::{JNIEnv, JavaVM, NativeMethod};
 
 use pocket_native::input::{self, Pad, A, B, DOWN, FN, L1, L2, L3, LEFT, R1, R2, R3, RIGHT, SELECT, START, UP, X, Y};
@@ -44,20 +46,22 @@ const TOUCHSCREEN: u32 = 0x0000_1002;
 #[no_mangle]
 fn android_main(app: AndroidApp) {
     let own = app.internal_data_path().unwrap_or_else(|| PathBuf::from("/data/local/tmp/pocket-native"));
-    let folder = match game_extra(&app) {
-        Ok(Some(folder)) => PathBuf::from(folder),
+    let (folder, root) = match (extra(&app, "game"), extra(&app, "root")) {
+        (Ok(Some(folder)), Ok(Some(root))) => (PathBuf::from(folder), Layout::new(root)),
         // started without a game, from a shortcut to this activity
         _ => std::process::exit(2),
     };
-    let data = folder.join("data");
+    let id = folder.file_name().map(|id| id.to_string_lossy().into_owned()).unwrap_or_default();
+    let data = root.saves(&id);
     let _ = std::fs::create_dir_all(&data);
     let _ = std::fs::create_dir_all(own.join("config"));
     let _ = KEYBOARD.set(keys::read(&own.join("config").join("keyboard.txt")));
-    set_up(&own, &folder, &data);
+    set_up(&own, &folder, &root, &data);
     unpack_drivers(&app, &own);
-    std::panic::set_hook(Box::new(|info| {
+    let panicked = data.join("panic.txt");
+    std::panic::set_hook(Box::new(move |info| {
         log::error!("{info}");
-        let _ = std::fs::write("data/panic.txt", info.to_string());
+        let _ = std::fs::write(&panicked, info.to_string());
     }));
 
     // the screens can only go up once the activity has its window
@@ -112,7 +116,7 @@ fn android_main(app: AndroidApp) {
         let _ = std::thread::Builder::new().name("motion".into()).spawn(move || read_motion(&pad));
     }
     // Download Play's folder has no game of its own, the frontend takes the folder
-    let rom = Some(folder.join("game.3ds")).filter(|rom| rom.is_file()).unwrap_or_else(|| folder.clone()).to_string_lossy().into_owned();
+    let rom = Some(root.rom(&id)).filter(|rom| rom.is_file()).unwrap_or_else(|| folder.clone()).to_string_lossy().into_owned();
     let game = std::thread::Builder::new().name("game".into()).spawn(move || pocket_native::run(vec![rom])).expect("a thread for the game");
 
     let mut window = Some(window);
@@ -173,10 +177,11 @@ fn android_main(app: AndroidApp) {
 }
 
 /// the frontend's places and switches, as run.sh gives them on ArkOS.
-fn set_up(own: &Path, folder: &Path, data: &Path) {
+fn set_up(own: &Path, folder: &Path, root: &Layout, data: &Path) {
     let _ = std::env::set_current_dir(folder);
     std::env::set_var("POCKET_NATIVE_LOG", data.join("log.txt"));
     std::env::set_var("ZAKURO_FAST", "1");
+    std::env::set_var("ZAKURO_ROOT", root.root());
     std::env::set_var("ZAKURO_DATA", data);
     if let Some(id) = folder.file_name() {
         std::env::set_var("ZAKURO_RECOMPILED", own.join("code").join(id).with_extension("so"));
@@ -210,7 +215,7 @@ fn set_up(own: &Path, folder: &Path, data: &Path) {
     // compiled every shader again, the driver's compiler busy for minutes
     // and new effects late to show up
     std::env::set_var("XDG_CACHE_HOME", own.join("cache"));
-    // data/env.txt, NAME=value a line, sets the switches a shell would, for
+    // env.txt in the saves, NAME=value a line, sets the switches a shell would, for
     // trying one without a new build: ZAKURO_HOST_PROFILE=1800,600 and the like
     let env = data.join("env.txt");
     let read = std::fs::read_to_string(&env);
@@ -218,7 +223,7 @@ fn set_up(own: &Path, folder: &Path, data: &Path) {
         // one adb wrote as root with no read for others, which the app may
         // not open: the log says so rather than nothing
         if env.exists() {
-            std::env::set_var("POCKET_NATIVE_NOTE", format!("switches from data/env.txt: none, it could not be read ({error}); adb shell chmod 666 it"));
+            std::env::set_var("POCKET_NATIVE_NOTE", format!("switches from saves/{}/env.txt: none, it could not be read ({error}); adb shell chmod 666 it", id(data)));
         }
     }
     if let Ok(text) = read {
@@ -229,8 +234,13 @@ fn set_up(own: &Path, folder: &Path, data: &Path) {
                 taken.push(format!("{}={}", name.trim(), value.trim()));
             }
         }
-        std::env::set_var("POCKET_NATIVE_NOTE", format!("switches from data/env.txt: {}", taken.join(", ")));
+        std::env::set_var("POCKET_NATIVE_NOTE", format!("switches from saves/{}/env.txt: {}", id(data), taken.join(", ")));
     }
+}
+
+/// the title id of a game's saves folder.
+fn id(data: &Path) -> String {
+    data.file_name().unwrap_or_default().to_string_lossy().into_owned()
 }
 
 /// the Turnip the app carries, and libadrenotools' hooks, out of the APK
@@ -589,14 +599,15 @@ extern "system" fn driver_picked(mut env: JNIEnv, _class: JClass, outcome: jint,
     pocket_native::driver_picked(picked);
 }
 
-/// the intent's "game" extra, the folder of the game to play.
-fn game_extra(app: &AndroidApp) -> Result<Option<String>, String> {
+/// one of the intent's extras: "game", the build folder of the game to
+/// play, or "root", the folder it is in.
+fn extra(app: &AndroidApp, name: &str) -> Result<Option<String>, String> {
     // SAFETY: the activity's VM and activity, which live as long as the app
     let (vm, activity) = unsafe { (JavaVM::from_raw(app.vm_as_ptr().cast()).map_err(|e| e.to_string())?, JObject::from_raw(app.activity_as_ptr().cast())) };
     let mut env = vm.attach_current_thread_permanently().map_err(|e| e.to_string())?;
     let extra = (|| -> jni::errors::Result<Option<String>> {
         let intent = env.call_method(&activity, "getIntent", "()Landroid/content/Intent;", &[])?.l()?;
-        let key = env.new_string("game")?;
+        let key = env.new_string(name)?;
         let value = env.call_method(&intent, "getStringExtra", "(Ljava/lang/String;)Ljava/lang/String;", &[JValue::Object(&key)])?.l()?;
         if value.is_null() {
             return Ok(None);

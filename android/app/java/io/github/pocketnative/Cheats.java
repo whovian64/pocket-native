@@ -15,9 +15,10 @@ import java.util.Map;
 
 /**
  * a game's cheats as the engine keeps them: Citra's and Azahar's file a
- * title, cheats/<title id>.txt in its folder, "*citra_enabled" on the ones
- * that are on. the cheats.txt before and the switches its settings kept go
- * into it as the engine takes them in when the game starts.
+ * title, cheats/<title id>.txt in its storage's folder, "*citra_enabled" on
+ * the ones that are on. the cheats.txt before, in its saves, and the
+ * switches its settings kept go into it as the engine takes them in when
+ * the game starts.
  */
 final class Cheats {
     static final class Cheat {
@@ -65,18 +66,13 @@ final class Cheats {
 
     /** a game's cheats as its next start takes them, its cheats.txt and the switches in. */
     static Cheats read(File game, Map<String, Boolean> switched) throws IOException {
-        Cheats cheats = new Cheats(new File(new File(game, "cheats"), game.getName() + ".txt"));
+        File root = Layout.root(game);
+        String id = game.getName();
+        Cheats cheats = new Cheats(Layout.cheats(root, id));
         if (cheats.file.exists()) {
-            byte[] bytes;
-            try {
-                bytes = Files.readAllBytes(cheats.file.toPath());
-            } catch (IOException error) {
-                throw new IOException("Could not read " + cheats.file.getName());
-            }
-            cheats.latin1 = utf8(bytes) == null;
-            cheats.list.addAll(parse(bytes));
+            cheats.load();
         }
-        cheats.before = new File(game, "cheats.txt");
+        cheats.before = new File(Layout.saves(root, id), "cheats.txt");
         try {
             List<Cheat> list = parse(Files.readAllBytes(cheats.before.toPath()));
             if (!list.isEmpty()) {
@@ -99,6 +95,28 @@ final class Cheats {
             }
         }
         return cheats;
+    }
+
+    /** the file's cheats read in. */
+    private void load() throws IOException {
+        byte[] bytes;
+        try {
+            bytes = Files.readAllBytes(file.toPath());
+        } catch (IOException error) {
+            throw new IOException("Could not read " + file.getName());
+        }
+        latin1 = utf8(bytes) == null;
+        list.addAll(parse(bytes));
+    }
+
+    /** the cheats of one file whose names another lacks added to it, as Import cheats adds them, written whole: how many. */
+    static int mergeFile(File from, File into) throws IOException {
+        Cheats cheats = new Cheats(into);
+        cheats.load();
+        int added = merge(cheats.list, parse(Files.readAllBytes(from.toPath())));
+        cheats.changed = added > 0;
+        cheats.save();
+        return added;
     }
 
     /** the file written whole or not at all where it changed, and the cheats.txt it has each of gone. */

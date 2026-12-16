@@ -35,7 +35,8 @@ import java.security.NoSuchAlgorithmException;
  * Builds a game on the phone from a ROM, in a process of its own kept up by
  * a notification: the C compiler downloaded once, the kit's build of the
  * game through libpocketnative.so, and the game's folder left as
- * games/.built-<title id> for the launcher to take in.
+ * games/.built-<title id> for the launcher to take in, its ROM in it as
+ * game.3ds.
  */
 public final class Builder extends Service {
     static {
@@ -91,7 +92,10 @@ public final class Builder extends Service {
         String keys = intent.getStringExtra("keys");
         int jobs = intent.getIntExtra("jobs", 1);
         precache = intent.getBooleanExtra("precache", true);
-        File games = new File(intent.getStringExtra("games"));
+        // the storage new games go on, and the one each game built again is on
+        File root = new File(intent.getStringExtra("root"));
+        File games = Layout.games(root);
+        ArrayList<String> roots = intent.getStringArrayListExtra("roots");
         // without it the phone sleeps with its screen off and the build with it
         PowerManager.WakeLock awake = getSystemService(PowerManager.class).newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "pocketnative:build");
         awake.acquire(12 * 60 * 60 * 1000L);
@@ -121,8 +125,9 @@ public final class Builder extends Service {
                 Uri rom = Uri.parse(roms.get(index));
                 // a game built again stays on its storage, with room for it
                 File own = "file".equals(rom.getScheme()) ? new File(rom.getPath()) : null;
-                File there = own == null ? null : own.getParentFile().getParentFile();
-                String error = run(rom, name, tools, keys, jobs, there != null && there.getUsableSpace() > own.length() + (512L << 20) ? there : games);
+                String home = roots == null || index >= roots.size() ? "" : roots.get(index);
+                File there = own == null || home.isEmpty() ? null : new File(home);
+                String error = run(rom, name, tools, keys, jobs, there, there != null && there.getUsableSpace() > own.length() + (512L << 20) ? there : root);
                 if (error == null) {
                     built++;
                 } else {
@@ -179,9 +184,12 @@ public final class Builder extends Service {
         }
     }
 
-    private String run(Uri rom, String name, File tools, String keys, int jobs, File games) {
+    /** a game built onto a root, a game built again from home, the root it is on. */
+    private String run(Uri rom, String name, File tools, String keys, int jobs, File home, File root) {
         File work = new File(getNoBackupFilesDir(), "build");
+        File games = Layout.games(root);
         File out = new File(games, ".building");
+        File kit = new File(out, Layout.FOLDER);
         try {
             Launcher.deleteAll(work);
             Launcher.deleteAll(out);
@@ -194,13 +202,15 @@ public final class Builder extends Service {
                 // what playing it taught, the places it interpreted and the
                 // shaders it built, where the kit reads them
                 game = new File(rom.getPath());
-                File folder = game.getParentFile();
-                File into = new File(out, "Pocket Native/pocket-native/games/" + folder.getName());
-                for (String learned : new String[] {"title.hints", "data/shaders.txt"}) {
-                    File from = new File(folder, learned);
-                    if (from.isFile()) {
-                        try (InputStream in = new java.io.FileInputStream(from)) {
-                            Launcher.copyFile(in, new File(into, learned));
+                String id = game.getName().replaceFirst("\\.3ds$", "");
+                File[][] learned = home == null ? new File[0][] : new File[][] {
+                    {new File(Layout.game(home, id), "title.hints"), new File(Layout.game(kit, id), "title.hints")},
+                    {new File(Layout.saves(home, id), "shaders.txt"), new File(Layout.saves(kit, id), "shaders.txt")},
+                };
+                for (File[] pair : learned) {
+                    if (pair[0].isFile()) {
+                        try (InputStream in = new java.io.FileInputStream(pair[0])) {
+                            Launcher.copyFile(in, pair[1]);
                         }
                     }
                 }
@@ -243,17 +253,15 @@ public final class Builder extends Service {
                 note(error);
                 return error;
             }
-            File made = new File(out, "Pocket Native/pocket-native/games");
+            File made = Layout.games(kit);
             File[] built = made.listFiles((dir, file) -> !Launcher.DOWNLOAD_PLAY.equals(file));
-            if (built == null || built.length != 1) {
+            if (built == null || built.length != 1 || !Layout.rom(kit, built[0].getName()).isFile()) {
                 return "the build left no game";
             }
             // what it hands out through Download Play, taken in as a game is
-            File[] children = new File(made, Launcher.DOWNLOAD_PLAY).listFiles(File::isDirectory);
+            File[] children = Layout.game(kit, Launcher.DOWNLOAD_PLAY).listFiles(File::isDirectory);
             for (File child : children == null ? new File[0] : children) {
-                File settledChild = new File(games, ".built-" + child.getName());
-                Launcher.deleteAll(settledChild);
-                if (!child.renameTo(settledChild)) {
+                if (!settle(kit, child, games)) {
                     note("could not move its Download Play child into place");
                 }
             }
@@ -263,9 +271,7 @@ public final class Builder extends Service {
                 stamp.write(getPackageManager().getPackageInfo(getPackageName(), 0).versionName.getBytes(java.nio.charset.StandardCharsets.UTF_8));
             } catch (android.content.pm.PackageManager.NameNotFoundException ignored) {
             }
-            File settled = new File(games, ".built-" + built[0].getName());
-            Launcher.deleteAll(settled);
-            if (!built[0].renameTo(settled)) {
+            if (!settle(kit, built[0], games)) {
                 return "could not move the game into place";
             }
             return null;
@@ -276,6 +282,13 @@ public final class Builder extends Service {
             Launcher.deleteAll(out);
             Launcher.deleteAll(work);
         }
+    }
+
+    /** a game the kit built as games/.built-<id> for the launcher to take in, its ROM in it as game.3ds. */
+    private static boolean settle(File kit, File folder, File games) {
+        File settled = new File(games, ".built-" + folder.getName());
+        Launcher.deleteAll(settled);
+        return Layout.rom(kit, folder.getName()).renameTo(new File(folder, "game.3ds")) && folder.renameTo(settled);
     }
 
     /** the compiler the app came with, unpacked and checked the first time. */

@@ -21,7 +21,8 @@ import java.util.concurrent.TimeUnit;
 /**
  * A game, in a process of its own: the NativeActivity libpocketnative.so runs,
  * full screen and in the orientation the launcher asks for. The game's folder
- * comes in the "game" extra, which android_main reads.
+ * comes in the "game" extra and its storage's folder in "root", which
+ * android_main reads.
  */
 public final class Game extends NativeActivity {
     private static final int PICK_DRIVER = 1;
@@ -169,7 +170,7 @@ public final class Game extends NativeActivity {
                 // process has ended
                 if (code == 3) {
                     startActivity(new Intent("io.github.pocketnative.PLAY").setClass(Game.this, Launcher.class)
-                            .putExtra("game", getIntent().getStringExtra("game")).putExtra("again", true));
+                            .putExtra("game", getIntent().getStringExtra("game")).putExtra("root", getIntent().getStringExtra("root")).putExtra("again", true));
                 }
                 // Download Play: the child it joined for, named in its folder's next
                 File folder = new File(getIntent().getStringExtra("game")), next = new File(folder, "next");
@@ -178,7 +179,7 @@ public final class Game extends NativeActivity {
                         String child = new String(java.nio.file.Files.readAllBytes(next.toPath()), java.nio.charset.StandardCharsets.UTF_8).trim();
                         next.delete();
                         startActivity(new Intent("io.github.pocketnative.PLAY").setClass(Game.this, Launcher.class)
-                                .putExtra("game", new File(folder, child).getPath()).putExtra("again", true));
+                                .putExtra("game", new File(folder, child).getPath()).putExtra("root", getIntent().getStringExtra("root")).putExtra("again", true));
                     } catch (java.io.IOException ignored) {
                         // no child to start, back to the list
                     }
