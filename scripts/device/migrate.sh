@@ -142,7 +142,7 @@ launchers() {
 
 migrate() {
     local old="$1" entry name left=""
-    [ -d "$old/games" ] || return 0
+    [ -d "$old/games" ] || [ -f "$old/run.sh" ] || return 0
     say "== moving $old into the layout of 0.7.0"
     for entry in "$old"/games/download-play/*/; do
         name="$(basename "$entry")"

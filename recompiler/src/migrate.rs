@@ -50,7 +50,7 @@ pub fn migrate(root: &Path, say: &dyn Fn(String)) {
 /// changed.
 pub fn migrate_from(root: &Path, old: &Path, say: &dyn Fn(String)) {
     let games = old.join(folders::GAMES);
-    if !games.is_dir() {
+    if !games.is_dir() && !old.join("run.sh").is_file() {
         return;
     }
     let file = root.join("migration.txt");
@@ -394,6 +394,10 @@ mod tests {
         migrate(&root, &|_| {});
         assert_eq!(read(folders.saves(MK7).join("user").join("save.bin")), b"precious");
         assert_eq!(String::from_utf8(read(folders.cheats(MK7))).unwrap(), cheats);
+        // what kept the old folder gone, the engine there goes too
+        std::fs::remove_dir_all(root.join(OLD).join("cheats")).unwrap();
+        migrate(&root, &|_| {});
+        assert!(!root.join(OLD).exists());
         let _ = std::fs::remove_dir_all(&root);
     }
 
