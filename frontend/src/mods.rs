@@ -1,6 +1,6 @@
 //! mods in mods/<title id>/, a folder each: its romfs folder laid over
-//! the game's, its code.ips or code.bps put in the code. A file named off
-//! in a mod's folder turns it off.
+//! the game's, its code.bin, code.ips or code.bps put in the code. A file
+//! named off in a mod's folder turns it off.
 
 use std::path::PathBuf;
 use std::sync::{Mutex, MutexGuard, PoisonError};
@@ -12,7 +12,7 @@ pub struct Mod {
     pub name: String,
     pub path: PathBuf,
     pub on: bool,
-    /// it has a code.ips or code.bps, which goes in the game's code.
+    /// it has a code.bin, code.ips or code.bps, which goes in the game's code.
     pub code: bool,
 }
 
@@ -33,7 +33,7 @@ impl Mods {
             .flatten()
             .map(|entry| entry.path())
             .filter(|path| path.is_dir() && !path.file_name().is_some_and(|name| name.to_string_lossy().starts_with('.')))
-            .filter(|path| root(path, program_id).is_some() || { log::warn!("mods: {} left out, there is no romfs folder, code.ips or code.bps in it", path.display()); false })
+            .filter(|path| root(path, program_id).is_some() || { log::warn!("mods: {} left out, there is no romfs folder, code.bin, code.ips or code.bps in it", path.display()); false })
             .map(|path| Mod { name: path.file_name().unwrap_or_default().to_string_lossy().into_owned(), on: !path.join("off").exists(), code: root(&path, program_id).and_then(|root| code_patch(&root)).is_some(), path })
             .collect();
         list.sort_by(|a, b| a.name.cmp(&b.name));

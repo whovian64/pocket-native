@@ -1,5 +1,5 @@
-//! code mods: the code.ips or code.bps of the mods a game has on, and the
-//! cheats that write into its code where a build can put them. a build
+//! code mods: the code.bin, code.ips or code.bps of the mods a game has on,
+//! and the cheats that write into its code where a build can put them. a build
 //! translates the code with them and keeps the bytes they changed in the
 //! library, for the host to put the same in memory, with a stamp of them
 //! to tell when the game's have changed since.
@@ -69,6 +69,20 @@ pub fn apply_ips(code: &mut [u8], patch: &[u8]) -> Result<(), String> {
     for (offset, bytes) in records {
         code[offset as usize..][..bytes.len()].copy_from_slice(&bytes);
     }
+    Ok(())
+}
+
+/// what a mod's code.bin is kept behind among the patches, the whole code
+/// in place of the game's.
+const WHOLE: &[u8] = b"CODE.BIN";
+
+/// puts a code.bin in place of the code, zeros past its end.
+pub fn apply_bin(code: &mut [u8], bin: &[u8]) -> Result<(), String> {
+    if bin.len() > code.len() {
+        return Err(format!("is 0x{:X} bytes, past the code's end at 0x{:X}", bin.len(), code.len()));
+    }
+    code[..bin.len()].copy_from_slice(bin);
+    code[bin.len()..].fill(0);
     Ok(())
 }
 
@@ -223,9 +237,10 @@ fn file_of(root: &Path, name: &str) -> Option<PathBuf> {
     child(root, name).filter(|file| file.is_file()).or_else(|| child(&child(root, "exefs")?, name))
 }
 
-/// a mod's code.ips or code.bps, the one with checksums first.
+/// a mod's code.bin, code.bps or code.ips, in that order: a code.bin is
+/// the whole code, which Citra takes over a patch beside it.
 pub fn code_patch(root: &Path) -> Option<PathBuf> {
-    file_of(root, "code.bps").or_else(|| file_of(root, "code.ips"))
+    file_of(root, "code.bin").or_else(|| file_of(root, "code.bps")).or_else(|| file_of(root, "code.ips"))
 }
 
 /// the exheader.bin of the last mod on that brings one with its code, with
@@ -284,12 +299,14 @@ fn enabled(folders: &Folders, program_id: u64) -> Result<Vec<(String, PathBuf)>,
     Ok(dirs.into_iter().filter(|(_, dir)| !dir.join("off").exists()).filter_map(|(name, dir)| Some((name, root(&dir, program_id)?))).collect())
 }
 
-/// the code.ips or code.bps of each mod a game has on, in turn.
+/// the code.bin, code.ips or code.bps of each mod a game has on, in turn.
 pub fn patches(folders: &Folders, program_id: u64) -> Result<Vec<(String, Vec<u8>)>, String> {
     let mut found = Vec::new();
     for (name, root) in enabled(folders, program_id)? {
         let Some(file) = code_patch(&root) else { continue };
-        found.push((name, std::fs::read(&file).map_err(|e| at(&file, e))?));
+        let bytes = std::fs::read(&file).map_err(|e| at(&file, e))?;
+        let whole = file.file_name().is_some_and(|name| name.eq_ignore_ascii_case("code.bin"));
+        found.push((name, if whole { [WHOLE, &bytes].concat() } else { bytes }));
     }
     Ok(found)
 }
@@ -405,7 +422,11 @@ impl CodeMods {
     pub fn apply(&mut self, code: &mut [u8], text: &Range<u32>) -> Vec<String> {
         let mut left_out = Vec::new();
         self.patches.retain(|(name, patch)| {
-            let (file, done) = if patch.starts_with(b"BPS") { ("code.bps", apply_bps(code, patch)) } else { ("code.ips", apply_ips(code, patch)) };
+            let (file, done) = match patch.strip_prefix(WHOLE) {
+                Some(bin) => ("code.bin", apply_bin(code, bin)),
+                None if patch.starts_with(b"BPS") => ("code.bps", apply_bps(code, patch)),
+                None => ("code.ips", apply_ips(code, patch)),
+            };
             let Err(error) = done else { return true };
             let why = if ["past the code", "cuts the code", "from other code"].iter().any(|said| error.contains(said)) { ", it may be made for another version of the game" } else { ", the file may be damaged" };
             left_out.push(format!("left out the mod {name}: its {file} {error}{why}"));
@@ -589,6 +610,27 @@ mod tests {
         apply_ips(&mut code, &patch).unwrap();
         assert_eq!(code, patched);
         assert_eq!(diff(&original, &original), b"IPS32EEOF");
+    }
+
+    #[test]
+    fn a_code_bin_goes_in_whole_over_a_patch_beside_it() {
+        let top = folder("bin");
+        let (game, id) = (Folders::new(&top), 0x0004_0000_0005_5D00);
+        let put = |path: &str, bytes: &[u8]| {
+            let path = game.mods("0004000000055D00").join(path);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, bytes).unwrap();
+        };
+        put("a/exefs/code.bin", &[7; 6]);
+        put("a/exefs/code.ips", &ips(&[(0, &[1])]));
+        put("b/code.bin", &[9; 9]);
+        let mut mods = CodeMods::new(patches(&game, id).unwrap(), &[], &TEXT);
+        let mut code = vec![1; 8];
+        let said = mods.apply(&mut code, &TEXT);
+        assert_eq!(code, [7, 7, 7, 7, 7, 7, 0, 0]);
+        assert_eq!(said.len(), 1);
+        assert!(said[0].starts_with("left out the mod b: its code.bin is 0x9 bytes") && said[0].ends_with("another version of the game"), "{}", said[0]);
+        std::fs::remove_dir_all(top).unwrap();
     }
 
     #[test]

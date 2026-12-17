@@ -318,8 +318,8 @@ other in name order, a later one's files over an earlier one's. **This
 game > Mods** turns each one on or off, from the next start of the game.
 On Android, Import mod on the game's page picks the mod's folder.
 
-A mod's `code.ips` or `code.bps` (beside its `romfs`, or in `exefs/`)
-changes the game's code. It goes in when the game starts, with no
+A mod's `code.ips`, `code.bps` or whole `code.bin` (beside its `romfs`,
+or in `exefs/`) changes the game's code. It goes in when the game starts, with no
 rebuild: the parts it changes run interpreted and the rest stays
 recompiled. That's slower for those parts, so if a mod that changes a lot
 of code slows your game down, rebuild the game with the mod on and its
