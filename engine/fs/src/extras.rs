@@ -37,10 +37,10 @@ impl Extra {
         matches!(self.kind, Kind::Update { .. }) && self.by_id
     }
 
-    /// a title version as the console's title list shows it, v2112: a
+    /// a title version as the console's title list shows it, v2.2.0: a
     /// game's own version number isn't in it.
     pub fn version_text(version: u16) -> String {
-        format!("v{version}")
+        format!("v{}.{}.{}", version >> 10, version >> 4 & 0x3F, version & 0xF)
     }
 }
 
@@ -643,7 +643,7 @@ mod tests {
         zip(&dir.join("Tails.zip"), &[("Tails/romfs/a.bin", b"a")]);
         let found = scan(&[(mk7, dir.join("Mario Kart 7.3ds"))]);
         let shown: Vec<(&str, bool)> = found.iter().map(|extra| (extra.name.as_str(), extra.ticked())).collect();
-        assert_eq!(shown, [("MKW3DS", false), ("Update v2080", true)]);
+        assert_eq!(shown, [("MKW3DS", false), ("Update v2.2.0", true)]);
         assert_eq!((found[1].kind.clone(), found[1].games.clone()), (Kind::Update { version: 0x0820 }, vec![mk7]));
         // the same folder listed, as Android gives it, by other names, its
         // files opened by their real ones
@@ -661,7 +661,7 @@ mod tests {
         }
         let listed = scan_listed(&[(mk7, "/picked/Mario Kart 7.3ds".into())], &Listing::new(entries));
         let names: Vec<(&str, &Path)> = listed.iter().map(|extra| (extra.name.as_str(), extra.path.as_path())).collect();
-        assert_eq!(names, [("MKW3DS", Path::new("/picked/mods/MKW3DS")), ("Update v2080", Path::new("/picked/updates/mk7 v1.2.3ds"))]);
+        assert_eq!(names, [("MKW3DS", Path::new("/picked/mods/MKW3DS")), ("Update v2.2.0", Path::new("/picked/updates/mk7 v1.2.3ds"))]);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
