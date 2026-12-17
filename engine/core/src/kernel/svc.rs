@@ -1041,11 +1041,25 @@ fn get_system_tick(system: &mut System) {
     // the call itself takes this long on the console, two in a row read
     // ticks this far apart. a title spinning on the clock until a frame's
     // time is up would otherwise spin many times longer
-    system.cpu.cycles += SYSTEM_TICK_COST;
+    let now = system.cpu.cycles;
+    system.cpu.cycles += tick_cost(&mut system.kernel.spins[crate::dual::core() as usize], now);
 }
 
 /// ticks between two svcGetSystemTick calls in a row on the console.
 pub(crate) const SYSTEM_TICK_COST: u64 = 150;
+
+/// reads this close in a row, the code doing little but read the clock, take
+/// longer each, for the code's wait to be over in fewer of them.
+const SPIN_GAP: u64 = 4096;
+const SPINNING: u32 = 32;
+const SPIN_COST: u64 = 2048;
+
+/// the ticks a clock read at now takes, given the core's last read and how
+/// many came that close in a row, which it moves on.
+pub(crate) fn tick_cost(spin: &mut (u64, u32), now: u64) -> u64 {
+    *spin = (now, if now.saturating_sub(spin.0) < SPIN_GAP { spin.1.saturating_add(1) } else { 0 });
+    if spin.1 >= SPINNING { SPIN_COST } else { SYSTEM_TICK_COST }
+}
 
 /// ticks an arbiter signal that wakes nobody takes on the console.
 const IDLE_SIGNAL_COST: u64 = 1614;

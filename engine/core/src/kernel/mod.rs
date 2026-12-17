@@ -108,6 +108,8 @@ pub struct Kernel {
     /// thread taking the time since one the first core read, or the shared
     /// page's, would go below zero.
     pub clock_floor: u64,
+    /// each core's last clock read and how many came that close in a row.
+    pub(crate) spins: [(u64, u32); 3],
     /// a thread began or stopped waiting, or a mutex changed hands, so the
     /// priorities lent have to be worked out again.
     priorities_stale: bool,
@@ -162,6 +164,7 @@ impl Kernel {
             core: 0,
             two_cores: std::env::var_os("ZAKURO_ONE_CORE").is_none(),
             clock_floor: 0,
+            spins: [(0, 0); 3],
             priorities_stale: false,
             thread_objects: Default::default(),
             process_object: None,

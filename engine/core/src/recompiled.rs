@@ -111,16 +111,9 @@ struct Machine<'a> {
     /// where those reads were, for the system's history.
     notes: [u32; crate::HISTORY_LENGTH],
     noted: usize,
-    /// the last clock read's tick and how many came that close in a row.
-    spin_at: u64,
-    spins: u32,
+    /// the core's last clock read and how many came that close in a row.
+    spin: (u64, u32),
 }
-
-/// reads this close in a row, the code doing little but read the clock, take
-/// longer each, for the code's wait to be over in fewer of them.
-const SPIN_GAP: u64 = 4096;
-const SPINNING: u32 = 32;
-const SPIN_COST: u64 = 2048;
 
 /// # Safety
 ///
@@ -279,9 +272,8 @@ unsafe extern "C" fn svc(ctx: *mut Context, number: u32) {
         if number == 0x28 && ctx.budget > SYSTEM_TICK_COST as i32 && log::max_level() < log::LevelFilter::Trace {
             let ran = machine.budget.saturating_sub(ctx.budget).max(0) as u64;
             let now = machine.cycles + ran;
-            machine.spins = if now.saturating_sub(machine.spin_at) < SPIN_GAP { machine.spins.saturating_add(1) } else { 0 };
-            machine.spin_at = now;
-            let cost = if machine.spins >= SPINNING { SPIN_COST } else { SYSTEM_TICK_COST };
+            let mut spin = machine.spin;
+            let cost = crate::kernel::svc::tick_cost(&mut spin, now);
             if now + cost < machine.due
                 && ctx.budget > cost as i32
                 && machine.gpu_done.as_ref().is_none_or(|done| done.load(Ordering::Acquire) == 0)
@@ -290,6 +282,7 @@ unsafe extern "C" fn svc(ctx: *mut Context, number: u32) {
                 let tick = now.max(machine.floor);
                 ctx.r[0] = tick as u32;
                 ctx.r[1] = (tick >> 32) as u32;
+                machine.spin = spin;
                 machine.ran += ran;
                 machine.cycles = now + cost;
                 ctx.budget -= cost as i32;
@@ -329,7 +322,8 @@ unsafe extern "C" fn svc(ctx: *mut Context, number: u32) {
             }
         }
         machine.budget = ctx.budget;
-        (machine.floor, machine.due) = (system.kernel.clock_floor, due(system, machine.event, machine.deadline));
+        (machine.floor, machine.due, machine.spin) =
+            (system.kernel.clock_floor, due(system, machine.event, machine.deadline), system.kernel.spins[machine.core as usize]);
         crate::dual::release(system);
     }
 }
@@ -344,13 +338,15 @@ fn due(system: &System, event: Option<u64>, deadline: Option<u64>) -> u64 {
     due.min(event.unwrap_or(u64::MAX)).min(deadline.unwrap_or(u64::MAX))
 }
 
-/// puts the clock reads the code made into the system's history.
+/// puts the clock reads the code made into the system's history, and how
+/// close in a row they came into its kernel.
 fn noted(machine: &mut Machine, system: &mut System) {
     for i in machine.noted.saturating_sub(crate::HISTORY_LENGTH)..machine.noted {
         system.history[system.history_index] = machine.notes[i % crate::HISTORY_LENGTH];
         system.history_index = (system.history_index + 1) % crate::HISTORY_LENGTH;
     }
     machine.noted = 0;
+    system.kernel.spins[machine.core as usize] = machine.spin;
 }
 
 static HOST: Host = Host { read8, read16, read32, write8, write16, write32, interpret, lookup, svc };
@@ -574,7 +570,7 @@ impl Library {
         float_mode(system.cpu.vfp.fpscr);
         // everything the code reaches of the system goes through this one
         // pointer from here, until the run is over
-        let (floor, due) = (system.kernel.clock_floor, due(system, event, deadline));
+        let (floor, due, spin) = (system.kernel.clock_floor, due(system, event, deadline), system.kernel.spins[crate::dual::core() as usize]);
         let gpu_done = system.gpu_queue.as_ref().map_or(std::ptr::null(), |queue| &*queue.finished as *const AtomicUsize);
         let system: *mut System = system;
         let mut machine = Machine {
@@ -594,8 +590,7 @@ impl Library {
             gpu_done,
             notes: [0; crate::HISTORY_LENGTH],
             noted: 0,
-            spin_at: 0,
-            spins: 0,
+            spin,
         };
         ctx.user = &mut machine as *mut Machine as *mut c_void;
 
