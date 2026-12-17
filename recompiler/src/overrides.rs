@@ -65,6 +65,7 @@ const BUILTINS: &[(&str, &str)] = &[
     ("triangle_circle", include_str!("builtins/triangle_circle.c")),
     ("fill_w", include_str!("builtins/fill_w.c")),
     ("inflate_fast", include_str!("builtins/inflate_fast.c")),
+    ("uldivmod", include_str!("builtins/uldivmod.c")),
 ];
 
 /// the words a builtin's source gives.
