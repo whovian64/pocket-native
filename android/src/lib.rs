@@ -215,6 +215,9 @@ fn set_up(own: &Path, folder: &Path, root: &Folders, data: &Path) {
     // compiled every shader again, the driver's compiler busy for minutes
     // and new effects late to show up
     std::env::set_var("XDG_CACHE_HOME", own.join("cache"));
+    // Mesa keeps no cache on Android unless told, so Turnip compiled every
+    // pipeline again each run: Zelda's file select ran at 78% on a Thor
+    std::env::set_var("MESA_SHADER_CACHE_DISABLE", "false");
     // env.txt in the saves, NAME=value a line, sets the switches a shell would, for
     // trying one without a new build: ZAKURO_HOST_PROFILE=1800,600 and the like
     let env = data.join("env.txt");
