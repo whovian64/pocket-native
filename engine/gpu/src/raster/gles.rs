@@ -5521,11 +5521,11 @@ impl Gles {
         // up, the title falls behind and skips drawing frames instead
         let held = std::time::Instant::now();
         while self.presenting.load(std::sync::atomic::Ordering::Acquire) >= 2 {
-            std::thread::sleep(std::time::Duration::from_micros(500));
+            std::thread::park_timeout(std::time::Duration::from_millis(2));
         }
         crate::PANEL_HELD.fetch_add(held.elapsed().as_micros() as u64, std::sync::atomic::Ordering::Relaxed);
         self.presenting.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
-        let presenting = self.presenting.clone();
+        let (presenting, waiter) = (self.presenting.clone(), std::thread::current());
         let gl = self.gl;
         self.worker.post_now(move || {
             let mut parts = parts;
@@ -5557,6 +5557,7 @@ impl Gles {
                 Err(error) => log::error!("could not show the screens, {error}"),
             }
             presenting.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
+            waiter.unpark();
         });
     }
 
