@@ -67,6 +67,7 @@ const BUILTINS: &[(&str, &str)] = &[
     ("inflate_fast", include_str!("builtins/inflate_fast.c")),
     ("uldivmod", include_str!("builtins/uldivmod.c")),
     ("yaz0", include_str!("builtins/yaz0.c")),
+    ("uidiv", include_str!("builtins/uidiv.c")),
     (
         "yaz0_rev",
         concat!(
@@ -76,11 +77,16 @@ const BUILTINS: &[(&str, &str)] = &[
     ),
 ];
 
-/// the words a builtin's source gives.
-fn words(source: &str) -> Vec<u32> {
+/// the words a builtin's source gives, each with the bits that have to
+/// match, a ? for a digit that may be anything.
+fn words(source: &str) -> Vec<(u32, u32)> {
     let start = source.find("words:").map_or(source.len(), |at| at + 6);
     let end = start + source[start..].find("*/").unwrap_or(0);
-    source[start..end].split_whitespace().map(|word| u32::from_str_radix(word, 16).expect("a word")).collect()
+    let hex = |word: String| u32::from_str_radix(&word, 16).expect("a word");
+    source[start..end]
+        .split_whitespace()
+        .map(|word| (hex(word.replace('?', "0")), hex(word.chars().map(|c| if c == '?' { '0' } else { 'F' }).collect())))
+        .collect()
 }
 
 /// the builtins for wherever the executable's or a module's code has their
@@ -99,7 +105,8 @@ pub fn builtins(programs: &[(String, crate::discover::Program)], files: &[File])
             for (i, window) in words.windows(signature.len()).enumerate() {
                 let address = text.base + 4 * i as u32;
                 let overridden = |o: &Override| o.module.as_deref() == module && o.address & !1 == address;
-                if window != signature || files.iter().flat_map(|file| &file.overrides).any(overridden) {
+                let matches = window.iter().zip(&signature).all(|(&word, &(value, mask))| word & mask == value);
+                if !matches || files.iter().flat_map(|file| &file.overrides).any(overridden) {
                     continue;
                 }
                 let (path, source) = match module {
@@ -272,7 +279,7 @@ mod tests {
         let mut bytes = vec![0; 8];
         for (_, source) in BUILTINS {
             assert!(words(source).len() > 8);
-            bytes.extend(words(source).iter().flat_map(|word| word.to_le_bytes()));
+            bytes.extend(words(source).iter().flat_map(|(word, _)| word.to_le_bytes()));
         }
         let program = |base| crate::discover::Program {
             text: crate::image::Segment { base, bytes: bytes.clone() },
