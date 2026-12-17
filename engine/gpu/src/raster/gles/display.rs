@@ -899,21 +899,17 @@ pub(super) enum Part {
 /// they come and kept by their id, in space's size from where fit starts.
 /// SAFETY: on the GL thread, with the panel's framebuffer bound
 pub(super) unsafe fn draw_overlay(gl: &glow::Context, panel: &mut Panel, overlay: &crate::Overlay, height: i32, fit: Fit, space: (i32, i32)) -> Result<(), String> {
-    let (program, array, vertices, indices) = match panel.overlay {
+    let (program, array) = match panel.overlay {
         Some(made) => made,
         None => {
             let program = link(gl, OVERLAY_VERTEX_SOURCE, OVERLAY_FRAGMENT_SOURCE)?;
-            let (array, vertices, indices) = (gl.create_vertex_array()?, gl.create_buffer()?, gl.create_buffer()?);
+            let array = gl.create_vertex_array()?;
             gl.bind_vertex_array(Some(array));
-            gl.bind_buffer(glow::ARRAY_BUFFER, Some(vertices));
-            gl.bind_buffer(glow::ELEMENT_ARRAY_BUFFER, Some(indices));
-            let stride = std::mem::size_of::<crate::OverlayVertex>() as i32;
-            for (slot, count, kind, normalized, offset) in [(0, 2, glow::FLOAT, false, 0), (1, 2, glow::FLOAT, false, 8), (2, 4, glow::UNSIGNED_BYTE, true, 16)] {
+            for slot in 0..3 {
                 gl.enable_vertex_attrib_array(slot);
-                gl.vertex_attrib_pointer_f32(slot, count, kind, normalized, stride, offset);
             }
-            panel.overlay = Some((program, array, vertices, indices));
-            (program, array, vertices, indices)
+            panel.overlay = Some((program, array));
+            (program, array)
         }
     };
     for texture in &overlay.textures {
@@ -955,8 +951,6 @@ pub(super) unsafe fn draw_overlay(gl: &glow::Context, panel: &mut Panel, overlay
     gl.uniform_2_f32(gl.get_uniform_location(program, "size").as_ref(), space.0 as f32, space.1 as f32);
     gl.uniform_1_i32(gl.get_uniform_location(program, "source").as_ref(), 0);
     gl.bind_vertex_array(Some(array));
-    gl.bind_buffer(glow::ARRAY_BUFFER, Some(vertices));
-    gl.bind_buffer(glow::ELEMENT_ARRAY_BUFFER, Some(indices));
     gl.active_texture(glow::TEXTURE0);
     gl.bind_sampler(0, None);
     gl.enable(glow::BLEND);
@@ -971,11 +965,20 @@ pub(super) unsafe fn draw_overlay(gl: &glow::Context, panel: &mut Panel, overlay
         let [left, top, right, bottom] = [fit.x(left), fit.y(top), fit.x(right), fit.y(bottom)];
         gl.scissor(left, height - bottom, right - left, bottom - top);
         gl.bind_texture(glow::TEXTURE_2D, Some(texture));
+        if mesh.indices.is_empty() {
+            continue;
+        }
+        // through the draws' rings rather than a buffer made each frame, a
+        // new one for Panfrost to map and unmap: the clock cost an RG DS's
+        // GL thread 4%
         let bytes = std::slice::from_raw_parts(mesh.vertices.as_ptr().cast::<u8>(), std::mem::size_of_val(mesh.vertices.as_slice()));
-        gl.buffer_data_u8_slice(glow::ARRAY_BUFFER, bytes, glow::STREAM_DRAW);
         let index_bytes = std::slice::from_raw_parts(mesh.indices.as_ptr().cast::<u8>(), std::mem::size_of_val(mesh.indices.as_slice()));
-        gl.buffer_data_u8_slice(glow::ELEMENT_ARRAY_BUFFER, index_bytes, glow::STREAM_DRAW);
-        gl.draw_elements(glow::TRIANGLES, mesh.indices.len() as i32, glow::UNSIGNED_INT, 0);
+        let (at, index_at) = super::local(|local| Ok::<_, String>((local.inputs.push_aligned(gl, glow::ARRAY_BUFFER, bytes, 4)?, local.indices.push_aligned(gl, glow::ELEMENT_ARRAY_BUFFER, index_bytes, 4)?)))?;
+        let stride = std::mem::size_of::<crate::OverlayVertex>() as i32;
+        for (slot, count, kind, normalized, offset) in [(0, 2, glow::FLOAT, false, 0), (1, 2, glow::FLOAT, false, 8), (2, 4, glow::UNSIGNED_BYTE, true, 16)] {
+            gl.vertex_attrib_pointer_f32(slot, count, kind, normalized, stride, at as i32 + offset);
+        }
+        gl.draw_elements(glow::TRIANGLES, mesh.indices.len() as i32, glow::UNSIGNED_INT, index_at as i32);
     }
     gl.disable(glow::SCISSOR_TEST);
     gl.disable(glow::BLEND);
@@ -1692,7 +1695,7 @@ pub(super) struct Panel {
     /// linear filtering for the screen drawn smooth.
     pub(super) linear: Option<glow::Sampler>,
     /// the overlay's program, vertex array and buffers, and its textures.
-    pub(super) overlay: Option<(glow::Program, glow::VertexArray, glow::Buffer, glow::Buffer)>,
+    pub(super) overlay: Option<(glow::Program, glow::VertexArray)>,
     pub(super) overlay_textures: HashMap<u64, (glow::Texture, [u32; 2])>,
     pub(super) between: Between,
     /// the landscape canvas a portrait panel's picture is drawn into first.
