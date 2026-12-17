@@ -1459,6 +1459,11 @@ pub fn run(mut args: Vec<String>) {
         }
     }
     read_ahead.save();
+    // leaves the network and the room at once, rather than going quiet,
+    // unless a Download Play child comes next and joins its host
+    if exit_code != NEXT {
+        zakuro_core::services::uds::configure(&mut system, None);
+    }
     // a run that ends inside the profiled frames still stops the timer,
     // which left going holds up the exit, and writes what it sampled
     if profiler::running() {

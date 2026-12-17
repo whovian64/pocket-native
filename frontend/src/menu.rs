@@ -486,7 +486,7 @@ fn every(page: Page, profile: &Profile, settings: &Settings) -> Vec<(&'static st
             }
             let online = [
                 Some(Field::Room),
-                (settings.room == RoomMode::Join).then_some(Field::RoomAddress),
+                (settings.room != RoomMode::Off).then_some(Field::RoomAddress),
                 (settings.room != RoomMode::Off).then_some(Field::RoomPassword),
                 (settings.room != RoomMode::Off && settings.local_wireless).then_some(Field::RoomStatus),
             ];
@@ -766,6 +766,7 @@ fn label(field: Field, settings: &Settings, game: &GameSettings, profile: &Profi
         Field::WirelessStatus => ("Status", wireless_status(settings)),
         Field::Port => ("Port", settings.wireless_port.to_string()),
         Field::Room => ("Room", ["Off", "Join", "Host"][settings.room as usize].into()),
+        Field::RoomAddress if settings.room == RoomMode::Host => ("Address", zakuro_core::room::local_address().map_or("None".into(), |address| address.to_string())),
         Field::RoomAddress => ("Address", if settings.room_address.is_empty() { "None".into() } else { settings.room_address.clone() }),
         Field::RoomPassword => ("Password", if settings.room_password.is_empty() { "None" } else { "Set" }.into()),
         Field::RoomStatus => ("Status", WIRELESS.lock().unwrap_or_else(PoisonError::into_inner).online.clone().unwrap_or_else(|| "Off".into())),
@@ -1541,7 +1542,7 @@ impl Menu {
             Field::LoadState => Action::LoadState,
             Field::Name => Action::EditName,
             Field::AddPeer => Action::AddPlayer,
-            Field::RoomAddress => Action::RoomAddress,
+            Field::RoomAddress if settings.room == RoomMode::Join => Action::RoomAddress,
             Field::RoomPassword => Action::RoomPassword,
             Field::Found(index) | Field::Favorite(index) => {
                 let player = match field {

@@ -3,7 +3,7 @@
 //! device joins one, or is one, its own console a member of it then.
 
 use crate::enet::{self, Event};
-use crate::wireless::{mac_string, Found, Frame, FrameKind, Link, Mac, Settings, BROADCAST};
+use crate::wireless::{mac_string, Found, Frame, FrameKind, Invite, Link, Mac, Settings, BROADCAST};
 
 use std::collections::VecDeque;
 use std::net::{SocketAddr, UdpSocket};
@@ -222,6 +222,15 @@ fn console_id(mac: &Mac) -> String {
     format!("{hash:016X}")
 }
 
+/// this device's address on its network, the one others join its room at:
+/// where a datagram toward the internet would leave from, though none is
+/// sent.
+pub fn local_address() -> Option<std::net::IpAddr> {
+    let socket = UdpSocket::bind(("0.0.0.0", 0)).ok()?;
+    socket.connect(("192.0.2.1", PORT)).ok()?;
+    Some(socket.local_addr().ok()?.ip()).filter(|ip| !ip.is_unspecified())
+}
+
 // -- joining and being a room -------------------------------------------------
 
 /// what a room link is doing, for the menu.
@@ -273,9 +282,32 @@ struct Shared {
     members: Vec<Member>,
     frames: VecDeque<Frame>,
     standing: Standing,
+    invites: Vec<Invite>,
+}
+
+/// an invitation as a room's chat carries it, which Azahar's players read
+/// as it is.
+fn invitation(to: &str, game: &str) -> String {
+    format!("{to}, come play {game}!")
 }
 
 impl Shared {
+    fn nickname(&self) -> &str {
+        match &self.role {
+            Role::Join(joining) => &joining.nickname,
+            Role::Host(hosting) => &hosting.me.nickname,
+        }
+    }
+
+    /// a line of the room's chat, an invitation when it asks this console.
+    fn chat(&mut self, from: &str, text: &str) {
+        log::info!("rooms: {from}: {text}");
+        let asked = format!("{}, come play ", self.nickname());
+        if let Some(game) = text.strip_prefix(&asked).and_then(|rest| rest.strip_suffix('!')) {
+            self.invites.push(Invite { name: from.to_owned(), game: game.to_owned() });
+        }
+    }
+
     fn send(&mut self, peer: usize, message: &[u8], now: Instant) {
         self.host.send(peer, message, now);
     }
@@ -398,7 +430,7 @@ impl Shared {
                     CHAT => {
                         let mut reader = Reader::new(&message);
                         if let (Some(nickname), Some(_), Some(text)) = (reader.text(), reader.text(), reader.text()) {
-                            log::info!("rooms: {nickname}: {text}");
+                            self.chat(&nickname, &text);
                         }
                     }
                     _ => {}
@@ -471,7 +503,7 @@ impl Shared {
                         let end = (0..=text.len().min(MAX_CHAT)).rev().find(|&end| text.is_char_boundary(end)).unwrap_or(0);
                         text.truncate(end);
                         let nickname = hosting.guests[index].member.nickname.clone();
-                        log::info!("rooms: {nickname}: {text}");
+                        self.chat(&nickname, &text);
                         self.broadcast(&Writer::new(CHAT).text(&nickname).text("").text(&text).0, Some(peer), now);
                     }
                     (Some(MOD_KICK..=MOD_GET_BAN_LIST), Some(_)) => self.send(peer, &[MOD_PERMISSION_DENIED], now),
@@ -568,13 +600,19 @@ impl RoomLink {
     pub fn join(settings: &Settings, mac: Mac, address: &str, password: &str) -> std::io::Result<RoomLink> {
         use std::net::ToSocketAddrs;
         let with_port = if address.contains(':') { address.to_owned() } else { format!("{address}:{PORT}") };
-        let server = with_port.to_socket_addrs()?.find(SocketAddr::is_ipv4).ok_or_else(|| std::io::Error::other("no IPv4 address"))?;
+        let server = with_port.to_socket_addrs().ok().and_then(|mut found| found.find(SocketAddr::is_ipv4));
         let socket = UdpSocket::bind(("0.0.0.0", 0))?;
         let now = Instant::now();
         let nickname = nickname(&settings.name, &mac);
+        // an address that names nothing stays a room not found, wireless on
+        let standing = if server.is_some() { Standing::Connecting } else { Standing::Refused("Not found", false) };
+        let server = server.unwrap_or_else(|| {
+            log::warn!("rooms: no room at {address}");
+            SocketAddr::from(([0, 0, 0, 0], 0))
+        });
         let joining = Joining { server, peer: None, preferred: mac, nickname, attempt: 0, retry: now };
         log::info!("rooms: joining the room at {server}");
-        Self::start(socket, settings, mac, password, Role::Join(joining), Standing::Connecting, enet::Host::new(1, false))
+        Self::start(socket, settings, mac, password, Role::Join(joining), standing, enet::Host::new(1, false))
     }
 
     /// opens a room on a port, this device's console its first member.
@@ -602,6 +640,7 @@ impl RoomLink {
             members: Vec::new(),
             frames: VecDeque::new(),
             standing,
+            invites: Vec::new(),
         };
         let (shared, stop) = (Arc::new(Mutex::new(shared)), Arc::new(AtomicBool::new(false)));
         let (thread_shared, thread_stop, thread_socket) = (shared.clone(), stop.clone(), socket.try_clone()?);
@@ -710,6 +749,33 @@ impl Link for RoomLink {
     fn status(&self) -> Option<String> {
         Some(self.lock().standing())
     }
+
+    /// asks a member to play, in the room's chat.
+    fn invite(&mut self, to: Mac) {
+        let datagrams = {
+            let mut shared = self.lock();
+            let Some(member) = shared.members.iter().find(|member| member.mac == to) else { return };
+            let text = invitation(&member.nickname, &shared.game.0);
+            let now = Instant::now();
+            match &shared.role {
+                Role::Join(joining) => {
+                    if let (Some(peer), Standing::Joined) = (joining.peer, &shared.standing) {
+                        shared.send(peer, &Writer::new(CHAT).text(&text).0, now);
+                    }
+                }
+                Role::Host(hosting) => {
+                    let message = Writer::new(CHAT).text(&hosting.me.nickname).text("").text(&text).0;
+                    shared.broadcast(&message, None, now);
+                }
+            }
+            shared.host.outgoing()
+        };
+        send_all(&self.socket, datagrams);
+    }
+
+    fn invites(&mut self) -> Vec<Invite> {
+        std::mem::take(&mut self.lock().invites)
+    }
 }
 
 /// 3 bars under 40 ms there and back, 2 under 100 ms, 1 slower.
@@ -813,6 +879,8 @@ mod tests {
         // the same name and address again, which the room makes room for
         let mut ann_too = RoomLink::join(&settings("Anna"), [0x40, 0xF4, 0x07, 0, 0, 2], &address, "pw").unwrap();
         let wrong = RoomLink::join(&settings("Bob"), [0x40, 0xF4, 0x07, 0, 0, 4], &address, "no").unwrap();
+        let lost = RoomLink::join(&settings("Lost"), [0x40, 0xF4, 0x07, 0, 0, 5], "127.0.0.1:99999", "").unwrap();
+        assert_eq!(lost.status().as_deref(), Some("Not found"));
         let wait = |done: &dyn Fn() -> bool| {
             for _ in 0..400 {
                 if done() {
@@ -854,6 +922,19 @@ mod tests {
             std::thread::sleep(Duration::from_millis(5));
         }
         assert_eq!((heard, heard_too), (vec![answer], vec![to_ann_too]));
+        ann.invite(room.mac());
+        room.invite(ann_too.mac());
+        let (mut asked, mut asked_too) = (Vec::new(), Vec::new());
+        for _ in 0..400 {
+            asked.extend(room.invites());
+            asked_too.extend(ann_too.invites());
+            if !asked.is_empty() && !asked_too.is_empty() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(asked.first().map(|invite| invite.game.as_str()), Some("Smash"));
+        assert_eq!(asked_too.first().map(|invite| invite.name.as_str()), Some("Host"));
         drop(ann_too);
         assert!(wait(&|| room.found().len() == 1));
         drop(room);
