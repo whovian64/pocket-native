@@ -775,10 +775,21 @@ enum Attributes {
 /// buffer on the GPU, so it is uploaded once rather than every draw.
 #[derive(Default)]
 struct Resident {
-    buffers: rustc_hash::FxHashMap<(usize, usize), (glow::Buffer, Arc<[u8]>, u64)>,
+    /// each array's buffer, where in it it starts, and the draw that last
+    /// used it.
+    buffers: rustc_hash::FxHashMap<(usize, usize), (glow::Buffer, usize, Arc<[u8]>, u64)>,
+    /// the buffers the arrays are packed into, their sizes and where they
+    /// are mapped, the last one taking arrays from `filled` on.
+    slabs: Vec<(glow::Buffer, usize, *mut u8)>,
+    filled: usize,
     bytes: usize,
     draws: u64,
 }
+
+/// how big a buffer arrays are packed into: Panfrost's kernel takes some
+/// time over every buffer a submit uses, a fifth of Pokémon X's GL thread on
+/// an RG DS with a buffer for each of its 300 arrays a frame.
+const SLAB_BYTES: usize = 4 << 20;
 
 /// the most an array rewritten each frame takes through the ring, a bigger
 /// one getting a buffer of its own.
@@ -812,16 +823,12 @@ fn most_quarters(largest: u32, room_mib: Option<u64>) -> u32 {
     (fits.min(room).max(1) * 4) as u32
 }
 
-/// how many arrays stay on the GPU before the oldest go, whatever their
-/// size: each is a buffer the driver keeps pages and bookkeeping for, and
-/// Ocarina of Time 3D makes some 85 small ones a second, which ran a 1 GB
-/// handheld out of memory with this cache at a tenth of its bytes.
+/// how many buffers of arrays stay on the GPU before the oldest go,
+/// whatever their size: the driver keeps pages and bookkeeping for each,
+/// and Ocarina of Time 3D makes some 85 small arrays a second, which, a
+/// buffer each, ran a 1 GB handheld out of memory with this cache at a
+/// tenth of its bytes.
 const RESIDENT_ARRAYS: usize = 2048;
-
-/// what an array costs the driver at least, whole 4 KiB pages.
-fn resident_cost(len: usize) -> usize {
-    len.next_multiple_of(4096)
-}
 
 impl Resident {
     /// A cached VAO still reads these buffers in this draw, even when no
@@ -830,39 +837,81 @@ impl Resident {
     fn touch(&mut self, array: &Arc<[u8]>) -> bool {
         let key = (Arc::as_ptr(array) as *const u8 as usize, array.len());
         match self.buffers.get_mut(&key) {
-            Some((_, _, used)) => { *used = self.draws; true }
+            Some((_, _, _, used)) => { *used = self.draws; true }
             None => false,
         }
     }
 
-    fn buffer(&mut self, gl: &glow::Context, array: &Arc<[u8]>) -> Result<glow::Buffer, String> {
+    fn buffer(&mut self, gl: &glow::Context, array: &Arc<[u8]>) -> Result<(glow::Buffer, usize), String> {
         let key = (Arc::as_ptr(array) as *const u8 as usize, array.len());
         let draws = self.draws;
-        if let Some((buffer, _, used)) = self.buffers.get_mut(&key) {
+        if let Some((buffer, at, _, used)) = self.buffers.get_mut(&key) {
             *used = draws;
-            return Ok(*buffer);
+            return Ok((*buffer, *at));
         }
-        let cost = resident_cost(array.len());
-        // the array no draw used for longest goes, one for each new one once
-        // full rather than many in one draw, and never one the draw being
-        // made already took
-        while self.bytes + cost > RESIDENT_BYTES || self.buffers.len() >= RESIDENT_ARRAYS {
-            let Some(oldest) = self.buffers.iter().filter(|(_, (_, _, used))| *used != draws).min_by_key(|(_, (_, _, used))| *used).map(|(&key, _)| key) else { break };
-            let (buffer, array, _) = self.buffers.remove(&oldest).expect("an array just found");
-            self.bytes -= resident_cost(array.len());
+        let len = array.len();
+        let at = self.filled.next_multiple_of(64);
+        if self.slabs.last().is_some_and(|&(_, size, base)| !base.is_null() && at + len <= size) {
+            let &(buffer, _, base) = self.slabs.last().expect("a buffer with room");
+            // SAFETY: the range lies inside the mapping, past every array a
+            // draw issued before reads
+            unsafe { std::ptr::copy_nonoverlapping(array.as_ptr(), base.add(at), len) };
+            self.filled = at + len;
+            self.buffers.insert(key, (buffer, at, array.clone(), draws));
+            return Ok((buffer, at));
+        }
+        // a buffer packed where the driver maps one for good, written with no
+        // call into GL, else one an array, as writing a buffer in use again
+        // could wait for the GPU
+        let packed = persistent(gl);
+        let size = if packed { len.max(SLAB_BYTES) } else { len }.next_multiple_of(4096);
+        // the buffer no draw used for longest goes, one for each new one
+        // once full rather than many in one draw, and never one the draw
+        // being made already took
+        let mut newest = rustc_hash::FxHashMap::<glow::Buffer, u64>::default();
+        if self.bytes + size > RESIDENT_BYTES || self.slabs.len() >= RESIDENT_ARRAYS {
+            for &(buffer, _, _, used) in self.buffers.values() {
+                let newest = newest.entry(buffer).or_default();
+                *newest = (*newest).max(used);
+            }
+        }
+        while self.bytes + size > RESIDENT_BYTES || self.slabs.len() >= RESIDENT_ARRAYS {
+            let used = |slab: &(glow::Buffer, usize, *mut u8)| newest.get(&slab.0).copied().unwrap_or(0);
+            let Some(oldest) = (0..self.slabs.len()).filter(|&index| used(&self.slabs[index]) != draws).min_by_key(|&index| used(&self.slabs[index])) else { break };
+            let (buffer, size, _) = self.slabs.remove(oldest);
+            self.buffers.retain(|_, (taken, ..)| *taken != buffer);
+            self.bytes -= size;
             // SAFETY: on the GL thread, the draws that read it were issued
             unsafe { gl.delete_buffer(buffer) };
         }
-        // SAFETY: on the GL thread with the context current
-        let buffer = unsafe {
-            let buffer = gl.create_buffer()?;
+        // SAFETY: on the GL thread with the context current, the mapping
+        // lasting as long as the buffer
+        let (buffer, base) = unsafe {
+            let mut buffer = gl.create_buffer()?;
             gl.bind_buffer(glow::ARRAY_BUFFER, Some(buffer));
-            gl.buffer_data_u8_slice(glow::ARRAY_BUFFER, array, glow::STATIC_DRAW);
-            buffer
+            let mut base = std::ptr::null_mut();
+            if packed {
+                let flags = glow::MAP_WRITE_BIT | glow::MAP_PERSISTENT_BIT | glow::MAP_COHERENT_BIT;
+                gl.buffer_storage(glow::ARRAY_BUFFER, size as i32, None, flags);
+                base = gl.map_buffer_range(glow::ARRAY_BUFFER, 0, size as i32, flags);
+                if base.is_null() {
+                    log::warn!("could not map a buffer for arrays, GL error {:#x}, a buffer each instead", gl.get_error());
+                    gl.delete_buffer(buffer);
+                    buffer = gl.create_buffer()?;
+                    gl.bind_buffer(glow::ARRAY_BUFFER, Some(buffer));
+                }
+            }
+            if base.is_null() {
+                gl.buffer_data_u8_slice(glow::ARRAY_BUFFER, array, glow::STATIC_DRAW);
+            } else {
+                std::ptr::copy_nonoverlapping(array.as_ptr(), base, len);
+            }
+            (buffer, base)
         };
-        self.bytes += cost;
-        self.buffers.insert(key, (buffer, array.clone(), draws));
-        Ok(buffer)
+        self.slabs.push((buffer, size, base));
+        (self.bytes, self.filled) = (self.bytes + size, len);
+        self.buffers.insert(key, (buffer, 0, array.clone(), draws));
+        Ok((buffer, 0))
     }
 }
 
@@ -1238,7 +1287,7 @@ impl DrawJob {
                                     let mut buffers = Vec::with_capacity(arrays.len());
                                     for (index, array) in arrays.iter().enumerate() {
                                         buffers.push(match streamed & 1 << index {
-                                            0 if cached || array.len() > STREAMED_BYTES => (local.resident.buffer(&gl, array)?, 0),
+                                            0 if cached || array.len() > STREAMED_BYTES => local.resident.buffer(&gl, array)?,
                                             _ => (local.inputs.buffer, local.inputs.push_aligned(&gl, glow::ARRAY_BUFFER, array, 16)?),
                                         });
                                     }
@@ -1294,9 +1343,9 @@ impl DrawJob {
                         // a mesh's indices stay on the GPU, others go through the ring
                         let (index_offset, kind) = match &resident_indices {
                             Some(bytes) => {
-                                let buffer = local.resident.buffer(&gl, bytes)?;
+                                let (buffer, at) = local.resident.buffer(&gl, bytes)?;
                                 gl.bind_buffer(glow::ELEMENT_ARRAY_BUFFER, Some(buffer));
-                                (0, if bytes.len() == count as usize * 2 { glow::UNSIGNED_SHORT } else { glow::UNSIGNED_INT })
+                                (at, if bytes.len() == count as usize * 2 { glow::UNSIGNED_SHORT } else { glow::UNSIGNED_INT })
                             }
                             None => {
                                 let kind = if indices.len() == count as usize * 2 { glow::UNSIGNED_SHORT } else { glow::UNSIGNED_INT };
@@ -5552,11 +5601,12 @@ impl Gles {
         self.worker.post_keeping(move || {
             disturb();
             local(|local| {
-                for (_, (buffer, _, _)) in local.resident.buffers.drain() {
+                local.resident.buffers.clear();
+                for (buffer, _, _) in local.resident.slabs.drain(..) {
                     // SAFETY: on the GL thread, after every draw that used it
                     unsafe { gl.delete_buffer(buffer) };
                 }
-                local.resident.bytes = 0;
+                (local.resident.bytes, local.resident.filled) = (0, 0);
                 (local.cache.resident, local.cache.stride) = (None, None);
             });
             // SAFETY: on the GL thread, after every draw that used them, the
@@ -6996,7 +7046,7 @@ mod tests {
                         uniforms: Arc::from([0; 4]), uniforms_hash: words_hash(&[0; 4]), vertex_array, shaded_array, geometry, targets: [None, None], sources: [None; 3], tables: None, shadow: None,
                     };
                     job.submit(GlRef(gl)).unwrap();
-                    let current = local(|local| local.resident.buffers.get(&key).map(|(buffer, _, used)| (*buffer, *used == local.resident.draws)));
+                    let current = local(|local| local.resident.buffers.get(&key).map(|(buffer, _, _, used)| (*buffer, *used == local.resident.draws)));
                     if step == 0 { original_buffer = current.map(|(buffer, _)| buffer); }
                     let alive = original_buffer.is_some_and(|buffer| gl.is_buffer(buffer));
                     let mut pixel = [0u8; 4];
