@@ -92,8 +92,10 @@ fn hex_id(name: &str) -> Option<u64> {
 /// the title id and version of a ROM file, a .cia, card image or .cxi.
 pub fn title_of(path: &Path) -> Option<(u64, u16)> {
     let mut file = std::fs::File::open(path).ok()?;
-    let mut head = vec![0u8; 0x200];
-    file.read_exact(&mut head).ok()?;
+    // the header, certificates and ticket come first, a CIA's TMD in the
+    // first 16 KiB in every CIA there is
+    let mut head = Vec::new();
+    (&mut file).take(0x4000).read_to_end(&mut head).ok()?;
     let ncch = |file: &mut std::fs::File, at: u64| -> Option<(u64, u16)> {
         let mut header = vec![0u8; 0x200];
         file.seek(SeekFrom::Start(at)).ok()?;
@@ -101,17 +103,10 @@ pub fn title_of(path: &Path) -> Option<(u64, u16)> {
         let header = NcchHeader::parse(&header).ok()?;
         Some((header.program_id, header.version))
     };
-    match &head[0x100..0x104] {
+    match head.get(0x100..0x104)? {
         b"NCSD" => ncch(&mut file, u32::from_le_bytes(head[0x120..0x124].try_into().ok()?) as u64 * 0x200),
         b"NCCH" => ncch(&mut file, 0),
-        _ if Cia::detect(&head) => {
-            let mut start = vec![0u8; 0x4000];
-            file.seek(SeekFrom::Start(0)).ok()?;
-            let read = file.read(&mut start).ok()?;
-            // the header, certificates and ticket come first, the TMD in the
-            // first 16 KiB in every CIA there is
-            Cia::title(&start[..read]).ok()
-        }
+        _ if Cia::detect(&head) => Cia::title(&head).ok(),
         _ => None,
     }
 }
@@ -667,6 +662,23 @@ mod tests {
         let listed = scan_listed(&[(mk7, "/picked/Mario Kart 7.3ds".into())], &Listing::new(entries));
         let names: Vec<(&str, &Path)> = listed.iter().map(|extra| (extra.name.as_str(), extra.path.as_path())).collect();
         assert_eq!(names, [("MKW3DS", Path::new("/picked/mods/MKW3DS")), ("Update v2080", Path::new("/picked/updates/mk7 v1.2.3ds"))]);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn an_update_cia_is_known_by_its_tmd() {
+        let dir = folder("cia");
+        let tmd = 0x2040 + 0xA00 + 0x380;
+        let mut cia = vec![0u8; tmd + 0x140 + 0xA0];
+        cia[..4].copy_from_slice(&0x2020u32.to_le_bytes());
+        cia[0x08..0x0C].copy_from_slice(&0xA00u32.to_le_bytes());
+        cia[0x0C..0x10].copy_from_slice(&0x350u32.to_le_bytes());
+        cia[0x10..0x14].copy_from_slice(&0x1E0u32.to_le_bytes());
+        cia[tmd..tmd + 4].copy_from_slice(&0x0001_0004u32.to_be_bytes());
+        cia[tmd + 0x140 + 0x4C..][..8].copy_from_slice(&0x0004_000E_0003_0800u64.to_be_bytes());
+        cia[tmd + 0x140 + 0x9C..][..2].copy_from_slice(&3152u16.to_be_bytes());
+        put(&dir.join("mk7 v1.2.cia"), &cia);
+        assert_eq!(title_of(&dir.join("mk7 v1.2.cia")), Some((0x0004_000E_0003_0800, 3152)));
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
