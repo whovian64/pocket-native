@@ -434,6 +434,10 @@ fn rasterize<M: GpuMemory>(registers: &[u32], memory: &mut M, resources: &mut Re
         return 0;
     }
     let viewport = (viewport_x, viewport_y, viewport_width, viewport_height);
+    // the scenery tests depth, fades and bars over it drawn in perspective
+    // don't and keep to the screen's edges
+    let depth = registers[REG_DEPTH_COLOR_MASK];
+    let wide = if depth & 1 != 0 && depth >> 4 & 7 != 1 { crate::widened(viewport_width, viewport_height) } else { (0.0, 0.0) };
 
     let color_buffer_raw = loc_register(registers, REG_COLOR_BUFFER_ADDRESS);
     let target_addr = memory.translate(color_buffer_raw);
@@ -602,6 +606,7 @@ fn rasterize<M: GpuMemory>(registers: &[u32], memory: &mut M, resources: &mut Re
                 semantics: output_semantics(registers),
                 viewport,
                 cull: cull_mode,
+                wide,
                 fetched,
                 prepared,
             };
@@ -632,6 +637,13 @@ fn rasterize<M: GpuMemory>(registers: &[u32], memory: &mut M, resources: &mut Re
         }
         #[cfg(feature = "gles")]
         Vertices::Fetched { .. } => return NOT_FETCHED,
+    };
+    let widened: Vec<Vertex>;
+    let shaded = if wide == (0.0, 0.0) {
+        shaded
+    } else {
+        widened = shaded.iter().map(|&v| if v.clip[3] == 1.0 { v } else { Vertex { clip: [v.clip[0] * wide.0, v.clip[1] * wide.1, v.clip[2], v.clip[3]], ..v } }).collect();
+        &widened[..]
     };
     let triangle_indices = assemble(topology, shaded.len());
     // RUST_LOG=zakuro_gpu::inspect=trace, drawing in software: each draw's

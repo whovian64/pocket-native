@@ -6607,7 +6607,7 @@ impl Gles {
             *words = [count as u32, start as u32, step as i8 as u32, 0];
         }
         let (x, y, width, height) = shading.viewport;
-        rest[16..].copy_from_slice(&[unit.bool_uniforms as u32, unit.entry_point, count as u32, 0, depth_map.scale.to_bits(), depth_map.offset.to_bits(), 0, 0, x.to_bits(), y.to_bits(), width.to_bits(), height.to_bits()]);
+        rest[16..].copy_from_slice(&[unit.bool_uniforms as u32, unit.entry_point, count as u32, 0, depth_map.scale.to_bits(), depth_map.offset.to_bits(), shading.wide.0.to_bits(), shading.wide.1.to_bits(), x.to_bits(), y.to_bits(), width.to_bits(), height.to_bits()]);
         // most draws' uniforms are the last one's, kept rather than copied
         // and hashed again
         let (words, hash) = match last {

@@ -30,6 +30,35 @@ pub fn smaller(smaller: bool) {
     SMALLER.store(smaller, std::sync::atomic::Ordering::Relaxed);
 }
 
+/// how much narrower the top screen's 3D is drawn, for a screen shown wider
+/// than 5:3 to show more at its sides, 1 as the game draws it.
+static WIDE: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0x3F80_0000);
+
+/// the programs made from then on widen, those made before only once the
+/// game starts again.
+pub fn set_wide(squeeze: f32) {
+    if squeeze < 1.0 {
+        shader::glsl::WIDE.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+    WIDE.store(squeeze.to_bits(), std::sync::atomic::Ordering::Relaxed);
+}
+
+/// what a draw's clip x and y are multiplied by when its vertex is in
+/// perspective, w not 1: the long side of a viewport the top screen's shape,
+/// (0, 0) for none.
+pub(crate) fn widened(width: f32, height: f32) -> (f32, f32) {
+    let squeeze = f32::from_bits(WIDE.load(std::sync::atomic::Ordering::Relaxed));
+    if squeeze >= 1.0 {
+        (0.0, 0.0)
+    } else if (height * 3.0 - width * 5.0).abs() < 1.0 {
+        (1.0, squeeze)
+    } else if (width * 3.0 - height * 5.0).abs() < 1.0 {
+        (squeeze, 1.0)
+    } else {
+        (0.0, 0.0)
+    }
+}
+
 #[cfg(feature = "gles")]
 pub use raster::gles::{set_filter, set_filter_failed, filter_failed, set_look, Look, clipboard, compiling, compiling_stand_ins, preparing, skip_preparing, waited_draws, layout_scale, layout_size, note_compiler_crash, panel_timing, paste, second_window, set_drops, set_second_shows_top, set_second_stretched, set_second_window, set_stacked, set_top_crop, set_typing, set_window, stacked, typed, vulkan_note, vulkan_usable, adreno, choose_vulkan, shown, Typed, VULKAN_BUILT, ask_frame_rate, asked_frame_rate, refresh_rate, set_refresh_rate};
 
