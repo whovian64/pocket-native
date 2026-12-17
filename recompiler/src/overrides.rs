@@ -66,6 +66,7 @@ const BUILTINS: &[(&str, &str)] = &[
     ("fill_w", include_str!("builtins/fill_w.c")),
     ("inflate_fast", include_str!("builtins/inflate_fast.c")),
     ("uldivmod", include_str!("builtins/uldivmod.c")),
+    ("yaz0", include_str!("builtins/yaz0.c")),
 ];
 
 /// the words a builtin's source gives.
