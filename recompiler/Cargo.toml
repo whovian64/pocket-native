@@ -20,5 +20,6 @@ verify = ["host", "dep:zakuro-cpu"]
 recomp-abi = { path = "abi", default-features = false }
 ruzstd = "0.8"
 miniz_oxide = "0.8"
+zakuro-fs.workspace = true
 aes = "0.8"
 zakuro-cpu = { workspace = true, optional = true }

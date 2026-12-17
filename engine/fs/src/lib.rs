@@ -4,6 +4,7 @@
 
 pub mod cia;
 pub mod exefs;
+pub mod extras;
 pub mod lz77;
 pub mod ncch;
 pub mod ncsd;
@@ -119,10 +120,30 @@ pub struct Title {
     pub romfs: Option<RomFs>,
     /// how long code is with the room a mod's exheader gives it, 0 without.
     room: usize,
+    /// the game's update beside it, `<name>.update.3ds`, whose exheader and
+    /// ExeFS stand in for the game's, its RomFS a second one the code opens.
+    update: Option<Box<Title>>,
 }
 
 impl Title {
     pub fn load(path: impl AsRef<Path>) -> Result<Title, FsError> {
+        let mut title = Title::open(path.as_ref())?;
+        let beside = path.as_ref().with_extension("update.3ds");
+        if beside.is_file() {
+            match Title::open(&beside) {
+                Ok(update) if update.program_id() == title.program_id() & 0xFFFF_FFFF | 0x0004_000E_0000_0000 => {
+                    log::info!("the game's update v{} goes over it, {}", update.ncch.version, beside.display());
+                    title.exheader = update.exheader.clone();
+                    title.update = Some(Box::new(update));
+                }
+                Ok(update) => log::warn!("{} is title {:016X}, not this game's update, left out", beside.display(), update.program_id()),
+                Err(error) => log::warn!("{} could not be read, {error}, left out", beside.display()),
+            }
+        }
+        Ok(title)
+    }
+
+    fn open(path: &Path) -> Result<Title, FsError> {
         let image = RomImage::open(path)?;
         let data = image.data();
 
@@ -180,7 +201,19 @@ impl Title {
             exefs_offset,
             romfs,
             room: 0,
+            update: None,
         })
+    }
+
+    /// where the update's RomFS is in its image and how long, while there is
+    /// an update with one.
+    pub fn update_romfs(&self) -> Option<(u64, u64)> {
+        let update = self.update.as_ref()?;
+        Some((update.romfs.as_ref()?.base, update.ncch.romfs_size.saturating_sub(0x1000)))
+    }
+
+    pub fn update_image(&self) -> Option<&RomImage> {
+        self.update.as_ref().map(|update| &update.image)
     }
 
     pub fn image(&self) -> &RomImage {
@@ -193,6 +226,9 @@ impl Title {
 
     /// raw bytes of an ExeFS entry.
     pub fn exefs_file(&self, name: &str) -> Option<&[u8]> {
+        if let Some(update) = &self.update {
+            return update.exefs_file(name);
+        }
         let entry = self.exefs.find(name)?;
         let start = (self.exefs_offset + exefs::HEADER_SIZE + entry.offset) as usize;
         let end = start.checked_add(entry.size as usize)?;

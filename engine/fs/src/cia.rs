@@ -29,7 +29,9 @@ impl Cia {
         data.len() >= HEADER_SIZE as usize && data[..4] == HEADER_SIZE.to_le_bytes()
     }
 
-    pub fn parse(data: &[u8]) -> Result<Cia, FsError> {
+    /// the title id and version the CIA's TMD names, and where the TMD's
+    /// body starts and the contents.
+    fn tmd(data: &[u8]) -> Result<(u64, u16, u64, u64), FsError> {
         let r = Reader::new(data);
         let align = |n: u64| n.next_multiple_of(ALIGN);
         let certificates = r.u32(0x08)? as u64;
@@ -46,8 +48,20 @@ impl Cia {
             0x0002 | 0x0005 => 4 + 0x3C + 0x40,
             _ => return Err(FsError::BadCia("unknown TMD signature type")),
         };
-        let tmd = tmd.at(signature)?;
-        let title_id = tmd.u64_be(0x4C)?;
+        let body = tmd.at(signature)?;
+        Ok((body.u64_be(0x4C)?, body.u16_be(0x9C)?, tmd_offset + signature as u64, contents_offset))
+    }
+
+    /// the title id and version of any CIA, an update's or DLC's too.
+    pub fn title(data: &[u8]) -> Result<(u64, u16), FsError> {
+        Cia::tmd(data).map(|(id, version, ..)| (id, version))
+    }
+
+    pub fn parse(data: &[u8]) -> Result<Cia, FsError> {
+        let r = Reader::new(data);
+        let (title_id, _, tmd_body, contents_offset) = Cia::tmd(data)?;
+        let align = |n: u64| n.next_multiple_of(ALIGN);
+        let tmd = r.at(tmd_body as usize)?;
         match title_id >> 32 {
             0x0004_000E => return Err(FsError::NotAGame("an update")),
             0x0004_008C => return Err(FsError::NotAGame("downloadable content")),

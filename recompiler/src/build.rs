@@ -54,9 +54,13 @@ pub fn generate(
     pick: impl FnOnce(&Title) -> PathBuf,
     overrides: Option<&Path>,
     mods: Option<&abi::folders::Folders>,
+    update: Option<&Path>,
     events: &(dyn Fn(Event) + Sync),
 ) -> Result<Generated, String> {
     let mut title = Title::load(rom).map_err(|error| format!("could not load {}, {error}", rom.display()))?;
+    if let Some(update) = update {
+        title.with_update(update).map_err(|error| format!("could not take the update {}, {error}", update.display()))?;
+    }
     let patch = match mods {
         Some(folders) => code_mods(&mut title, folders, events)?,
         None => None,
@@ -203,7 +207,7 @@ pub fn build(rom: &Path, options: &Options, events: &(dyn Fn(Event) + Sync)) -> 
     compile::check()?;
     let stopped = || options.cancel.is_some_and(|cancel| cancel.load(Ordering::Relaxed));
     let pick = |title: &Title| options.dir.map(Path::to_owned).unwrap_or_else(|| cache_dir(title.program_id()));
-    let generated = generate(rom, pick, options.overrides, options.mods, events)?;
+    let generated = generate(rom, pick, options.overrides, options.mods, None, events)?;
     if stopped() {
         return Err("stopped".to_owned());
     }
@@ -357,7 +361,7 @@ mod tests {
         std::fs::write(folder.mods("0004000000055D00").join("one").join("code.ips"), b"PATCH\x00\x00\x00\x00\x04\x07\x00\xA0\xE3EOF").unwrap();
         std::fs::write(folder.cheats("0004000000055D00"), "[Code]\n*citra_enabled\n00100004 E3A01009\n00100008 E12FFF1E\n").unwrap();
         let events = |_| {};
-        let generated = generate(&rom, |_| dir.join("c"), None, Some(&folder), &events).unwrap();
+        let generated = generate(&rom, |_| dir.join("c"), None, Some(&folder), None, &events).unwrap();
         assert!(generated.sources.contains(&"mods.c".to_owned()));
         let code = generated.title.code().unwrap();
         assert_eq!(code[..12], [0x07, 0x00, 0xA0, 0xE3, 0x09, 0x10, 0xA0, 0xE3, 0x1E, 0xFF, 0x2F, 0xE1]);
@@ -370,7 +374,7 @@ mod tests {
         // and with none on, none
         std::fs::write(folder.mods("0004000000055D00").join("one").join("off"), b"").unwrap();
         std::fs::remove_file(folder.cheats("0004000000055D00")).unwrap();
-        let generated = generate(&rom, |_| dir.join("c"), None, Some(&folder), &events).unwrap();
+        let generated = generate(&rom, |_| dir.join("c"), None, Some(&folder), None, &events).unwrap();
         assert!(!generated.sources.contains(&"mods.c".to_owned()) && !dir.join("c").join("mods.c").exists());
         assert_eq!(generated.title.code().unwrap()[..4], [0x00, 0x00, 0xA0, 0xE3]);
         std::fs::remove_dir_all(dir).unwrap();

@@ -116,6 +116,7 @@ if ($native) {
         if ($gameKeys) { $arguments += @("--keys", $gameKeys) }
         if ($env:PN_PRECACHE) { $arguments += "--precache" }
         if ($env:PN_GAME_ONLY) { $arguments += "--game-only" }
+        if ($env:PN_EXTRAS) { $arguments += @("--extras", $env:PN_EXTRAS) }
         $env:RECOMP_TARGET = "aarch64-linux-gnu"; $env:CC = $zig; $env:RECOMP_A64 = "1"; $env:RECOMP_CFLAGS = "-DRECOMP_FASTMEM"
         & $recomp @arguments
         if ($LASTEXITCODE -ne 0) { $failed += $file }
@@ -141,6 +142,7 @@ if ($native) {
 }
 
 $engine = @("docker", "podman") | Where-Object { Get-Command $_ -ErrorAction SilentlyContinue } | Select-Object -First 1
+if ($env:PN_EXTRAS -and (Test-Path -LiteralPath $env:PN_EXTRAS) -and (Get-Item -LiteralPath $env:PN_EXTRAS).Length -gt 0) { Write-Host "== updates and mods are left out of container builds" }
 if (-not $engine) {
     Write-Host "the build needs Docker Desktop or Podman"
     if (-not (Get-Command winget -ErrorAction SilentlyContinue)) { exit 1 }

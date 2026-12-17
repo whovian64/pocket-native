@@ -2715,6 +2715,7 @@ dependencies = [
  "recomp-abi",
  "ruzstd",
  "zakuro-cpu",
+ "zakuro-fs",
 ]
 
 [[package]]
@@ -4262,6 +4263,7 @@ version = "0.6.6"
 dependencies = [
  "log",
  "memmap2",
+ "miniz_oxide 0.8.9",
  "thiserror 2.0.20",
  "zakuro-common",
 ]

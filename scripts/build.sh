@@ -120,7 +120,7 @@ if [ -n "$native" ]; then
     for rom in "${roms[@]}"; do
         keys_for "$rom"
         RECOMP_TARGET=aarch64-linux-gnu CC="$zig" RECOMP_A64=1 RECOMP_CFLAGS=-DRECOMP_FASTMEM \
-            "$recomp" kit "$rom" "$out" --kit "$repo" --work "$out/.work" ${rom_keys:+--keys "$rom_keys"} ${PN_PRECACHE:+--precache} ${PN_GAME_ONLY:+--game-only} || failed+=("$rom")
+            "$recomp" kit "$rom" "$out" --kit "$repo" --work "$out/.work" ${rom_keys:+--keys "$rom_keys"} ${PN_PRECACHE:+--precache} ${PN_GAME_ONLY:+--game-only} ${PN_EXTRAS:+--extras "$PN_EXTRAS"} || failed+=("$rom")
     done
     roms=()
     if [ ${#failed[@]} -gt 0 ] && [ -n "$engine" ] && "$engine" info >/dev/null 2>&1; then
@@ -143,6 +143,7 @@ if [ ${#roms[@]} -gt 0 ]; then
     user=(--user "$(id -u):$(id -g)")
     [ "$(basename "$engine")" = podman ] && user=(--userns=keep-id)
 fi
+[ ${#roms[@]} -gt 0 ] && [ -s "${PN_EXTRAS:-}" ] && echo "== updates and mods are left out of container builds"
 for rom in ${roms[@]+"${roms[@]}"}; do
     mounts=(-v "$repo:/src:ro,Z" -v "$out/.work:/work" -v "$out:/out" -v "$(dirname "$rom"):/rom:ro,Z")
     args=("/rom/$(basename "$rom")")

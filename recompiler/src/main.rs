@@ -26,8 +26,9 @@ usage, 3dsrecomp analyze <rom>
        3dsrecomp learn <rom> <a run's shaders.txt> <title list>
        3dsrecomp decrypt <.cia or .3ds> <out.3ds> [--keys <aes_keys.txt>]
        3dsrecomp child <.3ds> <work dir> [--keys <aes_keys.txt>]
-       3dsrecomp kit <rom> <out> [--kit <dir>] [--work <dir>] [--keys <aes_keys.txt>] [--precache] [--game-only] [--prepare | --finish]
+       3dsrecomp kit <rom> <out> [--kit <dir>] [--work <dir>] [--keys <aes_keys.txt>] [--precache] [--game-only] [--extras <file>] [--prepare | --finish]
        3dsrecomp migrate <out>
+       3dsrecomp extras <rom>...
 
 build without a dir works in the cache and installs the library where
 Zakuro finds it on its own, --mods puts the title's code mods and code
@@ -63,6 +64,8 @@ struct Options {
     /// "prepare" writes the C and the commands for it, "finish" the rest.
     step: Option<&'static str>,
     keys: Option<PathBuf>,
+    /// the updates and mods picked, as the kit's window writes them.
+    extras: Option<PathBuf>,
 }
 
 fn main() {
@@ -88,6 +91,7 @@ fn main() {
             "--prepare" => options.step = Some("prepare"),
             "--finish" => options.step = Some("finish"),
             "--keys" => options.keys = Some(value().into()),
+            "--extras" => options.extras = Some(value().into()),
             other if other.starts_with("--") => {
                 eprintln!("unknown option {other}\n{USAGE}");
                 exit(2);
@@ -123,10 +127,24 @@ fn main() {
             }
         }
         ["migrate", out] => kit::migrate(Path::new(out), &|line| println!("{line}")),
+        ["extras", ref roms @ ..] if !roms.is_empty() => {
+            let games: Vec<(u64, PathBuf)> = roms.iter().filter_map(|rom| Some((zakuro_fs::extras::title_of(Path::new(rom))?.0, PathBuf::from(rom)))).collect();
+            for extra in zakuro_fs::extras::scan(&games) {
+                let picks: Vec<(u64, &zakuro_fs::extras::Extra)> = extra.games.iter().map(|game| (*game, &extra)).collect();
+                print!("{}{}", if extra.ticked() { "[x] " } else { "[ ] " }, zakuro_fs::extras::lines(&picks).replace('\n', if picks.len() > 1 { "\n    " } else { "\n" }));
+            }
+        }
         ["kit", rom, out] => {
             let kit_dir = options.kit.unwrap_or_else(|| PathBuf::from("."));
             let work = options.work.unwrap_or_else(|| build::cache_dir(0).with_file_name("kit"));
-            let kit = kit::Kit { rom: Path::new(rom), out: Path::new(out), kit: &kit_dir, work: &work, precache: options.precache, keys: options.keys.as_deref(), game_only: options.game_only, fetch: None };
+            let picked = match &options.extras {
+                Some(path) => Some(std::fs::read_to_string(path).map(|text| zakuro_fs::extras::from_lines(&text)).unwrap_or_else(|error| {
+                    eprintln!("{}, {error}", path.display());
+                    exit(1);
+                })),
+                None => None,
+            };
+            let kit = kit::Kit { rom: Path::new(rom), out: Path::new(out), kit: &kit_dir, work: &work, precache: options.precache, keys: options.keys.as_deref(), game_only: options.game_only, fetch: None, extras: picked.as_deref() };
             let done = match options.step {
                 Some("prepare") => kit::prepare(&kit, &print_event).and_then(|prepared| write_plan(&prepared, &work)),
                 Some(_) => kit::Prepared::load(&work).and_then(|prepared| kit::finish(&kit, &prepared, &print_event)),
@@ -227,7 +245,7 @@ fn write_plan(prepared: &kit::Prepared, work: &Path) -> Result<(), String> {
 
 /// a Cargo project at dir that builds the title into a program of its own.
 fn port(path: &str, dir: &Path, options: &Options) {
-    let generated = build::generate(Path::new(path), |_| dir.join("code"), options.overrides.as_deref(), None, &print_event)
+    let generated = build::generate(Path::new(path), |_| dir.join("code"), options.overrides.as_deref(), None, None, &print_event)
         .unwrap_or_else(|error| {
             eprintln!("{error}");
             exit(1);

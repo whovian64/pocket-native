@@ -165,8 +165,13 @@ fn command(kit: &Path, kind: Kind, out: &Path, keys: Option<&Path>, precache: bo
 }
 
 impl Job {
-    pub fn start(kit: &Path, kind: Kind, out: &Path, keys: Option<&Path>, precache: bool, game_only: bool, roms: &[PathBuf]) -> std::io::Result<Job> {
-        let mut child = command(kit, kind, out, keys, precache, game_only, roms).spawn()?;
+    pub fn start(kit: &Path, kind: Kind, out: &Path, keys: Option<&Path>, precache: bool, game_only: bool, roms: &[PathBuf], extras: Option<&Path>) -> std::io::Result<Job> {
+        let mut command = command(kit, kind, out, keys, precache, game_only, roms);
+        match extras.filter(|_| kind == Kind::Build) {
+            Some(file) => command.env("PN_EXTRAS", file),
+            None => command.env_remove("PN_EXTRAS"),
+        };
+        let mut child = command.spawn()?;
         let (send, lines) = channel();
         for stream in [child.stdout.take().map(|s| Box::new(s) as Box<dyn std::io::Read + Send>), child.stderr.take().map(|s| Box::new(s) as Box<dyn std::io::Read + Send>)].into_iter().flatten() {
             let send = send.clone();
