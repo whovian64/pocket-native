@@ -1583,6 +1583,10 @@ impl Gpu {
         if !hardware || self.twins.off || !self.immediate.vertices.is_empty() {
             return false;
         }
+        if self.twins.pair.is_none() && self.twins.fresh.is_empty() {
+            self.twins.behind = false;
+            return false;
+        }
         let here = self.draw_buffers(memory);
         let maybe = match self.twins.pair {
             Some((first, other, _)) => here == first || here == other,

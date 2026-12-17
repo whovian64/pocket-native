@@ -253,25 +253,29 @@ impl TextureCache {
         let (_, format, width, height, packs, levels) = key;
         let hash = fingerprint(data);
         let checked = (self.list, self.written.len(), stamp, false);
-        let hit = self.entries.get(&key).is_some_and(|decoded| decoded.hash == hash);
+        let entry = self.entries.get_mut(&key);
+        let hit = entry.as_ref().is_some_and(|decoded| decoded.hash == hash);
         texture_stats(key, data.len(), hit);
-        if let Some(old) = self.entries.get(&key).filter(|_| !hit) {
-            let written = crate::journal::written_since(old.checked.2, key.0, data.len() as u32).0;
-            if written != crate::journal::Written::Something {
-                if self.unflushed.len() >= 4096 {
-                    self.unflushed.clear();
+        match entry {
+            Some(decoded) if hit => {
+                decoded.checked = checked;
+                if let Some(found) = decoded.found(packs) {
+                    return found;
                 }
-                self.unflushed.insert(key.0);
             }
-            if written == crate::journal::Written::Nothing && !old.checked.3 && self.regions.len() < 3 && self.suspects.len() < 16 {
-                self.suspects.push((self.list, stamp, key.0, data.len() as u32));
+            Some(old) => {
+                let written = crate::journal::written_since(old.checked.2, key.0, data.len() as u32).0;
+                if written != crate::journal::Written::Something {
+                    if self.unflushed.len() >= 4096 {
+                        self.unflushed.clear();
+                    }
+                    self.unflushed.insert(key.0);
+                }
+                if written == crate::journal::Written::Nothing && !old.checked.3 && self.regions.len() < 3 && self.suspects.len() < 16 {
+                    self.suspects.push((self.list, stamp, key.0, data.len() as u32));
+                }
             }
-        }
-        if let Some(found) = self.entries.get_mut(&key).filter(|decoded| decoded.hash == hash).and_then(|decoded| {
-            decoded.checked = checked;
-            decoded.found(packs)
-        }) {
-            return found;
+            None => {}
         }
         let count = texture_levels(format, width, height, levels).map(|(w, h, _)| (w * h) as usize).sum::<usize>();
         // a handheld in fast mode has little memory to spare, a quarter
