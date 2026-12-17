@@ -145,6 +145,12 @@ pub fn acquire(system: &mut System) {
     }
 }
 
+/// whether another core woke threads for core, which it schedules for
+/// when it next takes the lock.
+pub fn kicked(core: u8) -> bool {
+    KICK[core as usize].load(Ordering::Relaxed)
+}
+
 /// the part of core me in the system, the one there parked.
 fn put_in(system: &mut System, me: u8) {
     let owner = OWNER.load(Ordering::Relaxed);

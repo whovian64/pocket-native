@@ -7,12 +7,13 @@
 use std::cell::Cell;
 use std::ffi::c_void;
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{PoisonError, RwLock};
 
 use recomp_abi::{Code, Context, Host, EXIT_BUDGET, EXIT_SVC, EXIT_UNWIND};
 use zakuro_cpu::{Bus, Cpu, Exit};
 
+use crate::kernel::svc::SYSTEM_TICK_COST;
 use crate::live::Taken;
 use crate::memory::Memory;
 use crate::System;
@@ -97,8 +98,19 @@ struct Machine<'a> {
     event: Option<u64>,
     /// an svc the code ran had the step do more, which the code left for.
     left: bool,
-    /// the code went on after an svc it ran.
-    went_on: bool,
+    /// how many svcs the code ran and went on after, added to the
+    /// library's count when the run is over.
+    went_on: u64,
+    /// the core's clock floor, the first tick the step has something to do
+    /// at, and the gpu's finished work and other cores' wakes, which clock
+    /// reads in the code go by.
+    core: u8,
+    floor: u64,
+    due: u64,
+    gpu_done: *const AtomicUsize,
+    /// where those reads were, for the system's history.
+    notes: [u32; crate::HISTORY_LENGTH],
+    noted: usize,
 }
 
 /// # Safety
@@ -253,8 +265,31 @@ unsafe extern "C" fn svc(ctx: *mut Context, number: u32) {
             ctx.exit = EXIT_SVC;
             return;
         }
+        // a clock read with nothing due that the step would see to first,
+        // its time on the console taken off the budget
+        if number == 0x28 && ctx.budget > SYSTEM_TICK_COST as i32 && log::max_level() < log::LevelFilter::Trace {
+            let ran = machine.budget.saturating_sub(ctx.budget).max(0) as u64;
+            let now = machine.cycles + ran;
+            if now + SYSTEM_TICK_COST < machine.due
+                && machine.gpu_done.as_ref().is_none_or(|done| done.load(Ordering::Acquire) == 0)
+                && !crate::dual::kicked(machine.core)
+            {
+                let tick = now.max(machine.floor);
+                ctx.r[0] = tick as u32;
+                ctx.r[1] = (tick >> 32) as u32;
+                machine.ran += ran;
+                machine.cycles = now + SYSTEM_TICK_COST;
+                ctx.budget -= SYSTEM_TICK_COST as i32;
+                machine.budget = ctx.budget;
+                machine.went_on += 1;
+                machine.notes[machine.noted % crate::HISTORY_LENGTH] = ctx.r[15] | ctx.thumb as u32;
+                machine.noted += 1;
+                return;
+            }
+        }
         let system = &mut *machine.system;
         crate::dual::acquire(system);
+        noted(machine, system);
         // as far as the step goes, the code stopped at the svc
         let ran = machine.budget.saturating_sub(ctx.budget).max(0) as u64;
         machine.ran += ran;
@@ -271,8 +306,7 @@ unsafe extern "C" fn svc(ctx: *mut Context, number: u32) {
             Some((budget, event)) => {
                 ctx.budget = budget.min(i32::MAX as u64) as i32;
                 machine.event = event;
-                machine.went_on = true;
-                machine.library.in_place.fetch_add(1, Ordering::Relaxed);
+                machine.went_on += 1;
             }
             None => {
                 // the step does the rest, the event looked at already
@@ -282,8 +316,28 @@ unsafe extern "C" fn svc(ctx: *mut Context, number: u32) {
             }
         }
         machine.budget = ctx.budget;
+        (machine.floor, machine.due) = (system.kernel.clock_floor, due(system, machine.event, machine.deadline));
         crate::dual::release(system);
     }
+}
+
+/// the first tick of a frame's end, an audio frame, the event, the deadline
+/// or a preemption, none while the profiler samples every svc.
+fn due(system: &System, event: Option<u64>, deadline: Option<u64>) -> u64 {
+    if system.profile.is_some() {
+        return 0;
+    }
+    let due = system.next_frame_boundary.min(system.next_audio_frame).min(system.next_preempt);
+    due.min(event.unwrap_or(u64::MAX)).min(deadline.unwrap_or(u64::MAX))
+}
+
+/// puts the clock reads the code made into the system's history.
+fn noted(machine: &mut Machine, system: &mut System) {
+    for i in machine.noted.saturating_sub(crate::HISTORY_LENGTH)..machine.noted {
+        system.history[system.history_index] = machine.notes[i % crate::HISTORY_LENGTH];
+        system.history_index = (system.history_index + 1) % crate::HISTORY_LENGTH;
+    }
+    machine.noted = 0;
 }
 
 static HOST: Host = Host { read8, read16, read32, write8, write16, write32, interpret, lookup, svc };
@@ -507,9 +561,27 @@ impl Library {
         float_mode(system.cpu.vfp.fpscr);
         // everything the code reaches of the system goes through this one
         // pointer from here, until the run is over
+        let (floor, due) = (system.kernel.clock_floor, due(system, event, deadline));
+        let gpu_done = system.gpu_queue.as_ref().map_or(std::ptr::null(), |queue| &*queue.finished as *const AtomicUsize);
         let system: *mut System = system;
-        let mut machine =
-            Machine { system, library: self, pending: None, cycles, budget, ran: 0, deadline, event, left: false, went_on: false };
+        let mut machine = Machine {
+            system,
+            library: self,
+            pending: None,
+            cycles,
+            budget,
+            ran: 0,
+            deadline,
+            event,
+            left: false,
+            went_on: 0,
+            core: crate::dual::core(),
+            floor,
+            due,
+            gpu_done,
+            notes: [0; crate::HISTORY_LENGTH],
+            noted: 0,
+        };
         ctx.user = &mut machine as *mut Machine as *mut c_void;
 
         // the other cores may have the system while the code runs, which
@@ -540,7 +612,7 @@ impl Library {
             }
             match ctx.exit {
                 EXIT_SVC => break Stop::Svc(ctx.svc),
-                EXIT_BUDGET if machine.went_on && ctx.budget == machine.budget => break Stop::Declined,
+                EXIT_BUDGET if machine.went_on != 0 && ctx.budget == machine.budget => break Stop::Declined,
                 EXIT_BUDGET => break Stop::Left,
                 _ => {}
             }
@@ -549,6 +621,11 @@ impl Library {
             // SAFETY: as above
             unsafe { crate::dual::acquire(&mut *system) };
         }
+        if machine.went_on != 0 {
+            self.in_place.fetch_add(machine.went_on, Ordering::Relaxed);
+        }
+        // SAFETY: as above
+        noted(&mut machine, unsafe { &mut *system });
 
         // SAFETY: the code is done with the system
         let cpu = unsafe { &mut (*system).cpu };
