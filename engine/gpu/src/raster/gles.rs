@@ -1232,11 +1232,13 @@ impl DrawJob {
                                     let key: Vec<usize> = arrays.iter().map(at).collect();
                                     let _respec = timed(22);
                                     // an array rewritten each frame goes through the ring
-                                    // rather than into a buffer of its own made each frame
+                                    // rather than into a buffer of its own made each frame,
+                                    // as all do without the mesh cache, new for every draw
+                                    let cached = crate::fast_with(crate::speedup::MESHES);
                                     let mut buffers = Vec::with_capacity(arrays.len());
                                     for (index, array) in arrays.iter().enumerate() {
                                         buffers.push(match streamed & 1 << index {
-                                            0 => (local.resident.buffer(&gl, array)?, 0),
+                                            0 if cached || array.len() > STREAMED_BYTES => (local.resident.buffer(&gl, array)?, 0),
                                             _ => (local.inputs.buffer, local.inputs.push_aligned(&gl, glow::ARRAY_BUFFER, array, 16)?),
                                         });
                                     }
