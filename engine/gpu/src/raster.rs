@@ -311,6 +311,14 @@ pub fn draw<M: GpuMemory>(
             (indices, range, rebased)
         }
     };
+    // a game's first draw in perspective that would widen tells it is 3D
+    if !crate::drew_in_perspective() && registers[REG_GEOSTAGE_CONFIG] & 0x3 != 2 && widens(registers) {
+        if let Some(&first) = indices.first() {
+            if in_perspective(registers, vertex_shader, fetch_vertex(registers, memory, attribute_base, &resources.layout.layout, fixed_attributes, first)) {
+                crate::saw_perspective();
+            }
+        }
+    }
     #[cfg(feature = "gles")]
     if fetches {
         if let Some(fetched) = fetch_arrays(registers, memory, attribute_base, &layout, fixed_attributes, range, &mut resources.meshes, list) {
@@ -356,6 +364,15 @@ pub fn draw<M: GpuMemory>(
     let vertices = Vertices::Unshaded { vertex_shader, geometry_shader, inputs: &inputs, order: order.as_deref() };
     rasterize(registers, memory, resources, vertices);
     vertex_count
+}
+
+/// whether a draw widens: one the top screen's shape that tests depth, the
+/// scenery, where fades and bars over it drawn in perspective don't and keep
+/// to the screen's edges.
+fn widens(registers: &[u32]) -> bool {
+    let (width, height) = (read_float24(registers, REG_VIEWPORT_WIDTH) * 2.0, read_float24(registers, REG_VIEWPORT_HEIGHT) * 2.0);
+    let depth = registers[REG_DEPTH_COLOR_MASK];
+    depth & 1 != 0 && depth >> 4 & 7 != 1 && crate::top_shaped(width, height).is_some()
 }
 
 /// draws vertices a title sent one attribute at a time through the fixed
@@ -434,10 +451,7 @@ fn rasterize<M: GpuMemory>(registers: &[u32], memory: &mut M, resources: &mut Re
         return 0;
     }
     let viewport = (viewport_x, viewport_y, viewport_width, viewport_height);
-    // the scenery tests depth, fades and bars over it drawn in perspective
-    // don't and keep to the screen's edges
-    let depth = registers[REG_DEPTH_COLOR_MASK];
-    let wide = if depth & 1 != 0 && depth >> 4 & 7 != 1 { crate::widened(viewport_width, viewport_height) } else { (0.0, 0.0) };
+    let wide = if widens(registers) { crate::widened(viewport_width, viewport_height) } else { (0.0, 0.0) };
 
     let color_buffer_raw = loc_register(registers, REG_COLOR_BUFFER_ADDRESS);
     let target_addr = memory.translate(color_buffer_raw);

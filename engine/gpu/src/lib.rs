@@ -44,19 +44,43 @@ pub fn set_wide(squeeze: f32) {
     WIDE.store(squeeze.to_bits(), std::sync::atomic::Ordering::Relaxed);
 }
 
+/// whether the game drew in perspective where widescreen widens yet, 3D.
+static PERSPECTIVE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+pub fn drew_in_perspective() -> bool {
+    PERSPECTIVE.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+pub(crate) fn saw_perspective() {
+    if !PERSPECTIVE.swap(true, std::sync::atomic::Ordering::Relaxed) {
+        log::info!("the game draws in perspective, widescreen widens it");
+    }
+}
+
 /// what a draw's clip x and y are multiplied by when its vertex is in
 /// perspective, w not 1: the long side of a viewport the top screen's shape,
 /// (0, 0) for none.
 pub(crate) fn widened(width: f32, height: f32) -> (f32, f32) {
     let squeeze = f32::from_bits(WIDE.load(std::sync::atomic::Ordering::Relaxed));
-    if squeeze >= 1.0 {
-        (0.0, 0.0)
-    } else if (height * 3.0 - width * 5.0).abs() < 1.0 {
-        (1.0, squeeze)
-    } else if (width * 3.0 - height * 5.0).abs() < 1.0 {
-        (squeeze, 1.0)
+    match top_shaped(width, height) {
+        _ if squeeze >= 1.0 => (0.0, 0.0),
+        Some(true) => (1.0, squeeze),
+        Some(false) => (squeeze, 1.0),
+        None => (0.0, 0.0),
+    }
+}
+
+/// whether a viewport has the top screen's shape, at its size or twice it
+/// one way, as Ocarina of Time 3D and Smash draw for smoother edges and halve
+/// after: its long side the height, or the width.
+pub(crate) fn top_shaped(width: f32, height: f32) -> Option<bool> {
+    let shaped = |long: f32, short: f32| [(1.0, 1.0), (2.0, 1.0), (1.0, 2.0)].iter().any(|(times_long, times_short)| (long / times_long * 3.0 - short / times_short * 5.0).abs() < 1.0);
+    if shaped(height, width) {
+        Some(true)
+    } else if shaped(width, height) {
+        Some(false)
     } else {
-        (0.0, 0.0)
+        None
     }
 }
 

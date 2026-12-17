@@ -648,6 +648,9 @@ pub struct GameSettings {
     /// the cheats the menu switched, by name, before their file kept it,
     /// which goes there when the game starts.
     pub cheats: BTreeMap<String, bool>,
+    /// nothing drawn in perspective the last time it ran a while, a 2D
+    /// game, which widescreen's Auto keeps at 5:3.
+    pub(crate) flat: Option<bool>,
 }
 
 /// a handheld button in a game's mapping, or a stick pushed one way, or
@@ -691,7 +694,7 @@ fn known_keys<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<BTree
 
 impl Default for GameSettings {
     fn default() -> Self {
-        GameSettings { language: LANGUAGE_ENGLISH, region: REGION_USA, options: BTreeMap::new(), advanced: None, screens: None, layout: None, swapped: None, frame_cap: None, power: None, buttons: BTreeMap::new(), cheats: BTreeMap::new() }
+        GameSettings { language: LANGUAGE_ENGLISH, region: REGION_USA, options: BTreeMap::new(), advanced: None, screens: None, layout: None, swapped: None, frame_cap: None, power: None, buttons: BTreeMap::new(), cheats: BTreeMap::new(), flat: None }
     }
 }
 

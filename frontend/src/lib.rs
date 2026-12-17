@@ -249,6 +249,7 @@ pub fn run(mut args: Vec<String>) {
     // a game made only for Europe or Australia starts on a console of its own
     // region, one only for Korea, China or Taiwan in its language too
     let told = settings::told(&game_path);
+    layout::set_flat(game.flat == Some(true));
     if let (false, Some(regions)) = (told.1, loader::region_lockout(&path)) {
         let (region, language, name) = match regions {
             _ if regions & 2 != 0 => (game.region, game.language, ""),
@@ -1492,6 +1493,13 @@ pub fn run(mut args: Vec<String>) {
         settings.play_coins = zakuro_core::services::fs::play_coins(&data).or(settings.play_coins);
     }
     filters::ended();
+    // five minutes with nothing in perspective is a 2D game, till it draws
+    // so: some 3D games' intros run two
+    game.flat = match zakuro_gpu::drew_in_perspective() {
+        true => None,
+        false if frame_number >= 18000 => Some(true),
+        false => game.flat,
+    };
     settings::save(&settings_path, &settings);
     settings.keep_screens(&mut game);
     settings::save(&game_path, &game);

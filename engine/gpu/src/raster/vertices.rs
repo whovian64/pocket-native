@@ -452,6 +452,11 @@ pub(super) fn process_vertices(
     }
 }
 
+/// whether a vertex comes out of the vertex shader in perspective, w not 1.
+pub(super) fn in_perspective(registers: &[u32], unit: &ShaderUnit, input: [Vec4; shader::INPUT_REGISTERS]) -> bool {
+    to_vertex(&read_output_map(registers), &shade(registers, unit, &[input])[0]).clip[3] != 1.0
+}
+
 /// a draw's vertices, as shader inputs or already through the shaders.
 #[derive(Clone, Copy)]
 pub(super) enum Vertices<'a> {

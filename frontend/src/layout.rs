@@ -38,15 +38,22 @@ pub fn shown(settings: &crate::settings::Settings) -> [Option<[i32; 4]>; 2] {
     shown
 }
 
+/// a 2D game, which Auto leaves at 5:3.
+static FLAT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+pub fn set_flat(flat: bool) {
+    FLAT.store(flat, std::sync::atomic::Ordering::Relaxed);
+}
+
 /// widescreen as the game started with it, which its programs were made
 /// for, and since then only turned off. Auto has it on a panel wider than
-/// 5:3, once there is one.
+/// 5:3, once there is one, for a game not 2D.
 fn widescreen(settings: &Settings) -> bool {
     static STARTED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     let (width, height) = zakuro_gpu::layout_size();
     let on = match settings.widescreen {
         Widescreen::Auto if !zakuro_gpu::laid_out() => return false,
-        Widescreen::Auto => width * 3 > height * 5,
+        Widescreen::Auto => width * 3 > height * 5 && !FLAT.load(std::sync::atomic::Ordering::Relaxed),
         Widescreen::On => true,
         Widescreen::Off => false,
     };
