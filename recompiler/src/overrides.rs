@@ -58,6 +58,13 @@ const BUILTINS: &[(&str, &str)] = &[
     ("mtx44_mul", include_str!("builtins/mtx44_mul.c")),
     ("mtx34_uniform", include_str!("builtins/mtx34_uniform.c")),
     ("strcmp", include_str!("builtins/strcmp.c")),
+    (
+        "strcmp_v4",
+        concat!(
+            "/* words: E3100003 03110003 1A00001E E92D4000 E59FE0A0 E4902004 E4913004 E042C00E E1CCC002 E01CC38E 01520003 1A000006 E4902004 E4913004 E042C00E E1CCC002 E01CC38E 01520003 0AFFFFF1 E8BD4000 E1A00C03 E0500C02 031C0EFF 1A000007 E1A00803 E0500802 031C0CFF 1A000003 E1A00403 E0500402 031C08FF 00530002 11A00060 E1A0F00E E4D02001 E4D13001 E3520001 21520003 1A000004 E4D02001 E4D13001 E3520001 21520003 0AFFFFF5 E0420003 E1A0F00E */\n",
+            include_str!("builtins/strcmp.c")
+        ),
+    ),
     ("command_block", include_str!("builtins/command_block.c")),
     ("mtx34_mulvec", include_str!("builtins/mtx34_mulvec.c")),
     ("mtx34_rotate", include_str!("builtins/mtx34_rotate.c")),
