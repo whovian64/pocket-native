@@ -193,11 +193,23 @@ def main():
             table = [struct.unpack("<II", src.read(8)) for _ in range(8)]
             first = min(off for off, size in table if size) * MU
             copy_region(src, dst, 0, 0, first)
+            length = os.fstat(src.fileno()).st_size
             end = 0
             for i, (off, size) in enumerate(table):
-                if size:
-                    decrypt_ncch(src, dst, off * MU, off * MU, size * MU, keys, i == 0)
-                    end = max(end, (off + size) * MU)
+                if not size:
+                    continue
+                if (off + size) * MU > length:
+                    if i == 0:
+                        sys.exit(f"the file stops at {length >> 20} MB, before the game's end at {(off + size) * MU >> 20} MB: it looks cut short, copy or dump it again")
+                    # a trimmed copy can lose the manual or update at its
+                    # end, the game does without them
+                    print(f"partition {i} isn't all in the file, left out")
+                    dst.seek(0x120 + 8 * i)
+                    dst.write(bytes(8))
+                    table[i] = (0, 0)
+                    continue
+                decrypt_ncch(src, dst, off * MU, off * MU, size * MU, keys, i == 0)
+                end = max(end, (off + size) * MU)
             dst.truncate(end)
             print(f"wrote {dst_path}: {sum(1 for _, size in table if size)} partition(s), {end} bytes")
             return
