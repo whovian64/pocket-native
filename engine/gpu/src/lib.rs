@@ -1142,35 +1142,7 @@ impl Gpu {
             "texture copy: 0x{input_paddr:08X} -> 0x{output_paddr:08X} size 0x{size:X}"
         );
 
-        let (mut src, mut dst) = (input, output);
-
-        // a zero width means one contiguous run.
-        if input_width == 0 || output_width == 0 {
-            let mut buffer = vec![0u8; size as usize];
-            memory.read(src, &mut buffer);
-            memory.write(dst, &buffer);
-            self.transfers += 1;
-            return;
-        }
-
-        // one run of bytes, each side's lines ending where its own width
-        // says: MK7 copies lines of 4 KiB into one line of 128 KiB
-        let (mut remaining, mut input_left, mut output_left) = (size, input_width, output_width);
-        let mut buffer = Vec::new();
-        while remaining > 0 {
-            let step = remaining.min(input_left).min(output_left);
-            buffer.resize(step as usize, 0);
-            memory.read(src, &mut buffer);
-            memory.write(dst, &buffer);
-            (src, dst, remaining) = (src + step, dst + step, remaining - step);
-            (input_left, output_left) = (input_left - step, output_left - step);
-            if input_left == 0 {
-                (src, input_left) = (src + input_skip, input_width);
-            }
-            if output_left == 0 {
-                (dst, output_left) = (dst + output_skip, output_width);
-            }
-        }
+        copy_lines(memory, input, output, size, (input_width, input_skip), (output_width, output_skip));
         self.transfers += 1;
     }
 
@@ -2614,5 +2586,33 @@ mod tests {
         }
         assert!(!gpu.right_eye_wrong, "nothing was skipped while paused");
         assert_eq!(gpu.right_eye_short, 0);
+    }
+}
+
+/// TextureCopy's bytes, each side's lines (bytes, skip) ending where its own
+/// width says: MK7 copies lines of 4 KiB into one line of 128 KiB. a zero
+/// width means one contiguous run.
+pub(crate) fn copy_lines<M: GpuMemory>(memory: &mut M, mut src: u32, mut dst: u32, size: u32, (input_width, input_skip): (u32, u32), (output_width, output_skip): (u32, u32)) {
+    if input_width == 0 || output_width == 0 {
+        let mut buffer = vec![0u8; size as usize];
+        memory.read(src, &mut buffer);
+        memory.write(dst, &buffer);
+        return;
+    }
+    let (mut remaining, mut input_left, mut output_left) = (size, input_width, output_width);
+    let mut buffer = Vec::new();
+    while remaining > 0 {
+        let step = remaining.min(input_left).min(output_left);
+        buffer.resize(step as usize, 0);
+        memory.read(src, &mut buffer);
+        memory.write(dst, &buffer);
+        (src, dst, remaining) = (src + step, dst + step, remaining - step);
+        (input_left, output_left) = (input_left - step, output_left - step);
+        if input_left == 0 {
+            (src, input_left) = (src + input_skip, input_width);
+        }
+        if output_left == 0 {
+            (dst, output_left) = (dst + output_skip, output_width);
+        }
     }
 }

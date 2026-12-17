@@ -3839,7 +3839,7 @@ impl Gles {
             };
             Some((s.addr + row / 8 * tile_row, s.width, column, (line / bpp / 8, size / line * 8), output_width, format))
         }) else {
-            return Ok(false);
+            return Ok(self.copy_into_drawing(memory, input, output, size, input_lines, output_lines));
         };
         let transfer = Transfer {
             input: addr,
@@ -3858,6 +3858,75 @@ impl Gles {
             column,
         };
         self.display_transfer_on_gpu(memory, &transfer)
+    }
+
+    /// a copy from memory nothing drew into part of a drawing, Federation
+    /// Force's strip beside its 240 wide picture: done in memory, and the
+    /// tiles it wrote go up into the drawing instead of reading it back.
+    fn copy_into_drawing<M: GpuMemory>(&mut self, memory: &mut M, input: u32, output: u32, size: u32, input_lines: (u32, u32), output_lines: (u32, u32)) -> bool {
+        let span = |(bytes, skip): (u32, u32)| if bytes == 0 { size } else { size + size.div_ceil(bytes) * skip };
+        if self.surfaces.iter().any(|s| s.dirty_overlaps(input, span(input_lines))) {
+            return false;
+        }
+        let mut drawn = (0..self.surfaces.len()).filter(|&i| self.surfaces[i].dirty_overlaps(output, span(output_lines)));
+        let (Some(index), None) = (drawn.next(), drawn.next()) else { return false };
+        let s = &self.surfaces[index];
+        let Kind::Color(format) = s.kind else { return false };
+        let bpp = s.kind.bytes();
+        let (tile, tile_row) = (64 * bpp, 8 * s.row_bytes());
+        let line = match output_lines {
+            (0, _) | (_, 0) => tile_row,
+            (bytes, skip) if bytes + skip == tile_row => bytes,
+            _ => return false,
+        };
+        let Some(offset) = output.checked_sub(s.addr) else { return false };
+        let start = offset % tile_row;
+        if !s.tiled || !offset.is_multiple_of(tile) || !line.is_multiple_of(tile) || !size.is_multiple_of(line) || start + line > tile_row || offset - start + size / line * tile_row > s.size() {
+            return false;
+        }
+        crate::copy_lines(memory, input, output, size, input_lines, output_lines);
+        let (first, count, column, across) = (offset / tile_row * 8, size / line * 8, start / tile * 8, line / bpp / 8);
+        let (addr, width, height, texture) = (s.addr, s.width, s.height, s.texture);
+        let mut bytes = vec![0u8; (count / 8 * tile_row) as usize];
+        memory.read(addr + first / 8 * tile_row, &mut bytes);
+        let mut staging = vec![0u8; (across * count * 4) as usize];
+        for y in 0..count {
+            for x in 0..across {
+                let at = pixel_offset(true, column + x, y, width, bpp);
+                let out = (((count - 1 - y) * across + x) * 4) as usize;
+                staging[out..out + 4].copy_from_slice(&format.decode(&bytes[at..at + bpp as usize]));
+            }
+        }
+        let s = &mut self.surfaces[index];
+        if s.shadow.len() == s.size() as usize {
+            for row in 0..count / 8 {
+                let at = (row * tile_row + start) as usize;
+                let to = (first / 8 * tile_row) as usize + at;
+                s.shadow[to..to + line as usize].copy_from_slice(&bytes[at..at + line as usize]);
+            }
+        }
+        (s.picture, s.version) = (None, next_version());
+        for (_, o) in self.surfaces.iter_mut().enumerate().filter(|(i, o)| *i != index && o.overlaps(output, span(output_lines))) {
+            o.checked = false;
+        }
+        let (gl, top) = (self.gl, (height - first - count) as i32);
+        self.worker.post_keeping(move || {
+            flush_clears(Some(texture));
+            #[cfg(feature = "vulkan")]
+            if vulkan() {
+                if let Err(error) = vk(|vk| vk.upload_to(texture, 0, 0, (column, top as u32, across, count), &staging)) {
+                    log::error!("Vulkan could not upload a copy into a drawing, {error}");
+                }
+                return;
+            }
+            disturb();
+            // SAFETY: on the GL thread, the rows and columns are inside the texture
+            unsafe {
+                gl.bind_texture(glow::TEXTURE_2D, Some(texture));
+                gl.tex_sub_image_2d(glow::TEXTURE_2D, 0, column as i32, top, across as i32, count as i32, glow::RGBA, glow::UNSIGNED_BYTE, glow::PixelUnpackData::Slice(Some(&staging)));
+            }
+        });
+        true
     }
 
     pub(crate) fn display_transfer<M: GpuMemory>(&mut self, memory: &mut M, transfer: &Transfer) -> Result<bool, String> {
@@ -7813,6 +7882,39 @@ mod tests {
         assert!(gles.texture_copy(&mut memory, source, target, 4 * tile_rows, (0, 0), (0, 0)).unwrap());
         gles.flush(&mut memory).unwrap();
         assert_eq!(&memory.0[target as usize..(target + 4 * tile_rows) as usize], &memory.0[source as usize..(source + 4 * tile_rows) as usize]);
+    }
+
+    #[test]
+    fn a_copy_from_memory_into_part_of_a_drawing_keeps_it_on_the_gpu() {
+        let mut gles = match Gles::new() {
+            Ok(gles) => gles,
+            Err(error) => {
+                eprintln!("no OpenGL ES here, skipped: {error}");
+                return;
+            }
+        };
+        // Federation Force's strip, 16 wide, into the last two tiles of each
+        // row of tiles of a drawing 256 wide
+        let (target, source, width, height) = (0x1000u32, 0x40000u32, 256u32, 64u32);
+        let tile_row = 8 * width * 4;
+        let (line, skip, size) = (512u32, tile_row - 512, 512 * height / 8);
+        let mut memory = Flat(vec![0; 0x80000]);
+        for (i, byte) in memory.0[source as usize..(source + size) as usize].iter_mut().enumerate() {
+            *byte = (i * 37 + i / 5) as u8;
+        }
+        let index = gles.surface_rows(&mut memory, target, (width, height), Kind::Color(ColorFormat::Rgba8), true, None).unwrap();
+        gles.current().unwrap();
+        gles.clear(index, &[1, 2, 3, 4]).unwrap();
+        gles.surfaces[index].drew((0, height));
+        assert!(gles.texture_copy(&mut memory, source, target + tile_row - line, size, (line, 0), (line, skip)).unwrap());
+        assert!(gles.surfaces[index].dirty.is_some(), "the drawing was not read back");
+        gles.flush(&mut memory).unwrap();
+        for row in 0..height / 8 {
+            let at = (target + row * tile_row) as usize;
+            let strip = (source + row * line) as usize;
+            assert_eq!(&memory.0[at + skip as usize..at + tile_row as usize], &memory.0[strip..strip + line as usize], "strip, row of tiles {row}");
+            assert!(memory.0[at..at + skip as usize].chunks(4).all(|p| p == [1, 2, 3, 4]), "drawing, row of tiles {row}");
+        }
     }
 
     #[test]
