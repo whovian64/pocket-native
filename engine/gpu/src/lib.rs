@@ -37,6 +37,7 @@ static WIDE: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0x
 /// the programs made from then on widen, those made before only once the
 /// game starts again.
 pub fn set_wide(squeeze: f32) {
+    #[cfg(feature = "gles")]
     if squeeze < 1.0 {
         shader::glsl::WIDE.store(true, std::sync::atomic::Ordering::Relaxed);
     }
