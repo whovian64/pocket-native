@@ -10,7 +10,7 @@ use crate::input::{self, Shortcut, A, B, DOWN, FN, LEFT, MAPPED, RIGHT, UP, X};
 use crate::profile::Profile;
 use zakuro_core::services::dlp::{Download, Session};
 use zakuro_core::wireless::{mac_string, parse_mac, Found, Mac};
-use crate::settings::{defaults, Advanced, Aspect, Buttons, Corner, Crashed, Cursor, Dpad, GameSettings, Invert, Key, Layout, Power, Renderer, RightStick, RoomMode, Rotation, Settings, Speed, Stick, Stretch, CRASHED_NOTE};
+use crate::settings::{defaults, Advanced, Aspect, Buttons, Corner, Crashed, Cursor, Dpad, GameSettings, Invert, Key, Layout, Power, Renderer, RightStick, RoomMode, Rotation, Settings, Speed, Stick, Stretch, Widescreen, CRASHED_NOTE};
 
 const PANEL: [u8; 3] = [13, 20, 32];
 const EDGE: [u8; 3] = [40, 110, 210];
@@ -623,7 +623,7 @@ fn label(field: Field, settings: &Settings, game: &GameSettings, profile: &Profi
         ),
         Field::Resolution => ("Resolution", if settings.resolution == 1.0 { "Native".into() } else { format!("{}x", settings.resolution) }),
         Field::Smooth => ("Smooth scaling", if settings.smooth { "On" } else { "Off" }.into()),
-        Field::Widescreen => ("Widescreen", if settings.widescreen { "On" } else { "Off" }.into()),
+        Field::Widescreen => ("Widescreen", format!("{:?}", settings.widescreen)),
         Field::Stretch => (
             "Fill the display",
             match settings.stretched {
@@ -925,7 +925,7 @@ fn change(field: Field, by: isize, settings: &mut Settings, game: &mut GameSetti
         Field::Resolution if settings.resolution.fract() != 0.0 => settings.resolution = if by > 0 { settings.resolution.ceil() } else { settings.resolution.floor() },
         Field::Resolution => settings.resolution = step(&RESOLUTIONS, settings.resolution, by),
         Field::Smooth => settings.smooth = !settings.smooth,
-        Field::Widescreen => settings.widescreen = !settings.widescreen,
+        Field::Widescreen => settings.widescreen = step(&[Widescreen::Auto, Widescreen::On, Widescreen::Off], settings.widescreen, by),
         Field::BuiltIn(index) => settings.screens.filter = crate::filters::built_in().nth(index).unwrap_or_default().to_owned(),
         Field::Filter(index) => {
             let row = crate::filters::lock().rows.get(index).cloned();
@@ -1049,7 +1049,7 @@ fn help(field: Field, profile: &Profile) -> &str {
         Field::Aspect => "Screen shape: original, integer scale, 4:3, 16:10, 16:9, stretch or crop.",
         Field::Resolution => "Internal resolution. Higher is sharper but heavier. Needs a restart.",
         Field::Smooth => "Smooths the image when scaling. Off is sharper, pixels may be uneven.",
-        Field::Widescreen => "Shows more of the 3D at the sides, in 16:9. The HUD is stretched a little. Takes effect next start.",
+        Field::Widescreen => "More 3D at the sides, in 16:9, the HUD a little stretched. Auto: on for wide screens. From next start.",
         Field::Stretch => "On two displays, stretches each screen to fill its display.",
         Field::Interpolate => "Adds in-between frames. Under a cap of 60, fills up to 60.",
         Field::ShowFps => "Shows fps and temperatures.",

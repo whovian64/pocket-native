@@ -783,6 +783,11 @@ impl Kms {
 /// with the phone changes it. Width and height packed, 0 until set.
 pub(super) static LAYOUT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
+/// whether a panel has been laid out yet, layout_size a stand-in before.
+pub fn laid_out() -> bool {
+    LAYOUT.load(std::sync::atomic::Ordering::Relaxed) != 0
+}
+
 pub fn layout_size() -> (u32, u32) {
     match LAYOUT.load(std::sync::atomic::Ordering::Relaxed) {
         0 => (640, 480),

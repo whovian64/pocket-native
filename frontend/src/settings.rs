@@ -119,6 +119,15 @@ pub enum Aspect {
     Crop,
 }
 
+/// widescreen on, off, or on where the display is wider than 5:3.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum Widescreen {
+    #[default]
+    Auto,
+    On,
+    Off,
+}
+
 impl Aspect {
     pub const ALL: [Aspect; 7] = [Aspect::Original, Aspect::Integer, Aspect::FourThree, Aspect::SixteenTen, Aspect::SixteenNine, Aspect::Stretch, Aspect::Crop];
 
@@ -296,7 +305,7 @@ pub struct Settings {
     pub aspect: Aspect,
     /// the top screen's 3D drawn wider for a screen wider than 5:3, which
     /// is 16:9 where the aspect would keep the 3DS's.
-    pub widescreen: bool,
+    pub widescreen: Widescreen,
     /// how many times the console's resolution the GPU draws at, 1 to 10,
     /// from the next start.
     #[serde(deserialize_with = "resolution")]
@@ -401,7 +410,7 @@ impl Default for Settings {
             smooth: true,
             stretched: Stretch::Off,
             aspect: Aspect::Original,
-            widescreen: false,
+            widescreen: Widescreen::Auto,
             resolution: if strong() { 2.0 } else { 1.0 },
             interpolation: false,
             interpolate_to: 0,

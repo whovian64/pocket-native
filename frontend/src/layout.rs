@@ -6,7 +6,7 @@ use std::sync::Arc;
 
 use crate::font::{rgba, Canvas, Font};
 use crate::input;
-use crate::settings::{Aspect, Corner, Layout, Settings, Spot, Stretch};
+use crate::settings::{Aspect, Corner, Layout, Settings, Spot, Stretch, Widescreen};
 use zakuro_gpu::Look;
 
 /// whether a gamepad has been used, which hides the touch controls.
@@ -39,10 +39,18 @@ pub fn shown(settings: &crate::settings::Settings) -> [Option<[i32; 4]>; 2] {
 }
 
 /// widescreen as the game started with it, which its programs were made
-/// for, and since then only turned off.
+/// for, and since then only turned off. Auto has it on a panel wider than
+/// 5:3, once there is one.
 fn widescreen(settings: &Settings) -> bool {
     static STARTED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    settings.widescreen && *STARTED.get_or_init(|| settings.widescreen)
+    let (width, height) = zakuro_gpu::layout_size();
+    let on = match settings.widescreen {
+        Widescreen::Auto if !zakuro_gpu::laid_out() => return false,
+        Widescreen::Auto => width * 3 > height * 5,
+        Widescreen::On => true,
+        Widescreen::Off => false,
+    };
+    *STARTED.get_or_init(|| on) && on
 }
 
 /// the aspect, 16:9 with widescreen where it would keep the 3DS's.

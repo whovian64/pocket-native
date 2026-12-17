@@ -252,8 +252,10 @@ top screen fills it.
 more of it at the sides, in any game, with the aspect ratio at 16:9 by
 itself (or 16:10, or Stretch to the panel's shape). The HUD is stretched
 a little, and things the game only draws for the 3DS's own view can pop
-in at the edges. It takes effect the next time the game starts. Leave it
-off with a widescreen cheat, or the 3D is widened twice.
+in at the edges. It takes effect the next time the game starts. Auto,
+the default, turns it on for screens wider than 5:3, such as phones and
+the Thor, and leaves it off on 4:3 handhelds. Turn it off with a
+widescreen cheat, or the 3D is widened twice.
 
 **Frame interpolation** draws in-between pictures for a game running
 below the frame cap: a 30 fps game at 60, or a 60 fps game at 90 or 120
