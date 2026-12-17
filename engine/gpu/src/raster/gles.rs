@@ -4658,7 +4658,7 @@ impl Gles {
                 let row = self.surfaces[index].row_bytes();
                 let (from, to) = rows.map_or((addr, size), |(start, end)| (addr + start * row, (end - start) * row));
                 // what others drew there comes over without waiting on the GL thread
-                let others = self.adopt_all(index, from, to)?;
+                let others = self.adopt_all(memory, index, from, to)?;
                 if self.drop_gone(memory, index, others).is_empty() {
                     // memory nothing wrote over since it held the shadow
                     // still does, it is compared again now and then all the
@@ -4755,7 +4755,7 @@ impl Gles {
         let size = self.surfaces[index].size();
         let row = self.surfaces[index].row_bytes();
         let (from, to) = rows.map_or((addr, size), |(start, end)| (addr + start * row, (end - start) * row));
-        let others = self.adopt_all(index, from, to)?;
+        let others = self.adopt_all(memory, index, from, to)?;
         let others = self.drop_gone(memory, index, others);
         if !others.is_empty() {
             self.write_back(memory, others)?;
@@ -4768,7 +4768,11 @@ impl Gles {
         let mut bytes = vec![0; size as usize];
         memory.read(addr, &mut bytes);
         if bytes != self.surfaces[index].shadow {
-            self.upload(index, &bytes);
+            let ranges: Vec<(u32, u32)> = match self.surfaces[index].dirty {
+                Some((start, end)) => [(0, start), (end, self.surfaces[index].height)].into_iter().filter(|(from, to)| from < to).collect(),
+                None => vec![(0, self.surfaces[index].height)],
+            };
+            self.upload(index, &bytes, &ranges);
             self.surfaces[index].shadow = bytes;
             self.surfaces[index].picture = None;
         }
@@ -4803,13 +4807,15 @@ impl Gles {
     /// the surfaces drawn over a surface's memory from addr for len bytes
     /// whose tiles could not come over, tried again while any does, the
     /// rows one brings may join those of one that could not come before it.
-    fn adopt_all(&mut self, index: usize, addr: u32, len: u32) -> Result<Vec<usize>, String> {
+    fn adopt_all<M: GpuMemory>(&mut self, memory: &mut M, index: usize, addr: u32, len: u32) -> Result<Vec<usize>, String> {
         let mut others: Vec<usize> = (0..self.surfaces.len()).filter(|&i| i != index && self.surfaces[i].dirty_overlaps(addr, len)).collect();
+        // the oldest first, a row two share comes over from the newer last
+        others.sort_by_key(|&i| self.surfaces[i].version);
         loop {
             let before = others.len();
             let mut left = Vec::new();
             for other in others {
-                if !self.adopt(index, other)? {
+                if !self.adopt(memory, index, other)? {
                     left.push(other);
                 }
             }
@@ -4821,9 +4827,13 @@ impl Gles {
     }
 
     /// tiles another surface drew over this one's memory come over on the
-    /// GPU, with the drawing, rather than through memory, when whole rows of
-    /// tiles of both line up.
-    fn adopt(&mut self, index: usize, other: usize) -> Result<bool, String> {
+    /// GPU, with the drawing, rather than through memory, as runs of tiles
+    /// within a row of both: Kid Icarus draws its bottom screen at 240 wide
+    /// where it draws a 256 wide picture. a row of this one the tiles fill
+    /// in part keeps the rest from its own drawing, or from memory first. a
+    /// row of the other they take in part stays drawn in both, when whole
+    /// rows of it go.
+    fn adopt<M: GpuMemory>(&mut self, memory: &mut M, index: usize, other: usize) -> Result<bool, String> {
         let (s, o) = (&self.surfaces[index], &self.surfaces[other]);
         if matches!((s.kind, o.kind), (Kind::Color(_), Kind::Color(_))) && (s.kind != o.kind || s.tiled != o.tiled) && crate::exact_with(crate::speedup::TILES) {
             return self.reinterpret(index, other);
@@ -4832,9 +4842,6 @@ impl Gles {
             return Ok(false);
         }
         let (across, other_across) = ((s.width / 8) as i64, (o.width / 8) as i64);
-        if across % other_across != 0 && other_across % across != 0 {
-            return Ok(false);
-        }
         let Some((first, last)) = o.dirty else { return Ok(false) };
         let tile = 64 * s.kind.bytes() as i64;
         let offset = s.addr as i64 - o.addr as i64;
@@ -4844,23 +4851,48 @@ impl Gles {
         let offset = offset / tile;
         let (start, end) = ((first / 8) as i64 * other_across, (last / 8) as i64 * other_across);
         let (start, end) = (start.max(offset), end.min(offset + (s.height / 8) as i64 * across));
-        if start >= end || start % other_across != 0 || end % other_across != 0 || (start - offset) % across != 0 || (end - offset) % across != 0 {
+        let (tile_bytes, row_bytes) = (tile as u32, s.row_bytes() * 8);
+        // tiles a third drew there too: what came over last stays to compare
+        let drawn_by_others = |from: u32, len: u32| self.surfaces.iter().enumerate().any(|(i, x)| i != index && i != other && x.dirty_overlaps(from, len));
+        if start >= end || drawn_by_others(o.addr + start as u32 * tile_bytes, (end - start) as u32 * tile_bytes) {
             return Ok(false);
         }
-        let (gone_from, gone_to) = ((start / other_across * 8) as u32, (end / other_across * 8) as u32);
-        let left = match first < gone_from {
-            true if gone_to < last => return Ok(false),
-            true => Some((first, gone_from)),
-            false if gone_to < last => Some((gone_to, last)),
-            false => None,
+        let (gone_from, gone_to) = (((start + other_across - 1) / other_across * 8) as u32, (end / other_across * 8) as u32);
+        let left = match (first < gone_from, gone_to < last) {
+            _ if gone_from >= gone_to => return Ok(false),
+            (true, true) => return Ok(false),
+            (true, false) => Some((first, gone_from)),
+            (false, true) => Some((gone_to, last)),
+            (false, false) => None,
         };
-        let (from, to) = (((start - offset) / across * 8) as u32, ((end - offset) / across * 8) as u32);
+        let (from, to) = (((start - offset) / across * 8) as u32, ((end - offset + across - 1) / across * 8) as u32);
         let merged = match s.dirty {
             None => (from, to),
             Some((a, b)) if b >= from && to >= a => (a.min(from), b.max(to)),
             Some(_) => return Ok(false),
         };
-        let (kind, other_height, height) = (s.kind, o.height as i64, s.height as i64);
+        let mut partial = Vec::new();
+        for (row, filled) in [(from, (start - offset) % across == 0), (to - 8, (end - offset) % across == 0)] {
+            if filled || partial.contains(&row) {
+                continue;
+            }
+            if drawn_by_others(s.addr + row / 8 * row_bytes, row_bytes) {
+                return Ok(false);
+            }
+            if !s.dirty.is_some_and(|(a, b)| a <= row && row + 8 <= b) {
+                partial.push(row);
+            }
+        }
+        let (kind, other_height, height, addr, size, texture) = (s.kind, o.height as i64, s.height as i64, s.addr, s.size(), s.texture);
+        if !partial.is_empty() {
+            if !self.worker.here() {
+                return Ok(false);
+            }
+            let mut bytes = vec![0; size as usize];
+            memory.read(addr, &mut bytes);
+            flush_clears(Some(texture));
+            self.upload(index, &bytes, &partial.iter().map(|&row| (row, row + 8)).collect::<Vec<_>>());
+        }
         let framebuffers = match kind {
             _ if vulkan() => None,
             Kind::Color(_) => Some((self.framebuffer(Some(other), None)?, self.framebuffer(Some(index), None)?, glow::COLOR_BUFFER_BIT)),
@@ -4871,17 +4903,18 @@ impl Gles {
         let quarters = self.quarters as i64;
         let up = |length: i64| (length * quarters / 4) as i32;
         let rect = |(x, y): (i64, i64), (to_x, to_y): (i64, i64), (wide, high): (i64, i64)| [up(x), up(other_height - y - high), up(to_x), up(height - to_y - high), up(wide), up(high)];
-        let rects: Vec<[i32; 6]> = if across == other_across {
+        let rects: Vec<[i32; 6]> = if across == other_across && [start, end, offset].iter().all(|at| at % across == 0) {
             vec![rect((0, start / across * 8), (0, (start - offset) / across * 8), (across * 8, (end - start) / across * 8))]
         } else {
-            let segment = across.min(other_across);
-            (start..end)
-                .step_by(segment as usize)
-                .map(|at| {
-                    let target = at - offset;
-                    rect((at % other_across * 8, at / other_across * 8), (target % across * 8, target / across * 8), (segment * 8, 8))
-                })
-                .collect()
+            let mut rects = Vec::new();
+            let mut at = start;
+            while at < end {
+                let target = at - offset;
+                let next = end.min((at / other_across + 1) * other_across).min((target / across + 1) * across + offset);
+                rects.push(rect((at % other_across * 8, at / other_across * 8), (target % across * 8, target / across * 8), ((next - at) * 8, 8)));
+                at = next;
+            }
+            rects
         };
         let gl = self.gl;
         let textures = (self.surfaces[other].texture, self.surfaces[index].texture);
@@ -5014,7 +5047,7 @@ impl Gles {
         Ok(true)
     }
 
-    fn upload(&mut self, index: usize, bytes: &[u8]) {
+    fn upload(&mut self, index: usize, bytes: &[u8], ranges: &[(u32, u32)]) {
         let _timed = timed(2);
         self.surfaces[index].version = next_version();
         let s = &self.surfaces[index];
@@ -5027,12 +5060,7 @@ impl Gles {
                 Err(error) => log::error!("could not upload a surface drawn bigger, {error}"),
             }
         }
-        let s = &self.surfaces[index];
         let pixels = (width * height) as usize;
-        let ranges: Vec<(u32, u32)> = match s.dirty {
-            Some((start, end)) => [(0, start), (end, height)].into_iter().filter(|(from, to)| from < to).collect(),
-            None => vec![(0, height)],
-        };
         let rows = || ranges.iter().flat_map(|&(from, to)| from..to);
         let part = |staging: &[u8], (from, to): (u32, u32)| {
             let (top, count) = ((height - to) as i32, (to - from) as i32);
@@ -5053,18 +5081,18 @@ impl Gles {
                 }
                 #[cfg(feature = "vulkan")]
                 if vulkan() {
-                    for &range in &ranges {
+                    for &range in ranges {
                         let (top, count, rows) = part(&staging, range);
                         if let Err(error) = vk(|vk| vk.upload_to(texture, 0, 0, (0, top as u32, width, count as u32), &rows)) {
                             log::error!("Vulkan could not upload a surface, {error}");
                         }
                     }
-                    return self.up_from_native(index, &ranges);
+                    return self.up_from_native(index, ranges);
                 }
                 // SAFETY: the context is current and the staging covers the texture
                 unsafe {
                     gl.bind_texture(glow::TEXTURE_2D, Some(texture));
-                    for &range in &ranges {
+                    for &range in ranges {
                         let (top, count, rows) = part(&staging, range);
                         gl.tex_sub_image_2d(glow::TEXTURE_2D, 0, 0, top, width as i32, count, glow::RGBA, glow::UNSIGNED_BYTE, glow::PixelUnpackData::Slice(Some(&rows)));
                     }
@@ -5092,18 +5120,18 @@ impl Gles {
                 }
                 #[cfg(feature = "vulkan")]
                 if vulkan() {
-                    for &range in &ranges {
+                    for &range in ranges {
                         let (top, count, rows) = part(&staging, range);
                         if let Err(error) = vk(|vk| vk.upload_depth(texture, top as u32, (width, count as u32), &rows)) {
                             log::error!("Vulkan could not upload a depth surface, {error}");
                         }
                     }
-                    return self.up_from_native(index, &ranges);
+                    return self.up_from_native(index, ranges);
                 }
                 // SAFETY: as above
                 unsafe {
                     gl.bind_texture(glow::TEXTURE_2D, Some(texture));
-                    for &range in &ranges {
+                    for &range in ranges {
                         let (top, count, rows) = part(&staging, range);
                         gl.tex_sub_image_2d(
                             glow::TEXTURE_2D,
@@ -5120,7 +5148,7 @@ impl Gles {
                 }
             }
         }
-        self.up_from_native(index, &ranges);
+        self.up_from_native(index, ranges);
     }
 
     /// rows just uploaded into a surface drawn bigger's console-size twin,
@@ -5651,7 +5679,7 @@ impl Gles {
         Ok(())
     }
 
-    fn write_back<M: GpuMemory>(&mut self, memory: &mut M, dirty: Vec<usize>) -> Result<(), String> {
+    fn write_back<M: GpuMemory>(&mut self, memory: &mut M, mut dirty: Vec<usize>) -> Result<(), String> {
         // nothing to write, the GL thread's work needn't be waited on
         if dirty.is_empty() {
             return Ok(());
@@ -5664,6 +5692,8 @@ impl Gles {
         let _timed = timed(5);
         sim_wait(&self.gl);
         self.current()?;
+        // a row two drawings share goes out from the newer last
+        dirty.sort_by_key(|&i| self.surfaces[i].version);
         for index in dirty {
             let s = &self.surfaces[index];
             let (width, height, tiled, kind, texture) = (s.width, s.height, s.tiled, s.kind, s.texture);
@@ -5749,6 +5779,16 @@ impl Gles {
             let row = s.row_bytes() as usize;
             let end = (last as usize * row).min(bytes.len() - s.tail_gap as usize);
             memory.write(addr + (first as usize * row) as u32, &bytes[first as usize * row..end]);
+            // and what another drawing there keeps of memory has it, it is no write of the CPU's
+            let (written, to) = (addr as usize + first as usize * row, addr as usize + end);
+            for (i, x) in self.surfaces.iter_mut().enumerate() {
+                let (at, row) = (x.addr as usize, x.row_bytes() as usize);
+                let Some((a, b)) = x.dirty.filter(|_| i != index && x.shadow.len() == x.size() as usize) else { continue };
+                let (from, until) = (written.max(at + a as usize * row), to.min(at + b as usize * row));
+                if from < until {
+                    x.shadow[from - at..until - at].copy_from_slice(&bytes[from - addr as usize..until - addr as usize]);
+                }
+            }
             // memory holds what was just written, and around it what was there
             if (first, last) != (0, height) {
                 memory.read(addr, &mut bytes);
