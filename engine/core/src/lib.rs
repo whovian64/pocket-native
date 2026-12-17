@@ -17,6 +17,7 @@ pub mod state;
 pub mod wireless;
 pub mod enet;
 pub mod room;
+pub mod nasc;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
@@ -1005,6 +1006,8 @@ impl System {
         services::ir_rst::tick(self);
         services::ir::tick(self);
         services::uds::tick(self);
+        services::soc::tick(self);
+        services::frd::tick(self);
         services::dlp::tick(self);
     }
 

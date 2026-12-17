@@ -1,12 +1,29 @@
-//! ac:u, the internet connection a title asks for, which there is none of:
-//! wireless is on, local play works, and no access point ever answers.
-//! what a title needs set up to ask, and the events it waits on, still
-//! work.
+//! ac:u, the internet connection a title asks for. With none, wireless
+//! is on, local play works, and no access point ever answers; with the
+//! internet on, the host's connection is the access point.
 
 use zakuro_common::result::errors;
 
 use crate::kernel::ipc::{CommandBuffer, Descriptor, Header};
 use crate::System;
+
+/// whether titles get the host's internet, ZAKURO_INTERNET=1.
+fn internet() -> bool {
+    std::env::var("ZAKURO_INTERNET").is_ok_and(|on| on == "1")
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+pub struct AcState {
+    pub connected: bool,
+    #[serde(skip, default = "internet")]
+    pub internet: bool,
+}
+
+impl Default for AcState {
+    fn default() -> AcState {
+        AcState { connected: false, internet: internet() }
+    }
+}
 
 /// the configuration a title fills in and hands back.
 const CONFIG_SIZE: usize = 0x200;
@@ -28,14 +45,19 @@ pub fn handle(system: &mut System, buffer: &CommandBuffer, header: Header) -> bo
         // ConnectAsync(process, event, config) / CloseAsync(process, event),
         // both over at once
         0x0004 | 0x0008 => {
+            system.services.ac.connected = command == 0x0004 && system.services.ac.internet;
             let handle = buffer.get(&mut system.memory, 4);
             if let Some(event) = system.kernel.resolve(handle) {
                 system.kernel.signal_event(event);
             }
             buffer.reply(&mut system.memory, command, &[]);
         }
-        // GetConnectResult, no access point
+        // GetConnectResult
+        0x0005 if system.services.ac.connected => buffer.reply(&mut system.memory, command, &[]),
         0x0005 => buffer.reply_error(&mut system.memory, command, errors::NOT_CONNECTED.0),
+        // GetStatus (internet) / GetWifiStatus (slot 1) / IsConnected
+        0x000C if system.services.ac.connected => buffer.reply(&mut system.memory, command, &[3]),
+        0x000D | 0x003E if system.services.ac.connected => buffer.reply(&mut system.memory, command, &[1]),
         // CancelConnectAsync / GetCloseResult / GetNZoneBeaconNotFoundEvent
         // / RegisterDisconnectEvent / SetClientVersion
         0x0007 | 0x0009 | 0x002F | 0x0030 | 0x0040 => buffer.reply(&mut system.memory, command, &[]),

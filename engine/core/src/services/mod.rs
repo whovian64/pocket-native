@@ -28,6 +28,7 @@ pub mod misc;
 pub mod nfc;
 pub mod shared_font;
 pub mod host_archive;
+pub mod soc;
 pub mod srv;
 pub mod system_archives;
 pub mod dlp;
@@ -85,6 +86,13 @@ pub struct ServiceState {
     pub cam: cam::CamState,
     pub uds: uds::UdsState,
     pub dlp: dlp::DlpState,
+    #[serde(default)]
+    pub ac: ac::AcState,
+    #[serde(default)]
+    pub frd: frd::FrdState,
+    /// the host's sockets, which a state can't keep
+    #[serde(skip)]
+    pub soc: soc::SocState,
     /// commands we logged as unimplemented, so the log stays readable and the
     /// diagnostics overlay can show what a title is actually asking for.
     #[serde(with = "zakuro_common::serial::pairs")]
@@ -99,6 +107,7 @@ impl ServiceState {
         self.fs.mods = before.fs.mods.take();
         self.dsp.take_host(&mut before.dsp);
         self.uds.take_host(&mut before.uds);
+        self.soc.take_host(&mut before.soc);
     }
 }
 
@@ -139,6 +148,7 @@ pub fn handle_request(system: &mut System, target: Target) {
         "cam:u" => cam::handle(system, &buffer, header),
         "nwm::UDS" => uds::handle(system, &buffer, header),
         "ac:u" | "ac:i" => ac::handle(system, &buffer, header),
+        "soc:U" => soc::handle(system, &buffer, header),
         "dlp:SRVR" | "dlp:FKCL" => dlp::handle(system, &buffer, header, &name),
         _ => misc::handle(system, &buffer, header, &name),
     };
