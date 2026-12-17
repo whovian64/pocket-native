@@ -62,6 +62,11 @@ final class Folders {
         return new File(new File(root, ROMS), id + ".3ds");
     }
 
+    /** its update, beside its ROM, which the engine lays over it. */
+    static File update(File root, String id) {
+        return new File(new File(root, ROMS), id + ".update.3ds");
+    }
+
     static File saves(File root, String id) {
         return new File(new File(root, SAVES), id);
     }

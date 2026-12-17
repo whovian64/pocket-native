@@ -33,6 +33,7 @@ import android.os.Build;
 import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
+import android.os.ParcelFileDescriptor;
 import android.os.ResultReceiver;
 import android.os.Environment;
 import android.provider.DocumentsContract;
@@ -65,7 +66,11 @@ import java.net.URL;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Collections;
+import java.util.HashMap;
+import java.util.HashSet;
 import java.util.List;
+import java.util.Map;
+import java.util.Set;
 import java.util.zip.ZipEntry;
 import java.util.zip.ZipInputStream;
 import org.json.JSONArray;
@@ -447,9 +452,10 @@ public final class Launcher extends Activity {
     /** a game's parts on a root, what playing made, its ROM, and its build last, the one that lists it. */
     private static File[] parts(File root, String id) {
         File[] played = Folders.played(root, id);
-        File[] all = java.util.Arrays.copyOf(played, played.length + 2);
-        all[played.length] = Folders.rom(root, id);
-        all[played.length + 1] = Folders.game(root, id);
+        File[] all = java.util.Arrays.copyOf(played, played.length + 3);
+        all[played.length] = Folders.update(root, id);
+        all[played.length + 1] = Folders.rom(root, id);
+        all[played.length + 2] = Folders.game(root, id);
         return all;
     }
 
@@ -1034,6 +1040,7 @@ public final class Launcher extends Activity {
                     File root = Folders.root(game);
                     deleteAll(game);
                     deleteAll(Folders.rom(root, game.getName()));
+                    deleteAll(Folders.update(root, game.getName()));
                     for (File part : Folders.played(root, game.getName())) {
                         deleteAll(part);
                     }
@@ -1906,6 +1913,14 @@ public final class Launcher extends Activity {
     private boolean building;
     private Uri buildFolder;
     private final List<Document> foundRoms = new ArrayList<>();
+    /** each found game's updates and mods beside it, ticked or not. */
+    private final Map<Document, List<Extra>> foundExtras = new HashMap<>();
+
+    /** an update or mod, the kit's line for it with its document in place of a path. */
+    private static final class Extra {
+        String line, name, detail;
+        boolean on;
+    }
     private final List<CheckBox> romChecks = new ArrayList<>();
     private LinearLayout romList, progressBox;
     private TextView folderLabel, keysLabel, currentLabel, totalLabel, noteLabel, failuresLabel, listHelp;
@@ -2054,11 +2069,15 @@ public final class Launcher extends Activity {
         folderLabel.setText("Looking for games...");
         new Thread(() -> {
             List<Document> found = new ArrayList<>();
-            findRoms(tree, DocumentsContract.getTreeDocumentId(tree), 0, found);
+            Map<String, List<Document>> listed = new HashMap<>();
+            findRoms(tree, DocumentsContract.getTreeDocumentId(tree), "", 0, found, listed);
+            Map<Document, List<Extra>> extras = findExtras(tree, found, listed);
             Collections.sort(found, (a, b) -> a.name.compareToIgnoreCase(b.name));
             runOnUiThread(() -> {
                 foundRoms.clear();
                 foundRoms.addAll(found);
+                foundExtras.clear();
+                foundExtras.putAll(extras);
                 String name = DocumentsContract.getTreeDocumentId(tree);
                 name = name.substring(name.lastIndexOf(':') + 1);
                 folderLabel.setText(found.isEmpty() ? "No 3DS games in " + name : found.size() + (found.size() == 1 ? " game" : " games") + " in " + name + ". Tick the ones to build.");
@@ -2107,6 +2126,17 @@ public final class Launcher extends Activity {
             check.setOnCheckedChangeListener((box, checked) -> updateStart());
             romChecks.add(check);
             romList.addView(check);
+            for (Extra extra : updating ? Collections.<Extra>emptyList() : foundExtras.getOrDefault(foundRoms.get(i), Collections.emptyList())) {
+                CheckBox box = new CheckBox(this);
+                box.setText(extra.name + "  (" + extra.detail + ")");
+                box.setTextColor(0xFFBBBBBB);
+                box.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14);
+                box.setChecked(extra.on);
+                box.setOnCheckedChangeListener((view, checked) -> extra.on = checked);
+                LinearLayout.LayoutParams indent = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+                indent.leftMargin = dp(32);
+                romList.addView(box, indent);
+            }
         }
         selectAll.setVisibility(labels.size() > 1 ? View.VISIBLE : View.GONE);
         updateStart();
@@ -2121,15 +2151,111 @@ public final class Launcher extends Activity {
         }
     }
 
-    private void findRoms(Uri tree, String parent, int depth, List<Document> found) {
-        for (Document document : children(tree, parent)) {
+    private void findRoms(Uri tree, String parent, String path, int depth, List<Document> found, Map<String, List<Document>> listed) {
+        List<Document> here = children(tree, parent);
+        listed.put(parent, here);
+        for (Document document : here) {
             String name = document.name.toLowerCase();
+            document.path = path + "/" + document.name;
             if (document.folder) {
                 if (depth < 4) {
-                    findRoms(tree, document.id, depth + 1, found);
+                    findRoms(tree, document.id, document.path, depth + 1, found, listed);
                 }
             } else if (java.util.Arrays.stream(ROM_KINDS).anyMatch(name::endsWith)) {
+                document.parent = parent;
                 found.add(document);
+            }
+        }
+    }
+
+    /**
+     * the updates and mods in the games' folders and the folders in those, as
+     * the kit finds them, its scan reading the folders listed and the files it
+     * opens through their descriptors. An update or DLC taken for a game is
+     * taken out of the games.
+     */
+    private Map<Document, List<Extra>> findExtras(Uri tree, List<Document> roms, Map<String, List<Document>> listed) {
+        Map<Document, List<Extra>> extras = new HashMap<>();
+        List<Document> all = new ArrayList<>();
+        Set<String> added = new HashSet<>(), folders = new HashSet<>();
+        for (Document rom : roms) {
+            if (folders.add(rom.parent)) {
+                listAll(tree, rom.parent, rom.path.substring(0, rom.path.lastIndexOf('/')), 0, listed, all, added);
+            }
+        }
+        List<ParcelFileDescriptor> opened = new ArrayList<>();
+        Map<String, Document> byPath = new HashMap<>();
+        try {
+            List<String> entries = new ArrayList<>();
+            for (Document document : all) {
+                byPath.put(document.path, document);
+                String name = document.name.toLowerCase(java.util.Locale.ROOT), opener = "";
+                if (!document.folder && (name.endsWith(".zip") || name.endsWith(".cxi") || java.util.Arrays.stream(ROM_KINDS).anyMatch(name::endsWith))) {
+                    try {
+                        ParcelFileDescriptor fd = getContentResolver().openFileDescriptor(DocumentsContract.buildDocumentUriUsingTree(tree, document.id), "r");
+                        if (fd != null) {
+                            opened.add(fd);
+                            opener = "/proc/self/fd/" + fd.getFd();
+                        }
+                    } catch (IOException | RuntimeException ignored) {
+                        // left out, as one it can't read
+                    }
+                }
+                entries.add(document.path + (document.folder ? "\tD" : "\tF\t" + opener));
+            }
+            String[] paths = roms.stream().map(rom -> rom.path).toArray(String[]::new);
+            String answer = all.isEmpty() ? null : Builder.extras(paths, entries.toArray(new String[0]));
+            Set<String> skipped = new HashSet<>();
+            for (String line : answer == null ? new String[0] : answer.split("\n")) {
+                String[] parts = line.split("\t", -1);
+                if (parts.length == 2 && parts[0].equals("skip")) {
+                    skipped.add(parts[1]);
+                    continue;
+                }
+                Document rom = byPath.get(parts[0]), file = parts.length < 6 ? null : byPath.get(parts[3]);
+                if (rom == null || file == null) {
+                    continue;
+                }
+                Extra extra = new Extra();
+                String uri = DocumentsContract.buildDocumentUriUsingTree(tree, file.id).toString();
+                extra.line = parts[1] + "\t" + parts[2] + "\t" + uri + "\t" + parts[4] + "\t" + parts[5];
+                extra.name = parts[5];
+                extra.on = parts[2].startsWith("update");
+                extra.detail = extra.on ? file.name : "Mod \u00b7 " + file.name;
+                extras.computeIfAbsent(rom, key -> new ArrayList<>()).add(extra);
+            }
+            roms.removeIf(rom -> skipped.contains(rom.path));
+            extras.values().forEach(list -> list.sort((a, b) -> Boolean.compare(!a.line.split("\t")[1].startsWith("update"), !b.line.split("\t")[1].startsWith("update"))));
+        } catch (RuntimeException | UnsatisfiedLinkError error) {
+            // the games without their updates and mods
+        } finally {
+            for (ParcelFileDescriptor fd : opened) {
+                try {
+                    fd.close();
+                } catch (IOException ignored) {
+                }
+            }
+        }
+        return extras;
+    }
+
+    /** a folder's entries and the ones in its folders, 9 deep at most, each once. */
+    private void listAll(Uri tree, String id, String path, int depth, Map<String, List<Document>> listed, List<Document> all, Set<String> added) {
+        List<Document> here = listed.get(id);
+        if (here == null) {
+            here = children(tree, id);
+            listed.put(id, here);
+            for (Document document : here) {
+                document.path = path + "/" + document.name;
+            }
+        }
+        for (Document document : here) {
+            if (all.size() >= 20000 || !added.add(document.id)) {
+                continue;
+            }
+            all.add(document);
+            if (document.folder && depth < 9 && !document.name.startsWith(".")) {
+                listAll(tree, document.id, document.path, depth + 1, listed, all, added);
             }
         }
     }
@@ -2143,7 +2269,7 @@ public final class Launcher extends Activity {
     /** the ticked games built one after another by Builder, in its own process, its progress coming back here. */
     private void startBuilds() {
         // a game built again with the storage it is on, a new one with none
-        ArrayList<String> uris = new ArrayList<>(), names = new ArrayList<>(), roots = new ArrayList<>();
+        ArrayList<String> uris = new ArrayList<>(), names = new ArrayList<>(), roots = new ArrayList<>(), picks = new ArrayList<>();
         int cia = 0;
         for (int i = 0; i < romChecks.size(); i++) {
             if (romChecks.get(i).isChecked() && updating) {
@@ -2151,11 +2277,20 @@ public final class Launcher extends Activity {
                 uris.add(Uri.fromFile(Folders.rom(root, folder.getName())).toString());
                 names.add(name(folder));
                 roots.add(root.getAbsolutePath());
+                // the update beside it taken again, as the kit finds it
+                picks.add(null);
             } else if (romChecks.get(i).isChecked()) {
                 Document rom = foundRoms.get(i);
                 uris.add(DocumentsContract.buildDocumentUriUsingTree(buildFolder, rom.id).toString());
                 names.add(rom.name);
                 roots.add("");
+                StringBuilder ticked = new StringBuilder();
+                for (Extra extra : foundExtras.getOrDefault(rom, Collections.emptyList())) {
+                    if (extra.on) {
+                        ticked.append(extra.line).append('\n');
+                    }
+                }
+                picks.add(ticked.toString());
                 cia += rom.name.toLowerCase().matches(".*\\.z?cia$") ? 1 : 0;
             }
         }
@@ -2177,6 +2312,7 @@ public final class Launcher extends Activity {
                 .putStringArrayListExtra("roms", uris)
                 .putStringArrayListExtra("names", names)
                 .putStringArrayListExtra("roots", roots)
+                .putStringArrayListExtra("extras", picks)
                 .putExtra("keys", keysFile().isFile() ? keysFile().getPath() : null)
                 .putExtra("jobs", buildJobs)
                 .putExtra("precache", prefs().getBoolean("build_precache", true))
@@ -2499,6 +2635,8 @@ public final class Launcher extends Activity {
         String name;
         boolean folder;
         long size;
+        /** where it is in the folder picked, and its folder's id. */
+        String path, parent;
     }
 
     private List<Document> children(Uri tree, String parent) {
@@ -2531,11 +2669,13 @@ public final class Launcher extends Activity {
         List<List<Document>> found = new ArrayList<>();
         findGames(tree, DocumentsContract.getTreeDocumentId(tree), 0, found);
         for (List<Document> game : found) {
-            Document rom = null, code = null, font = null;
+            Document rom = null, code = null, font = null, update = null;
             List<Document> mii = new ArrayList<>();
             for (Document document : game) {
                 if ("game.3ds".equals(document.name)) {
                     rom = document;
+                } else if ("game.update.3ds".equals(document.name)) {
+                    update = document;
                 } else if ("title.so".equals(document.name)) {
                     code = document;
                 } else if ("shared_font.bin".equals(document.name)) {
@@ -2550,9 +2690,14 @@ public final class Launcher extends Activity {
             if (font != null) {
                 copy(open(tree, font.id), new File(new File(incoming, "sysdata"), "shared_font.bin"), "system font", font.size, progress);
             }
+            if (update != null) {
+                copy(open(tree, update.id), new File(incoming, "game.update.3ds"), "its update", update.size, progress);
+            }
             for (Document document : game) {
                 if (document.name.startsWith("vertex/")) {
                     copy(open(tree, document.id), new File(incoming, document.name), "the game's shader list", document.size, progress);
+                } else if (document.name.startsWith("mods/")) {
+                    copy(open(tree, document.id), new File(incoming, document.name), "its mods", document.size, progress);
                 }
             }
             for (Document parts : mii) {
@@ -2566,12 +2711,13 @@ public final class Launcher extends Activity {
     private void findGames(Uri tree, String parent, int depth, List<List<Document>> found) {
         List<Document> here = children(tree, parent);
         boolean rom = false, code = false;
-        Document games = null, roms = null;
+        Document games = null, roms = null, mods = null;
         for (Document document : here) {
             rom |= "game.3ds".equals(document.name);
             code |= "title.so".equals(document.name);
             games = document.folder && Folders.GAMES.equals(document.name) ? document : games;
             roms = document.folder && Folders.ROMS.equals(document.name) ? document : roms;
+            mods = document.folder && "mods".equals(document.name) ? document : mods;
         }
         if (rom && code) {
             found.add(gameFiles(tree, here));
@@ -2607,6 +2753,21 @@ public final class Launcher extends Activity {
                 named.name = "game.3ds";
                 named.size = image.size;
                 files.add(named);
+                // its update beside its ROM, and the mods it was built with
+                for (Document file : romFiles) {
+                    if (!file.folder && (build.name + ".update.3ds").equals(file.name)) {
+                        Document update = new Document();
+                        update.id = file.id;
+                        update.name = "game.update.3ds";
+                        update.size = file.size;
+                        files.add(update);
+                    }
+                }
+                for (Document folder : mods == null ? Collections.<Document>emptyList() : children(tree, mods.id)) {
+                    if (folder.folder && folder.name.equals(build.name)) {
+                        packFiles(tree, folder.id, "mods/", 0, files);
+                    }
+                }
                 found.add(files);
             }
             return;
@@ -2665,6 +2826,10 @@ public final class Launcher extends Activity {
         }
         putTree(tree, into, game, kept, progress);
         put(tree, folder(tree, top, Folders.ROMS), id + ".3ds", new FileInputStream(rom), rom.length(), progress);
+        File update = Folders.update(root, id);
+        if (update.isFile()) {
+            put(tree, folder(tree, top, Folders.ROMS), id + ".update.3ds", new FileInputStream(update), update.length(), progress);
+        }
         if (saves.isDirectory()) {
             putTree(tree, folder(tree, folder(tree, top, Folders.SAVES), id), saves, java.util.Arrays.asList("user", "shaders.txt", "settings.toml"), progress);
         }
@@ -2936,6 +3101,24 @@ public final class Launcher extends Activity {
         }
         File roms = Folders.rom(root, id);
         roms.getParentFile().mkdirs();
+        // its update beside its ROM, one from before gone with a build
+        // without; the mods it was built with put in, the ones it had kept
+        File update = new File(incoming, "game.update.3ds"), beside = Folders.update(root, id);
+        beside.delete();
+        if (update.isFile() && !update.renameTo(beside)) {
+            throw new IOException("could not move its update");
+        }
+        File[] mods = new File(incoming, "mods").listFiles();
+        for (File mod : mods == null ? new File[0] : mods) {
+            File there = new File(Folders.mods(root, id), mod.getName());
+            there.getParentFile().mkdirs();
+            if (there.exists()) {
+                new File(there, "off").delete();
+            } else if (!mod.renameTo(there)) {
+                throw new IOException("could not move its mod " + mod.getName());
+            }
+        }
+        deleteAll(new File(incoming, "mods"));
         if (folder.isDirectory()) {
             // a game added again: its ROM and build replaced, what playing made stays
             if (!rom.renameTo(roms)) {
@@ -2989,6 +3172,7 @@ public final class Launcher extends Activity {
         if (old != null) {
             deleteAll(old);
             Folders.rom(Folders.root(old), id).delete();
+            Folders.update(Folders.root(old), id).delete();
             for (File gone : taken) {
                 deleteAll(gone);
             }

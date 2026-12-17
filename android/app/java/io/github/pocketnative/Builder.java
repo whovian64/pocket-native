@@ -7,6 +7,7 @@ import android.app.PendingIntent;
 import android.app.Service;
 import android.content.Intent;
 import android.content.pm.ServiceInfo;
+import android.database.Cursor;
 import android.net.Uri;
 import android.os.IBinder;
 import android.os.Bundle;
@@ -14,6 +15,7 @@ import android.os.ParcelFileDescriptor;
 import android.os.PowerManager;
 import android.os.ResultReceiver;
 import android.os.StatFs;
+import android.provider.DocumentsContract;
 import android.system.ErrnoException;
 import android.system.Os;
 import java.io.BufferedInputStream;
@@ -27,6 +29,8 @@ import java.io.Writer;
 import java.net.HttpURLConnection;
 import java.net.URL;
 import java.util.ArrayList;
+import java.util.List;
+import java.util.Locale;
 import java.security.DigestInputStream;
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
@@ -50,6 +54,8 @@ public final class Builder extends Service {
     private static native String build(String[] paths, int jobs, boolean precache, Builder listener);
     /** the error, or null when it unpacked. */
     private static native String unpack(String from, String to);
+    /** the updates and mods beside games, from a folder listed: see builder.rs. */
+    static native String extras(String[] roms, String[] entries);
 
     static final String LLVM = "18.1.8";
     /** the archive's SHA-256, it being a program the app runs, packed in the app. */
@@ -96,6 +102,7 @@ public final class Builder extends Service {
         File root = new File(intent.getStringExtra("root"));
         File games = Folders.games(root);
         ArrayList<String> roots = intent.getStringArrayListExtra("roots");
+        ArrayList<String> picks = intent.getStringArrayListExtra("extras");
         // without it the phone sleeps with its screen off and the build with it
         PowerManager.WakeLock awake = getSystemService(PowerManager.class).newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "pocketnative:build");
         awake.acquire(12 * 60 * 60 * 1000L);
@@ -127,7 +134,8 @@ public final class Builder extends Service {
                 File own = "file".equals(rom.getScheme()) ? new File(rom.getPath()) : null;
                 String home = roots == null || index >= roots.size() ? "" : roots.get(index);
                 File there = own == null || home.isEmpty() ? null : new File(home);
-                String error = run(rom, name, tools, keys, jobs, there, there != null && there.getUsableSpace() > own.length() + (512L << 20) ? there : root);
+                String picked = picks == null || index >= picks.size() ? null : picks.get(index);
+                String error = run(rom, name, picked, tools, keys, jobs, there, there != null && there.getUsableSpace() > own.length() + (512L << 20) ? there : root);
                 if (error == null) {
                     built++;
                 } else {
@@ -185,7 +193,7 @@ public final class Builder extends Service {
     }
 
     /** a game built onto a root, a game built again from home, the root it is on. */
-    private String run(Uri rom, String name, File tools, String keys, int jobs, File home, File root) {
+    private String run(Uri rom, String name, String picked, File tools, String keys, int jobs, File home, File root) {
         File work = new File(getNoBackupFilesDir(), "build");
         File games = Folders.games(root);
         File out = new File(games, ".building");
@@ -247,7 +255,10 @@ public final class Builder extends Service {
                     }
                 }
             }
-            String[] paths = {game.getPath(), out.getPath(), getFilesDir().getPath(), new File(work, "kit").getPath(), keys == null ? "" : keys, tools.getPath()};
+            // the updates and mods ticked, none ticked too; a game built
+            // again takes the update beside it
+            String extras = picked == null ? "" : takeExtras(picked, work).getPath();
+            String[] paths = {game.getPath(), out.getPath(), getFilesDir().getPath(), new File(work, "kit").getPath(), keys == null ? "" : keys, tools.getPath(), extras};
             String error = build(paths, jobs, precache, this);
             if (error != null) {
                 note(error);
@@ -315,7 +326,95 @@ public final class Builder extends Service {
     private static boolean settle(File kit, File folder, File games) {
         File settled = new File(games, ".built-" + folder.getName());
         Launcher.deleteAll(settled);
-        return Folders.rom(kit, folder.getName()).renameTo(new File(folder, "game.3ds")) && folder.renameTo(settled);
+        String id = folder.getName();
+        File update = Folders.update(kit, id), mods = Folders.mods(kit, id);
+        return Folders.rom(kit, id).renameTo(new File(folder, "game.3ds"))
+                && (!update.isFile() || update.renameTo(new File(folder, "game.update.3ds")))
+                && (!mods.isDirectory() || mods.renameTo(new File(folder, "mods")))
+                && folder.renameTo(settled);
+    }
+
+    /**
+     * the updates and mods ticked for a game copied in from where they were
+     * picked, a mod's folder from where the mod starts in it, and the kit's
+     * list of them.
+     */
+    private File takeExtras(String picked, File work) throws IOException {
+        File dir = new File(work, "extras");
+        Launcher.deleteAll(dir);
+        if (!dir.mkdirs()) {
+            throw new IOException("could not make " + dir);
+        }
+        String[] lines = picked.isEmpty() ? new String[0] : picked.split("\n");
+        StringBuilder list = new StringBuilder();
+        for (int i = 0; i < lines.length; i++) {
+            String[] parts = lines[i].split("\t", -1);
+            if (parts.length < 5) {
+                continue;
+            }
+            show("Copying its updates and mods in", i, lines.length);
+            Uri uri = Uri.parse(parts[2]);
+            String inner = parts[3], shown = "", kind = "";
+            String[] columns = {DocumentsContract.Document.COLUMN_DISPLAY_NAME, DocumentsContract.Document.COLUMN_MIME_TYPE};
+            try (Cursor cursor = getContentResolver().query(uri, columns, null, null, null)) {
+                if (cursor != null && cursor.moveToFirst()) {
+                    shown = cursor.getString(0) == null ? "" : cursor.getString(0);
+                    kind = cursor.getString(1) == null ? "" : cursor.getString(1);
+                }
+            }
+            File to;
+            if (DocumentsContract.Document.MIME_TYPE_DIR.equals(kind)) {
+                to = new File(dir, String.valueOf(i));
+                copyFolder(uri, DocumentsContract.getDocumentId(uri), "", inner.toLowerCase(Locale.ROOT), to);
+                inner = "";
+            } else {
+                to = new File(dir, i + (shown.contains(".") ? shown.substring(shown.lastIndexOf('.')).toLowerCase(Locale.ROOT) : ""));
+                try (InputStream in = getContentResolver().openInputStream(uri)) {
+                    if (in == null) {
+                        throw new IOException("could not open " + parts[4]);
+                    }
+                    Launcher.copyFile(in, to);
+                }
+            }
+            list.append(parts[0]).append('\t').append(parts[1]).append('\t').append(to.getPath()).append('\t').append(inner).append('\t').append(parts[4]).append('\n');
+        }
+        File file = new File(work, "extras.txt");
+        try (OutputStream out = new FileOutputStream(file)) {
+            out.write(list.toString().getBytes(java.nio.charset.StandardCharsets.UTF_8));
+        }
+        return file;
+    }
+
+    /** a picked folder's files from inner on, inner lowercase, into to. */
+    private void copyFolder(Uri tree, String id, String path, String inner, File to) throws IOException {
+        String[] columns = {DocumentsContract.Document.COLUMN_DOCUMENT_ID, DocumentsContract.Document.COLUMN_DISPLAY_NAME, DocumentsContract.Document.COLUMN_MIME_TYPE};
+        List<String[]> found = new ArrayList<>();
+        try (Cursor cursor = getContentResolver().query(DocumentsContract.buildChildDocumentsUriUsingTree(tree, id), columns, null, null, null)) {
+            while (cursor != null && cursor.moveToNext()) {
+                found.add(new String[] {cursor.getString(0), cursor.getString(1), cursor.getString(2)});
+            }
+        }
+        for (String[] child : found) {
+            String name = child[1];
+            if (name == null || name.contains("/") || name.equals(".") || name.equals("..")) {
+                continue;
+            }
+            String here = path + name, lower = here.toLowerCase(Locale.ROOT);
+            if (DocumentsContract.Document.MIME_TYPE_DIR.equals(child[2])) {
+                if ((lower + "/").startsWith(inner) || inner.startsWith(lower + "/")) {
+                    copyFolder(tree, child[0], here + "/", inner, to);
+                }
+            } else if (lower.startsWith(inner)) {
+                File out = new File(to, here.substring(inner.length()));
+                out.getParentFile().mkdirs();
+                try (InputStream in = getContentResolver().openInputStream(DocumentsContract.buildDocumentUriUsingTree(tree, child[0]))) {
+                    if (in == null) {
+                        throw new IOException("could not open " + here);
+                    }
+                    Launcher.copyFile(in, out);
+                }
+            }
+        }
     }
 
     /** the compiler the app came with, unpacked and checked the first time. */
