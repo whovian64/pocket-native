@@ -223,6 +223,11 @@ pub fn found(system: &System) -> Vec<wireless::Found> {
     system.services.uds.link.as_ref().map(|link| link.found()).unwrap_or_default()
 }
 
+/// how this device stands with an Azahar room, none off one.
+pub fn room_status(system: &System) -> Option<String> {
+    system.services.uds.link.as_ref().and_then(|link| link.status())
+}
+
 /// the port local wireless is on, where a host hands its Download Play child out too.
 pub fn port(system: &System) -> Option<u16> {
     system.services.uds.link.as_ref().map(|link| link.port()).filter(|&port| port != 0)
@@ -252,7 +257,7 @@ pub fn configure(system: &mut System, wireless: Option<wireless::Settings>) {
     }
     // names, players and blocks change with the link up, the network kept
     if let (Some(old), Some(new), Some(link)) = (&system.config.wireless, &wireless, &mut system.services.uds.link) {
-        if (old.port, old.mac) == (new.port, new.mac) {
+        if (old.port, old.mac, &old.room) == (new.port, new.mac, &new.room) {
             link.update(new);
             let blocked = new.blocked.clone();
             system.config.wireless = wireless;
@@ -277,13 +282,18 @@ pub(crate) fn open_link(system: &mut System) -> bool {
     }
     let Some(settings) = system.config.wireless.clone() else { return false };
     let mac = settings.mac.unwrap_or_else(wireless::new_mac);
-    match wireless::Lan::open(&settings, mac) {
-        Ok(lan) => {
-            system.services.uds.link = Some(Box::new(lan));
+    let link: std::io::Result<Box<dyn wireless::Link>> = match &settings.room {
+        Some(wireless::Room::Join { address, password }) => crate::room::RoomLink::join(&settings, mac, address, password).map(|room| Box::new(room) as _),
+        Some(wireless::Room::Host { port, password }) => crate::room::RoomLink::host(&settings, mac, *port, password).map(|room| Box::new(room) as _),
+        None => wireless::Lan::open(&settings, mac).map(|lan| Box::new(lan) as _),
+    };
+    match link {
+        Ok(link) => {
+            system.services.uds.link = Some(link);
             true
         }
         Err(error) => {
-            log::warn!("nwm::UDS: no local wireless, the LAN can't be listened on ({error})");
+            log::warn!("nwm::UDS: no local wireless, {} ({error})", if settings.room.is_some() { "no room" } else { "the LAN can't be listened on" });
             system.config.wireless = None;
             false
         }

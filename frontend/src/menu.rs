@@ -10,7 +10,7 @@ use crate::input::{self, Shortcut, A, B, DOWN, FN, LEFT, MAPPED, RIGHT, UP, X};
 use crate::profile::Profile;
 use zakuro_core::services::dlp::{Download, Session};
 use zakuro_core::wireless::{mac_string, parse_mac, Found, Mac};
-use crate::settings::{defaults, Advanced, Aspect, Buttons, Corner, Crashed, Cursor, Dpad, GameSettings, Invert, Key, Layout, Power, Renderer, RightStick, Rotation, Settings, Speed, Stick, Stretch, CRASHED_NOTE};
+use crate::settings::{defaults, Advanced, Aspect, Buttons, Corner, Crashed, Cursor, Dpad, GameSettings, Invert, Key, Layout, Power, Renderer, RightStick, RoomMode, Rotation, Settings, Speed, Stick, Stretch, CRASHED_NOTE};
 
 const PANEL: [u8; 3] = [13, 20, 32];
 const EDGE: [u8; 3] = [40, 110, 210];
@@ -73,6 +73,12 @@ enum Field {
     Leave,
     Accept,
     Identity,
+    /// an Azahar room: joined, opened here or none, its address, its
+    /// password and how it stands.
+    Room,
+    RoomAddress,
+    RoomPassword,
+    RoomStatus,
     Rotation,
     FrameCap,
     FastForward,
@@ -259,7 +265,7 @@ impl Page {
 impl Field {
     /// picked with A rather than changed with left and right.
     fn action(self) -> bool {
-        matches!(self, Field::Resume | Field::SaveState | Field::LoadState | Field::Reset | Field::Quit | Field::Restart | Field::Compatible | Field::Defaults | Field::Back | Field::EditControls | Field::EditLayout | Field::BuiltIn(_) | Field::Filter(_) | Field::AboveFilters | Field::NoFilters | Field::SetDefault | Field::Name | Field::Open(_) | Field::Unmap | Field::Import | Field::NoCheats | Field::Shortcut(_) | Field::Unbind | Field::Add | Field::Adding(_) | Field::NotCode(_) | Field::Save | Field::Edit | Field::ImportDriver | Field::WirelessStatus | Field::Peer(_) | Field::AddPeer | Field::Identity | Field::Found(_) | Field::NoPlayers | Field::Favorite(_) | Field::Blocked(_) | Field::Player | Field::Invite | Field::Favorited | Field::Kick | Field::Block | Field::Session(_) | Field::NoSessions | Field::Joining | Field::Leave)
+        matches!(self, Field::Resume | Field::SaveState | Field::LoadState | Field::Reset | Field::Quit | Field::Restart | Field::Compatible | Field::Defaults | Field::Back | Field::EditControls | Field::EditLayout | Field::BuiltIn(_) | Field::Filter(_) | Field::AboveFilters | Field::NoFilters | Field::SetDefault | Field::Name | Field::Open(_) | Field::Unmap | Field::Import | Field::NoCheats | Field::Shortcut(_) | Field::Unbind | Field::Add | Field::Adding(_) | Field::NotCode(_) | Field::Save | Field::Edit | Field::ImportDriver | Field::WirelessStatus | Field::Peer(_) | Field::AddPeer | Field::Identity | Field::Found(_) | Field::NoPlayers | Field::Favorite(_) | Field::Blocked(_) | Field::Player | Field::Invite | Field::Favorited | Field::Kick | Field::Block | Field::Session(_) | Field::NoSessions | Field::Joining | Field::Leave | Field::RoomAddress | Field::RoomPassword | Field::RoomStatus)
     }
 }
 
@@ -281,6 +287,9 @@ pub enum Action {
     EditName,
     /// a player's address to type.
     AddPlayer,
+    /// a room's address or password to type.
+    RoomAddress,
+    RoomPassword,
     /// cheats to type in.
     TypeCheats,
     /// a player asked to play this game, or sent out of its network.
@@ -475,6 +484,13 @@ fn every(page: Page, profile: &Profile, settings: &Settings) -> Vec<(&'static st
             if !settings.blocked.is_empty() {
                 sections.push(("Blocked", (0..settings.blocked.len()).map(Field::Blocked).collect()));
             }
+            let online = [
+                Some(Field::Room),
+                (settings.room == RoomMode::Join).then_some(Field::RoomAddress),
+                (settings.room != RoomMode::Off).then_some(Field::RoomPassword),
+                (settings.room != RoomMode::Off && settings.local_wireless).then_some(Field::RoomStatus),
+            ];
+            sections.push(("Online", online.into_iter().flatten().collect()));
             sections.push(("Connection", [Field::Port].into_iter().chain(peers).chain([Field::AddPeer, Field::Identity]).collect()));
             sections.push(back);
             sections
@@ -749,6 +765,10 @@ fn label(field: Field, settings: &Settings, game: &GameSettings, profile: &Profi
         Field::Wireless => ("Local wireless", if settings.local_wireless { "On" } else { "Off" }.into()),
         Field::WirelessStatus => ("Status", wireless_status(settings)),
         Field::Port => ("Port", settings.wireless_port.to_string()),
+        Field::Room => ("Room", ["Off", "Join", "Host"][settings.room as usize].into()),
+        Field::RoomAddress => ("Address", if settings.room_address.is_empty() { "None".into() } else { settings.room_address.clone() }),
+        Field::RoomPassword => ("Password", if settings.room_password.is_empty() { "None" } else { "Set" }.into()),
+        Field::RoomStatus => ("Status", WIRELESS.lock().unwrap_or_else(PoisonError::into_inner).online.clone().unwrap_or_else(|| "Off".into())),
         Field::Peer(index) => return (settings.wireless_peers.get(index).cloned().unwrap_or_default(), String::new()),
         Field::Found(index) => {
             let player = WIRELESS.lock().unwrap_or_else(PoisonError::into_inner).found.get(index).cloned();
@@ -935,6 +955,12 @@ fn change(field: Field, by: isize, settings: &mut Settings, game: &mut GameSetti
             }
         }
         Field::Port => settings.wireless_port = (settings.wireless_port as isize + by).clamp(1024, 65528) as u16,
+        Field::Room => {
+            settings.room = step(&[RoomMode::Off, RoomMode::Join, RoomMode::Host], settings.room, by);
+            if settings.room != RoomMode::Off && !settings.local_wireless {
+                change(Field::Wireless, by, settings, game, profile);
+            }
+        }
         Field::Peer(index) if index < settings.wireless_peers.len() => _ = settings.wireless_peers.remove(index),
         Field::Favorited => {
             if let Some(picked) = chosen() {
@@ -1008,7 +1034,7 @@ fn change(field: Field, by: isize, settings: &mut Settings, game: &mut GameSetti
         Field::Import => {
             crate::cheats::lock().import();
         }
-        Field::NoCheats | Field::NoMods | Field::Add | Field::Adding(_) | Field::NotCode(_) | Field::Save | Field::Edit | Field::ImportDriver | Field::WirelessStatus | Field::Peer(_) | Field::AddPeer => {}
+        Field::NoCheats | Field::NoMods | Field::Add | Field::Adding(_) | Field::NotCode(_) | Field::Save | Field::Edit | Field::ImportDriver | Field::WirelessStatus | Field::Peer(_) | Field::AddPeer | Field::RoomAddress | Field::RoomPassword | Field::RoomStatus => {}
         Field::Found(_) | Field::NoPlayers | Field::Favorite(_) | Field::Blocked(_) | Field::Player | Field::Invite | Field::Kick | Field::Session(_) | Field::NoSessions | Field::Joining | Field::Leave | Field::Accept => {}
         Field::Resume | Field::StateSlot | Field::SaveState | Field::LoadState | Field::Reset | Field::Quit | Field::Restart | Field::Back | Field::EditControls | Field::EditLayout | Field::AboveFilters | Field::NoFilters | Field::Name | Field::Open(_) | Field::Layer | Field::Shortcut(_) => {}
     }
@@ -1074,6 +1100,10 @@ fn help(field: Field, profile: &Profile) -> &str {
         Field::Wireless => "Local play with devices on the same network.",
         Field::WirelessStatus => "What local wireless is doing now.",
         Field::Port => "Devices that play together use the same port.",
+        Field::Room => "Play through an Azahar room, joined or hosted here.",
+        Field::RoomAddress => "The room's address, like 192.168.1.20 or host:24872.",
+        Field::RoomPassword => "The room's password, if it has one.",
+        Field::RoomStatus => "What the room connection is doing now.",
         Field::Peer(_) => "A player broadcasts don't reach. A removes it.",
         Field::Found(_) => "Playing now. A to invite, favorite or block.",
         Field::NoPlayers => "Players with multiplayer on show up here.",
@@ -1242,20 +1272,21 @@ fn wrap(canvas: &Canvas, face: usize, text: &str, width: f32) -> Vec<String> {
 
 /// what local wireless is doing and the devices it found, while the menu
 /// is open.
-static WIRELESS: Mutex<Wireless> = Mutex::new(Wireless { activity: zakuro_core::services::uds::Activity::Off, found: Vec::new(), room: Vec::new() });
+static WIRELESS: Mutex<Wireless> = Mutex::new(Wireless { activity: zakuro_core::services::uds::Activity::Off, found: Vec::new(), room: Vec::new(), online: None });
 
 #[derive(PartialEq)]
 struct Wireless {
     activity: zakuro_core::services::uds::Activity,
     found: Vec<Found>,
     room: Vec<Mac>,
+    online: Option<String>,
 }
 
 /// the players nearby, favorites first, and the consoles in this one's
 /// network; true when it changed, for the menu to be drawn again.
-pub fn set_wireless(activity: zakuro_core::services::uds::Activity, mut found: Vec<Found>, room: Vec<Mac>, settings: &Settings) -> bool {
+pub fn set_wireless(activity: zakuro_core::services::uds::Activity, mut found: Vec<Found>, room: Vec<Mac>, online: Option<String>, settings: &Settings) -> bool {
     found.sort_by_key(|player| !settings.favorites.iter().any(|favorite| favorite.id == mac_string(&player.mac)));
-    let now = Wireless { activity, found, room };
+    let now = Wireless { activity, found, room, online };
     let mut wireless = WIRELESS.lock().unwrap_or_else(PoisonError::into_inner);
     let changed = *wireless != now;
     *wireless = now;
@@ -1510,6 +1541,8 @@ impl Menu {
             Field::LoadState => Action::LoadState,
             Field::Name => Action::EditName,
             Field::AddPeer => Action::AddPlayer,
+            Field::RoomAddress => Action::RoomAddress,
+            Field::RoomPassword => Action::RoomPassword,
             Field::Found(index) | Field::Favorite(index) => {
                 let player = match field {
                     Field::Found(_) => WIRELESS.lock().unwrap_or_else(PoisonError::into_inner).found.get(index).map(|player| (player.mac, player.name.clone())),
@@ -2079,7 +2112,7 @@ mod tests {
         let settings = [
             Field::Layout, Field::Aspect, Field::Widescreen, Field::Resolution, Field::Smooth, Field::OwnScreens, Field::SetDefault, Field::SmallCorner, Field::SmallSize, Field::SmallSolid, Field::EditLayout, Field::Stretch, Field::Interpolate, Field::ShowFps, Field::ShowClock, Field::ShowBuilding, Field::ShowSaving, Field::Rotation,
             Field::FrameCap, Field::FastForward, Field::Power, Field::FrameSkip, Field::TouchSpeed, Field::Cursor, Field::Buttons, Field::LeftStick, Field::Dpad, Field::RightStick, Field::ReverseTiltX, Field::ReverseTiltY,
-            Field::TouchControls, Field::EditControls, Field::Language, Field::Region, Field::Name, Field::PlayCoins, Field::Wireless, Field::WirelessStatus, Field::Port, Field::AddPeer, Field::Identity, Field::Amiibo, Field::Renderer, Field::GpuDriver, Field::ImportDriver, Field::Resume, Field::StateSlot, Field::SaveState, Field::LoadState, Field::Reset, Field::Quit, Field::Restart, Field::Compatible, Field::Defaults, Field::Unmap,
+            Field::TouchControls, Field::EditControls, Field::Language, Field::Region, Field::Name, Field::PlayCoins, Field::Wireless, Field::WirelessStatus, Field::Port, Field::AddPeer, Field::Identity, Field::Room, Field::Amiibo, Field::Renderer, Field::GpuDriver, Field::ImportDriver, Field::Resume, Field::StateSlot, Field::SaveState, Field::LoadState, Field::Reset, Field::Quit, Field::Restart, Field::Compatible, Field::Defaults, Field::Unmap,
         ];
         for setting in settings {
             assert_eq!(fields.iter().filter(|&&field| field == setting).count(), 1, "{setting:?}");
@@ -2115,7 +2148,7 @@ mod tests {
     fn a_player_nearby_invited_kept_and_blocked() {
         let (mut settings, mut game, profile) = (Settings { local_wireless: true, ..Settings::default() }, GameSettings::default(), Profile::default());
         let guest = Found { mac: [0x40, 0xF4, 0x07, 1, 2, 3], name: "Guest".into(), game: "Mario Kart 7".into(), address: "100.64.0.5:24880".parse().unwrap(), bars: 2 };
-        set_wireless(zakuro_core::services::uds::Activity::Idle, vec![guest.clone()], Vec::new(), &settings);
+        set_wireless(zakuro_core::services::uds::Activity::Idle, vec![guest.clone()], Vec::new(), None, &settings);
         let at = |menu: &mut Menu, field: Field, settings: &Settings| menu.cursor = fields(menu.page, &profile, settings).iter().position(|&at| at == field).unwrap();
         let mut menu = Menu { page: Page::Multiplayer, ..Menu::default() };
         at(&mut menu, Field::Found(0), &settings);
@@ -2138,7 +2171,7 @@ mod tests {
         press(&mut menu, A, &mut settings, &mut game, &profile);
         press(&mut menu, A, &mut settings, &mut game, &profile);
         assert!(settings.blocked.is_empty());
-        set_wireless(zakuro_core::services::uds::Activity::Off, Vec::new(), Vec::new(), &settings);
+        set_wireless(zakuro_core::services::uds::Activity::Off, Vec::new(), Vec::new(), None, &settings);
     }
 
     /// Download Play's page: a session whose game is built joined, one not

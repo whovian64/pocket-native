@@ -15,6 +15,8 @@ pub mod recompiled;
 pub mod services;
 pub mod state;
 pub mod wireless;
+pub mod enet;
+pub mod room;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};

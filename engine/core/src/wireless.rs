@@ -66,6 +66,10 @@ pub trait Link: Send {
     fn port(&self) -> u16 {
         0
     }
+    /// how it stands with an Azahar room, none on the LAN.
+    fn status(&self) -> Option<String> {
+        None
+    }
 }
 
 /// a device heard from, by its owner's name, with the game it plays and
@@ -111,6 +115,19 @@ pub struct Settings {
     pub game: String,
     /// devices nothing is taken from or sent to.
     pub blocked: Vec<Mac>,
+    /// an Azahar room in place of the LAN.
+    pub room: Option<Room>,
+    /// the game's title ID, which a room lists with its name.
+    pub title: u64,
+}
+
+/// an Azahar room this device joins, or is.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Room {
+    /// a room's address, "host" or "host:port", and its password.
+    Join { address: String, password: String },
+    /// this device the room, on a port.
+    Host { port: u16, password: String },
 }
 
 pub const DEFAULT_PORT: u16 = 24880;
@@ -119,7 +136,7 @@ const PORTS: u16 = 8;
 
 impl Default for Settings {
     fn default() -> Self {
-        Settings { port: DEFAULT_PORT, peers: Vec::new(), mac: None, name: String::new(), game: String::new(), blocked: Vec::new() }
+        Settings { port: DEFAULT_PORT, peers: Vec::new(), mac: None, name: String::new(), game: String::new(), blocked: Vec::new(), room: None, title: 0 }
     }
 }
 

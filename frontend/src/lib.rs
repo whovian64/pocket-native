@@ -56,7 +56,7 @@ use crate::font::{Canvas, Font};
 use crate::input::{Pad, Shortcut, B, FN, START};
 use crate::menu::{Action, Menu, Status};
 use crate::profile::Profile;
-use crate::settings::{Advanced, Cursor, Dpad, GameSettings, Layout, Power, RightStick, Rotation, Settings};
+use crate::settings::{Advanced, Cursor, Dpad, GameSettings, Layout, Power, RightStick, RoomMode, Rotation, Settings};
 
 /// the exit code that asks the launcher to start the game again.
 const RESET: i32 = 3;
@@ -124,9 +124,11 @@ fn tailnet() -> Option<Vec<std::net::IpAddr>> {
 }
 
 /// local wireless from the settings, ZAKURO_WIRELESS=0 or 1 over them, and
-/// ZAKURO_WIRELESS_PORT and ZAKURO_WIRELESS_PEERS for tests. the device's
-/// address is made once and kept with the settings.
-fn wireless(settings: &mut Settings, path: &std::path::Path, game: &str) -> Option<zakuro_core::wireless::Settings> {
+/// ZAKURO_WIRELESS_PORT and ZAKURO_WIRELESS_PEERS for tests, ZAKURO_ROOM
+/// (an address to join), ZAKURO_ROOM_HOST (a port to open one on) and
+/// ZAKURO_ROOM_PASSWORD for a room. the device's address is made once and
+/// kept with the settings.
+fn wireless(settings: &mut Settings, path: &std::path::Path, game: &str, title: u64) -> Option<zakuro_core::wireless::Settings> {
     let on = std::env::var("ZAKURO_WIRELESS").map_or(settings.local_wireless, |value| value != "0") || DOWNLOAD_PLAY.load(std::sync::atomic::Ordering::Relaxed);
     if let Some(wireless) = WIRELESS.get() {
         wireless(on);
@@ -151,6 +153,17 @@ fn wireless(settings: &mut Settings, path: &std::path::Path, game: &str) -> Opti
     // a favorite found again where it was last, on a VPN too
     wireless.parse_peers(&settings.favorites.iter().map(|player| player.address.as_str()).collect::<Vec<_>>().join(","));
     wireless.parse_peers(&std::env::var("ZAKURO_WIRELESS_PEERS").unwrap_or_default());
+    wireless.title = title;
+    let password = std::env::var("ZAKURO_ROOM_PASSWORD").unwrap_or_else(|_| settings.room_password.clone());
+    wireless.room = match (std::env::var("ZAKURO_ROOM").ok(), std::env::var("ZAKURO_ROOM_HOST").ok().and_then(|port| port.parse().ok())) {
+        (_, Some(port)) => Some(zakuro_core::wireless::Room::Host { port, password }),
+        (Some(address), _) => Some(zakuro_core::wireless::Room::Join { address, password }),
+        _ => match settings.room {
+            RoomMode::Join if !settings.room_address.trim().is_empty() => Some(zakuro_core::wireless::Room::Join { address: settings.room_address.trim().to_owned(), password }),
+            RoomMode::Host => Some(zakuro_core::wireless::Room::Host { port: zakuro_core::room::PORT, password }),
+            _ => None,
+        },
+    };
     Some(wireless)
 }
 
@@ -313,7 +326,7 @@ pub fn run(mut args: Vec<String>) {
         // takes it, so that a scripted run meets the same encounters
         clock: std::env::var("ZAKURO_CLOCK").ok().and_then(|v| v.parse().ok()),
         play_coins: settings.play_coins.unwrap_or(zakuro_core::services::fs::FIRST_PLAY_COINS),
-        wireless: wireless(&mut settings, &settings_path, &if download_play { DOWNLOAD_PLAY_NAME.to_owned() } else { game_name(&profile, title_id_of(&path)) }),
+        wireless: wireless(&mut settings, &settings_path, &if download_play { DOWNLOAD_PLAY_NAME.to_owned() } else { game_name(&profile, title_id_of(&path)) }, title_id_of(&path)),
         identity: settings.wireless_mac.as_deref().and_then(zakuro_core::wireless::parse_mac),
         ..Config::default()
     };
@@ -729,6 +742,14 @@ pub fn run(mut args: Vec<String>) {
                             }
                             settings::save(&settings_path, &settings);
                         }
+                        Typing::RoomAddress if button == 1 => {
+                            settings.room_address = text.trim().to_owned();
+                            settings::save(&settings_path, &settings);
+                        }
+                        Typing::RoomPassword if button == 1 => {
+                            settings.room_password = text.clone();
+                            settings::save(&settings_path, &settings);
+                        }
                         Typing::Game => {
                             log::info!("keyboard: answered with button {button}, {} characters", text.chars().count());
                             system.answer_keyboard(&text, button);
@@ -855,7 +876,7 @@ pub fn run(mut args: Vec<String>) {
                     menu_drawn = false;
                 }
                 Action::Resume => {
-                    zakuro_core::services::uds::configure(&mut system, wireless(&mut settings, &settings_path, &title));
+                    zakuro_core::services::uds::configure(&mut system, wireless(&mut settings, &settings_path, &title, title_id));
                     settings::save(&settings_path, &settings);
                     settings.keep_screens(&mut game);
                     settings::save(&game_path, &game);
@@ -921,6 +942,19 @@ pub fn run(mut args: Vec<String>) {
                     (typing, typing_drawn, purpose) = (Some(keyboard::Keyboard::new(request, &keys, !fingers.is_empty())), false, Typing::Player);
                     continue;
                 }
+                Action::RoomAddress | Action::RoomPassword => {
+                    let address = matches!(action, Action::RoomAddress);
+                    let request = zakuro_core::services::keyboard::Request {
+                        hint: if address { "Room address" } else { "Room password" }.into(),
+                        text: if address { settings.room_address.clone() } else { settings.room_password.clone() },
+                        max_length: 64,
+                        buttons: vec!["Cancel".into(), "OK".into()],
+                        valid: if address { zakuro_core::services::keyboard::Valid::NotEmptyNotBlank } else { zakuro_core::services::keyboard::Valid::Anything },
+                        ..Default::default()
+                    };
+                    (typing, typing_drawn, purpose) = (Some(keyboard::Keyboard::new(request, &keys, !fingers.is_empty())), false, if address { Typing::RoomAddress } else { Typing::RoomPassword });
+                    continue;
+                }
                 Action::TypeCheats => {
                     (typing, typing_drawn, purpose) = (Some(cheats_keyboard(cheats::lock().draft(), &keys, !fingers.is_empty())), false, Typing::Cheats);
                     continue;
@@ -980,14 +1014,14 @@ pub fn run(mut args: Vec<String>) {
             if menu.open && wireless_checked.elapsed() >= Duration::from_secs(1) {
                 wireless_checked = Instant::now();
                 zakuro_core::services::uds::listen(&mut system);
-                menu_drawn &= !menu::set_wireless(zakuro_core::services::uds::activity(&system), zakuro_core::services::uds::found(&system), zakuro_core::services::uds::room(&system), &settings);
+                menu_drawn &= !menu::set_wireless(zakuro_core::services::uds::activity(&system), zakuro_core::services::uds::found(&system), zakuro_core::services::uds::room(&system), zakuro_core::services::uds::room_status(&system), &settings);
             }
             // with others in its room the game goes on under the menu, as
             // they would lose it paused
             if menu.open && !download_play && !zakuro_core::services::uds::room(&system).is_empty() {
                 if !menu_drawn || menu_shown.is_none() {
                     let mut canvas = Canvas::new(&font, PANEL);
-                    menu::set_wireless(zakuro_core::services::uds::activity(&system), zakuro_core::services::uds::found(&system), zakuro_core::services::uds::room(&system), &settings);
+                    menu::set_wireless(zakuro_core::services::uds::activity(&system), zakuro_core::services::uds::found(&system), zakuro_core::services::uds::room(&system), zakuro_core::services::uds::room_status(&system), &settings);
                     menu.draw(&mut canvas, &settings, &game, &profile, &title);
                     (menu_shown, menu_drawn) = (Some(Arc::new(canvas.finish())), true);
                 }
@@ -999,7 +1033,7 @@ pub fn run(mut args: Vec<String>) {
                 if !menu_drawn || drawn_controls != menu_controls {
                     if !menu_drawn {
                         let mut canvas = Canvas::new(&font, PANEL);
-                        menu::set_wireless(zakuro_core::services::uds::activity(&system), zakuro_core::services::uds::found(&system), zakuro_core::services::uds::room(&system), &settings);
+                        menu::set_wireless(zakuro_core::services::uds::activity(&system), zakuro_core::services::uds::found(&system), zakuro_core::services::uds::room(&system), zakuro_core::services::uds::room_status(&system), &settings);
                         menu.draw(&mut canvas, &settings, &game, &profile, &title);
                         overlay = Some(Arc::new(canvas.finish()));
                     }
@@ -1596,6 +1630,8 @@ enum Typing {
     Game,
     Name,
     Player,
+    RoomAddress,
+    RoomPassword,
     Cheats,
     CheatName,
 }

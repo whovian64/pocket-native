@@ -218,6 +218,17 @@ pub enum Rotation {
     Off,
 }
 
+/// an Azahar room local play goes through: none, one joined, or one this
+/// device opens.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum RoomMode {
+    #[default]
+    Off,
+    Join,
+    Host,
+}
+
 /// what draws the games, from the next start: OpenGL ES, or Vulkan where
 /// the build has it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -361,6 +372,13 @@ pub struct Settings {
     /// this device's address in local play, made the first time it's on.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub wireless_mac: Option<String>,
+    /// an Azahar room in place of the LAN, its address, "host" or
+    /// "host:port", and its password.
+    pub room: RoomMode,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub room_address: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub room_password: String,
     /// the play coins every game is told once set, each game's own until
     /// then.
     pub play_coins: Option<u16>,
@@ -417,6 +435,9 @@ impl Default for Settings {
             blocked: Vec::new(),
             wireless_port: zakuro_core::wireless::DEFAULT_PORT,
             wireless_mac: None,
+            room: RoomMode::Off,
+            room_address: String::new(),
+            room_password: String::new(),
             play_coins: None,
             renderer: None,
             gpu_driver: None,
