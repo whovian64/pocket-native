@@ -385,7 +385,7 @@ fn analyze(path: &str) {
     let start = std::time::Instant::now();
     let mut analyses: Vec<Analysis> = programs.iter().map(|(_, program)| discover::analyze(program)).collect();
     let missed = sort_hints(&build::hints(title.program_id()), &programs[0].1, &analyses[0]);
-    let (labels, functions) = build::apply_hints(&title, &mut programs, &mut analyses);
+    let (labels, functions) = build::apply_hints(&build::hints(title.program_id()), &mut programs, &mut analyses);
     let elapsed = start.elapsed();
 
     println!("title       {}, {} modules", title.exheader.title, module_count);

@@ -85,7 +85,7 @@ pub fn generate(
     }
 
     let mut analyses: Vec<Analysis> = programs.iter().map(|(_, program)| discover::analyze(program)).collect();
-    let (labels, functions) = apply_hints(&title, &mut programs, &mut analyses);
+    let (labels, functions) = apply_hints(&hints(title.program_id()), &mut programs, &mut analyses);
     if labels + functions > 0 {
         events(Event::Note(format!(
             "of the places Zakuro interpreted, {labels} become ways into functions and {functions} start new ones"
@@ -239,11 +239,11 @@ pub fn build(rom: &Path, options: &Options, events: &(dyn Fn(Event) + Sync)) -> 
 /// which only ever ran code. a place inside a function found already
 /// becomes a way into it, and the rest start functions, found by analyzing
 /// the executable again. says how many of each.
-pub fn apply_hints(title: &Title, programs: &mut [(String, Program)], analyses: &mut [Analysis]) -> (usize, usize) {
+pub fn apply_hints(hints: &[u32], programs: &mut [(String, Program)], analyses: &mut [Analysis]) -> (usize, usize) {
     let Some(index) = programs.iter().position(|(name, _)| name == "executable") else { return (0, 0) };
     let program = &mut programs[index].1;
     let text = program.text.base..program.text.end();
-    let hinted: Vec<u32> = hints(title.program_id()).into_iter().filter(|&address| text.contains(&(address & !1))).collect();
+    let hinted: Vec<u32> = hints.iter().copied().filter(|&address| text.contains(&(address & !1))).collect();
     if hinted.is_empty() {
         return (0, 0);
     }
@@ -266,10 +266,26 @@ pub fn apply_hints(title: &Title, programs: &mut [(String, Program)], analyses: 
         analyses[index] = discover::analyze(program);
     }
     let owners = owners(&analyses[index]);
+    // the instruction after a way in is where the interpreter got to when a
+    // block was more than the budget left, no code missing there: engines
+    // before 0.7.0 wrote those down too, and each build took them in and
+    // split its blocks further
+    let hinted_at: std::collections::HashSet<u32> = hinted.iter().map(|address| address & !1).collect();
+    let stepped = |address: u32, entry: u32, function: &discover::Function| {
+        let (at, thumb) = (address & !1, function.mode == Mode::Thumb);
+        [2, 4].into_iter().filter(|&back| thumb || back == 4).any(|back| {
+            let before = at.wrapping_sub(back);
+            let size = if thumb { program.text.read16(before).map(|half| crate::thumb::decode(half, program.text.read16(before + 2), before).1) } else { Some(4) };
+            size == Some(back) && owners.get(&(before | thumb as u32)) == Some(&entry) && (function.labels.contains(&before) || hinted_at.contains(&before))
+        })
+    };
     let mut labels = 0;
     for address in hinted.iter().filter(|address| !outside.contains(address)) {
-        let Some(entry) = owners.get(address) else { continue };
-        if let Some(function) = analyses[index].functions.get_mut(entry) {
+        let Some(&entry) = owners.get(address) else { continue };
+        if analyses[index].functions.get(&entry).is_some_and(|function| stepped(*address, entry, function)) {
+            continue;
+        }
+        if let Some(function) = analyses[index].functions.get_mut(&entry) {
             labels += function.labels.insert(address & !1) as usize;
         }
     }
@@ -345,6 +361,25 @@ mod tests {
             put(&mut image, 0xC00 + i * 4, word);
         }
         image
+    }
+
+    /// a hint one instruction past a way in, or past another such hint, is
+    /// where the interpreter stepped for want of budget, not missing code.
+    #[test]
+    fn hints_past_ways_in_are_not_taken() {
+        let dir = std::env::temp_dir().join(format!("recomp-build-hints-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let rom = dir.join("game.cxi");
+        // cmp; addeq; add; mov; mov; bx lr
+        std::fs::write(&rom, cxi(&[0xE350_0000, 0x0280_0001, 0xE281_1001, 0xE3A0_2000, 0xE3A0_3000, 0xE12F_FF1E])).unwrap();
+        let title = Title::load(&rom).unwrap();
+        let mut programs = crate::programs(&title).unwrap();
+        let mut analyses: Vec<Analysis> = programs.iter().map(|(_, program)| discover::analyze(program)).collect();
+        assert_eq!(apply_hints(&[0x0010_0004, 0x0010_0008, 0x0010_0010], &mut programs, &mut analyses), (1, 0));
+        let labels = &analyses[0].functions[&0x0010_0000].labels;
+        assert!(labels.contains(&0x0010_0010) && !labels.contains(&0x0010_0004) && !labels.contains(&0x0010_0008));
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     /// the game's code mods on go into the code that is translated, and the
