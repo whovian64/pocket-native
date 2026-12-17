@@ -5362,13 +5362,21 @@ impl Gles {
             memory.read(s.addr, &mut s.shadow);
             (s.dirty, s.checked, s.picture) = (None, false, None);
         }
-        // a fill the GPU does alone, of a whole surface, takes the first or
-        // last rows of a drawing it runs over from it, rather than the
-        // drawing going to memory first: Smash clears a 256x320 buffer over
-        // its top picture's first 160 rows each frame after a Final Smash
-        if crate::fast_with(crate::speedup::CLEARS) && self.surfaces.iter().any(|s| s.addr == addr && s.size() == len && s.kind.bytes().is_multiple_of(width)) {
-            partial.retain(|&index| !self.fill_takes_rows(index, addr, end));
-        }
+        // a fill takes the first or last rows of a drawing it runs over from
+        // it, rather than the drawing going to memory first: Smash clears a
+        // 256x320 buffer over its top picture's first 160 rows each frame
+        // after a Final Smash. one memory gets leaves those rows to go up
+        // from it, even where memory held the same before, as Federation
+        // Force clears its bottom screen over its top picture
+        let gpu_only = crate::fast_with(crate::speedup::CLEARS) && self.surfaces.iter().find(|s| s.addr == addr && s.size() == len).is_some_and(|s| s.kind.bytes().is_multiple_of(width));
+        partial.retain(|&index| {
+            let took = self.fill_takes_rows(index, addr, end);
+            if took && !gpu_only {
+                let s = &mut self.surfaces[index];
+                (s.stale, s.checked, s.shadow) = (true, false, Vec::new());
+            }
+            !took
+        });
         if !partial.is_empty() {
             self.write_back(memory, partial)?;
         }
@@ -7915,6 +7923,37 @@ mod tests {
             assert_eq!(&memory.0[at + skip as usize..at + tile_row as usize], &memory.0[strip..strip + line as usize], "strip, row of tiles {row}");
             assert!(memory.0[at..at + skip as usize].chunks(4).all(|p| p == [1, 2, 3, 4]), "drawing, row of tiles {row}");
         }
+    }
+
+    #[test]
+    fn a_fill_in_memory_over_a_drawings_first_rows_takes_only_those() {
+        let mut gles = match Gles::new() {
+            Ok(gles) => gles,
+            Err(error) => {
+                eprintln!("no OpenGL ES here, skipped: {error}");
+                return;
+            }
+        };
+        // Federation Force fills from below a 32x128 drawing into its first
+        // half, with what memory held there already
+        let (target, width, height) = (0x1000u32, 32u32, 64u32);
+        let half = width * 4 * height / 2;
+        let mut memory = Flat(vec![0; 0x8000]);
+        let index = gles.surface_rows(&mut memory, target, (width, height), Kind::Color(ColorFormat::Rgba8), true, None).unwrap();
+        gles.current().unwrap();
+        gles.clear(index, &[1, 2, 3, 4]).unwrap();
+        gles.surfaces[index].drew((0, height));
+        let (start, end) = (target - 0x800, target + half);
+        gles.before_fill(&mut memory, start, end - start, 4).unwrap();
+        assert_eq!(gles.surfaces[index].dirty, Some((height / 2, height)), "the drawing was read back");
+        memory.0[start as usize..end as usize].fill(0);
+        crate::journal::note(start, end - start);
+        gles.filled(start, &memory.0[start as usize..end as usize].to_vec()).unwrap();
+        assert_eq!(gles.surface_rows(&mut memory, target, (width, height), Kind::Color(ColorFormat::Rgba8), true, None).unwrap(), index);
+        gles.surfaces[index].drew((0, height));
+        gles.flush(&mut memory).unwrap();
+        assert!(memory.0[target as usize..(target + half) as usize].iter().all(|&b| b == 0), "the fill");
+        assert!(memory.0[(target + half) as usize..(target + 2 * half) as usize].chunks(4).all(|p| p == [1, 2, 3, 4]), "the drawing");
     }
 
     #[test]
