@@ -143,16 +143,21 @@ if [ ${#roms[@]} -gt 0 ]; then
     user=(--user "$(id -u):$(id -g)")
     [ "$(basename "$engine")" = podman ] && user=(--userns=keep-id)
 fi
-[ ${#roms[@]} -gt 0 ] && [ -s "${PN_EXTRAS:-}" ] && echo "== updates and mods are left out of container builds"
 for rom in ${roms[@]+"${roms[@]}"}; do
     mounts=(-v "$repo:/src:ro,Z" -v "$out/.work:/work" -v "$out:/out" -v "$(dirname "$rom"):/rom:ro,Z")
+    # the picks as the container sees them, the game's folder at /rom
+    picks=()
+    if [ -n "${PN_EXTRAS:-}" ] && [ -f "$PN_EXTRAS" ]; then
+        awk -F'\t' -v OFS='\t' -v d="$(dirname "$rom")/" 'index($3, d) == 1 { $3 = "/rom/" substr($3, length(d) + 1) } 1' "$PN_EXTRAS" > "$out/.work/extras-container.txt"
+        picks=(-e PN_EXTRAS=/out/.work/extras-container.txt)
+    fi
     args=("/rom/$(basename "$rom")")
     keys_for "$rom"
     if [ -n "$rom_keys" ]; then
         mounts+=(-v "$(dirname "$rom_keys"):/keys:ro")
         args+=("/keys/$(basename "$rom_keys")")
     fi
-    "$engine" run --rm ${platform[@]+"${platform[@]}"} "${user[@]}" "${mounts[@]}" -e CARGO_HOME=/work/cargo -e CARGO_TARGET_DIR=/work/target -e HOME=/work -e PN_PRECACHE="${PN_PRECACHE:-}" -e PN_GAME_ONLY="${PN_GAME_ONLY:-}" \
+    "$engine" run --rm ${platform[@]+"${platform[@]}"} "${user[@]}" "${mounts[@]}" -e CARGO_HOME=/work/cargo -e CARGO_TARGET_DIR=/work/target -e HOME=/work -e PN_PRECACHE="${PN_PRECACHE:-}" -e PN_GAME_ONLY="${PN_GAME_ONLY:-}" ${picks[@]+"${picks[@]}"} \
         "$image" bash /src/scripts/container/inside.sh "${args[@]}" || failed+=("$rom")
 done
 bash "$repo/scripts/update.sh" --check || true

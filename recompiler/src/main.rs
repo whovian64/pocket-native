@@ -19,7 +19,7 @@ use recomp3ds::{abi, codegen, image, imported, module_files, static_module, veri
 
 const USAGE: &str = "\
 usage, 3dsrecomp analyze <rom>
-       3dsrecomp build <rom> [<dir>] [--overrides <file or dir>] [--mods <Pocket Native folder>]
+       3dsrecomp build <rom> [<dir>] [--overrides <file or dir>] [--mods <Pocket Native folder>] [--update <decrypted update>]
        3dsrecomp port <rom> <dir> [--overrides <file or dir>] [--name <name>] [--zakuro <checkout>]
        3dsrecomp verify <rom> <library> [count]
        3dsrecomp shaders <rom> [<dir> [precache [<title list> [<other titles' lists>...]]]]
@@ -29,6 +29,7 @@ usage, 3dsrecomp analyze <rom>
        3dsrecomp kit <rom> <out> [--kit <dir>] [--work <dir>] [--keys <aes_keys.txt>] [--precache] [--game-only] [--extras <file>] [--prepare | --finish]
        3dsrecomp migrate <out>
        3dsrecomp extras <rom>...
+       3dsrecomp take <rom> <title id> <out> [--work <dir>] [--keys <aes_keys.txt>] [--extras <file>]
 
 build without a dir works in the cache and installs the library where
 Zakuro finds it on its own, --mods puts the title's code mods and code
@@ -66,6 +67,8 @@ struct Options {
     keys: Option<PathBuf>,
     /// the updates and mods picked, as the kit's window writes them.
     extras: Option<PathBuf>,
+    /// the game's update, decrypted, for build to build its code.
+    update: Option<PathBuf>,
 }
 
 fn main() {
@@ -92,6 +95,7 @@ fn main() {
             "--finish" => options.step = Some("finish"),
             "--keys" => options.keys = Some(value().into()),
             "--extras" => options.extras = Some(value().into()),
+            "--update" => options.update = Some(value().into()),
             other if other.starts_with("--") => {
                 eprintln!("unknown option {other}\n{USAGE}");
                 exit(2);
@@ -127,6 +131,19 @@ fn main() {
             }
         }
         ["migrate", out] => kit::migrate(Path::new(out), &|line| println!("{line}")),
+        ["take", rom, id, out] => {
+            let picked = picked(&options);
+            let work = options.work.clone().unwrap_or_else(|| build::cache_dir(0).with_file_name("kit"));
+            let kit = kit::Kit { rom: Path::new(rom), out: Path::new(out), kit: Path::new("."), work: &work, precache: false, keys: options.keys.as_deref(), game_only: true, fetch: None, extras: picked.as_deref() };
+            match kit::take(&kit, id, &|line| println!("{line}")) {
+                Ok(Some(update)) => println!("update\t{}", update.display()),
+                Ok(None) => {}
+                Err(error) => {
+                    eprintln!("{error}");
+                    exit(1);
+                }
+            }
+        }
         ["extras", ref roms @ ..] if !roms.is_empty() => {
             let games: Vec<(u64, PathBuf)> = roms.iter().filter_map(|rom| Some((zakuro_fs::extras::title_of(Path::new(rom))?.0, PathBuf::from(rom)))).collect();
             for extra in zakuro_fs::extras::scan(&games) {
@@ -135,15 +152,9 @@ fn main() {
             }
         }
         ["kit", rom, out] => {
+            let picked = picked(&options);
             let kit_dir = options.kit.unwrap_or_else(|| PathBuf::from("."));
             let work = options.work.unwrap_or_else(|| build::cache_dir(0).with_file_name("kit"));
-            let picked = match &options.extras {
-                Some(path) => Some(std::fs::read_to_string(path).map(|text| zakuro_fs::extras::from_lines(&text)).unwrap_or_else(|error| {
-                    eprintln!("{}, {error}", path.display());
-                    exit(1);
-                })),
-                None => None,
-            };
             let kit = kit::Kit { rom: Path::new(rom), out: Path::new(out), kit: &kit_dir, work: &work, precache: options.precache, keys: options.keys.as_deref(), game_only: options.game_only, fetch: None, extras: picked.as_deref() };
             let done = match options.step {
                 Some("prepare") => kit::prepare(&kit, &print_event).and_then(|prepared| write_plan(&prepared, &work)),
@@ -186,9 +197,18 @@ fn load(path: &str) -> (Title, Vec<(String, Program)>) {
 
 /// builds the library in dir, or when there is none in the cache, and then
 /// installs it where hosts look for it.
+/// the updates and mods --extras picked.
+fn picked(options: &Options) -> Option<Vec<zakuro_fs::extras::Extra>> {
+    let path = options.extras.as_ref()?;
+    Some(std::fs::read_to_string(path).map(|text| zakuro_fs::extras::from_lines(&text)).unwrap_or_else(|error| {
+        eprintln!("{}, {error}", path.display());
+        exit(1);
+    }))
+}
+
 fn build(path: &str, given: Option<&Path>, options: &Options) {
     let folders = options.mods.clone().map(recomp3ds::abi::folders::Folders::new);
-    let build_options = build::Options { dir: given, overrides: options.overrides.as_deref(), mods: folders.as_ref(), cancel: None };
+    let build_options = build::Options { dir: given, overrides: options.overrides.as_deref(), mods: folders.as_ref(), cancel: None, update: options.update.as_deref() };
     if let Err(error) = build::build(Path::new(path), &build_options, &print_event) {
         eprintln!("{error}");
         exit(1);

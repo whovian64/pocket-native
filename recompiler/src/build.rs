@@ -37,6 +37,8 @@ pub struct Options<'a> {
     pub mods: Option<&'a abi::folders::Folders>,
     /// set from elsewhere to stop it.
     pub cancel: Option<&'a AtomicBool>,
+    /// the game's update, decrypted, whose code it builds.
+    pub update: Option<&'a Path>,
 }
 
 /// the title's code written as C.
@@ -207,7 +209,7 @@ pub fn build(rom: &Path, options: &Options, events: &(dyn Fn(Event) + Sync)) -> 
     compile::check()?;
     let stopped = || options.cancel.is_some_and(|cancel| cancel.load(Ordering::Relaxed));
     let pick = |title: &Title| options.dir.map(Path::to_owned).unwrap_or_else(|| cache_dir(title.program_id()));
-    let generated = generate(rom, pick, options.overrides, options.mods, None, events)?;
+    let generated = generate(rom, pick, options.overrides, options.mods, options.update, events)?;
     if stopped() {
         return Err("stopped".to_owned());
     }

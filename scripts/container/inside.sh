@@ -68,6 +68,10 @@ case "$id" in 00040001*) ;; *) "$CARGO_TARGET_DIR/release/3dsrecomp" child "$gam
 if [ -z "${PN_GAME_ONLY:-}" ]; then
     cargo build --release --locked --target aarch64-unknown-linux-gnu -p pocket-native
 fi
+# the updates and mods picked, else the ones beside the game that start
+# ticked: the mods put in, the update decrypted for its code
+rm -rf /work/update
+update=$("$CARGO_TARGET_DIR/release/3dsrecomp" take "$1" "$id" /out --work /work ${keys:+--keys "$keys"} ${PN_EXTRAS:+--extras "$PN_EXTRAS"} | tee /dev/stderr | sed -n 's/^update\t//p')
 
 echo "== recompiling the game for the handheld"
 # where the handheld had to interpret, which it writes beside the game on
@@ -82,7 +86,7 @@ fi
 overrides=()
 [ -d "titles/$id/overrides" ] && overrides=(--overrides "titles/$id/overrides")
 # the game's code mods and code cheats on go into its code
-RECOMP_CFLAGS=-DRECOMP_FASTMEM RECOMP_A64=1 CC=aarch64-linux-gnu-gcc-8 "$CARGO_TARGET_DIR/release/3dsrecomp" build "$game" "/work/recomp/$id" "${overrides[@]}" --mods "$top"
+RECOMP_CFLAGS=-DRECOMP_FASTMEM RECOMP_A64=1 CC=aarch64-linux-gnu-gcc-8 "$CARGO_TARGET_DIR/release/3dsrecomp" build "$game" "/work/recomp/$id" "${overrides[@]}" --mods "$top" ${update:+--update "$update"}
 
 echo "== finding the game's shaders"
 rm -rf /work/vertex
@@ -181,12 +185,20 @@ else
     head -c "$size" "$game" > "$target.part"
     mv "$target.part" "$target"
 fi
+# its update beside it, which the engine lays over it, gone with a build
+# without one
+if [ -n "$update" ]; then
+    cp "$update" "$top/roms/$id.update.3ds.part"
+    mv "$top/roms/$id.update.3ds.part" "$top/roms/$id.update.3ds"
+else
+    rm -f "$top/roms/$id.update.3ds"
+fi
 # its HOME Menu icon, name, 3D banner and jingle, for frontends
 python3 tools/banner.py "$game" "$folder" || echo "== no icon or banner taken from the game"
 rm -rf "${folder:?}/vertex"
 [ -f /work/vertex/vertex.txt ] && mkdir -p "$folder/vertex" && cp /work/vertex/vertex.txt /work/vertex/*.pica "$folder/vertex/"
 [ -f /work/vertex/precache.txt ] && [ -d "$folder/vertex" ] && cp /work/vertex/precache.txt "$folder/vertex/"
-rm -rf /work/game.* "/work/recomp/${id:?}"
+rm -rf /work/game.* "/work/recomp/${id:?}" /work/update
 # named as its profile, else its HOME Menu name, as kit.rs names it: FAT
 # cards and Windows take no colons and a few other characters in a name, and
 # a frontend's quoting trips on others

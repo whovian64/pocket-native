@@ -248,6 +248,13 @@ pub fn prepare(kit: &Kit, events: &(dyn Fn(Event) + Sync)) -> Result<Prepared, S
     Ok(prepared)
 }
 
+/// the updates and mods step alone, for the container's build, which does
+/// the rest itself: the update decrypted, when there is one.
+pub fn take(kit: &Kit, id: &str, say: &dyn Fn(String)) -> Result<Option<PathBuf>, String> {
+    let keys = kit.keys.map(decrypt::load_keys).transpose()?;
+    extras(kit, id, &kit.folders(), keys.as_ref(), say)
+}
+
 /// the game's update and mods picked, or without a pick the ones beside
 /// its ROM that start ticked: the mods put in its mods folder, on, and the
 /// update decrypted for the build, the newest of them.
