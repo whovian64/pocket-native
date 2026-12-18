@@ -21,6 +21,14 @@ pub(super) fn manifest_path() -> Option<std::path::PathBuf> {
     Some(cache_dir()?.join("gles").join("programs.txt"))
 }
 
+/// the pipelines a run made through Vulkan, kept beside the manifest for
+/// the next start to make before the game draws
+pub(super) const PIPELINES_HEADER: &str = "zakuro-vk-pipelines 1";
+
+pub(super) fn pipelines_path() -> Option<std::path::PathBuf> {
+    manifest_path().map(|path| path.with_file_name("pipelines.txt"))
+}
+
 pub(super) fn cache_dir() -> Option<std::path::PathBuf> {
     let var = |name: &str| std::env::var_os(name).filter(|value| !value.is_empty()).map(std::path::PathBuf::from);
     let dir = var("XDG_CACHE_HOME").or_else(|| var("HOME").map(|home| home.join(".cache")))?;
@@ -114,11 +122,14 @@ pub(super) static PREPARING: std::sync::atomic::AtomicUsize = std::sync::atomic:
 /// them out a few at a time, for the start to show how far along it is.
 pub(super) static PRECACHE_LEFT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
+/// the pipelines an earlier run kept that the start has still to make.
+pub(super) static PIPELINES_LEFT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
 /// the programs the start has to build and how many of them are still to
 /// come, for the frontend to show before the game starts.
 pub fn preparing() -> (usize, usize) {
     let total = PREPARING.load(std::sync::atomic::Ordering::Relaxed);
-    let left = BUILDING.load(std::sync::atomic::Ordering::Relaxed) + PRECACHE_LEFT.load(std::sync::atomic::Ordering::Relaxed);
+    let left = BUILDING.load(std::sync::atomic::Ordering::Relaxed) + PRECACHE_LEFT.load(std::sync::atomic::Ordering::Relaxed) + PIPELINES_LEFT.load(std::sync::atomic::Ordering::Relaxed);
     (total, left.min(total))
 }
 

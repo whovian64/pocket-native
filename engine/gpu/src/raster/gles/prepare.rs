@@ -75,6 +75,7 @@ impl Gles {
         if text.lines().next() != Some(MANIFEST_HEADER) {
             log::info!("{} is from another version, starting it over", path.display());
             let _ = std::fs::remove_file(&path);
+            let _ = pipelines_path().map(std::fs::remove_file);
             let _ = vertex_path(&path, 0).parent().map(std::fs::remove_dir_all);
             return;
         }
@@ -90,6 +91,15 @@ impl Gles {
         // a program built again after it was let go was written in again by
         // earlier versions: the list is kept with each program once
         let (mut kept, mut repeated, mut capped) = (vec![MANIFEST_HEADER], 0, false);
+        // the pipelines an earlier run made through Vulkan, by their program's line
+        let pipelines = if vulkan() { pipelines_path().and_then(|path| std::fs::read_to_string(path).ok()).filter(|text| text.lines().next() == Some(PIPELINES_HEADER)) } else { None };
+        let mut by_line: HashMap<u64, Vec<&str>> = HashMap::new();
+        for pipeline in pipelines.iter().flat_map(|text| text.lines().skip(1)) {
+            if let Some(name) = pipeline.split_once('\t').and_then(|(_, name)| u64::from_str_radix(name, 16).ok()) {
+                by_line.entry(name).or_default().push(pipeline);
+            }
+        }
+        let mut waiting = Vec::new();
         for line in text.lines().skip(1) {
             // past the driver's cap the rest build as they're drawn, or on a
             // Panfrost short of memory now, saved and let go of
@@ -151,6 +161,19 @@ impl Gles {
                 Err(error) => log::warn!("could not prepare a shader from {}, {error}", path.display()),
             }
             programs += began.elapsed();
+            if vulkan() {
+                let (key, name) = ((constants, writes_depth, lighting, vertex), fnv(&[line]));
+                waiting.extend(by_line.remove(&name).into_iter().flatten().map(|pipeline| (key.clone(), pipeline.to_owned())));
+                self.lines.insert(key, name);
+            }
+        }
+        #[cfg(feature = "vulkan")]
+        if let Some(text) = &pipelines {
+            self.worker.run_keeping(|| vk(|vk| vk.kept_before(text.lines().skip(1))));
+            if !waiting.is_empty() {
+                PIPELINES_LEFT.store(waiting.len(), std::sync::atomic::Ordering::Relaxed);
+                self.kept_pipelines = Some((waiting, 0, std::time::Instant::now()));
+            }
         }
         (self.preloading, self.precaching) = (false, false);
         if repeated > 0 {
@@ -230,6 +253,45 @@ impl Gles {
         let precache = Precache::new(dir, &text, &vertices, stamp);
         PRECACHE_LEFT.store(precache.lines.len(), std::sync::atomic::Ordering::Relaxed);
         self.precache = Some(precache);
+    }
+
+    /// makes the pipelines an earlier run kept for a while, each once its
+    /// program is translated, so the game's first draws with them don't
+    /// wait on the driver. a skip, or the game drawing, leaves the rest for
+    /// its draws.
+    #[cfg(feature = "vulkan")]
+    pub(super) fn make_kept_pipelines(&mut self, budget: std::time::Duration) {
+        let Some((mut waiting, mut made, started)) = self.kept_pipelines.take() else { return };
+        let left = |waiting: &Vec<(ProgramKey, String)>| PIPELINES_LEFT.store(waiting.len(), std::sync::atomic::Ordering::Relaxed);
+        if SKIP.load(std::sync::atomic::Ordering::Relaxed) || self.pictures > 0 {
+            log::info!("{made} kept pipelines made, {} left for the game's draws", waiting.len());
+            PIPELINES_LEFT.store(0, std::sync::atomic::Ordering::Relaxed);
+            return;
+        }
+        let began = std::time::Instant::now();
+        self.take_compiled(false);
+        let mut at = 0;
+        while at < waiting.len() && began.elapsed() < budget {
+            if self.compiler.as_ref().is_some_and(|compiler| compiler.pending.contains(&waiting[at].0)) {
+                at += 1;
+                continue;
+            }
+            let (key, pipeline) = waiting.swap_remove(at);
+            let program = match self.program(&key.0, key.1, &key.2, key.3, true, None) {
+                Ok(Some(program)) => program,
+                _ => continue,
+            };
+            match self.worker.run_keeping(|| vk(|vk| vk.make_kept(program, &pipeline))) {
+                Ok(()) => made += 1,
+                Err(error) => log::warn!("could not make a kept pipeline, {error}"),
+            }
+        }
+        left(&waiting);
+        if waiting.is_empty() {
+            log::info!("{made} kept pipelines made in {:.1} s", started.elapsed().as_secs_f64());
+            return;
+        }
+        self.kept_pipelines = Some((waiting, made, started));
     }
 
     /// hands out the precache list's lines for a while, each one of the

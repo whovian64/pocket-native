@@ -2703,6 +2703,13 @@ pub struct Gles {
     precache_stamp: Option<std::path::PathBuf>,
     /// the list's lines still to hand out, a few each time the screens go up.
     precache: Option<Precache>,
+    /// a hash of the manifest's line of each program a start prepared,
+    /// through Vulkan.
+    lines: rustc_hash::FxHashMap<ProgramKey, u64>,
+    /// the pipelines an earlier run kept, each with its program, still to
+    /// make before the game draws, how many were made, and since when.
+    #[cfg(feature = "vulkan")]
+    kept_pipelines: Option<(Vec<(ProgramKey, String)>, usize, std::time::Instant)>,
     /// the console's resolution times this over 4 is what the surfaces are
     /// drawn at, 4 native.
     quarters: u32,
@@ -2885,6 +2892,9 @@ impl Gles {
                 precached: HashMap::new(),
                 precache_stamp: None,
                 precache: None,
+                lines: Default::default(),
+                #[cfg(feature = "vulkan")]
+                kept_pipelines: None,
                 quarters: 4,
                 set_quarters: 4,
                 largest,
@@ -2895,7 +2905,7 @@ impl Gles {
             gles.preload_precache();
             gles.preload_vertex_list();
             gles.prepare_stand_ins();
-            PREPARING.store(compiling() + PRECACHE_LEFT.load(std::sync::atomic::Ordering::Relaxed), std::sync::atomic::Ordering::Relaxed);
+            PREPARING.store(compiling() + PRECACHE_LEFT.load(std::sync::atomic::Ordering::Relaxed) + PIPELINES_LEFT.load(std::sync::atomic::Ordering::Relaxed), std::sync::atomic::Ordering::Relaxed);
             Ok(gles)
         }
     }
@@ -4566,7 +4576,11 @@ impl Gles {
             this.spirv_ready.remove(&key);
             this.programs.insert(key.clone(), program);
             this.fingerprints.1.insert(program, fingerprint);
-            this.note_program(&key);
+            let _name = this.note_program(&key);
+            #[cfg(feature = "vulkan")]
+            if let Some(name) = this.lines.get(&key).copied().or(_name).filter(|_| vulkan()) {
+                vk(|vk| vk.name_program(program, name));
+            }
             this.cap_programs(&key);
             Ok(Some(program))
         };
@@ -4689,22 +4703,23 @@ impl Gles {
 
     /// writes a new program the title used into the manifest, for the next
     /// run to prepare at startup.
-    fn note_program(&mut self, key: &ProgramKey) {
-        let Some(inputs) = self.inputs.remove(key) else { return };
-        if self.preloading || key.0[29] != 0 || !self.noted.insert(key.clone()) {
-            return;
+    fn note_program(&mut self, key: &ProgramKey) -> Option<u64> {
+        let inputs = self.inputs.remove(key)?;
+        if key.0[29] != 0 {
+            return None;
         }
-        let vertex = key.3;
-        let Some(path) = manifest_path() else { return };
-        let vertex = match vertex {
+        let new = !self.preloading && self.noted.insert(key.clone());
+        let vertex = match key.3 {
             0 => "0".to_owned(),
             hash => {
-                let Some(((fingerprint, entry, semantics), uploaded, switches)) = self.vertex_inputs.get(&hash) else { return };
+                let ((fingerprint, entry, semantics), uploaded, switches) = self.vertex_inputs.get(&hash)?;
                 let fields = [*fingerprint, *entry as u64].into_iter().chain(semantics.iter().map(|&value| value as u64)).chain(*uploaded).map(|value| format!("{value:x}"));
                 fields.chain(switches.map(|switches| format!("s{switches:x}"))).collect::<Vec<_>>().join(":")
             }
         };
         let line = format!("{vertex} {inputs}");
+        let path = manifest_path().filter(|_| new);
+        let Some(path) = path else { return Some(fnv(&[&line])) };
         let written = path.parent().map_or(Ok(()), std::fs::create_dir_all).and_then(|()| {
             use std::io::Write;
             let new = !path.exists();
@@ -4718,6 +4733,7 @@ impl Gles {
         if let Err(error) = written {
             log::warn!("could not add a shader to {}, {error}", path.display());
         }
+        Some(fnv(&[&line]))
     }
 
     fn framebuffer(&mut self, color: Option<usize>, depth: Option<usize>) -> Result<glow::Framebuffer, String> {
@@ -5718,6 +5734,10 @@ impl Gles {
     pub(crate) fn present(&mut self, shown: [Option<(crate::PanelImage, [i32; 4])>; 2], cursor: Option<(i32, i32)>, overlays: Vec<Arc<crate::Overlay>>, smooth: bool, interpolate: Option<crate::Timing>, frames: u32) {
         if self.precache.is_some() {
             self.precache_some(std::time::Duration::from_millis(100));
+        }
+        #[cfg(feature = "vulkan")]
+        if self.kept_pipelines.is_some() {
+            self.make_kept_pipelines(std::time::Duration::from_millis(100));
         }
         let mut parts = Vec::new();
         for (index, item) in shown.into_iter().enumerate() {
