@@ -119,6 +119,9 @@ pub fn child_of(game: &Path, work: &Path, keys: Option<&Keys>) -> Result<Option<
     std::fs::write(&packed, cia).map_err(|e| format!("{}, {e}", packed.display()))?;
     let decrypted = decrypt::decrypt(&packed, &child, keys);
     let _ = std::fs::remove_file(&packed);
+    if decrypted.is_err() {
+        let _ = std::fs::remove_file(&child);
+    }
     decrypted.map(|()| Some(child))
 }
 
