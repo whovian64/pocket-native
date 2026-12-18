@@ -3846,9 +3846,12 @@ impl Gles {
         if *CPU.get_or_init(cpu) {
             return Ok(false);
         }
-        // above the console's resolution these stay with the CPU for now
-        if size == 0 || self.scaled() {
+        if size == 0 {
             return Ok(false);
+        }
+        // above the console's resolution these stay with the CPU for now
+        if self.scaled() {
+            return self.texture_copy_depth_tiles(memory, input, output, size, input_lines, output_lines);
         }
         let Some((addr, width, column, copy, output_width, format)) = self.surfaces.iter().find_map(|s| {
             let Kind::Color(format) = s.kind else { return None };
@@ -3888,6 +3891,9 @@ impl Gles {
             };
             Some((s.addr + row / 8 * tile_row, s.width, column, (line / bpp / 8, size / line * 8), output_width, format))
         }) else {
+            if self.texture_copy_depth_tiles(memory, input, output, size, input_lines, output_lines)? {
+                return Ok(true);
+            }
             return Ok(self.copy_into_drawing(memory, input, output, size, input_lines, output_lines));
         };
         let transfer = Transfer {
@@ -3907,6 +3913,72 @@ impl Gles {
             column,
         };
         self.display_transfer_on_gpu(memory, &transfer)
+    }
+
+    /// a few tiles of a drawn depth buffer copied out, as MK7 looks at the
+    /// depth where the sun is for its lens flare: only those tiles read back,
+    /// not the whole buffer.
+    fn texture_copy_depth_tiles<M: GpuMemory>(&mut self, memory: &mut M, input: u32, output: u32, size: u32, input_lines: (u32, u32), output_lines: (u32, u32)) -> Result<bool, String> {
+        let contiguous = |lines: (u32, u32)| lines.0 == 0 || lines.1 == 0;
+        if vulkan() || size == 0 || size > 4096 || !contiguous(input_lines) || !contiguous(output_lines) || self.surfaces.iter().any(|s| s.dirty_overlaps(output, size)) {
+            return Ok(false);
+        }
+        let Some((index, sample, tile, tiles, col, row)) = self.surfaces.iter().enumerate().find_map(|(index, s)| {
+            let Kind::Depth(sample) = s.kind else { return None };
+            if !s.tiled || s.width % 8 != 0 || s.height % 8 != 0 {
+                return None;
+            }
+            let (first, last) = s.dirty?;
+            let (tile, tile_row) = (64 * sample, 8 * s.row_bytes());
+            let offset = input.checked_sub(s.addr)?;
+            if offset + size > s.size() || !offset.is_multiple_of(tile) || !size.is_multiple_of(tile) || offset % tile_row + size > tile_row {
+                return None;
+            }
+            let row = offset / tile_row * 8;
+            if row < first || row + 8 > last {
+                return None;
+            }
+            let at = offset as usize..(offset + size) as usize;
+            if s.shadow.len() == s.size() as usize && memory.slice(input, size as usize).is_some_and(|now| now != &s.shadow[at]) {
+                return None;
+            }
+            Some((index, sample, tile, size / tile, offset % tile_row / tile * 8, row))
+        }) else {
+            return Ok(false);
+        };
+        if !self.worker.here() {
+            let worker = self.worker.clone();
+            return worker.run(|| self.texture_copy_depth_tiles(memory, input, output, size, input_lines, output_lines));
+        }
+        let _timed = timed(4);
+        self.current()?;
+        let (width, gl_y) = (tiles * 8, self.surfaces[index].height - (row + 8));
+        // SAFETY: on the GL thread
+        let native = if self.scaled() { Some(unsafe { self.through_native(index, false, &[(0, self.surfaces[index].height)])? }.0) } else { None };
+        let mut data = vec![0u8; (width * 8 * 4) as usize];
+        self.read_depth(index, native, (col as i32, gl_y as i32, width as i32, 8), &mut data)?;
+        let mut bytes = vec![0u8; size as usize];
+        for t in 0..tiles {
+            for y in 0..8 {
+                for x in 0..8 {
+                    let at = (((7 - y) * width + t * 8 + x) * 4) as usize;
+                    let out = (t * tile + morton_offset(x, y, 8, sample)) as usize;
+                    let d24 = u32::from_le_bytes([data[at], data[at + 1], data[at + 2], 0]);
+                    match sample {
+                        2 => {
+                            let d16 = ((d24 as u64 * 0xFFFF + 0x7F_FFFF) / 0xFF_FFFF) as u16;
+                            bytes[out..out + 2].copy_from_slice(&d16.to_le_bytes());
+                        }
+                        3 => bytes[out..out + 3].copy_from_slice(&d24.to_le_bytes()[..3]),
+                        _ => bytes[out..out + 4].copy_from_slice(&(d24 | (data[at + 3] as u32) << 24).to_le_bytes()),
+                    }
+                }
+            }
+        }
+        memory.write(output, &bytes);
+        self.surfaces.iter_mut().filter(|s| s.overlaps(output, size)).for_each(|s| s.checked = false);
+        self.surfaces[index].used = self.flushes;
+        Ok(true)
     }
 
     /// a copy from memory nothing drew into part of a drawing, Federation
@@ -5720,7 +5792,7 @@ impl Gles {
 
     /// a depth surface's depth and stencil packed into color and read, from
     /// its console-size twin when it is drawn bigger.
-    fn read_depth(&mut self, index: usize, native: Option<glow::Texture>, data: &mut [u8]) -> Result<(), String> {
+    fn read_depth(&mut self, index: usize, native: Option<glow::Texture>, (x, y, w, h): (i32, i32, i32, i32), data: &mut [u8]) -> Result<(), String> {
         let _timed = timed(4);
         disturb();
         let (depth, stencil, empty) = match self.packers {
@@ -5756,7 +5828,8 @@ impl Gles {
             };
             gl.bind_framebuffer(glow::FRAMEBUFFER, Some(framebuffer));
             gl.viewport(0, 0, width, height);
-            gl.disable(glow::SCISSOR_TEST);
+            gl.enable(glow::SCISSOR_TEST);
+            gl.scissor(x, y, w, h);
             gl.disable(glow::BLEND);
             gl.disable(glow::DEPTH_TEST);
             gl.disable(glow::STENCIL_TEST);
@@ -5797,10 +5870,11 @@ impl Gles {
                 drop(pass);
             }
             let _pass = timed(14);
+            gl.disable(glow::SCISSOR_TEST);
             gl.color_mask(true, true, true, true);
             gl.bind_framebuffer(glow::READ_FRAMEBUFFER, Some(framebuffer));
             gl.read_buffer(glow::COLOR_ATTACHMENT0);
-            gl.read_pixels(0, 0, width, height, glow::RGBA, glow::UNSIGNED_BYTE, glow::PixelPackData::Slice(Some(data)));
+            gl.read_pixels(x, y, w, h, glow::RGBA, glow::UNSIGNED_BYTE, glow::PixelPackData::Slice(Some(data)));
             gl.bind_framebuffer(glow::READ_FRAMEBUFFER, None);
         }
         Ok(())
@@ -5871,7 +5945,7 @@ impl Gles {
                         gl.bind_framebuffer(glow::READ_FRAMEBUFFER, None);
                     }
                 }
-                Kind::Depth(_) => self.read_depth(index, native.map(|(texture, _)| texture), &mut data)?,
+                Kind::Depth(_) => self.read_depth(index, native.map(|(texture, _)| texture), (0, 0, width as i32, height as i32), &mut data)?,
             }
             let s = &self.surfaces[index];
             let bpp = kind.bytes() as usize;
