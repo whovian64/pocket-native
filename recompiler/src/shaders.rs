@@ -97,6 +97,11 @@ pub fn write_vertex_list(found: &[Shbin], dir: &std::path::Path) -> std::io::Res
 /// files up to this size are read whole and searched.
 const LARGEST: u64 = 2 << 30;
 
+/// files from this size that are no archive are looked through for zlib
+/// streams, each at most MEMBER unpacked.
+const PACK: usize = 16 << 20;
+const MEMBER: usize = 64 << 20;
+
 pub fn find(title: &Title) -> Vec<Shbin> {
     let mut found = Vec::new();
     files(title, &mut |data, source| {
@@ -179,7 +184,27 @@ fn visit(data: &[u8], source: &str, file: &mut dyn FnMut(&[u8], &str), depth: u3
         }
         return;
     }
+    if data.len() >= PACK && packed(data, source, file, depth) {
+        return;
+    }
     file(data, source);
+}
+
+/// the zlib streams a large file none of the above holds, each a file of
+/// its own named by where it starts, as Smash keeps its files in dt.
+/// whether it held any.
+fn packed(data: &[u8], source: &str, file: &mut dyn FnMut(&[u8], &str), depth: u32) -> bool {
+    let mut any = false;
+    for at in (0..data.len() - 1).step_by(4) {
+        if data[at] != 0x78 || (u16::from(data[at]) << 8 | u16::from(data[at + 1])) % 31 != 0 {
+            continue;
+        }
+        if let Ok(plain) = miniz_oxide::inflate::decompress_to_vec_zlib_with_limit(&data[at..], MEMBER) {
+            visit(&plain, &format!("{source}@{at:x}"), file, depth + 1);
+            any = true;
+        }
+    }
+    any
 }
 
 pub(crate) fn dvlb(data: &[u8], source: &str) -> Option<Shbin> {
@@ -505,6 +530,22 @@ mod tests {
         data.extend(b"BTNF\x08\0\0\0GMIF\x0D\0\0\0abcde");
         let image = data.len() - 5;
         assert_eq!(narc(&data), Some(vec![(image, image + 2), (image + 2, image + 5)]));
+    }
+
+    #[test]
+    fn a_large_file_s_zlib_streams_are_files_of_their_own() {
+        // two streams in padding, the second with a shader binary's magic
+        let mut data = vec![0xCC; PACK];
+        let (one, two) = (miniz_oxide::deflate::compress_to_vec_zlib(b"first file", 6), miniz_oxide::deflate::compress_to_vec_zlib(b"DVLB and more", 6));
+        data[0x40..0x40 + one.len()].copy_from_slice(&one);
+        data[0x1000..0x1000 + two.len()].copy_from_slice(&two);
+        let mut seen = Vec::new();
+        visit(&data, "/dt", &mut |file, source| seen.push((source.to_owned(), file.to_vec())), 0);
+        assert_eq!(seen, [("/dt@40".to_owned(), b"first file".to_vec()), ("/dt@1000".to_owned(), b"DVLB and more".to_vec())]);
+        // smaller, the file as it is
+        let mut seen = Vec::new();
+        visit(&data[..PACK - 1], "/dt", &mut |_, source| seen.push(source.to_owned()), 0);
+        assert_eq!(seen, ["/dt"]);
     }
 
     #[test]
