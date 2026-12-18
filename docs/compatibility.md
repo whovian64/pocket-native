@@ -62,11 +62,13 @@ an RX6H. From 0.5.0 such a crash names the shader in the game's
 | BoxBoy! | Plays well | Reported: H700 (knulli), 0.6 test, H700 (muOS), 0.6.5 | Full speed through the first world |
 | Bravely Default | Starts | Reported: RX6H, 0.2 | Sometimes crashed at the title on 0.2.0, got past the opening on a later version. Its intro videos ran at about 6 fps on an H700 on the 0.6 test, the game itself at full speed on an RK3326 handheld once its shaders were built |
 | Bye-Bye BoxBoy! | Plays well | Reported: H700 (knulli), 0.6 test | Full speed through the first six levels. Finds the first two games' saves, as on the console |
-| Captain Toad: Treasure Tracker | Slow | Reported: H700 (knulli), 0.6 test | 4 to 8 fps in the first level with choppy sound, on a first run while its shaders built: not tried again since |
-| Chicken Wiggle | Starts | Reported: H700 (knulli), 0.6 test | Runs at full speed but shows only the backgrounds: the main character and most of the game are missing |
+| Captain Toad: Treasure Tracker | Slow | Reported: H700 (knulli), 0.6 test, RG CubeXX, 0.6.7 test | 10 to 15 fps in play on the 0.6.7 test. 4 to 8 fps with choppy sound on the 0.6 test, on a first run while its shaders built |
+| Cave Story 3D | Playable | Reported: RG CubeXX, 0.6.7 test | Flickered, and shot blocks stayed up for a few seconds, both gone with **Skip right eye** and **Speed hacks** off, which it now starts with. Slow in the first town, some flicker in the flower area |
+| Chicken Wiggle | Starts | Reported: H700 (knulli), 0.6 test, RG CubeXX, 0.6.7 test | Runs at full speed but shows only the backgrounds: the main character and most of the game are missing, still on the 0.6.7 test |
 | Corpse Party | Playable | Reported: H700 (knulli), 0.6 test | The opening runs at 8 to 9 fps with choppy sound, the game decoding its video on the CPU, then it plays at full speed |
-| Crashmo | Playable | Reported: H700 (knulli), 0.6 test | Menus and cutscenes at full speed, the levels at 12 to 20 fps |
-| Crimson Shroud | Playable | Reported: H700 (knulli), 0.6 test | The opening video and menu at about 6 fps with choppy sound, then 21 to 30 fps |
+| Crashmo | Plays well | Reported: H700 (knulli), 0.6 test, RG CubeXX, 0.6.7 test | 60 fps throughout on the 0.6.7 test. The levels ran at 12 to 20 fps on the 0.6 test |
+| Crimson Shroud | Playable | Reported: H700 (knulli), 0.6 test, RG CubeXX, 0.6.7 test | 55 fps and up in play on the 0.6.7 test, the opening video and menu at 25 to 26 |
+| Cursed Castilla | Plays well | Reported: RG CubeXX, 0.6.7 test | 55 to 60 fps |
 | Donkey Kong Country Returns 3D | Playable | Reported: RX6H, 0.4.6, RG CubeXX, 0.4.7, H700 (muOS), 0.6.5 | Keeps up full speed by skipping pictures, about 20 a second on the RG CubeXX. Crashed once in the Mali driver's shader compiler on the RX6H. On 0.6.5 an H700 plays it a little choppy, with small glitches now and then |
 | Dragon Ball Z: Extreme Butoden | Playable | Reported: H700 (muOS), 0.4.7 | 95% speed on average in a tester's log |
 | Dragon Fantasy: The Black Tome of Ice | Plays well | Reported: RG CubeXX, 0.6.5 | 60 fps, battles included, with **Real-time GPU** on |
