@@ -511,16 +511,23 @@ mod tests {
         let whole = gles.translated[&(program(1), None)].expect("translated");
         assert!((0..4).all(|bools| drawn(&mut gles, 1, bools) == whole));
         // 1 with more the title left past its end, its whole one all the same
-        let mut more = ShaderUnit::new();
-        more.program = units[1].program.clone();
-        more.descriptors = units[1].descriptors.clone();
-        more.program[20] = 0x21 << 26;
-        more.prepare();
-        assert_ne!(more.fingerprint(), units[1].fingerprint());
-        assert!((0..4).all(|bools| {
-            more.bool_uniforms = bools;
-            gles.drawn_vertex_stage(&more, semantics) == Ok(whole)
-        }));
+        let more = |at: usize, bools: u16| {
+            let mut unit = ShaderUnit::new();
+            unit.program = units[1].program.clone();
+            unit.descriptors = units[1].descriptors.clone();
+            unit.program[at] = 0x21 << 26;
+            unit.bool_uniforms = bools;
+            unit.prepare();
+            unit
+        };
+        assert_ne!(more(20, 0).fingerprint(), units[1].fingerprint());
+        assert!((0..4).all(|bools| gles.drawn_vertex_stage(&more(20, bools), semantics) == Ok(whole)));
+        // with nothing precached a variant, but whole for generic shaders
+        gles.precached.clear();
+        assert_ne!(gles.drawn_vertex_stage(&more(21, 1), semantics), Ok(whole));
+        gles.generic = true;
+        assert_eq!(gles.drawn_vertex_stage(&more(22, 1), semantics), Ok(whole));
+        gles.generic = false;
         assert_eq!(drawn(&mut gles, 2, 3), gles.translated[&(program(2), Some(3))].expect("translated"));
         let whole = gles.vertex_stage(&units[2], semantics, None).expect("translated");
         assert!((8..12).all(|bools| drawn(&mut gles, 2, bools) == whole));

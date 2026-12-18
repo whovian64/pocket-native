@@ -6796,7 +6796,8 @@ impl Gles {
     /// the lists or drawn, is used whole.
     fn drawn_vertex_stage(&mut self, unit: &ShaderUnit, semantics: [u32; SEMANTICS]) -> Result<u64, String> {
         let read = unit.switches_read();
-        let switches = (read != 0 && !switches_kept()).then_some(unit.bool_uniforms & read);
+        // generic shaders: one program a vertex shader, as their list has it
+        let switches = (read != 0 && !switches_kept() && !self.generic).then_some(unit.bool_uniforms & read);
         let program = (unit.fingerprint(), unit.entry_point, semantics);
         if let Some(found) = self.translated.get(&(program, switches)) {
             return found.ok_or_else(|| "the vertex program stays on the CPU".to_owned());
