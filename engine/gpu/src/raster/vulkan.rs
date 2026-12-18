@@ -788,7 +788,7 @@ impl Device {
         unsafe { self.device.create_framebuffer(&info, None) }.map_err(vk_error("create a framebuffer"))
     }
 
-    pub(crate) fn pipeline(&self, layout: &Layout, pass: vk::RenderPass, vertex: vk::ShaderModule, fragment: vk::ShaderModule, baked: Baked, inputs: (&[vk::VertexInputBindingDescription], &[vk::VertexInputAttributeDescription])) -> Result<vk::Pipeline, String> {
+    pub(crate) fn pipeline(&self, cache: vk::PipelineCache, layout: &Layout, pass: vk::RenderPass, vertex: vk::ShaderModule, fragment: vk::ShaderModule, baked: Baked, inputs: (&[vk::VertexInputBindingDescription], &[vk::VertexInputAttributeDescription])) -> Result<vk::Pipeline, String> {
         if self.dynamic.is_none() {
             return Err("the driver has no extended dynamic state".into());
         }
@@ -850,7 +850,7 @@ impl Device {
             .dynamic_state(&dynamic)
             .layout(layout.pipeline)
             .render_pass(pass);
-        unsafe { self.device.create_graphics_pipelines(vk::PipelineCache::null(), &[info], None) }.map(|pipelines| pipelines[0]).map_err(|(_, error)| vk_error("create a pipeline")(error))
+        unsafe { self.device.create_graphics_pipelines(cache, &[info], None) }.map(|pipelines| pipelines[0]).map_err(|(_, error)| vk_error("create a pipeline")(error))
     }
 }
 

@@ -708,6 +708,11 @@ fn keep_pipeline(path: &std::path::Path, line: &str) {
     }
 }
 
+/// the threads that make pipelines before the game, two cores left over
+pub(super) fn warmers() -> usize {
+    std::thread::available_parallelism().map_or(1, |cores| cores.get().saturating_sub(2).clamp(1, 6))
+}
+
 fn fnv_bytes(bytes: &[u8]) -> u64 {
     bytes.iter().fold(0xcbf2_9ce4_8422_2325, |hash, &byte| (hash ^ byte as u64).wrapping_mul(0x0100_0000_01b3))
 }
@@ -1597,7 +1602,7 @@ impl VkExec {
             return Ok(pipeline);
         }
         let (bindings, attributes) = if key == TRIANGLES { vulkan::triangles_input() } else { shaded_input(&key[..program.inputs]) };
-        let pipeline = self.device.pipeline(&self.layout, pass, program.vertex, program.fragment, baked, (&bindings, &attributes))?;
+        let pipeline = self.device.pipeline(vk::PipelineCache::null(), &self.layout, pass, program.vertex, program.fragment, baked, (&bindings, &attributes))?;
         program.pipelines.insert((baked, pass, key), pipeline);
         if let (Some(name), Some(&(color, depth))) = (&program.name, self.passes.iter().find(|(_, &made)| made == pass).map(|(formats, _)| formats)) {
             let format = |format: Option<vk::Format>| format.map_or("-".to_owned(), |format| format.as_raw().to_string());
@@ -1622,6 +1627,37 @@ impl VkExec {
     /// the pipelines an earlier run kept, not to be kept again
     pub(super) fn kept_before<'a>(&mut self, lines: impl Iterator<Item = &'a str>) {
         self.kept.extend(lines.map(|line| fnv_bytes(line.as_bytes())));
+    }
+
+    /// pipelines made and let go of at once with their programs, on a few
+    /// threads, for the driver to keep the programs' shaders: the game's own
+    /// pipelines with them come quick. says how many were made.
+    pub(super) fn warm(&mut self, programs: &[glow::Program]) -> Result<usize, String> {
+        let pass = self.pass(Some(vk::Format::R8G8B8A8_UNORM), Some(self.device.depth_format()))?;
+        let stages: Vec<_> = programs.iter().filter_map(|program| self.programs.get(program.0)).map(|program| (program.vertex, program.fragment, program.inputs)).collect();
+        // a cache of their own, the shaders in the driver's memory gone with it
+        let cache = unsafe { self.device.device.create_pipeline_cache(&vk::PipelineCacheCreateInfo::default(), None) }.map_err(|error| format!("could not make a pipeline cache, {error}"))?;
+        let (device, layout) = (&self.device, &self.layout);
+        let (next, made) = (std::sync::atomic::AtomicUsize::new(0), std::sync::atomic::AtomicUsize::new(0));
+        std::thread::scope(|scope| {
+            for _ in 0..warmers().min(stages.len()) {
+                scope.spawn(|| {
+                    while let Some(&(vertex, fragment, inputs)) = stages.get(next.fetch_add(1, std::sync::atomic::Ordering::Relaxed)) {
+                        let (bindings, attributes) = shaded_input(&[0x34; 16][..inputs]);
+                        match device.pipeline(cache, layout, pass, vertex, fragment, Baked { blend: None, color_mask: 0xF, depth_only: false }, (&bindings, &attributes)) {
+                            Ok(pipeline) => {
+                                unsafe { device.device.destroy_pipeline(pipeline, None) };
+                                made.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            }
+                            Err(error) => log::warn!("could not make a pipeline before the game, {error}"),
+                        }
+                    }
+                });
+            }
+        });
+        unsafe { self.device.device.destroy_pipeline_cache(cache, None) };
+        programs.iter().for_each(|&program| self.delete_program(program));
+        Ok(made.into_inner())
     }
 
     /// a pipeline an earlier run kept, made before the game draws

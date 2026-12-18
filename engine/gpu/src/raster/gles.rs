@@ -2721,10 +2721,11 @@ pub struct Gles {
     /// a hash of the manifest's line of each program a start prepared,
     /// through Vulkan.
     lines: rustc_hash::FxHashMap<ProgramKey, u64>,
-    /// the pipelines an earlier run kept, each with its program, still to
-    /// make before the game draws, how many were made, and since when.
+    /// the pipelines an earlier run kept, each with its program, or none for
+    /// a precached program's shaders, still to make before the game draws,
+    /// how many were made, and since when.
     #[cfg(feature = "vulkan")]
-    kept_pipelines: Option<(Vec<(ProgramKey, String)>, usize, std::time::Instant)>,
+    kept_pipelines: Option<(Vec<(ProgramKey, Option<String>)>, usize, std::time::Instant)>,
     /// the console's resolution times this over 4 is what the surfaces are
     /// drawn at, 4 native.
     quarters: u32,
@@ -4707,7 +4708,12 @@ impl Gles {
                 }
             }
         }
-        if self.compiler.as_ref().is_some_and(|compiler| compiler.pending.is_empty()) {
+        // through Vulkan, once the driver has its shaders too
+        #[cfg(feature = "vulkan")]
+        let warming = self.kept_pipelines.is_some();
+        #[cfg(not(feature = "vulkan"))]
+        let warming = false;
+        if !warming && self.compiler.as_ref().is_some_and(|compiler| compiler.pending.is_empty()) {
             if let Some(path) = self.precache_stamp.take() {
                 if let Err(error) = path.parent().map_or(Ok(()), std::fs::create_dir_all).and_then(|()| std::fs::write(&path, "")) {
                     log::warn!("could not note the precache list built in {}, {error}", path.display());
@@ -7027,7 +7033,7 @@ mod tests {
         let framebuffer = device.framebuffer(pass, &[image.view], (size, size)).unwrap();
         let (vertex_module, fragment_module) = (device.module(&vertex_spirv).unwrap(), device.module(&fragment_spirv).unwrap());
         let (bindings, attributes) = vulkan::triangles_input();
-        let pipeline = device.pipeline(&layout, pass, vertex_module, fragment_module, Baked { blend: None, color_mask: 0xF, depth_only: false }, (&bindings, &attributes)).unwrap();
+        let pipeline = device.pipeline(vk::PipelineCache::null(), &layout, pass, vertex_module, fragment_module, Baked { blend: None, color_mask: 0xF, depth_only: false }, (&bindings, &attributes)).unwrap();
         let fill = |bytes: &[u8], usage| {
             let buffer = device.buffer(bytes.len() as u64, usage).unwrap();
             unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), buffer.mapped, bytes.len()) };

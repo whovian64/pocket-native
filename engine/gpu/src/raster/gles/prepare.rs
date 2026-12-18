@@ -163,7 +163,7 @@ impl Gles {
             programs += began.elapsed();
             if vulkan() {
                 let (key, name) = ((constants, writes_depth, lighting, vertex), fnv(&[line]));
-                waiting.extend(by_line.remove(&name).into_iter().flatten().map(|pipeline| (key.clone(), pipeline.to_owned())));
+                waiting.extend(by_line.remove(&name).into_iter().flatten().map(|pipeline| (key.clone(), Some(pipeline.to_owned()))));
                 self.lines.insert(key, name);
             }
         }
@@ -262,14 +262,40 @@ impl Gles {
     #[cfg(feature = "vulkan")]
     pub(super) fn make_kept_pipelines(&mut self, budget: std::time::Duration) {
         let Some((mut waiting, mut made, started)) = self.kept_pipelines.take() else { return };
-        let left = |waiting: &Vec<(ProgramKey, String)>| PIPELINES_LEFT.store(waiting.len(), std::sync::atomic::Ordering::Relaxed);
         if SKIP.load(std::sync::atomic::Ordering::Relaxed) || self.pictures > 0 {
-            log::info!("{made} kept pipelines made, {} left for the game's draws", waiting.len());
+            log::info!("{made} pipelines made before the game, {} left for its draws", waiting.len());
+            // the precache list's shaders the driver didn't get, the next start's
+            if waiting.iter().any(|(_, pipeline)| pipeline.is_none()) {
+                self.precache_stamp = None;
+            }
             PIPELINES_LEFT.store(0, std::sync::atomic::Ordering::Relaxed);
             return;
         }
         let began = std::time::Instant::now();
         self.take_compiled(false);
+        self.preloading = true;
+        let warm = |this: &mut Self, warming: &mut Vec<(ProgramKey, glow::Program)>| {
+            let warming = std::mem::take(warming);
+            if warming.is_empty() {
+                return 0;
+            }
+            let programs: Vec<glow::Program> = warming.iter().map(|&(_, program)| program).collect();
+            let made = this.worker.run_keeping(|| vk(|vk| vk.warm(&programs))).unwrap_or_else(|error| {
+                log::warn!("could not make pipelines before the game, {error}");
+                0
+            });
+            // gone till the game draws with one, built then from its saved SPIR-V
+            for (key, program) in warming {
+                this.programs.remove(&key);
+                this.program_used.remove(&program);
+                this.fingerprints.1.remove(&program);
+                this.spirv_ready.insert(key);
+            }
+            this.fragment = None;
+            this.stamped = None;
+            made
+        };
+        let mut warming = Vec::new();
         let mut at = 0;
         while at < waiting.len() && began.elapsed() < budget {
             if self.compiler.as_ref().is_some_and(|compiler| compiler.pending.contains(&waiting[at].0)) {
@@ -281,14 +307,29 @@ impl Gles {
                 Ok(Some(program)) => program,
                 _ => continue,
             };
+            let Some(pipeline) = pipeline else {
+                warming.push((key, program));
+                if warming.len() >= 2 * vk::warmers() {
+                    made += warm(self, &mut warming);
+                }
+                continue;
+            };
             match self.worker.run_keeping(|| vk(|vk| vk.make_kept(program, &pipeline))) {
                 Ok(()) => made += 1,
-                Err(error) => log::warn!("could not make a kept pipeline, {error}"),
+                Err(error) => log::warn!("could not make a pipeline before the game, {error}"),
             }
         }
-        left(&waiting);
+        made += warm(self, &mut warming);
+        self.preloading = false;
+        PIPELINES_LEFT.store(waiting.len(), std::sync::atomic::Ordering::Relaxed);
         if waiting.is_empty() {
-            log::info!("{made} kept pipelines made in {:.1} s", started.elapsed().as_secs_f64());
+            log::info!("{made} pipelines made before the game in {:.1} s", started.elapsed().as_secs_f64());
+            // the compile threads' memory, freed, back to the system
+            #[cfg(all(target_os = "linux", target_env = "gnu"))]
+            // SAFETY: only lets go of free pages, from any thread
+            unsafe {
+                libc::malloc_trim(0);
+            }
             return;
         }
         self.kept_pipelines = Some((waiting, made, started));
@@ -337,6 +378,13 @@ impl Gles {
             match self.program(&key.0, key.1, &key.2, key.3, !queue, None) {
                 Ok(_) => {
                     precache.count += 1;
+                    // through Vulkan the driver builds its shaders with a pipeline
+                    #[cfg(feature = "vulkan")]
+                    if vulkan() {
+                        PREPARING.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        PIPELINES_LEFT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        self.kept_pipelines.get_or_insert_with(|| (Vec::new(), 0, std::time::Instant::now())).0.push((key.clone(), None));
+                    }
                     self.precached.insert(key, rest);
                 }
                 Err(error) => log::warn!("could not prepare a shader from {}, {error}", precache.dir.join("precache.txt").display()),
