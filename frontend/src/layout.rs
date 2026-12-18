@@ -470,6 +470,8 @@ mod tests {
         let rg_ds = (640, 960);
         let mut settings = Settings::default();
         assert_eq!(stacked(&settings, rg_ds), [Some([0, 48, 640, 384]), Some([0, 480, 640, 480])]);
+        // the RG DS Plus's 1024x768 panels
+        assert_eq!(stacked(&settings, (1024, 1536)), [Some([0, 77, 1024, 614]), Some([0, 768, 1024, 768])]);
         settings.screens.swapped = true;
         assert_eq!(stacked(&settings, rg_ds), [Some([0, 528, 640, 384]), Some([0, 0, 640, 480])]);
         settings.screens.swapped = false;
