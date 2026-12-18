@@ -182,10 +182,19 @@ pub fn pack_texels(data: &[u8], format: TextureFormat, width: u32, height: u32) 
 /// every texel as straight RGBA8, row by row, what sample_texel reads at
 /// each, worked out tile by tile and an ETC1 block's colors once a block.
 pub fn decode_texels(data: &[u8], format: TextureFormat, width: u32, height: u32) -> Vec<[u8; 4]> {
-    if !width.is_multiple_of(8) || !height.is_multiple_of(8) {
-        return (0..height).flat_map(|y| (0..width).map(move |x| sample_texel(data, format, width, x, y))).collect();
-    }
     let mut out = vec![[0u8; 4]; (width * height) as usize];
+    decode_texels_into(data, format, width, height, &mut out);
+    out
+}
+
+/// decode_texels into out, width times height texels long.
+pub fn decode_texels_into(data: &[u8], format: TextureFormat, width: u32, height: u32, out: &mut [[u8; 4]]) {
+    if !width.is_multiple_of(8) || !height.is_multiple_of(8) {
+        for (at, texel) in out.iter_mut().enumerate() {
+            *texel = sample_texel(data, format, width, at as u32 % width, at as u32 / width);
+        }
+        return;
+    }
     let tiles_across = width / 8;
     let bits = format.bits_per_pixel();
     let etc1a4 = format == TextureFormat::Etc1A4;
@@ -225,7 +234,6 @@ pub fn decode_texels(data: &[u8], format: TextureFormat, width: u32, height: u32
             }
         }
     }
-    out
 }
 
 pub fn sample_texel(data: &[u8], format: TextureFormat, width: u32, x: u32, y: u32) -> [u8; 4] {
@@ -267,6 +275,7 @@ fn sample_uncompressed(
     }
 }
 
+#[inline(always)]
 fn decode_bytes(format: TextureFormat, b: &[u8]) -> [u8; 4] {
     match format {
         // textures store components in the same reversed byte order the
@@ -313,6 +322,7 @@ fn decode_bytes(format: TextureFormat, b: &[u8]) -> [u8; 4] {
     }
 }
 
+#[inline(always)]
 fn decode_nibble(format: TextureFormat, nibble: u8) -> [u8; 4] {
     match format {
         TextureFormat::L4 => {

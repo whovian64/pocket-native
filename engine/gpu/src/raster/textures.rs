@@ -307,7 +307,17 @@ impl TextureCache {
             .map(|(packing, bytes)| (packing, Arc::from(bytes)));
         let texels: Arc<[[u8; 4]]> = match packed {
             Some(_) => Arc::from([]),
-            None => texture_levels(format, width, height, levels).flat_map(|(w, h, offset)| crate::texture::decode_texels(&data[offset..], format, w, h)).collect(),
+            None => {
+                let mut texels: Arc<[[u8; 4]]> = std::iter::repeat_n([0; 4], count).collect();
+                let out = Arc::get_mut(&mut texels).expect("not shared yet");
+                let mut at = 0;
+                for (w, h, offset) in texture_levels(format, width, height, levels) {
+                    let size = (w * h) as usize;
+                    crate::texture::decode_texels_into(&data[offset..], format, w, h, &mut out[at..at + size]);
+                    at += size;
+                }
+                texels
+            }
         };
         // packs hash and replace the largest size alone, the smaller ones follow it
         let base = &data[..(width as usize * height as usize * format.bits_per_pixel() as usize).div_ceil(8).min(data.len())];
