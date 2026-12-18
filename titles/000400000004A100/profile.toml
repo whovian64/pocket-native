@@ -1,4 +1,7 @@
 name = "Cave Story 3D"
 
+# draws the right eye's picture for the left now and then, skipping it flickers;
+# with the speed hacks shot blocks stay up for a few seconds
 [advanced]
-realtime_gpu = true
+skip_right_eye = false
+fast = false
