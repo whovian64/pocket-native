@@ -644,7 +644,7 @@ impl RoomLink {
         };
         let (shared, stop) = (Arc::new(Mutex::new(shared)), Arc::new(AtomicBool::new(false)));
         let (thread_shared, thread_stop, thread_socket) = (shared.clone(), stop.clone(), socket.try_clone()?);
-        let thread = std::thread::Builder::new().name("room".into()).spawn(move || serve(&thread_shared, &thread_socket, &thread_stop))?;
+        let thread = std::thread::Builder::new().name("red panda".into()).spawn(move || serve(&thread_shared, &thread_socket, &thread_stop))?;
         Ok(RoomLink { shared, socket, stop, thread: Some(thread) })
     }
 

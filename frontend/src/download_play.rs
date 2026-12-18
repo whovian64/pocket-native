@@ -50,11 +50,11 @@ impl Child {
 pub fn serve(port: u16, id: u64, child: Child, allowed: Arc<Mutex<Vec<IpAddr>>>) -> std::io::Result<u16> {
     let listener = TcpListener::bind(("0.0.0.0", port))?;
     let port = listener.local_addr()?.port();
-    std::thread::Builder::new().name("download play".into()).spawn(move || {
+    std::thread::Builder::new().name("sugar glider".into()).spawn(move || {
         for stream in listener.incoming().flatten() {
             let nearby = stream.peer_addr().is_ok_and(|peer| allowed.lock().unwrap().contains(&peer.ip()));
             let child = child.clone();
-            let _ = std::thread::Builder::new().name("download play".into()).spawn(move || {
+            let _ = std::thread::Builder::new().name("sugar glider".into()).spawn(move || {
                 if let Err(error) = answer(stream, nearby, id, &child) {
                     log::warn!("download play: handing the child out, {error}");
                 }
@@ -246,7 +246,7 @@ pub enum Fetched {
 /// dropping the receiver stops it.
 pub fn fetch(host: SocketAddr, id: u64, child: Child, whole: bool) -> std::sync::mpsc::Receiver<Fetched> {
     let (sender, receiver) = std::sync::mpsc::channel();
-    let _ = std::thread::Builder::new().name("download play".into()).spawn(move || {
+    let _ = std::thread::Builder::new().name("sugar glider".into()).spawn(move || {
         let said = if whole {
             get(host, id, &child, &|done, size| sender.send(Fetched::Progress(done, size)).is_ok()).map(|()| Fetched::Done)
         } else {
