@@ -382,7 +382,9 @@ fn store(cpu: &Cpu, ctx: &mut Context) {
 impl Library {
     /// a library 3dsrecomp built.
     pub fn open(path: &Path) -> Result<Library, String> {
-        recomp_abi::Library::open(path).map(Library::new)
+        let code = recomp_abi::Library::open(path)?;
+        code.set_shared(crate::dual::enabled(1) || crate::dual::enabled(2));
+        Ok(Library::new(code))
     }
 
     /// the code linked into the program.

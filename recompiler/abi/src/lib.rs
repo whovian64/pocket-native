@@ -185,6 +185,8 @@ pub struct Library {
     placed: std::sync::RwLock<Vec<(u32, u32, usize)>>,
     /// built with RECOMP_FASTMEM, so the host has to give it Context::fastmem.
     fastmem: bool,
+    /// its recomp_shared, none in a library from before it.
+    shared: Option<*mut u8>,
     /// the code mods it was built with: their stamp, and the bytes they
     /// changed as an IPS32 patch of the code.
     mods: Option<(u64, *const u8, usize)>,
@@ -226,6 +228,7 @@ impl Library {
             };
             let mut code = Library::linked(&linked)?;
             code.fastmem = symbol(b"recomp_fastmem").is_ok();
+            code.shared = symbol(b"recomp_shared").ok().map(|shared| shared as *mut u8);
             code.mods = symbol(b"recomp_mods_stamp").ok().map(|stamp| {
                 let size = symbol(b"recomp_mods_size").map_or(0, |size| *(size as *const u32) as usize);
                 let patch = symbol(b"recomp_mods").map_or(std::ptr::null(), |patch| patch as *const u8);
@@ -252,6 +255,15 @@ impl Library {
     /// which the host then has to set.
     pub fn needs_fastmem(&self) -> bool {
         self.fastmem
+    }
+
+    /// whether another core's code may run beside this one, its strex and
+    /// swp atomic then; set before any of it runs.
+    pub fn set_shared(&self, shared: bool) {
+        if let Some(flag) = self.shared {
+            // SAFETY: the library's own byte for this, nothing running yet
+            unsafe { *flag = shared as u8 }
+        }
     }
 
     /// the stamp of the code mods it was built with and the patch of what
@@ -318,6 +330,7 @@ impl Library {
             module_count: linked.module_count as usize,
             placed: std::sync::RwLock::new(Vec::new()),
             fastmem: false,
+            shared: None,
             mods: None,
             module_hashes: None,
             ranges: None,

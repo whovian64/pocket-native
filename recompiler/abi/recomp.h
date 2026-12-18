@@ -245,22 +245,32 @@ static inline void (mem_write32)(Context *ctx, uint32_t address, uint32_t value)
    memory they are atomic, for a second core running at the same time;
    without one nothing else runs meanwhile. */
 #ifdef RECOMP_FASTMEM
+/* whether another core's code may run beside this one, which the host
+   clears when none can, a plain read and store doing then */
+RECOMP_EXPORT extern uint8_t recomp_shared;
 /* an address the console would fault on, not aligned, goes as it did
    before, as the host's atomics fault there too */
 #define RECOMP_ATOMIC(type, ctx, address) ((type *)(RECOMP_VIEW(ctx) + (uint32_t)(address)))
 static inline uint32_t swap32(Context *ctx, uint32_t address, uint32_t value) {
-    if (address & 3) {
+    if ((address & 3) || !recomp_shared) {
         uint32_t old = mem_read32(ctx, address);
         mem_write32(ctx, address, value);
         return old;
     }
     return __atomic_exchange_n(RECOMP_ATOMIC(uint32_t, ctx, address), value, __ATOMIC_SEQ_CST);
 }
-static inline uint8_t swap8(Context *ctx, uint32_t address, uint8_t value) { return __atomic_exchange_n(RECOMP_ATOMIC(uint8_t, ctx, address), value, __ATOMIC_SEQ_CST); }
+static inline uint8_t swap8(Context *ctx, uint32_t address, uint8_t value) {
+    if (!recomp_shared) {
+        uint8_t old = mem_read8(ctx, address);
+        mem_write8(ctx, address, value);
+        return old;
+    }
+    return __atomic_exchange_n(RECOMP_ATOMIC(uint8_t, ctx, address), value, __ATOMIC_SEQ_CST);
+}
 #define RECOMP_STREX(bits) \
     static inline int strex##bits(Context *ctx, uint32_t address, uint##bits##_t value) { \
         uint##bits##_t expected = (uint##bits##_t)ctx->exclusive_value, now; \
-        if (address & (bits / 8 - 1)) { \
+        if ((address & (bits / 8 - 1)) || !recomp_shared) { \
             __builtin_memcpy(&now, RECOMP_VIEW(ctx) + address, bits / 8); \
             if (now != expected) return 0; \
             __builtin_memcpy(RECOMP_VIEW(ctx) + address, &value, bits / 8); \
