@@ -284,8 +284,16 @@ impl VkRing {
         let size = self.buffer.size as usize;
         let quarter = size / 4;
         let align = align.max(self.align);
-        if bytes.is_empty() || bytes.len() + align > quarter {
+        if bytes.is_empty() {
             return Err(format!("{} bytes for a ring of {size}", bytes.len()));
+        }
+        // more than a quarter: a ring that holds it, the old one kept for
+        // the commands that read it
+        if bytes.len() + align > quarter {
+            let bigger = device.buffer(((bytes.len() + align) * 4).next_power_of_two() as u64, self.usage)?;
+            recorder.doomed.push_back((recorder.serial, Doomed::Buffer(std::mem::replace(&mut self.buffer, bigger))));
+            (self.offset, self.laps, self.serials) = (0, self.laps + 1, [0; 4]);
+            return self.push(device, recorder, bytes, align);
         }
         let mut at = self.offset.next_multiple_of(align);
         if at / quarter != (at + bytes.len() - 1) / quarter {

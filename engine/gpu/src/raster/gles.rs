@@ -674,10 +674,25 @@ impl Ring {
 
     fn push_aligned(&mut self, gl: &glow::Context, target: u32, bytes: &[u8], align: usize) -> Result<usize, String> {
         let _timed = timed(17);
+        if self.mapped.is_some() && !bytes.is_empty() && bytes.len() + align > self.size / 4 {
+            // more than a quarter: a ring that holds it in place of this one,
+            // GL keeping the old buffer for the draws that read it
+            let mut bigger = Ring::new(gl, target, ((bytes.len() + align) * 4).next_power_of_two(), self.align)?;
+            bigger.laps = self.laps + 1;
+            let old = std::mem::replace(self, bigger);
+            // SAFETY: the context is current
+            unsafe {
+                if let Some((_, fences)) = old.mapped {
+                    fences.into_iter().flatten().for_each(|fence| gl.delete_sync(fence));
+                }
+                gl.delete_buffer(old.buffer);
+            }
+            return self.push_aligned(gl, target, bytes, align);
+        }
         let mut at = self.offset.div_ceil(align) * align;
         if let Some((base, fences)) = &mut self.mapped {
             let quarter = self.size / 4;
-            if bytes.is_empty() || bytes.len() + align > quarter {
+            if bytes.is_empty() {
                 return Err(format!("{} bytes for a ring of {}", bytes.len(), self.size));
             }
             // each push inside one quarter, the next one over when it would
@@ -7713,6 +7728,29 @@ mod tests {
         let whole = gles.vertex_stage(&unit, semantics, None).expect("translated");
         assert!(!variants.contains(&whole));
         assert!(rest.iter().all(|&built| built == whole));
+    }
+
+    #[test]
+    fn a_ring_takes_more_than_a_quarter_of_itself() {
+        let gles = match Gles::new() {
+            Ok(gles) => gles,
+            Err(error) => {
+                eprintln!("no OpenGL ES here, skipped: {error}");
+                return;
+            }
+        };
+        let (size, at, read) = gles.worker.run(|| {
+            let gl = GL_CONTEXT.with(|gl| gl.get()).expect("the GL thread's context");
+            let mut ring = Ring::new(gl, glow::ARRAY_BUFFER, 1 << 20, 16).unwrap();
+            ring.push(gl, glow::ARRAY_BUFFER, &[1; 1000]).unwrap();
+            let big: Vec<u8> = (0..600_000u32).map(|k| k as u8).collect();
+            let at = ring.push(gl, glow::ARRAY_BUFFER, &big).unwrap();
+            // SAFETY: the mapped range holds what was pushed there
+            let read = ring.mapped.as_ref().map(|(base, _)| unsafe { std::slice::from_raw_parts(base.add(at), big.len()) } == big.as_slice());
+            (ring.size, at, read)
+        });
+        assert!(size >= 4 * 600_016, "{size}");
+        assert!(read != Some(false), "{at}");
     }
 
     #[test]
