@@ -6807,6 +6807,16 @@ impl Gles {
             self.translated.insert((program, switches), whole);
             return found;
         }
+        // the precache list's, whole, from a program memory the title left
+        // more in than the kit's file has
+        if switches.is_some() && !self.precached.is_empty() {
+            let whole = self.vertex_stage(unit, semantics, None);
+            if whole.as_ref().is_ok_and(|hash| self.precached.keys().any(|key| key.3 == *hash)) {
+                self.translated.insert((program, switches), self.translated[&(program, None)]);
+                return whole;
+            }
+            self.translated.remove(&(program, None));
+        }
         self.vertex_stage(unit, semantics, switches)
     }
 

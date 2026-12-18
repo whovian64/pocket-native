@@ -454,8 +454,9 @@ mod tests {
         };
         let dir = std::env::temp_dir().join(format!("pn-precache-switches-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
-        // four ifs on switches 0-3, each moving another input to o0, and a
-        // word past the end that tells the three files apart
+        // four ifs on switches 0-3, each moving another input to o0, 1 from
+        // inputs of its own, and a word past the end that tells the three
+        // files apart
         let units: Vec<ShaderUnit> = (0..3)
             .map(|n| {
                 let mut unit = ShaderUnit::new();
@@ -463,7 +464,7 @@ mod tests {
                     let at = 3 * k as usize;
                     unit.program[at] = 0x27 << 26 | k << 22 | (at as u32 + 2) << 10 | 1;
                     unit.program[at + 1] = 0x13 << 26 | k << 12;
-                    unit.program[at + 2] = 0x13 << 26 | (k + 4) << 12;
+                    unit.program[at + 2] = 0x13 << 26 | (k + 4 + 4 * (n == 1) as u32) << 12;
                 }
                 unit.program[12] = 0x22 << 26;
                 unit.program[13 + n] = 0x21 << 26;
@@ -509,6 +510,17 @@ mod tests {
         assert!((8..16).all(|bools| drawn(&mut gles, 0, bools) == whole));
         let whole = gles.translated[&(program(1), None)].expect("translated");
         assert!((0..4).all(|bools| drawn(&mut gles, 1, bools) == whole));
+        // 1 with more the title left past its end, its whole one all the same
+        let mut more = ShaderUnit::new();
+        more.program = units[1].program.clone();
+        more.descriptors = units[1].descriptors.clone();
+        more.program[20] = 0x21 << 26;
+        more.prepare();
+        assert_ne!(more.fingerprint(), units[1].fingerprint());
+        assert!((0..4).all(|bools| {
+            more.bool_uniforms = bools;
+            gles.drawn_vertex_stage(&more, semantics) == Ok(whole)
+        }));
         assert_eq!(drawn(&mut gles, 2, 3), gles.translated[&(program(2), Some(3))].expect("translated"));
         let whole = gles.vertex_stage(&units[2], semantics, None).expect("translated");
         assert!((8..12).all(|bools| drawn(&mut gles, 2, bools) == whole));
