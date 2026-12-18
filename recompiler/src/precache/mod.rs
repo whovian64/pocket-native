@@ -156,6 +156,16 @@ mod tests {
     }
 
     #[test]
+    fn another_game_s_list_counts_where_its_materials_are_ours() {
+        assert_eq!(lists::material("2000 c0=e3 c1=4 c2=1 83=6 f8=ff c8=1f d9=3 cc=2"), "c0=e3 c2=1 c8=1f f8=ff");
+        let ours: HashSet<String> = ["1 c0=a c8=b", "1 c0=c"].into_iter().map(lists::material).collect();
+        // the same material whatever else the draw set
+        assert!(lists::shares_materials(&ours, ["2 83=6 c0=a c8=b 100=1", "1 c0=d", "1 c0=e", "1 c0=f"].into_iter()));
+        assert!(!lists::shares_materials(&ours, ["1 c0=d", "1 c0=e", "1 c0=f", "1 c0=a 2=1", "1 c0=g"].into_iter()));
+        assert!(lists::shares_materials(&HashSet::new(), ["1 c0=d"].into_iter()));
+    }
+
+    #[test]
     fn a_list_line_s_switches_go_into_the_precache() {
         let files = HashMap::from([("00000000000000ab".to_owned(), 3)]);
         let raw = HashMap::from([("r12@code@8+9@30+4".to_owned(), 5)]);
