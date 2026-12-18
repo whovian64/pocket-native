@@ -812,6 +812,11 @@ pub(super) fn set_layout(panel: (i32, i32)) {
     let (width, height) = layout_for(panel);
     LAYOUT.store((width as u64) << 32 | height as u64, std::sync::atomic::Ordering::Relaxed);
     LAYOUT_SCALE.store((panel.0 as f32 / width as f32).to_bits(), std::sync::atomic::Ordering::Relaxed);
+    // a panel wider than 5:3 may widen, the programs the start prepares
+    // from the game's list made able to as well
+    if width * 3 > height * 5 {
+        crate::shader::glsl::WIDE.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
     log::info!("screens laid out in {width}x{height}");
 }
 
