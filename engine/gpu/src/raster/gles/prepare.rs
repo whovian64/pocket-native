@@ -351,7 +351,7 @@ impl Gles {
         if queue {
             self.precache_stamp = precache.stamp;
         } else if let Some(path) = precache.stamp {
-            let _ = std::fs::write(path, "");
+            let _ = path.parent().map_or(Ok(()), std::fs::create_dir_all).and_then(|()| std::fs::write(&path, ""));
         }
     }
 

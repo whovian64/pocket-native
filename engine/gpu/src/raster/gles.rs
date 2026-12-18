@@ -4694,7 +4694,7 @@ impl Gles {
         }
         if self.compiler.as_ref().is_some_and(|compiler| compiler.pending.is_empty()) {
             if let Some(path) = self.precache_stamp.take() {
-                if let Err(error) = std::fs::write(&path, "") {
+                if let Err(error) = path.parent().map_or(Ok(()), std::fs::create_dir_all).and_then(|()| std::fs::write(&path, "")) {
                     log::warn!("could not note the precache list built in {}, {error}", path.display());
                 }
             }
