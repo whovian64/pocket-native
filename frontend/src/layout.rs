@@ -32,8 +32,9 @@ pub fn shown(settings: &crate::settings::Settings) -> [Option<[i32; 4]>; 2] {
     // once, the panel's thread reads it at any time
     zakuro_gpu::set_look(look);
     zakuro_gpu::set_wide(match shown[0] {
-        Some([_, _, width, height]) if widescreen(settings) && width * 3 > height * 5 => (5 * height) as f32 / (3 * width) as f32,
-        _ => 1.0,
+        Some([_, _, width, height]) if widescreen(settings) && width * 3 > height * 5 => ((5 * height) as f32 / (3 * width) as f32, 1.0),
+        Some([_, _, width, height]) if widescreen(settings) && width * 3 < height * 5 && settings.aspect != Aspect::Crop => (1.0, (3 * width) as f32 / (5 * height) as f32),
+        _ => (1.0, 1.0),
     });
     shown
 }
@@ -60,9 +61,13 @@ fn widescreen(settings: &Settings) -> bool {
     *STARTED.get_or_init(|| on) && on
 }
 
-/// the aspect, 16:9 with widescreen where it would keep the 3DS's.
+/// the aspect with widescreen where it would keep the 3DS's: 16:9, or 4:3
+/// on a display that shape, as the R36S's and each of the RG DS's.
 fn aspect(settings: &Settings) -> Aspect {
+    let (width, height) = zakuro_gpu::layout_size();
+    let height = if zakuro_gpu::stacked() { height / 2 } else { height };
     match settings.aspect {
+        Aspect::Original | Aspect::Integer if widescreen(settings) && width >= height && width * 3 < height * 5 => Aspect::FourThree,
         Aspect::Original | Aspect::Integer if widescreen(settings) => Aspect::SixteenNine,
         aspect => aspect,
     }
@@ -500,5 +505,12 @@ mod tests {
         assert_eq!(with(&mut settings, Aspect::Integer), [Some([120, 120, 400, 240]), Some([0, 480, 640, 480])]);
         assert_eq!(with(&mut settings, Aspect::Stretch), [Some([0, 0, 640, 480]), Some([0, 480, 640, 480])]);
         assert_eq!(Aspect::Crop.crop(), 0.1);
+    }
+
+    #[test]
+    fn widescreen_fills_a_4_3_panel_taller() {
+        let mut settings = crate::settings::Settings::default();
+        settings.widescreen = Widescreen::On;
+        assert_eq!(stacked(&settings, (640, 960))[0], Some([0, 0, 640, 480]));
     }
 }

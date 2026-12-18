@@ -1049,7 +1049,7 @@ fn help(field: Field, profile: &Profile) -> &str {
         Field::Aspect => "Screen shape: original, integer scale, 4:3, 16:10, 16:9, stretch or crop.",
         Field::Resolution => "Internal resolution. Higher is sharper but heavier. Needs a restart.",
         Field::Smooth => "Smooths the image when scaling. Off is sharper, pixels may be uneven.",
-        Field::Widescreen => "More 3D at the sides, in 16:9, the HUD a little stretched. Auto: on for wide screens. From next start.",
+        Field::Widescreen => "More 3D at the sides, or above and below on 4:3, the HUD stretched. Auto: on for wide screens. From next start.",
         Field::Stretch => "On two displays, stretches each screen to fill its display.",
         Field::Interpolate => "Adds in-between frames. Under a cap of 60, fills up to 60.",
         Field::ShowFps => "Shows fps and temperatures.",

@@ -56,7 +56,7 @@ use crate::font::{Canvas, Font};
 use crate::input::{Pad, Shortcut, B, FN, START};
 use crate::menu::{Action, Menu, Status};
 use crate::profile::Profile;
-use crate::settings::{Advanced, Cursor, Dpad, GameSettings, Layout, Power, RightStick, RoomMode, Rotation, Settings};
+use crate::settings::{Advanced, Cursor, Dpad, GameSettings, Layout, Power, RightStick, RoomMode, Rotation, Settings, Widescreen};
 
 /// the exit code that asks the launcher to start the game again.
 const RESET: i32 = 3;
@@ -295,6 +295,10 @@ pub fn run(mut args: Vec<String>) {
         settings.name = "Player".into();
     }
     settings.show_screens_of(&mut game);
+    // on any display, the programs the start prepares made able to widen
+    if settings.widescreen == Widescreen::On {
+        zakuro_gpu::may_widen();
+    }
     // the menu's rotation over ZAKURO_PANEL_ROTATE, before the panel starts
     let rotate = match settings.rotation {
         Rotation::Auto => None,

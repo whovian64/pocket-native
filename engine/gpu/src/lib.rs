@@ -31,17 +31,26 @@ pub fn smaller(smaller: bool) {
 }
 
 /// how much narrower the top screen's 3D is drawn, for a screen shown wider
-/// than 5:3 to show more at its sides, 1 as the game draws it.
+/// than 5:3 to show more at its sides, 1 as the game draws it; and how much
+/// lower, for one shown taller to show more above and below.
 static WIDE: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0x3F80_0000);
+static TALL: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0x3F80_0000);
 
 /// the programs made from then on widen, those made before only once the
 /// game starts again.
-pub fn set_wide(squeeze: f32) {
-    #[cfg(feature = "gles")]
-    if squeeze < 1.0 {
-        shader::glsl::WIDE.store(true, std::sync::atomic::Ordering::Relaxed);
+pub fn set_wide((wide, tall): (f32, f32)) {
+    if wide < 1.0 || tall < 1.0 {
+        may_widen();
     }
-    WIDE.store(squeeze.to_bits(), std::sync::atomic::Ordering::Relaxed);
+    WIDE.store(wide.to_bits(), std::sync::atomic::Ordering::Relaxed);
+    TALL.store(tall.to_bits(), std::sync::atomic::Ordering::Relaxed);
+}
+
+/// the programs made from now on able to widen, before the panel says how
+/// much, for those the start prepares.
+pub fn may_widen() {
+    #[cfg(feature = "gles")]
+    shader::glsl::WIDE.store(true, std::sync::atomic::Ordering::Relaxed);
 }
 
 /// whether the game drew in perspective where widescreen widens yet, 3D.
@@ -61,11 +70,11 @@ pub(crate) fn saw_perspective() {
 /// perspective, w not 1: the long side of a viewport the top screen's shape,
 /// (0, 0) for none.
 pub(crate) fn widened(width: f32, height: f32) -> (f32, f32) {
-    let squeeze = f32::from_bits(WIDE.load(std::sync::atomic::Ordering::Relaxed));
+    let (wide, tall) = (f32::from_bits(WIDE.load(std::sync::atomic::Ordering::Relaxed)), f32::from_bits(TALL.load(std::sync::atomic::Ordering::Relaxed)));
     match top_shaped(width, height) {
-        _ if squeeze >= 1.0 => (0.0, 0.0),
-        Some(true) => (1.0, squeeze),
-        Some(false) => (squeeze, 1.0),
+        _ if wide >= 1.0 && tall >= 1.0 => (0.0, 0.0),
+        Some(true) => (tall, wide),
+        Some(false) => (wide, tall),
         None => (0.0, 0.0),
     }
 }
