@@ -728,6 +728,22 @@ pub(super) fn keep_shader(gl: &glow::Context, stage: u32, source: &str, shader: 
     }
 }
 
+/// the stages a long list left this thread with, once it's through: Mesa has
+/// about 1 MB for each, hundreds of them for the rest of the run
+fn let_go_of_shaders(gl: &glow::Context) {
+    let many = SHADERS.with(|shaders| shaders.borrow().len() > 64);
+    if many {
+        // SAFETY: the context is current on this thread, none of them is
+        // attached to a program
+        SHADERS.with(|shaders| shaders.borrow_mut().drain().for_each(|(_, shader)| unsafe { gl.delete_shader(shader) }));
+        #[cfg(all(target_os = "linux", target_env = "gnu"))]
+        // SAFETY: only lets go of free pages, from any thread
+        unsafe {
+            libc::malloc_trim(0);
+        }
+    }
+}
+
 pub(super) type ProgramKey = ([u32; FRAGMENT_CONSTANTS], bool, Vec<u32>, u64);
 
 /// compiles and links a program, or loads it from the program binary cache
@@ -1052,7 +1068,9 @@ impl Compiler {
                         };
                         if !job.load {
                             trim_heap();
-                            BUILDING.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+                            if BUILDING.fetch_sub(1, std::sync::atomic::Ordering::Relaxed) == 1 {
+                                let_go_of_shaders(&gl);
+                            }
                         }
                         if job.key.0[29] != 0 {
                             BUILDING_STAND_INS.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
