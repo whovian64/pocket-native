@@ -357,6 +357,12 @@ pub fn finish(kit: &Kit, prepared: &Prepared, events: &(dyn Fn(Event) + Sync)) -
         let titles = engine.join("titles");
         let _ = std::fs::remove_dir_all(&titles);
         copy_tree(&kit.kit.join("titles"), &titles)?;
+        // what engine/run checks the engine against after a crash
+        let sum = kit.kit.join("bin").join("aarch64").join("pocket-native.sha256");
+        let _ = std::fs::remove_file(engine.join("pocket-native.sha256"));
+        if sum.is_file() {
+            copy(&sum, &engine.join("pocket-native.sha256"))?;
+        }
         let drivers = kit.kit.join("bin").join("aarch64").join("drivers");
         if drivers.is_dir() {
             let _ = std::fs::remove_dir_all(engine.join("drivers"));
@@ -691,7 +697,8 @@ fn stripped(from: &Path, to: &Path) -> Result<(), String> {
     let llvm = compiler.with_file_name(if cfg!(windows) { "llvm-strip.exe" } else { "llvm-strip" });
     let mut strip = crate::compile::program(&compiler);
     if compiler.file_stem().is_some_and(|stem| stem == "zig") {
-        strip.args(["objcopy", "--strip-all"]).args([from, to]);
+        // zig builds its objcopy first, which newer macOS can't link
+        strip.args(["objcopy", "--strip-all"]).args([from, to]).stderr(std::process::Stdio::null());
     } else if llvm.is_file() {
         strip = crate::compile::program(&llvm);
         strip.arg("-o").args([to, from]);

@@ -131,6 +131,7 @@ mkdir -p "$folder/sysdata"
 if [ -z "${PN_GAME_ONLY:-}" ]; then
     mkdir -p "$engine"
     aarch64-linux-gnu-strip -o "$engine/pocket-native" "$CARGO_TARGET_DIR/aarch64-unknown-linux-gnu/release/pocket-native"
+    (cd "$engine" && sha256sum pocket-native > pocket-native.sha256)
     rm -rf "$engine/titles" && cp -r titles "$engine/titles"
     for script in run migrate power 3ds; do cp "scripts/device/$script.sh" "$engine/$script"; done
     cp LICENSE CREDITS.md assets/fonts/OFL.txt "$engine/"

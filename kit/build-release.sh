@@ -36,6 +36,8 @@ bash "$repo/kit/build-panvk.sh" "$work/panvk" >/dev/null
 mkdir -p "$work/bin/linux/aarch64/drivers" && cp -r "$work/panvk/out/panvk" "$work/bin/linux/aarch64/drivers/"
 cat "$work/panvk/out/panvk/LICENSES.txt" >> "$work/bin/linux/aarch64/THIRD_PARTY_LICENSES.txt"
 rm "$work/bin/linux/aarch64/drivers/panvk/LICENSES.txt"
+# engine/run checks the engine against it after a crash
+(cd "$work/bin/linux/aarch64" && sha256sum pocket-native > pocket-native.sha256)
 cp -r "$work/bin/linux/aarch64/"* "$work/bin/windows/aarch64/"
 tar -czf "$out/pocket-native-bin-$version-linux.tar.gz" -C "$work/bin/linux" .
 rm -f "$out/pocket-native-bin-$version-windows.zip" && (cd "$work/bin/windows" && zip -qr "$out/pocket-native-bin-$version-windows.zip" .)
@@ -43,7 +45,7 @@ rm -f "$out/pocket-native-bin-$version-windows.zip" && (cd "$work/bin/windows" &
 # what BananaOS's Store puts in its app folder
 h="$work/handheld/engine"
 rm -rf "$work/handheld" && mkdir -p "$h"
-cp "$work/bin/linux/aarch64/pocket-native" "$work/bin/linux/aarch64/THIRD_PARTY_LICENSES.txt" "$repo/LICENSE" "$repo/CREDITS.md" "$repo/assets/fonts/OFL.txt" "$h/"
+cp "$work/bin/linux/aarch64/pocket-native" "$work/bin/linux/aarch64/pocket-native.sha256" "$work/bin/linux/aarch64/THIRD_PARTY_LICENSES.txt" "$repo/LICENSE" "$repo/CREDITS.md" "$repo/assets/fonts/OFL.txt" "$h/"
 cp -r "$repo/titles" "$h/titles"
 cp -r "$work/bin/linux/aarch64/drivers" "$h/drivers"
 echo "$version" > "$h/VERSION"
