@@ -814,9 +814,10 @@ fn keep_pipeline(path: &std::path::Path, line: &str) {
     }
 }
 
-/// the threads that make pipelines before the game, two cores left over
+/// the threads that make pipelines before the game, all of four cores, two
+/// of more left over
 pub(super) fn warmers() -> usize {
-    std::thread::available_parallelism().map_or(1, |cores| cores.get().saturating_sub(2).clamp(1, 6))
+    std::thread::available_parallelism().map_or(1, |cores| cores.get().saturating_sub(2).clamp(cores.get().min(4), 6))
 }
 
 fn fnv_bytes(bytes: &[u8]) -> u64 {

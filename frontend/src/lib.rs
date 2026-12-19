@@ -39,6 +39,7 @@ mod profile;
 mod profiler;
 mod readahead;
 mod settings;
+pub use settings::drew_vulkan;
 mod sound;
 mod touch;
 
@@ -293,6 +294,7 @@ pub fn run(mut args: Vec<String>) {
         if vulkan.is_some() && std::env::var_os("ZAKURO_VULKAN").is_none() {
             settings::starting_in(&marks);
         }
+        settings::drew_in(&marks, vulkan.is_some());
         vulkan
     });
     // the old default, which games put in every name field
@@ -605,6 +607,7 @@ pub fn run(mut args: Vec<String>) {
     // ZAKURO_SLOW_FRAMES=ms logs every frame that took longer to run
     let slow: Option<f64> = std::env::var("ZAKURO_SLOW_FRAMES").ok().and_then(|ms| ms.parse().ok());
     prepare_shaders(&mut system, &font, &settings, &pad);
+    zakuro_gpu::start_playing();
     // Vulkan marked as it started, the pictures up before the game's first
     let mut starting = settings::starting(&config_dir).then(zakuro_gpu::shown);
     let hint = if probe.is_none() { hint::Hint::new(frame) } else { None };

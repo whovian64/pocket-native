@@ -641,6 +641,21 @@ pub fn started_in(dir: &Path) {
     let _ = std::fs::remove_file(dir.join("vulkan.starting"));
 }
 
+/// vulkan.drew kept while games draw with Vulkan, for the next start.
+pub fn drew_in(dir: &Path, vulkan: bool) {
+    let mark = dir.join("vulkan.drew");
+    if vulkan && !mark.exists() {
+        let _ = std::fs::create_dir_all(dir).and_then(|()| std::fs::write(mark, b""));
+    } else if !vulkan {
+        let _ = std::fs::remove_file(mark);
+    }
+}
+
+/// whether the last game drew with Vulkan.
+pub fn drew_vulkan() -> bool {
+    config_dir().join("vulkan.drew").exists()
+}
+
 /// crashed_in for the configuration directory, looked at once.
 pub fn crashed() -> Crashed {
     static CRASHED: std::sync::OnceLock<Crashed> = std::sync::OnceLock::new();

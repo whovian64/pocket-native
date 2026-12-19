@@ -149,6 +149,13 @@ pub fn skip_preparing() {
     SKIP.store(true, std::sync::atomic::Ordering::Relaxed);
 }
 
+/// the game is starting, the cores are its own from here on.
+static PLAYING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+pub fn start_playing() {
+    PLAYING.store(true, std::sync::atomic::Ordering::Relaxed);
+}
+
 /// the generic stand-ins of those, which a first run, or one after an
 /// update, builds once for every game, the slowest programs there are.
 pub(super) static BUILDING_STAND_INS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
@@ -1113,7 +1120,10 @@ impl Compiler {
         let jobs = Jobs(received.clone());
         let (finished, done) = std::sync::mpsc::channel();
         let mut threads = Vec::new();
-        for index in 0..compilers() {
+        // no driver is in it, so a core each until the game needs them
+        let kept = compilers();
+        let before_play = std::thread::available_parallelism().map_or(1, |cores| cores.get().min(6)).max(kept);
+        for index in 0..before_play {
             let (received, finished) = (received.clone(), finished.clone());
             let spawned = thread::Builder::new().name(format!("vk-compiler{index}")).spawn(move || {
                 // SAFETY: lowers the priority of this thread alone
@@ -1128,7 +1138,7 @@ impl Compiler {
                     if job.key.0[29] != 0 {
                         BUILDING_STAND_INS.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
                     }
-                    if finished.send((job.key, result)).is_err() {
+                    if finished.send((job.key, result)).is_err() || index >= kept && PLAYING.load(std::sync::atomic::Ordering::Relaxed) {
                         break;
                     }
                 }
