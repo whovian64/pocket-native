@@ -4955,13 +4955,14 @@ impl Gles {
     fn take_compiled(&mut self, block: bool) {
         let Some(compiler) = self.compiler.as_mut() else { return };
         let first = if block { compiler.done.recv().ok() } else { compiler.done.try_recv().ok() };
-        let Some(first) = first else {
+        // with none left to come, the precache list is still to be noted
+        if first.is_none() && (block || self.precache_stamp.is_none()) {
             if block {
                 self.compiler = None;
             }
             return;
-        };
-        let mut finished = vec![first];
+        }
+        let mut finished: Vec<_> = first.into_iter().collect();
         finished.extend(compiler.done.try_iter());
         for (key, result) in finished {
             let compiler = self.compiler.as_mut().expect("the compiler is still there");
@@ -6060,6 +6061,8 @@ impl Gles {
     pub(crate) fn present(&mut self, shown: [Option<(crate::PanelImage, [i32; 4])>; 2], cursor: Option<(i32, i32)>, overlays: Vec<Arc<crate::Overlay>>, smooth: bool, interpolate: Option<crate::Timing>, frames: u32) {
         if self.precache.is_some() {
             self.precache_some(std::time::Duration::from_millis(100));
+        } else if self.precache_stamp.is_some() {
+            self.take_compiled(false);
         }
         #[cfg(feature = "vulkan")]
         if self.kept_pipelines.is_some() {

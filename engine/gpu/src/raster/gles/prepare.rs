@@ -249,14 +249,16 @@ impl Gles {
             return;
         }
         // built at an earlier start, its programs saved: the manifest has
-        // those the game used, the rest load as it needs them
-        // by this version and, through Vulkan, its driver: what OpenGL built
-        // is no use there
+        // those the game used, the rest load as it needs them. only by this
+        // version, with the settings that change the shaders' text and,
+        // through Vulkan, its driver, as what OpenGL built is no use there
         #[cfg(feature = "vulkan")]
         let driver = if vulkan() { self.worker.run_keeping(|| vk(|vk| vk.shaders_for())) } else { String::new() };
         #[cfg(not(feature = "vulkan"))]
         let driver = "";
-        let stamp = program_cache_path(&format!("{} {} {driver}", self.name, env!("CARGO_PKG_VERSION")), "precache", &text).map(|path| path.with_extension("precached"));
+        let wide = crate::shader::glsl::WIDE.load(std::sync::atomic::Ordering::Relaxed);
+        let [half, plain] = [crate::speedup::HALF, crate::speedup::PLAIN_MATH].map(crate::fast_with);
+        let stamp = program_cache_path(&format!("{} {} {wide} {half} {plain} {driver}", self.name, env!("CARGO_PKG_VERSION")), "precache", &text).map(|path| path.with_extension("precached"));
         if stamp.as_ref().is_some_and(|path| path.exists()) {
             log::info!("the precache list was built at an earlier start, its shaders load as the game needs them");
             return;
