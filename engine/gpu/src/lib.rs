@@ -30,6 +30,25 @@ pub fn smaller(smaller: bool) {
     SMALLER.store(smaller, std::sync::atomic::Ordering::Relaxed);
 }
 
+/// the memory the host's GPU ever drew over, by 64 KiB, for the CPU's side
+/// to tell without waiting that a range holds none of its drawings.
+static DRAWN: [std::sync::atomic::AtomicU64; 1024] = [const { std::sync::atomic::AtomicU64::new(0) }; 1024];
+
+fn pages(addr: u32, len: u32) -> std::ops::RangeInclusive<usize> {
+    (addr >> 16) as usize..=(addr.saturating_add(len.max(1) - 1) >> 16) as usize
+}
+
+pub(crate) fn mark_drawn(addr: u32, len: u32) {
+    for page in pages(addr, len) {
+        DRAWN[page / 64].fetch_or(1 << (page % 64), std::sync::atomic::Ordering::Release);
+    }
+}
+
+/// whether a drawing of the host's GPU may be in the range.
+pub fn ever_drawn(addr: u32, len: u32) -> bool {
+    pages(addr, len).any(|page| DRAWN[page / 64].load(std::sync::atomic::Ordering::Acquire) & 1 << (page % 64) != 0)
+}
+
 /// how much narrower the top screen's 3D is drawn, for a screen shown wider
 /// than 5:3 to show more at its sides, 1 as the game draws it; and how much
 /// lower, for one shown taller to show more above and below.
@@ -1464,6 +1483,17 @@ impl Gpu {
         #[cfg(not(feature = "gles"))]
         let _ = memory;
         journal::forget();
+    }
+
+    /// the CPU wrote a range none of the host's drawings are in: what the
+    /// host holds from there is compared with memory again.
+    pub fn cpu_wrote(&mut self, addr: u32, len: u32) {
+        #[cfg(feature = "gles")]
+        if let Some(hardware) = self.resources.hardware.as_mut() {
+            hardware.cpu_wrote(addr, len);
+        }
+        #[cfg(not(feature = "gles"))]
+        let _ = (addr, len);
     }
 
     pub fn before_overwrite<M: GpuMemory>(&mut self, memory: &mut M, addr: u32, len: u32) {

@@ -267,6 +267,7 @@ impl Surface {
     }
 
     fn drew(&mut self, (start, end): (u32, u32)) {
+        crate::mark_drawn(self.addr, self.size());
         let rows = ((start / 8 * 8).min(self.height), end.div_ceil(8).saturating_mul(8).min(self.height));
         self.dirty = Some(match self.dirty {
             Some((from, to)) => (from.min(rows.0), to.max(rows.1)),
@@ -5477,6 +5478,7 @@ impl Gles {
         self.current()?;
         self.clear(index, &pixel)?;
         let surface = &mut self.surfaces[index];
+        crate::mark_drawn(surface.addr, surface.size());
         surface.dirty = Some((0, surface.height));
         surface.checked = false;
         surface.picture = None;
@@ -5727,6 +5729,10 @@ impl Gles {
             }
             programs::trim_heap();
         });
+    }
+
+    pub(crate) fn cpu_wrote(&mut self, addr: u32, len: u32) {
+        self.surfaces.iter_mut().filter(|s| s.overlaps(addr, len)).for_each(|s| s.checked = false);
     }
 
     pub(crate) fn sync<M: GpuMemory>(&mut self, memory: &mut M, addr: u32, len: u32) -> Result<(), String> {
