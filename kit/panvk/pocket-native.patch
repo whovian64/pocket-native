@@ -1,0 +1,1357 @@
+diff --git a/src/panfrost/lib/kmod/kbase_kmod.c b/src/panfrost/lib/kmod/kbase_kmod.c
+index 35e3a7c..7281ba2 100644
+--- a/src/panfrost/lib/kmod/kbase_kmod.c
++++ b/src/panfrost/lib/kmod/kbase_kmod.c
+@@ -148,6 +148,14 @@ union kbase_ioctl_mem_import {
+ #define KBASE_IOCTL_MEM_IMPORT_40                                                                 \
+    _IOC(_IOC_READ | _IOC_WRITE, KBASE_IOCTL_TYPE, 22, 40)
+ #define BASE_MEM_IMPORT_TYPE_UMM 2
++
++/* An import is on the GPU only while a job names it, or from here on once it is mapped for good. */
++struct kbase_ioctl_sticky_resource_map {
++   uint64_t count;
++   uint64_t address;
++};
++#define KBASE_IOCTL_STICKY_RESOURCE_MAP                                                           \
++   _IOW(KBASE_IOCTL_TYPE, 29, struct kbase_ioctl_sticky_resource_map)
+ #define BASE_MEM_SAME_VA         (1ull << 13)
+ /* What a SAME_VA import reports back instead of SAME_VA: gpu_va is a cookie to mmap. Measured,
+  * the returned flags are 0x500f for a request of 0x200f. */
+@@ -280,6 +288,9 @@ struct kbase_kmod_dev {
+    struct kbase_queue queue;
+    /* enum kbase_atom_layout, measured when the context is created. */
+    int atom_layout;
++   /* UAPI 11.7 (r12p0, Linux 4.4 on RK3326) has no MEM_EXEC_INIT: shader memory is ordinary
++    * SAME_VA memory with GPU_EX, and bit 6 of the allocation flags is refused. */
++   bool no_exec_zone;
+    /* JS0_FEATURES: bit n = the fragment slot runs job type n (G72: NULL, WRITE_VALUE,
+     * CACHE_FLUSH, FRAGMENT). */
+    uint32_t js0_features;
+@@ -496,9 +507,16 @@ kbase_kmod_dev_create(int fd, uint32_t flags, const struct pan_kmod_allocator *a
+    if (fresh_context) {
+       struct kbase_ioctl_set_flags sf = {.create_flags = 0};
+       if (pan_kmod_ioctl(fd, KBASE_IOCTL_SET_FLAGS, &sf)) {
+-         mesa_loge("kbase: SET_FLAGS failed (err=%d)", errno);
+-         goto err_free_dev;
++         /* r12p0 answers the handshake again on a context that exists and refuses only this. */
++         if (errno != EINVAL) {
++            mesa_loge("kbase: SET_FLAGS failed (err=%d)", errno);
++            goto err_free_dev;
++         }
++         fresh_context = false;
+       }
++   }
++
++   if (fresh_context) {
+ 
+       /* THE ORDER IS SET_FLAGS FIRST, THEN THE TRACKING PAGE, and it is not cosmetic. Mapping
+        * it first is refused with EPERM and leaves the context half initialised, after which
+@@ -535,6 +553,11 @@ kbase_kmod_dev_create(int fd, uint32_t flags, const struct pan_kmod_allocator *a
+          mesa_logw("kbase: MEM_EXEC_INIT failed (err=%d); executable BOs will be SAME_VA", errno);
+    }
+ 
++   /* Zero pages are refused by every kernel that has the call, so this only asks whether it has. */
++   struct kbase_ioctl_mem_exec_init none = {.va_pages = 0};
++   kbase_dev->no_exec_zone =
++      pan_kmod_ioctl(fd, KBASE_IOCTL_MEM_EXEC_INIT, &none) && errno == ENOTTY;
++
+    const struct pan_kmod_driver drv_info = {
+       .version = {.major = vc.major, .minor = vc.minor},
+    };
+@@ -648,8 +671,9 @@ kbase_kmod_bo_alloc(struct pan_kmod_dev *dev, struct pan_kmod_vm *exclusive_vm,
+    if ((flags & PAN_KMOD_BO_FLAG_GPU_UNCACHED) && !kbase_dev->csf)
+       return NULL;
+ 
+-   const bool exec = flags & PAN_KMOD_BO_FLAG_EXECUTABLE;
+-   const bool grow = !exec && (flags & PAN_KMOD_BO_FLAG_ALLOC_ON_FAULT);
++   const bool executable = flags & PAN_KMOD_BO_FLAG_EXECUTABLE;
++   const bool exec = executable && !kbase_dev->no_exec_zone;
++   const bool grow = !executable && (flags & PAN_KMOD_BO_FLAG_ALLOC_ON_FAULT);
+ 
+    struct kbase_kmod_bo *bo = pan_kmod_dev_alloc(dev, sizeof(*bo));
+    if (!bo)
+@@ -681,6 +705,12 @@ kbase_kmod_bo_alloc(struct pan_kmod_dev *dev, struct pan_kmod_vm *exclusive_vm,
+    if (kbase_dev->csf && !exec && !grow && (flags & PAN_KMOD_BO_FLAG_KBASE_SYNC))
+       req.in.flags = 0xfull | BASE_MEM_SAME_VA | BASE_MEM_CSF_EVENT;
+ 
++   if (kbase_dev->no_exec_zone) {
++      req.in.flags = (req.in.flags & ~0x40ull) | BASE_MEM_SAME_VA;
++      if (executable)
++         req.in.flags = KBASE_MEM_FLAGS_EXEC | BASE_MEM_SAME_VA;
++   }
++
+    if (pan_kmod_ioctl(dev->fd, KBASE_IOCTL_MEM_ALLOC, &req)) {
+       mesa_loge("kbase: MEM_ALLOC of %" PRIu64 " pages, flags 0x%" PRIx64 ", failed (err=%d)",
+                 pages, (uint64_t)req.in.flags, errno);
+@@ -821,6 +851,11 @@ kbase_kmod_bo_import(struct pan_kmod_dev *dev, int fd)
+       return NULL;
+    }
+ 
++   uint64_t resource = (uint64_t)(uintptr_t)anchor;
++   struct kbase_ioctl_sticky_resource_map map = {1, (uint64_t)(uintptr_t)&resource};
++   if (pan_kmod_ioctl(dev->fd, KBASE_IOCTL_STICKY_RESOURCE_MAP, &map))
++      mesa_logw("kbase: could not keep dma-buf 0x%" PRIx64 " mapped (err=%d)", resource, errno);
++
+    bo->exec = false;
+    bo->anchor = anchor;
+    bo->gpu_va = (uint64_t)(uintptr_t)anchor;
+@@ -1426,17 +1461,26 @@ static_assert(sizeof(struct kbase_jd_atom) == 48, "base_jd_atom_v2 up to renderp
+ enum kbase_atom_layout {
+    KBASE_ATOM_SEQ_NR_FIRST = 0,
+    KBASE_ATOM_V2_FRAME_NR,
++   /* base_jd_atom_v2 alone, 48 bytes: r12p0. */
++   KBASE_ATOM_V2,
+ };
+ #define KBASE_ATOM_STRIDE 64
+ 
++static unsigned
++kbase_atom_stride(enum kbase_atom_layout layout)
++{
++   return layout == KBASE_ATOM_V2 ? sizeof(struct kbase_jd_atom) : KBASE_ATOM_STRIDE;
++}
++
+ static void
+ kbase_pack_atoms(enum kbase_atom_layout layout, const struct kbase_jd_atom *in, unsigned n,
+                  uint8_t *out)
+ {
+-   memset(out, 0, (size_t)n * KBASE_ATOM_STRIDE);
++   const unsigned stride = kbase_atom_stride(layout);
++   memset(out, 0, (size_t)n * stride);
+    for (unsigned i = 0; i < n; i++) {
+       /* seq_nr stays 0: the kernel only uses it for its own tracing. */
+-      uint8_t *dst = out + (size_t)i * KBASE_ATOM_STRIDE;
++      uint8_t *dst = out + (size_t)i * stride;
+       memcpy(layout == KBASE_ATOM_SEQ_NR_FIRST ? dst + 8 : dst, &in[i], sizeof(in[i]));
+    }
+ }
+@@ -1507,9 +1551,16 @@ kbase_probe_atom_layout(int fd)
+    kbase_pack_atoms(KBASE_ATOM_SEQ_NR_FIRST, &a, 1, packed);
+    struct kbase_ioctl_job_submit req = {
+       .addr = (uintptr_t)packed, .nr_atoms = 1, .stride = KBASE_ATOM_STRIDE};
++   enum kbase_atom_layout unshifted = KBASE_ATOM_SEQ_NR_FIRST;
+    if (pan_kmod_ioctl(fd, KBASE_IOCTL_JOB_SUBMIT, &req)) {
+-      mesa_logw("kbase: atom layout probe refused (err=%d), assuming seq_nr first", errno);
+-      return KBASE_ATOM_SEQ_NR_FIRST;
++      /* A kernel from before seq_nr refuses 64 bytes. */
++      kbase_pack_atoms(KBASE_ATOM_V2, &a, 1, packed);
++      req.stride = kbase_atom_stride(KBASE_ATOM_V2);
++      if (pan_kmod_ioctl(fd, KBASE_IOCTL_JOB_SUBMIT, &req)) {
++         mesa_logw("kbase: atom layout probe refused (err=%d), assuming seq_nr first", errno);
++         return KBASE_ATOM_SEQ_NR_FIRST;
++      }
++      unshifted = KBASE_ATOM_V2;
+    }
+ 
+    for (unsigned tries = 0; tries < 20; tries++) {
+@@ -1520,13 +1571,13 @@ kbase_probe_atom_layout(int fd)
+       const ssize_t n = read(fd, ev, sizeof(ev));
+       for (ssize_t i = 0; n > 0 && i < n / (ssize_t)sizeof(ev[0]); i++) {
+          if (ev[i].udata[0] == KBASE_ATOM_PROBE_TAG)
+-            return KBASE_ATOM_SEQ_NR_FIRST;
++            return unshifted;
+          if (ev[i].udata[1] == KBASE_ATOM_PROBE_TAG)
+             return KBASE_ATOM_V2_FRAME_NR;
+       }
+    }
+-   mesa_logw("kbase: no event for the atom layout probe, assuming seq_nr first");
+-   return KBASE_ATOM_SEQ_NR_FIRST;
++   mesa_logw("kbase: no event for the atom layout probe, taking what was accepted");
++   return unshifted;
+ }
+ 
+ static int
+@@ -1550,6 +1601,66 @@ kbase_queue(struct pan_kmod_dev *dev)
+    return &container_of(dev, struct kbase_kmod_dev, base)->queue;
+ }
+ 
++/* PANVK_ATOM_TIMES=1: GPU time by kind of job, from when the atoms it waited for were done. */
++static struct {
++   int on;
++   uint64_t from[256], done[256], info[256];
++   uint8_t dep[256][2];
++   struct { uint64_t key, ns, n, jobs; } row[512];
++   unsigned rows, atoms;
++} at_ = {.on = -1};
++
++static uint64_t
++at_now(void)
++{
++   struct timespec ts;
++   clock_gettime(CLOCK_MONOTONIC, &ts);
++   return ts.tv_sec * 1000000000ull + ts.tv_nsec;
++}
++
++static void
++at_done(uint8_t an, uint64_t now)
++{
++   at_.done[an] = now;
++   if (!at_.info[an])
++      return;
++   uint64_t from = at_.from[an];
++   for (unsigned d = 0; d < 2; d++) {
++      if (at_.dep[an][d])
++         from = MAX2(from, at_.done[at_.dep[an][d]]);
++   }
++   const uint64_t key = at_.info[an] & ~(0xffffull << 32);
++   unsigned r = 0;
++   while (r < at_.rows && at_.row[r].key != key)
++      r++;
++   if (r == at_.rows) {
++      if (r == 512)
++         return;
++      at_.rows++;
++      at_.row[r].key = key;
++   }
++   at_.row[r].ns += now - from;
++   at_.row[r].n++;
++   at_.row[r].jobs += (at_.info[an] >> 32) & 0xffff;
++   if (++at_.atoms < 6000)
++      return;
++   static const char *kind[] = {"?", "vertex", "compute", "fragment"};
++   fprintf(stderr, "atom times over %u atoms\n", at_.atoms);
++   for (r = 0; r < at_.rows; r++) {
++      const uint64_t k = at_.row[r].key;
++      if (at_.row[r].n)
++         fprintf(stderr, "atoms %s %ux%u load%s%s%s store%s%s: %llu, %.1f ms, %.0f us each, %llu jobs each\n",
++                 kind[(k >> 60) & 3], (unsigned)(k & 0xfff), (unsigned)(k >> 12 & 0xfff),
++                 k >> 24 & 1 ? " c" : "", k >> 25 & 1 ? " z" : "", k >> 26 & 1 ? " s" : "",
++                 k >> 28 & 1 ? " c" : "", k >> 29 & 1 ? " zs" : "",
++                 (unsigned long long)at_.row[r].n, at_.row[r].ns / 1e6,
++                 at_.row[r].ns / 1e3 / at_.row[r].n,
++                 (unsigned long long)(at_.row[r].jobs / at_.row[r].n));
++   }
++   at_.rows = at_.atoms = 0;
++   memset(at_.row, 0, sizeof(at_.row));
++}
++
+ static void *
+ kbase_event_thread(void *arg)
+ {
+@@ -1580,7 +1691,10 @@ kbase_event_thread(void *arg)
+       unsigned nr_finished = 0;
+ 
+       pthread_mutex_lock(&q->lock);
++      const uint64_t now = at_.on > 0 ? at_now() : 0;
+       for (unsigned i = 0; i < n / sizeof(struct kbase_jd_event); i++) {
++         if (now)
++            at_done(ev[i].atom_number, now);
+          if (ev[i].udata[0] != KBASE_ATOM_TAG)
+             continue; /* not one of ours */
+          const uint8_t an = ev[i].atom_number;
+@@ -1824,9 +1938,21 @@ pan_kmod_kbase_submit_async(struct pan_kmod_dev *dev, const struct pan_kmod_kbas
+    struct kbase_ioctl_job_submit req = {
+       .addr = (uintptr_t)packed,
+       .nr_atoms = need,
+-      .stride = KBASE_ATOM_STRIDE,
++      .stride = kbase_atom_stride(kdev->atom_layout),
+    };
+ 
++   if (at_.on < 0)
++      at_.on = getenv("PANVK_ATOM_TIMES") != NULL;
++   if (at_.on) {
++      const uint64_t now = at_now();
++      for (unsigned i = 0; i < need; i++) {
++         at_.from[real[i]] = now;
++         at_.info[real[i]] = i < nr_atoms ? atoms[i].info : 0;
++         at_.dep[real[i]][0] = jd[i].pre_dep[0].atom_id;
++         at_.dep[real[i]][1] = jd[i].pre_dep[1].atom_id;
++      }
++   }
++
+    if (pan_kmod_ioctl(dev->fd, KBASE_IOCTL_JOB_SUBMIT, &req)) {
+       mesa_loge("kbase: JOB_SUBMIT of %u atoms failed (err=%d)", need, errno);
+       for (unsigned i = 0; i < need; i++) {
+diff --git a/src/panfrost/lib/kmod/kbase_kmod.h b/src/panfrost/lib/kmod/kbase_kmod.h
+index c2a915f..d760257 100644
+--- a/src/panfrost/lib/kmod/kbase_kmod.h
++++ b/src/panfrost/lib/kmod/kbase_kmod.h
+@@ -59,6 +59,7 @@ struct pan_kmod_kbase_atom {
+     * included: that is what a kbase atom holds. */
+    uint8_t wait;
+    uint8_t join;
++   uint64_t info; /* PANVK_ATOM_TIMES: what the job is */
+ };
+ 
+ /* True when this device is driven by kbase rather than a DRM node. Every caller that would
+diff --git a/src/panfrost/vulkan/bifrost/panvk_vX_meta_desc_copy.c b/src/panfrost/vulkan/bifrost/panvk_vX_meta_desc_copy.c
+index 6047c4c..6fe9d3b 100644
+--- a/src/panfrost/vulkan/bifrost/panvk_vX_meta_desc_copy.c
++++ b/src/panfrost/vulkan/bifrost/panvk_vX_meta_desc_copy.c
+@@ -325,11 +325,20 @@ single_desc_copy(nir_builder *b, nir_def *desc_copy_idx)
+  * a few dozen bytes; measured in Minecraft, a pass of 45 draws and 270 vertices took 3.5 ms.
+  * Returns false when a table, the copy map or a set is not CPU-visible, and the job is used.
+  */
++static inline void
++copy_or_zero(void *dst, const uint32_t *src, size_t size)
++{
++   if (src)
++      memcpy(dst, src, size);
++   else
++      memset(dst, 0, size);
++}
++
+ static bool
+ copy_desc_on_cpu(const struct panvk_shader_desc_info *desc_info,
+                  const struct panvk_descriptor_state *desc_state,
+                  const struct panvk_shader_desc_state *sds,
+-                 const struct pan_nir_desc_copy_info *ci)
++                 const uint32_t *lim, uint32_t attrib_buf_idx_offset)
+ {
+    const uint32_t *map = panvk_priv_mem_host_addr(desc_info->others.map);
+    if (!map)
+@@ -346,14 +355,9 @@ copy_desc_on_cpu(const struct panvk_shader_desc_info *desc_info,
+          return false;
+    }
+ 
+-   const uint32_t *lim = ci->desc_copy.limits;
+-   const uint32_t total = lim[PANVK_BIFROST_DESC_TABLE_COUNT - 1];
+-
+-   for (uint32_t k = 0; k < total; k++) {
+-      uint32_t t = 0;
+-      while (k >= lim[t])
+-         t++;
+-      const uint32_t j = k - (t ? lim[t - 1] : 0);
++   uint32_t k = 0;
++   for (uint32_t t = 0; t < PANVK_BIFROST_DESC_TABLE_COUNT; t++) {
++   for (uint32_t j = 0; k < lim[t]; j++, k++) {
+ 
+       const uint32_t set_idx = map[k] >> 28;
+       const uint32_t src_idx = map[k] & 0xfffffff;
+@@ -377,7 +381,7 @@ copy_desc_on_cpu(const struct panvk_shader_desc_info *desc_info,
+          }
+ 
+          /* Each image takes two attribute buffer slots, after the vertex buffers' ones. */
+-         const uint32_t buf_idx = j * 2 + ci->desc_copy.attrib_buf_idx_offset;
++         const uint32_t buf_idx = j * 2 + attrib_buf_idx_offset;
+          const bool texel_buffer = (src[0] & BITFIELD_MASK(5)) == MALI_ATTRIBUTE_TYPE_1D;
+ 
+          if (texel_buffer) {
+@@ -396,14 +400,16 @@ copy_desc_on_cpu(const struct panvk_shader_desc_info *desc_info,
+          continue;
+       }
+ 
+-      const size_t elem = t == PANVK_BIFROST_DESC_TABLE_UBO       ? pan_size(ATTRIBUTE)
+-                          : t == PANVK_BIFROST_DESC_TABLE_TEXTURE ? pan_size(TEXTURE)
+-                                                                  : pan_size(SAMPLER);
+-      uint8_t *dst = (uint8_t *)sds->tables_cpu[t] + j * elem;
+-      if (src)
+-         memcpy(dst, src, elem);
++      if (t == PANVK_BIFROST_DESC_TABLE_UBO)
++         copy_or_zero((uint8_t *)sds->tables_cpu[t] + j * pan_size(ATTRIBUTE), src,
++                      pan_size(ATTRIBUTE));
++      else if (t == PANVK_BIFROST_DESC_TABLE_TEXTURE)
++         copy_or_zero((uint8_t *)sds->tables_cpu[t] + j * pan_size(TEXTURE), src,
++                      pan_size(TEXTURE));
+       else
+-         memset(dst, 0, elem);
++         copy_or_zero((uint8_t *)sds->tables_cpu[t] + j * pan_size(SAMPLER), src,
++                      pan_size(SAMPLER));
++   }
+    }
+ 
+    return true;
+@@ -492,6 +498,14 @@ panvk_per_arch(meta_get_copy_desc_job)(
+    if (!copy_table)
+       return VK_SUCCESS;
+ 
++   uint32_t limits[PANVK_BIFROST_DESC_TABLE_COUNT];
++   for (uint32_t i = 0; i < ARRAY_SIZE(limits); i++)
++      limits[i] = desc_info->others.count[i] + (i > 0 ? limits[i - 1] : 0);
++
++   if (copy_desc_on_cpu(desc_info, desc_state, shader_desc_state, limits,
++                        attrib_buf_idx_offset))
++      return VK_SUCCESS;
++
+    struct pan_nir_desc_copy_info copy_info = {
+       .img_attrib_table = shader_desc_state->img_attrib_table,
+       .desc_copy =
+@@ -501,10 +515,7 @@ panvk_per_arch(meta_get_copy_desc_job)(
+          },
+    };
+ 
+-   for (uint32_t i = 0; i < ARRAY_SIZE(copy_info.desc_copy.limits); i++)
+-      copy_info.desc_copy.limits[i] =
+-         desc_info->others.count[i] +
+-         (i > 0 ? copy_info.desc_copy.limits[i - 1] : 0);
++   memcpy(copy_info.desc_copy.limits, limits, sizeof(limits));
+ 
+    for (uint32_t i = 0; i < ARRAY_SIZE(desc_state->sets); i++) {
+       const struct panvk_descriptor_set *set = desc_state->sets[i];
+@@ -525,9 +536,6 @@ panvk_per_arch(meta_get_copy_desc_job)(
+       copy_info.tables[i] = shader_desc_state->tables[i];
+    }
+ 
+-   if (copy_desc_on_cpu(desc_info, desc_state, shader_desc_state, &copy_info))
+-      return VK_SUCCESS;
+-
+    uint64_t desc_copy_rsd = panvk_meta_desc_copy_rsd(dev);
+    if (!desc_copy_rsd)
+       return VK_ERROR_OUT_OF_DEVICE_MEMORY;
+diff --git a/src/panfrost/vulkan/jm/panvk_cmd_buffer.h b/src/panfrost/vulkan/jm/panvk_cmd_buffer.h
+index 2cbe7ba..1f5888c 100644
+--- a/src/panfrost/vulkan/jm/panvk_cmd_buffer.h
++++ b/src/panfrost/vulkan/jm/panvk_cmd_buffer.h
+@@ -71,6 +71,7 @@ struct panvk_batch {
+    uint8_t order;
+    /* Tessellation: this batch's struct poly_heap header, 0 until its first tessellated draw. */
+    uint64_t tess_heap;
++   uint64_t info; /* PANVK_ATOM_TIMES: width | height << 12 | loads << 24 | stores << 28 */
+    /* Indirect draws, and indexed draws rerouted through them: one index scan and one patch job
+     * serve all of the batch's draws. Both are queued at its first such draw (hdr.gpu != 0 from
+     * then), the entries collect here, and the batch's close hands them to the GPU. */
+diff --git a/src/panfrost/vulkan/jm/panvk_vX_cmd_buffer.c b/src/panfrost/vulkan/jm/panvk_vX_cmd_buffer.c
+index 8b06a0b..ccbe4c6 100644
+--- a/src/panfrost/vulkan/jm/panvk_vX_cmd_buffer.c
++++ b/src/panfrost/vulkan/jm/panvk_vX_cmd_buffer.c
+@@ -215,6 +215,13 @@ panvk_per_arch(cmd_close_batch)(struct panvk_cmd_buffer *cmdbuf)
+          .tiler_ctx = &batch->tiler.ctx,
+       };
+ 
++      batch->info = render->fb.layout.width_px | (uint64_t)render->fb.layout.height_px << 12 |
++                    (uint64_t)(fbd_info.load->rts[0].in_bounds_load == PAN_FB_LOAD_IMAGE) << 24 |
++                    (uint64_t)(fbd_info.load->z.in_bounds_load == PAN_FB_LOAD_IMAGE) << 25 |
++                    (uint64_t)(fbd_info.load->s.in_bounds_load == PAN_FB_LOAD_IMAGE) << 26 |
++                    (uint64_t)fbd_info.store->rts[0].store << 28 |
++                    (uint64_t)fbd_info.store->zs.store << 29;
++
+       struct pan_fb_frame_shaders fs;
+       VkResult result = panvk_per_arch(cmd_get_frame_shaders)(
+          cmdbuf, &render->fb.layout, fbd_info.load,
+@@ -546,7 +553,8 @@ panvk_destroy_cmdbuf(struct vk_command_buffer *vk_cmdbuf)
+    }
+ 
+ #if PAN_ARCH < 9
+-   panvk_shader_link_cleanup(&cmdbuf->state.gfx.link);
++   for (uint32_t i = 0; i < ARRAY_SIZE(cmdbuf->state.gfx.links); i++)
++      panvk_shader_link_cleanup(&cmdbuf->state.gfx.links[i].link);
+ #endif
+ 
+    panvk_pool_cleanup(&cmdbuf->desc_pool);
+diff --git a/src/panfrost/vulkan/jm/panvk_vX_cmd_draw.c b/src/panfrost/vulkan/jm/panvk_vX_cmd_draw.c
+index 4b939a0..c90768a 100644
+--- a/src/panfrost/vulkan/jm/panvk_vX_cmd_draw.c
++++ b/src/panfrost/vulkan/jm/panvk_vX_cmd_draw.c
+@@ -366,6 +366,65 @@ panvk_draw_prepare_fs_rsd(struct panvk_cmd_buffer *cmdbuf,
+       msaa = false;
+    }
+ 
++   struct panvk_cmd_graphics_state *gfx = &cmdbuf->state.gfx;
++   struct panvk_rsd_key key;
++   const size_t key_size = offsetof(struct panvk_rsd_key, rts[bd_count]);
++   memset(&key, 0, key_size);
++   key.fs = fs;
++   key.ds = *ds;
++   key.depth_bias = rs->depth_bias;
++   memcpy(key.blend_constants, dyns->cb.blend_constants, sizeof(key.blend_constants));
++   key.cal = dyns->cal;
++   key.ial = dyns->ial;
++   key.ms_samples = dyns->ms.rasterization_samples;
++   key.flags = gfx->render.flags & VK_RENDERING_ENABLE_LEGACY_DITHERING_BIT_EXT;
++   key.oq = gfx->occlusion_query.mode;
++   key.depth_clip = rs->depth_clip_enable;
++   key.bound = gfx->render.bound_attachments;
++   key.line_mode = rs->line.mode;
++   key.sample_mask = dyns->ms.sample_mask;
++   key.rt_count = bd_count;
++   key.topology = ia->primitive_topology;
++   key.logic_op = dyns->cb.logic_op;
++   key.attachment_count = dyns->cb.attachment_count;
++   key.color_write_enables = dyns->cb.color_write_enables;
++   key.logic_op_enable = dyns->cb.logic_op_enable;
++   key.depth_clamp = rs->depth_clamp_enable;
++   key.a2c = dyns->ms.alpha_to_coverage_enable;
++   key.a2one = dyns->ms.alpha_to_one_enable;
++   for (uint32_t i = 0; i < bd_count; i++) {
++      key.rts[i].att = dyns->cb.attachments[i];
++      key.rts[i].fmt = gfx->render.color_attachments.fmts[i];
++      key.rts[i].samples = gfx->render.color_attachments.samples[i];
++   }
++
++   struct panvk_rsd_entry *victim = &gfx->rsds[0];
++   for (uint32_t i = 0; i < ARRAY_SIZE(gfx->rsds); i++) {
++      struct panvk_rsd_entry *e = &gfx->rsds[i];
++
++      if (e->used < victim->used)
++         victim = e;
++      if (!e->rsd || e->key.fs != fs || e->key.rt_count != bd_count ||
++          memcmp(&e->key, &key, key_size))
++         continue;
++
++      e->used = ++gfx->rsd_clock;
++
++      if (fs) {
++         if (e->info.shader_loads_blend_const &&
++             !gfx->cb.info.shader_loads_blend_const)
++            gfx_state_set_dirty(cmdbuf, FS_PUSH_UNIFORMS);
++         gfx->cb.info = e->info;
++         memcpy(gfx->fs.bds, e->bds, bd_count * sizeof(*e->bds));
++         memcpy(gfx->fs.blend_descs, e->blend_descs, sizeof(e->blend_descs));
++         gfx->fs.blend_descs_dirty = true;
++      }
++      gfx->fs.bds_valid = e->bds_valid;
++      gfx->fs.rsd = e->rsd;
++      draw->fs.rsd = e->rsd;
++      return VK_SUCCESS;
++   }
++
+    struct pan_ptr ptr = panvk_cmd_alloc_desc_aggregate(
+       cmdbuf, PAN_DESC(RENDERER_STATE), PAN_DESC_ARRAY(bd_count, BLEND));
+    if (!ptr.gpu)
+@@ -378,8 +437,27 @@ panvk_draw_prepare_fs_rsd(struct panvk_cmd_buffer *cmdbuf,
+    uint64_t fs_code = panvk_shader_variant_get_dev_addr(fs);
+ 
+    if (fs_info != NULL) {
+-      panvk_per_arch(blend_emit_descs)(cmdbuf, bds);
++      bool blend_dirty =
++         !cmdbuf->state.gfx.fs.bds_valid ||
++         dyn_gfx_state_dirty(cmdbuf, CB_LOGIC_OP_ENABLE) ||
++         dyn_gfx_state_dirty(cmdbuf, CB_LOGIC_OP) ||
++         dyn_gfx_state_dirty(cmdbuf, CB_ATTACHMENT_COUNT) ||
++         dyn_gfx_state_dirty(cmdbuf, CB_COLOR_WRITE_ENABLES) ||
++         dyn_gfx_state_dirty(cmdbuf, CB_BLEND_ENABLES) ||
++         dyn_gfx_state_dirty(cmdbuf, CB_BLEND_EQUATIONS) ||
++         dyn_gfx_state_dirty(cmdbuf, CB_WRITE_MASKS) ||
++         dyn_gfx_state_dirty(cmdbuf, CB_BLEND_CONSTANTS) ||
++         dyn_gfx_state_dirty(cmdbuf, COLOR_ATTACHMENT_MAP) ||
++         dyn_gfx_state_dirty(cmdbuf, MS_ALPHA_TO_ONE_ENABLE) ||
++         gfx_state_dirty(cmdbuf, FS) || gfx_state_dirty(cmdbuf, RENDER_STATE);
++
++      if (blend_dirty)
++         cmdbuf->state.gfx.fs.bds_valid =
++            panvk_per_arch(blend_emit_descs)(cmdbuf, cmdbuf->state.gfx.fs.bds) ==
++            VK_SUCCESS;
++      memcpy(bds, cmdbuf->state.gfx.fs.bds, bd_count * sizeof(*bds));
+    } else {
++      cmdbuf->state.gfx.fs.bds_valid = false;
+       for (unsigned i = 0; i < bd_count; i++) {
+          pan_pack(&bds[i], BLEND, cfg) {
+             cfg.enable = false;
+@@ -492,6 +570,20 @@ panvk_draw_prepare_fs_rsd(struct panvk_cmd_buffer *cmdbuf,
+       }
+    }
+ 
++   if (!fs || gfx->fs.bds_valid) {
++      struct panvk_rsd_entry *e = victim;
++
++      e->used = ++gfx->rsd_clock;
++      memcpy(&e->key, &key, key_size);
++      e->rsd = ptr.gpu;
++      e->bds_valid = gfx->fs.bds_valid;
++      if (fs) {
++         memcpy(e->bds, gfx->fs.bds, bd_count * sizeof(*e->bds));
++         memcpy(e->blend_descs, gfx->fs.blend_descs, sizeof(e->blend_descs));
++         e->info = gfx->cb.info;
++      }
++   }
++
+    cmdbuf->state.gfx.fs.rsd = ptr.gpu;
+    draw->fs.rsd = cmdbuf->state.gfx.fs.rsd;
+    return VK_SUCCESS;
+@@ -518,7 +610,7 @@ panvk_draw_prepare_varyings(struct panvk_cmd_buffer *cmdbuf,
+    struct panvk_device *dev = to_panvk_device(cmdbuf->vk.base.device);
+    const struct panvk_shader_variant *vs =
+       panvk_shader_hw_variant(cmdbuf->state.gfx.vs.shader);
+-   const struct panvk_shader_link *link = &cmdbuf->state.gfx.link;
++   const struct panvk_shader_link *link = cmdbuf->state.gfx.link;
+    struct pan_ptr bufs = panvk_cmd_alloc_desc_array(
+       cmdbuf, PANVK_VARY_BUF_MAX + 1, ATTRIBUTE_BUFFER);
+    if (!bufs.gpu)
+@@ -886,16 +978,21 @@ panvk_draw_emit_attrib(const struct panvk_draw_data *draw,
+                        const struct vk_vertex_binding_state *buf_info,
+                        const struct panvk_attrib_buf *buf,
+                        struct mali_attribute_packed *desc,
+-                       struct libpan_draw_helper_attrib_info *helper_attrib_info)
++                       struct libpan_draw_helper_attrib_info *helper_attrib_info,
++                       VkFormat *fmt_vk, uint32_t *fmt_hw)
+ {
+    bool per_instance = buf_info->input_rate == VK_VERTEX_INPUT_RATE_INSTANCE;
+-   enum pipe_format f = vk_format_to_pipe_format(attrib_info->format);
+    unsigned buf_idx = attrib_info->binding;
+ 
++   if (*fmt_vk != attrib_info->format) {
++      *fmt_vk = attrib_info->format;
++      *fmt_hw = GENX(pan_format_from_pipe_format)(vk_format_to_pipe_format(attrib_info->format))->hw;
++   }
++
+    pan_pack(desc, ATTRIBUTE, cfg) {
+       cfg.buffer_index = buf_idx * 2;
+       cfg.offset_enable = true;
+-      cfg.format = GENX(pan_format_from_pipe_format)(f)->hw;
++      cfg.format = *fmt_hw;
+ 
+       uint32_t offset = attrib_info->offset + (buf->address & 63);
+ 
+@@ -997,7 +1094,9 @@ panvk_draw_prepare_vs_attribs(struct panvk_cmd_buffer *cmdbuf,
+          panvk_draw_emit_attrib(draw, &vi->attributes[i],
+                                 &vi->bindings[buf_idx],
+                                 &cmdbuf->state.gfx.vb.bufs[buf_idx],
+-                                &attrib_descs[i], helper_attrib_info);
++                                &attrib_descs[i], helper_attrib_info,
++                                &cmdbuf->state.gfx.vs.attrib_fmts[i].vk,
++                                &cmdbuf->state.gfx.vs.attrib_fmts[i].hw);
+       } else {
+          /* Unbound attributes read the zero default */
+          pan_pack(&attrib_descs[i], ATTRIBUTE, cfg)
+@@ -1573,13 +1672,26 @@ panvk_cmd_prepare_draw_link_shaders(struct panvk_cmd_buffer *cmd)
+    const struct panvk_shader_variant *gs =
+       cmd->state.gfx.gs.shader ? panvk_shader_only_variant(cmd->state.gfx.gs.shader) : NULL;
+ 
+-   VkResult result =
+-      panvk_per_arch(link_shaders)(&cmd->desc_pool, vs, gs, fs, &gfx->link);
++   for (uint32_t i = 0; i < ARRAY_SIZE(gfx->links); i++) {
++      if (gfx->links[i].vs == vs && gfx->links[i].gs == gs && gfx->links[i].fs == fs) {
++         gfx->link = &gfx->links[i].link;
++         return VK_SUCCESS;
++      }
++   }
++
++   uint32_t slot = gfx->next_link++ % ARRAY_SIZE(gfx->links);
++   gfx->links[slot].vs = NULL;
++   VkResult result = panvk_per_arch(link_shaders)(&cmd->desc_pool, vs, gs, fs,
++                                                  &gfx->links[slot].link);
+    if (result != VK_SUCCESS) {
+       vk_command_buffer_set_error(&cmd->vk, result);
+       return result;
+    }
+ 
++   gfx->links[slot].vs = vs;
++   gfx->links[slot].gs = gs;
++   gfx->links[slot].fs = fs;
++   gfx->link = &gfx->links[slot].link;
+    return VK_SUCCESS;
+ }
+ 
+@@ -3125,6 +3237,19 @@ cpu_index_range(struct panvk_cmd_buffer *cmdbuf, uint32_t first, uint32_t count,
+    }
+ }
+ 
++/* Not a Vulkan command: Pocket Native gives the range its draws' indices are in, which it knows
++ * from building them, so the next vkCmdDrawIndexed need not read them back through an uncached
++ * mapping. Found through vkGetDeviceProcAddr. */
++VKAPI_ATTR void VKAPI_CALL
++panvk_per_arch(CmdSetIndexRangePN)(VkCommandBuffer commandBuffer, uint32_t minIndex,
++                                   uint32_t maxIndex)
++{
++   VK_FROM_HANDLE(panvk_cmd_buffer, cmdbuf, commandBuffer);
++   cmdbuf->state.gfx.ib.range_set = true;
++   cmdbuf->state.gfx.ib.range_min = minIndex;
++   cmdbuf->state.gfx.ib.range_max = maxIndex;
++}
++
+ VKAPI_ATTR void VKAPI_CALL
+ panvk_per_arch(CmdDrawIndexed)(VkCommandBuffer commandBuffer,
+                                uint32_t indexCount, uint32_t instanceCount,
+@@ -3132,6 +3257,8 @@ panvk_per_arch(CmdDrawIndexed)(VkCommandBuffer commandBuffer,
+                                uint32_t firstInstance)
+ {
+    VK_FROM_HANDLE(panvk_cmd_buffer, cmdbuf, commandBuffer);
++   const bool range_set = cmdbuf->state.gfx.ib.range_set;
++   cmdbuf->state.gfx.ib.range_set = false;
+ 
+    /* A null index buffer (nullDescriptor): the indices would all read 0, but a JM job has no
+     * index buffer size to bound the reads with, and address 0 faults. Nothing is drawn, as for
+@@ -3146,8 +3273,8 @@ panvk_per_arch(CmdDrawIndexed)(VkCommandBuffer commandBuffer,
+    /* A direct indexed draw knows all of its own parameters, so it is emitted by the CPU like
+     * vkCmdDraw is, rather than being turned into a synthetic indirect draw for a GPU helper to
+     * resolve. See is_indirect_draw() for what that helper does not manage to do here. */
+-   uint32_t min_index, max_index;
+-   if (cpu_index_range(cmdbuf, firstIndex, indexCount, &min_index, &max_index) &&
++   uint32_t min_index = cmdbuf->state.gfx.ib.range_min, max_index = cmdbuf->state.gfx.ib.range_max;
++   if ((range_set || cpu_index_range(cmdbuf, firstIndex, indexCount, &min_index, &max_index)) &&
+        (min_index > max_index || max_index - min_index < (1u << 24))) {
+       if (min_index > max_index)
+          return;
+diff --git a/src/panfrost/vulkan/jm/panvk_vX_gpu_queue.c b/src/panfrost/vulkan/jm/panvk_vX_gpu_queue.c
+index cbafd7b..b99a613 100644
+--- a/src/panfrost/vulkan/jm/panvk_vX_gpu_queue.c
++++ b/src/panfrost/vulkan/jm/panvk_vX_gpu_queue.c
+@@ -238,6 +238,8 @@ panvk_queue_submit_kbase_chain(struct panvk_gpu_queue *queue, struct vk_queue_su
+                .atom_number = nr_atoms + 1,
+                .wait = wait,
+                .join = join,
++               .info = batch->info | (uint64_t)MIN2(batch->vtc_jc.job_index, 0xffff) << 32 |
++                       (uint64_t)(batch->frag_jc.first_job ? 1 : 2) << 60,
+             };
+             vtc = ++nr_atoms;
+             if (!frag_ordered)
+@@ -253,6 +255,8 @@ panvk_queue_submit_kbase_chain(struct panvk_gpu_queue *queue, struct vk_queue_su
+                .dep_atom = vtc,
+                .wait = PAN_KMOD_KBASE_TRACK_FRAG | (vtc ? 0 : PAN_KMOD_KBASE_TRACK_VTC),
+                .join = PAN_KMOD_KBASE_TRACK_FRAG | heap,
++               .info = batch->info | (uint64_t)MIN2(batch->vtc_jc.job_index, 0xffff) << 32 |
++                       3ull << 60,
+             };
+             ++nr_atoms;
+          }
+diff --git a/src/panfrost/vulkan/panvk_cmd_alloc.h b/src/panfrost/vulkan/panvk_cmd_alloc.h
+index 947300f..94fe9eb 100644
+--- a/src/panfrost/vulkan/panvk_cmd_alloc.h
++++ b/src/panfrost/vulkan/panvk_cmd_alloc.h
+@@ -18,6 +18,19 @@ panvk_cmd_alloc_from_pool(struct panvk_cmd_buffer *cmdbuf,
+    if (!info.size)
+       return (struct pan_ptr){0};
+ 
++   /* the common case, room left in the pool's current BO */
++   struct panvk_priv_bo *bo = pool->transient_bo;
++   if (likely(bo && pool->props.owns_bos && !pool->props.needs_locking)) {
++      uint64_t offset = ALIGN_POT(pool->transient_offset, info.alignment);
++      if (likely(offset + info.size <= pan_kmod_bo_size(bo->bo))) {
++         pool->transient_offset = offset + info.size;
++         return (struct pan_ptr){
++            .cpu = bo->addr.host ? (uint8_t *)bo->addr.host + offset : NULL,
++            .gpu = bo->addr.dev + offset,
++         };
++      }
++   }
++
+    struct pan_ptr ptr =
+       pan_pool_alloc_aligned(&pool->base, info.size, info.alignment);
+ 
+diff --git a/src/panfrost/vulkan/panvk_cmd_draw.h b/src/panfrost/vulkan/panvk_cmd_draw.h
+index 83b167f..df42aec 100644
+--- a/src/panfrost/vulkan/panvk_cmd_draw.h
++++ b/src/panfrost/vulkan/panvk_cmd_draw.h
+@@ -151,6 +151,50 @@ enum panvk_cmd_graphics_dirty_state {
+    PANVK_CMD_GRAPHICS_DIRTY_STATE_COUNT,
+ };
+ 
++#if PAN_ARCH < 9
++/* everything a renderer state and its blend descriptors are made from; rts[]
++ * is compared up to rt_count */
++struct panvk_rsd_key {
++   const struct panvk_shader_variant *fs;
++   struct vk_depth_stencil_state ds;
++   __typeof__(((struct vk_rasterization_state *)0)->depth_bias) depth_bias;
++   float blend_constants[4];
++   struct vk_color_attachment_location_state cal;
++   struct vk_input_attachment_location_state ial;
++   uint32_t ms_samples;
++   uint32_t flags;
++   uint32_t oq;
++   uint32_t depth_clip;
++   uint32_t bound;
++   uint32_t line_mode;
++   uint16_t sample_mask;
++   uint8_t rt_count;
++   uint8_t topology;
++   uint8_t logic_op;
++   uint8_t attachment_count;
++   uint8_t color_write_enables;
++   bool logic_op_enable;
++   bool depth_clamp;
++   bool a2c;
++   bool a2one;
++   struct {
++      struct vk_color_blend_attachment_state att;
++      VkFormat fmt;
++      uint32_t samples;
++   } rts[MAX_RTS];
++};
++
++struct panvk_rsd_entry {
++   struct panvk_rsd_key key;
++   uint64_t rsd;
++   uint64_t blend_descs[MAX_RTS];
++   struct mali_blend_packed bds[MAX_RTS];
++   uint32_t used;
++   struct panvk_blend_info info;
++   bool bds_valid;
++};
++#endif
++
+ struct panvk_cmd_graphics_state {
+    struct panvk_descriptor_state desc_state;
+ 
+@@ -177,7 +221,14 @@ struct panvk_cmd_graphics_state {
+    struct panvk_graphics_sysvals sysvals;
+ 
+ #if PAN_ARCH < 9
+-   struct panvk_shader_link link;
++   const struct panvk_shader_link *link;
++   struct {
++      const struct panvk_shader_variant *vs, *gs, *fs;
++      struct panvk_shader_link link;
++   } links[8];
++   uint32_t next_link;
++   struct panvk_rsd_entry rsds[16];
++   uint32_t rsd_clock;
+ #endif
+ 
+    struct {
+@@ -190,6 +241,9 @@ struct panvk_cmd_graphics_state {
+       bool required;
+ #if PAN_ARCH < 9
+       uint64_t rsd;
++      /* the blend descriptors last emitted, reused while their inputs stay */
++      struct mali_blend_packed bds[MAX_RTS];
++      bool bds_valid;
+ #endif
+    } fs;
+ 
+@@ -284,6 +338,11 @@ struct panvk_cmd_graphics_state {
+        * images: the next such draw reuses them while the vertex input state is unchanged. */
+       bool attribs_reusable;
+       uint32_t attribs_base_instance;
++      /* each attribute's hardware format, for the Vulkan format it was worked out from */
++      struct {
++         VkFormat vk;
++         uint32_t hw;
++      } attrib_fmts[MAX_VS_ATTRIBS];
+ #else
+       /* The number of times desc is repeated.  Zero means that it is not
+        * repeated but also that it's re-usable across draws and we're not
+@@ -313,6 +372,10 @@ struct panvk_cmd_graphics_state {
+       /* The indices can be read on the CPU at record time: the buffer's GPU address is also its
+        * CPU address (kbase SAME_VA), and its usage lets nothing but the CPU write it. */
+       bool cpu_readable;
++      /* The next indexed draw's lowest and highest index, from vkCmdSetIndexRangePN: the draw
++       * then reads none of them on the CPU. */
++      bool range_set;
++      uint32_t range_min, range_max;
+    } ib;
+ 
+    struct {
+@@ -359,8 +422,14 @@ struct panvk_cmd_graphics_state {
+       if (memcmp(&(__cmdbuf)->state.gfx.sysvals.__name, &__new_sysval.__name,  \
+                  sizeof(__new_sysval.__name))) {                               \
+          (__cmdbuf)->state.gfx.sysvals.__name = __new_sysval.__name;           \
+-         BITSET_SET_RANGE(__dirty, sysval_fau_start(graphics, __name),         \
+-                          sysval_fau_end(graphics, __name));                   \
++         if (BITSET_BITWORD(sysval_fau_start(graphics, __name)) ==             \
++             BITSET_BITWORD(sysval_fau_end(graphics, __name)))                 \
++            BITSET_SET_RANGE_INSIDE_WORD(__dirty,                              \
++                                         sysval_fau_start(graphics, __name),   \
++                                         sysval_fau_end(graphics, __name));    \
++         else                                                                  \
++            BITSET_SET_RANGE(__dirty, sysval_fau_start(graphics, __name),      \
++                             sysval_fau_end(graphics, __name));                \
+       }                                                                        \
+    } while (0)
+ 
+@@ -766,4 +835,9 @@ void panvk_per_arch(cmd_draw_volume)(struct vk_command_buffer *cmd,
+                                      uint32_t layer_count);
+ #endif
+ 
++#if PAN_ARCH < 9
++void panvk_per_arch(CmdSetIndexRangePN)(VkCommandBuffer commandBuffer, uint32_t minIndex,
++                                        uint32_t maxIndex);
++#endif
++
+ #endif
+diff --git a/src/panfrost/vulkan/panvk_cmd_push_constant.h b/src/panfrost/vulkan/panvk_cmd_push_constant.h
+index 744fd6b..7216099 100644
+--- a/src/panfrost/vulkan/panvk_cmd_push_constant.h
++++ b/src/panfrost/vulkan/panvk_cmd_push_constant.h
+@@ -13,7 +13,9 @@
+ struct panvk_cmd_buffer;
+ struct panvk_shader_variant;
+ 
+-#define MAX_PUSH_CONSTANTS_SIZE 256
++/* More than the fast registers hold: the words used the most go there, the rest are read from
++ * memory (lower_load_push_consts). */
++#define MAX_PUSH_CONSTANTS_SIZE 4096
+ 
+ struct panvk_push_constant_state {
+    uint64_t data[MAX_PUSH_CONSTANTS_SIZE / sizeof(uint64_t)];
+diff --git a/src/panfrost/vulkan/panvk_shader.h b/src/panfrost/vulkan/panvk_shader.h
+index d762a52..b52d541 100644
+--- a/src/panfrost/vulkan/panvk_shader.h
++++ b/src/panfrost/vulkan/panvk_shader.h
+@@ -308,6 +308,12 @@ static_assert((offsetof(struct panvk_compute_sysvals, desc) % FAU_WORD_SIZE) ==
+    (((__shader)->fau.sysval_count * FAU_WORD_SIZE) +                     \
+     shader_remapped_fau_offset(__shader, push_consts, __offset))
+ 
++#define shader_cold_push_const_offset(__shader, __offset)                      \
++   (FAU_WORD_COUNT * FAU_WORD_SIZE +                                           \
++    FAU_WORD_SIZE * BITSET_PREFIX_SUM((__shader)->fau.cold_push_consts,        \
++                                      (__offset) / FAU_WORD_SIZE) +            \
++    (__offset) % FAU_WORD_SIZE)
++
+ #define shader_use_sysval(__shader, __ptype, __name)                           \
+    BITSET_SET_RANGE((__shader)->fau.used_sysvals,                              \
+                     sysval_fau_start(__ptype, __name),                         \
+@@ -368,6 +374,9 @@ enum panvk_bifrost_desc_table_type {
+ #define COPY_DESC_HANDLE_EXTRACT_INDEX(handle) ((handle) & BITFIELD_MASK(28))
+ #define COPY_DESC_HANDLE_EXTRACT_TABLE(handle) ((handle) >> 28)
+ 
++/* What the hardware holds for a shader. */
++#define FAU_WORD_COUNT 64
++
+ #define MAX_COMPUTE_SYSVAL_FAUS                                                \
+    (sizeof(struct panvk_compute_sysvals) / FAU_WORD_SIZE)
+ #define MAX_GFX_SYSVAL_FAUS                                                    \
+@@ -375,11 +384,26 @@ enum panvk_bifrost_desc_table_type {
+ #define MAX_SYSVAL_FAUS     MAX2(MAX_COMPUTE_SYSVAL_FAUS, MAX_GFX_SYSVAL_FAUS)
+ #define MAX_PUSH_CONST_FAUS (MAX_PUSH_CONSTANTS_SIZE / FAU_WORD_SIZE)
+ 
++struct panvk_fau_run {
++   uint16_t src;
++   uint16_t len;
++};
++
++#define PANVK_MAX_FAU_RUNS 64
++
+ struct panvk_shader_fau_info {
+    BITSET_DECLARE(used_sysvals, MAX_SYSVAL_FAUS);
+    BITSET_DECLARE(used_push_consts, MAX_PUSH_CONST_FAUS);
++   /* Push constants read from memory: indirectly, or past what the FAU holds. They follow the
++    * FAU_WORD_COUNT words the FAU can take in the push uniform buffer. */
++   BITSET_DECLARE(cold_push_consts, MAX_PUSH_CONST_FAUS);
++   uint32_t cold_count;
+    uint32_t sysval_count;
+    uint32_t total_count;
++   /* The three sets above as runs of words, in that order, when they fit. */
++   bool has_runs;
++   uint8_t run_counts[3];
++   struct panvk_fau_run runs[PANVK_MAX_FAU_RUNS];
+ };
+ 
+ struct panvk_shader_desc_info {
+diff --git a/src/panfrost/vulkan/panvk_vX_blend.c b/src/panfrost/vulkan/panvk_vX_blend.c
+index 4007ec7..2d62814 100644
+--- a/src/panfrost/vulkan/panvk_vX_blend.c
++++ b/src/panfrost/vulkan/panvk_vX_blend.c
+@@ -304,6 +304,7 @@ panvk_per_arch(blend_emit_descs)(struct panvk_cmd_buffer *cmdbuf,
+    memset(loc_rt, MESA_VK_ATTACHMENT_UNUSED, sizeof(loc_rt));
+    memset(rt_loc, MESA_VK_ATTACHMENT_UNUSED, sizeof(rt_loc));
+ 
++   bool loaded_const = blend_info->shader_loads_blend_const;
+    memset(blend_info, 0, sizeof(*blend_info));
+    for (uint8_t i = 0; i < bs.rt_count; i++) {
+       struct pan_blend_rt_state *rt = &bs.rts[i];
+@@ -445,7 +446,14 @@ panvk_per_arch(blend_emit_descs)(struct panvk_cmd_buffer *cmdbuf,
+    }
+ 
+    cmdbuf->state.gfx.fs.blend_descs_dirty = true;
++#if PAN_ARCH < 9
++   /* changed blend_descs reach the FAUs through the sysvals; the constants
++    * were left out of them while no blend shader loaded them */
++   if (blend_info->shader_loads_blend_const && !loaded_const)
++      gfx_state_set_dirty(cmdbuf, FS_PUSH_UNIFORMS);
++#else
+    gfx_state_set_dirty(cmdbuf, FS_PUSH_UNIFORMS);
++#endif
+ 
+    return VK_SUCCESS;
+ }
+diff --git a/src/panfrost/vulkan/panvk_vX_cmd_draw.c b/src/panfrost/vulkan/panvk_vX_cmd_draw.c
+index f32bbd6..d68248b 100644
+--- a/src/panfrost/vulkan/panvk_vX_cmd_draw.c
++++ b/src/panfrost/vulkan/panvk_vX_cmd_draw.c
+@@ -934,6 +934,18 @@ prepare_iam_sysvals(struct panvk_cmd_buffer *cmdbuf, BITSET_WORD *dirty_sysvals)
+ }
+ 
+ 
++static inline bool
++sysvals_intersect(const BITSET_WORD *a, const BITSET_WORD *b, BITSET_WORD ignore0)
++{
++   if ((a[0] & b[0]) & ~ignore0)
++      return true;
++   for (unsigned i = 1; i < BITSET_WORDS(MAX_SYSVAL_FAUS); i++) {
++      if (a[i] & b[i])
++         return true;
++   }
++   return false;
++}
++
+ void
+ panvk_per_arch(cmd_prepare_draw_sysvals)(struct panvk_cmd_buffer *cmdbuf,
+                                          const struct panvk_draw_info *info,
+@@ -1083,23 +1095,16 @@ panvk_per_arch(cmd_prepare_draw_sysvals)(struct panvk_cmd_buffer *cmdbuf,
+ 
+    /* We mask the dirty sysvals by the shader usage, and only flag
+     * the push uniforms dirty if those intersect. */
+-   BITSET_DECLARE(dirty_shader_sysvals, MAX_SYSVAL_FAUS);
+-   BITSET_AND(dirty_shader_sysvals, dirty_sysvals, vs->fau.used_sysvals);
+-   if (!BITSET_IS_EMPTY(dirty_shader_sysvals))
++   if (sysvals_intersect(dirty_sysvals, vs->fau.used_sysvals, 0))
+       gfx_state_set_dirty(cmdbuf, VS_PUSH_UNIFORMS);
+ 
+-   if (fs) {
+-      BITSET_AND(dirty_shader_sysvals, dirty_sysvals, fs->fau.used_sysvals);
+-
+-      /* If blend constants are not read by the blend shader, we can consider
+-       * they are not read at all, so clear the dirty bits to avoid re-emitting
+-       * FAUs when we can. */
+-      if (!cmdbuf->state.gfx.cb.info.shader_loads_blend_const)
+-         BITSET_CLEAR_COUNT(dirty_shader_sysvals, 0, 4);
+-
+-      if (!BITSET_IS_EMPTY(dirty_shader_sysvals))
+-         gfx_state_set_dirty(cmdbuf, FS_PUSH_UNIFORMS);
+-   }
++   /* If blend constants are not read by the blend shader, we can consider
++    * they are not read at all, so ignore their dirty bits to avoid
++    * re-emitting FAUs when we can. */
++   if (fs && sysvals_intersect(dirty_sysvals, fs->fau.used_sysvals,
++                               cmdbuf->state.gfx.cb.info.shader_loads_blend_const
++                                  ? 0 : BITFIELD_MASK(4)))
++      gfx_state_set_dirty(cmdbuf, FS_PUSH_UNIFORMS);
+ }
+ 
+ VKAPI_ATTR void VKAPI_CALL
+diff --git a/src/panfrost/vulkan/panvk_vX_cmd_push_constant.c b/src/panfrost/vulkan/panvk_vX_cmd_push_constant.c
+index 78853c7..23b3092 100644
+--- a/src/panfrost/vulkan/panvk_vX_cmd_push_constant.c
++++ b/src/panfrost/vulkan/panvk_vX_cmd_push_constant.c
+@@ -7,6 +7,39 @@
+ #include "panvk_cmd_buffer.h"
+ #include "panvk_entrypoints.h"
+ 
++/* the words of src whose bits are set, in order, a run of set bits at a time */
++static uint32_t
++copy_set_words(uint64_t *dst, const uint64_t *src, const BITSET_WORD *set,
++               uint32_t bits)
++{
++   uint64_t *out = dst;
++   for (uint32_t w = 0; w < bits;) {
++      BITSET_WORD word = set[w / BITSET_WORDBITS] >> (w % BITSET_WORDBITS);
++      if (!word) {
++         w = (w / BITSET_WORDBITS + 1) * BITSET_WORDBITS;
++         continue;
++      }
++      w += ffs(word) - 1;
++      word = set[w / BITSET_WORDBITS] >> (w % BITSET_WORDBITS);
++      uint32_t run = ~word ? ffs(~word) - 1 : BITSET_WORDBITS;
++      memcpy(out, src + w, run * sizeof(*src));
++      out += run;
++      w += run;
++   }
++   return out - dst;
++}
++
++static uint64_t *
++copy_runs(uint64_t *dst, const uint64_t *src, const struct panvk_fau_run *run,
++          const struct panvk_fau_run *end)
++{
++   for (; run < end; run++) {
++      memcpy(dst, src + run->src, run->len * sizeof(*src));
++      dst += run->len;
++   }
++   return dst;
++}
++
+ static VkResult
+ prepare_push_uniforms(struct panvk_cmd_buffer *cmdbuf,
+                       const struct panvk_shader_variant *shader,
+@@ -21,8 +54,12 @@ prepare_push_uniforms(struct panvk_cmd_buffer *cmdbuf,
+       return VK_SUCCESS;
+    }
+ 
++   const uint32_t cold = shader->fau.cold_count;
++   assert(!cold || repeat_count == 1);
++
+    *push_uniforms = panvk_cmd_alloc_dev_mem(
+-      cmdbuf, desc, shader->fau.total_count * sizeof(uint64_t) * repeat_count,
++      cmdbuf, desc,
++      (cold ? FAU_WORD_COUNT + cold : shader->fau.total_count * repeat_count) * sizeof(uint64_t),
+       sizeof(uint64_t));
+ 
+    if (!push_uniforms->gpu)
+@@ -41,6 +78,16 @@ prepare_push_uniforms(struct panvk_cmd_buffer *cmdbuf,
+    const struct pan_fau_layout *fau = &shader->info.fau;
+    uint32_t w;
+ 
++   const struct panvk_fau_run *sys_end = shader->fau.runs + shader->fau.run_counts[0];
++   const struct panvk_fau_run *pc_end = sys_end + shader->fau.run_counts[1];
++
++   if (cold && shader->fau.has_runs)
++      copy_runs(faus + FAU_WORD_COUNT, push_consts, pc_end,
++                pc_end + shader->fau.run_counts[2]);
++   else if (cold)
++      copy_set_words(faus + FAU_WORD_COUNT, push_consts,
++                     shader->fau.cold_push_consts, MAX_PUSH_CONST_FAUS);
++
+    for (uint32_t r = 0; r < repeat_count; r++) {
+       /* Each repeat owns its own contiguous block of total_count slots. */
+       uint64_t *repeat_faus = faus + r * shader->fau.total_count;
+@@ -52,15 +99,28 @@ prepare_push_uniforms(struct panvk_cmd_buffer *cmdbuf,
+       /* After packing, the sysvals come first, followed by the user push
+        * constants. The ordering is encoded shader side, so don't re-order
+        * these loops. */
+-      BITSET_FOREACH_SET(w, shader->fau.used_sysvals, MAX_SYSVAL_FAUS) {
+-         if (w >= SYSVALS_COMMON_START && w < SYSVALS_COMMON_END)
+-            repeat_faus[fau_idx++] = common[w - SYSVALS_COMMON_START];
+-         else
+-            repeat_faus[fau_idx++] = sysvals[w];
++      if (shader->fau.has_runs) {
++         uint64_t *out = repeat_faus;
++         for (const struct panvk_fau_run *run = shader->fau.runs; run < sys_end; run++) {
++            const bool in_common =
++               run->src >= SYSVALS_COMMON_START && run->src < SYSVALS_COMMON_END;
++            memcpy(out, in_common ? common + run->src - SYSVALS_COMMON_START : sysvals + run->src,
++                   run->len * sizeof(*out));
++            out += run->len;
++         }
++         fau_idx = copy_runs(out, push_consts, sys_end, pc_end) - repeat_faus;
++      } else {
++         BITSET_FOREACH_SET(w, shader->fau.used_sysvals, MAX_SYSVAL_FAUS) {
++            if (w >= SYSVALS_COMMON_START && w < SYSVALS_COMMON_END)
++               repeat_faus[fau_idx++] = common[w - SYSVALS_COMMON_START];
++            else
++               repeat_faus[fau_idx++] = sysvals[w];
++         }
++
++         fau_idx += copy_set_words(repeat_faus + fau_idx, push_consts,
++                                   shader->fau.used_push_consts,
++                                   MAX_PUSH_CONST_FAUS);
+       }
+-
+-      BITSET_FOREACH_SET(w, shader->fau.used_push_consts, MAX_PUSH_CONST_FAUS)
+-         repeat_faus[fau_idx++] = push_consts[w];
+       assert(fau_idx <= shader->fau.total_count);
+ 
+       pan_fau_foreach_imm(fau, i) {
+diff --git a/src/panfrost/vulkan/panvk_vX_device.c b/src/panfrost/vulkan/panvk_vX_device.c
+index cc7654e..f87ee2f 100644
+--- a/src/panfrost/vulkan/panvk_vX_device.c
++++ b/src/panfrost/vulkan/panvk_vX_device.c
+@@ -584,6 +584,16 @@ panvk_finish_null_descs(struct panvk_device *dev)
+ }
+ #endif
+ 
++#if PAN_ARCH < 9
++static PFN_vkVoidFunction VKAPI_CALL
++get_device_proc_addr(VkDevice device, const char *name)
++{
++   if (!strcmp(name, "vkCmdSetIndexRangePN"))
++      return (PFN_vkVoidFunction)panvk_per_arch(CmdSetIndexRangePN);
++   return vk_common_GetDeviceProcAddr(device, name);
++}
++#endif
++
+ VkResult
+ panvk_per_arch(create_device)(struct panvk_physical_device *physical_device,
+                               const VkDeviceCreateInfo *pCreateInfo,
+@@ -630,6 +640,10 @@ panvk_per_arch(create_device)(struct panvk_physical_device *physical_device,
+    vk_device_dispatch_table_from_entrypoints(&dispatch_table,
+                                              &wsi_device_entrypoints, false);
+ 
++#if PAN_ARCH < 9
++   dispatch_table.GetDeviceProcAddr = get_device_proc_addr;
++#endif
++
+    result = vk_device_init(&device->vk, &physical_device->vk, &dispatch_table,
+                            pCreateInfo, pAllocator);
+    if (result != VK_SUCCESS)
+diff --git a/src/panfrost/vulkan/panvk_vX_physical_device.c b/src/panfrost/vulkan/panvk_vX_physical_device.c
+index e789b80..baaf1e3 100644
+--- a/src/panfrost/vulkan/panvk_vX_physical_device.c
++++ b/src/panfrost/vulkan/panvk_vX_physical_device.c
+@@ -935,7 +935,7 @@ panvk_per_arch(get_physical_device_properties)(
+        * we'll have to implement push constants in terms of both FAUs and global
+        * loads.
+        */
+-      .maxPushConstantsSize = 256,
++      .maxPushConstantsSize = MAX_PUSH_CONSTANTS_SIZE,
+       /* On our kernel drivers we're limited by the available memory rather
+        * than available allocations. This is better expressed through memory
+        * properties and budget queries, and by returning
+diff --git a/src/panfrost/vulkan/panvk_vX_shader.c b/src/panfrost/vulkan/panvk_vX_shader.c
+index 06b60c1..9d28cd0 100644
+--- a/src/panfrost/vulkan/panvk_vX_shader.c
++++ b/src/panfrost/vulkan/panvk_vX_shader.c
+@@ -54,7 +54,6 @@
+ #include "vk_shader.h"
+ #include "vk_util.h"
+ 
+-#define FAU_WORD_COUNT 64
+ 
+ struct panvk_lower_sysvals_context {
+    struct panvk_shader_variant *shader;
+@@ -773,6 +772,13 @@ valhall_lower_get_ssbo_size(struct nir_builder *b,
+    return true;
+ }
+ 
++/* How often each vec4 of the push constants is read. */
++#define PUSH_CONST_VEC4S (MAX_PUSH_CONST_FAUS / 2)
++struct collect_push_constant_ctx {
++   struct panvk_shader_variant *shader;
++   uint32_t reads[PUSH_CONST_VEC4S];
++};
++
+ static bool
+ collect_push_constant(struct nir_builder *b, nir_intrinsic_instr *intr,
+                       void *data)
+@@ -780,7 +786,8 @@ collect_push_constant(struct nir_builder *b, nir_intrinsic_instr *intr,
+    if (intr->intrinsic != nir_intrinsic_load_push_constant)
+       return false;
+ 
+-   struct panvk_shader_variant *shader = data;
++   struct collect_push_constant_ctx *ctx = data;
++   struct panvk_shader_variant *shader = ctx->shader;
+    uint32_t base = nir_intrinsic_base(intr);
+    bool is_sysval = base >= SYSVALS_PUSH_CONST_BASE;
+    uint32_t offset, size;
+@@ -802,14 +809,57 @@ collect_push_constant(struct nir_builder *b, nir_intrinsic_instr *intr,
+       size = (intr->def.bit_size / 8) * intr->def.num_components;
+    }
+ 
+-   if (is_sysval)
++   if (is_sysval) {
+       shader_use_sysval_range(shader, offset, size);
+-   else
++   } else if (!nir_src_is_const(intr->src[0])) {
++      size = MIN2(size, MAX_PUSH_CONSTANTS_SIZE - offset);
++      BITSET_SET_RANGE(shader->fau.cold_push_consts, offset / FAU_WORD_SIZE,
++                       (offset + size - 1) / FAU_WORD_SIZE);
++   } else {
+       shader_use_push_const_range(shader, offset, size);
++      for (unsigned i = offset / 16; i <= (offset + size - 1) / 16; i++)
++         ctx->reads[i]++;
++   }
+ 
+    return true;
+ }
+ 
++/* The vec4s read the most stay in the FAU, the others move to memory. */
++static void
++spill_push_consts(struct collect_push_constant_ctx *ctx, unsigned capacity)
++{
++   struct panvk_shader_variant *shader = ctx->shader;
++   BITSET_DECLARE(all, MAX_PUSH_CONST_FAUS);
++
++   BITSET_COPY(all, shader->fau.used_push_consts);
++   BITSET_ZERO(shader->fau.used_push_consts);
++
++   unsigned used = 0;
++   while (true) {
++      unsigned best = 0;
++      for (unsigned i = 1; i < PUSH_CONST_VEC4S; i++) {
++         if (ctx->reads[i] > ctx->reads[best])
++            best = i;
++      }
++      if (!ctx->reads[best])
++         break;
++      ctx->reads[best] = 0;
++
++      const unsigned words = BITSET_TEST(all, best * 2) + BITSET_TEST(all, best * 2 + 1);
++      const bool fits = used + words <= capacity;
++      for (unsigned w = best * 2; w < best * 2 + 2; w++) {
++         if (!BITSET_TEST(all, w))
++            continue;
++         if (fits)
++            BITSET_SET(shader->fau.used_push_consts, w);
++         else
++            BITSET_SET(shader->fau.cold_push_consts, w);
++      }
++      if (fits)
++         used += words;
++   }
++}
++
+ static bool
+ move_push_constant(struct nir_builder *b, nir_intrinsic_instr *intr, void *data)
+ {
+@@ -825,7 +875,41 @@ move_push_constant(struct nir_builder *b, nir_intrinsic_instr *intr, void *data)
+ 
+    b->cursor = nir_before_instr(&intr->instr);
+ 
+-   if (nir_src_is_const(intr->src[0])) {
++   bool cold = false;
++   if (!is_sysval) {
++      if (nir_src_is_const(intr->src[0])) {
++         unsigned offset = base + nir_src_as_uint(intr->src[0]);
++         unsigned size = (intr->def.bit_size / 8) * intr->def.num_components;
++         for (unsigned w = offset / FAU_WORD_SIZE; w <= (offset + size - 1) / FAU_WORD_SIZE; w++)
++            cold |= !BITSET_TEST(shader->fau.used_push_consts, w);
++      } else {
++         cold = true;
++      }
++   }
++
++   if (cold) {
++      nir_def *buf = nir_load_push_constant(
++         b, 1, 64,
++         nir_imm_int(b, shader_remapped_sysval_offset(
++                           shader, sysval_offset(common, push_uniforms))));
++      nir_def *addr;
++      if (nir_src_is_const(intr->src[0])) {
++         unsigned offset = base + nir_src_as_uint(intr->src[0]);
++         addr = nir_iadd_imm(b, buf, shader_cold_push_const_offset(shader, offset));
++      } else {
++         addr = nir_iadd(
++            b, buf,
++            nir_u2u64(b, nir_iadd_imm(b, intr->src[0].ssa,
++                                      shader_cold_push_const_offset(shader, base))));
++      }
++      unsigned align = MIN2(nir_combined_align(nir_intrinsic_align_mul(intr),
++                                               nir_intrinsic_align_offset(intr)),
++                            FAU_WORD_SIZE);
++      nir_def *value = nir_load_global(
++         b, intr->def.num_components, intr->def.bit_size, addr, .align_mul = align,
++         .access = ACCESS_NON_WRITEABLE | ACCESS_CAN_REORDER);
++      nir_def_replace(&intr->def, value);
++   } else if (nir_src_is_const(intr->src[0])) {
+       unsigned offset = base + nir_src_as_uint(intr->src[0]);
+ 
+       /* We place the sysvals first, and then comes the user push constants.
+@@ -869,6 +953,27 @@ move_push_constant(struct nir_builder *b, nir_intrinsic_instr *intr, void *data)
+    return true;
+ }
+ 
++static bool
++fau_runs(struct panvk_shader_fau_info *fau, unsigned *n, unsigned set_idx,
++         const BITSET_WORD *set, unsigned bits)
++{
++   const unsigned first = *n;
++   for (unsigned w = 0; w < bits; w++) {
++      if (!BITSET_TEST(set, w))
++         continue;
++      if (*n > first && fau->runs[*n - 1].src + fau->runs[*n - 1].len == w &&
++          w != SYSVALS_COMMON_START && w != SYSVALS_COMMON_END) {
++         fau->runs[*n - 1].len++;
++         continue;
++      }
++      if (*n == PANVK_MAX_FAU_RUNS)
++         return false;
++      fau->runs[(*n)++] = (struct panvk_fau_run){.src = w, .len = 1};
++   }
++   fau->run_counts[set_idx] = *n - first;
++   return true;
++}
++
+ static void
+ lower_load_push_consts(nir_shader *nir, struct panvk_shader_variant *shader)
+ {
+@@ -907,8 +1012,18 @@ lower_load_push_consts(nir_shader *nir, struct panvk_shader_variant *shader)
+    }
+ 
+    progress = false;
++   struct collect_push_constant_ctx ctx = {.shader = shader};
+    NIR_PASS(progress, nir, nir_shader_intrinsics_pass, collect_push_constant,
+-            nir_metadata_all, shader);
++            nir_metadata_all, &ctx);
++
++   /* A few words are left for the immediates the compiler promotes. */
++   const unsigned capacity = FAU_WORD_COUNT - 4;
++   if (BITSET_COUNT(shader->fau.used_sysvals) + BITSET_COUNT(shader->fau.used_push_consts) >
++       capacity) {
++      shader_use_sysval(shader, common, push_uniforms);
++      spill_push_consts(&ctx, capacity - BITSET_COUNT(shader->fau.used_sysvals));
++   }
++   shader->fau.cold_count = BITSET_COUNT(shader->fau.cold_push_consts);
+ 
+    /* Some load_push_constant instructions might be eliminated after
+     * scalarization+dead-code-elimination. Since these pass happen in
+@@ -920,14 +1035,18 @@ lower_load_push_consts(nir_shader *nir, struct panvk_shader_variant *shader)
+     * blend constants are never loaded from the fragment shader, but might be
+     * needed in the blend shader. */
+    shader->fau.sysval_count = BITSET_COUNT(shader->fau.used_sysvals);
+-   /* 32 FAUs (256 bytes) are reserved for API push constants */
+-   assert(shader->fau.sysval_count <= FAU_WORD_COUNT - 32 &&
+-          "too many sysval FAUs");
++   assert(shader->fau.sysval_count <= capacity && "too many sysval FAUs");
+    shader->fau.total_count =
+       shader->fau.sysval_count + BITSET_COUNT(shader->fau.used_push_consts);
+    assert(shader->fau.total_count <= FAU_WORD_COUNT &&
+           "asking for more FAUs than the hardware has to offer");
+ 
++   unsigned nruns = 0;
++   shader->fau.has_runs =
++      fau_runs(&shader->fau, &nruns, 0, shader->fau.used_sysvals, MAX_SYSVAL_FAUS) &&
++      fau_runs(&shader->fau, &nruns, 1, shader->fau.used_push_consts, MAX_PUSH_CONST_FAUS) &&
++      fau_runs(&shader->fau, &nruns, 2, shader->fau.cold_push_consts, MAX_PUSH_CONST_FAUS);
++
+    if (!progress)
+       return;
+ 

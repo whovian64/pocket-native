@@ -357,6 +357,11 @@ pub fn finish(kit: &Kit, prepared: &Prepared, events: &(dyn Fn(Event) + Sync)) -
         let titles = engine.join("titles");
         let _ = std::fs::remove_dir_all(&titles);
         copy_tree(&kit.kit.join("titles"), &titles)?;
+        let drivers = kit.kit.join("bin").join("aarch64").join("drivers");
+        if drivers.is_dir() {
+            let _ = std::fs::remove_dir_all(engine.join("drivers"));
+            copy_tree(&drivers, &engine.join("drivers"))?;
+        }
         for script in ["run", "migrate", "power", "3ds"] {
             copy(&kit.kit.join("scripts").join("device").join(format!("{script}.sh")), &engine.join(script))?;
         }

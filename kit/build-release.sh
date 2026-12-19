@@ -30,7 +30,13 @@ run "$linux" sh -c 'cd /src && cargo build -q --release --locked -p recomp3ds --
     python3 tools/third_party.py /work/bin/windows/THIRD_PARTY_LICENSES.txt recomp3ds x86_64-pc-windows-gnu >/dev/null'
 run localhost/pocket-native-kit-windows sh -c 'cd /src && cargo build -q --release --locked --target x86_64-pc-windows-gnu -p recomp3ds --bin 3dsrecomp &&
     x86_64-w64-mingw32-strip -o /work/bin/windows/3dsrecomp.exe $CARGO_TARGET_DIR/x86_64-pc-windows-gnu/release/3dsrecomp.exe'
-cp "$work/bin/linux/aarch64/"* "$work/bin/windows/aarch64/"
+# PanVK for handhelds with a Mali Bifrost GPU, the engine's to pick in
+# Device > Graphics, and Mesa's license beside the engine's others
+bash "$repo/kit/build-panvk.sh" "$work/panvk" >/dev/null
+mkdir -p "$work/bin/linux/aarch64/drivers" && cp -r "$work/panvk/out/panvk" "$work/bin/linux/aarch64/drivers/"
+cat "$work/panvk/out/panvk/LICENSES.txt" >> "$work/bin/linux/aarch64/THIRD_PARTY_LICENSES.txt"
+rm "$work/bin/linux/aarch64/drivers/panvk/LICENSES.txt"
+cp -r "$work/bin/linux/aarch64/"* "$work/bin/windows/aarch64/"
 tar -czf "$out/pocket-native-bin-$version-linux.tar.gz" -C "$work/bin/linux" .
 rm -f "$out/pocket-native-bin-$version-windows.zip" && (cd "$work/bin/windows" && zip -qr "$out/pocket-native-bin-$version-windows.zip" .)
 # the handhelds' engine alone, a card's Pocket Native/engine folder, with
@@ -39,6 +45,7 @@ h="$work/handheld/engine"
 rm -rf "$work/handheld" && mkdir -p "$h"
 cp "$work/bin/linux/aarch64/pocket-native" "$work/bin/linux/aarch64/THIRD_PARTY_LICENSES.txt" "$repo/LICENSE" "$repo/CREDITS.md" "$repo/assets/fonts/OFL.txt" "$h/"
 cp -r "$repo/titles" "$h/titles"
+cp -r "$work/bin/linux/aarch64/drivers" "$h/drivers"
 echo "$version" > "$h/VERSION"
 echo "Pocket Native $version (github.com/whovian64/pocket-native, MIT, its multiplayer code GPL-3.0-or-later, see LICENSE), commit $(git -C "$repo" rev-parse HEAD)" > "$h/SOURCE.txt"
 for script in run migrate power 3ds; do cp "$repo/scripts/device/$script.sh" "$h/$script"; done
