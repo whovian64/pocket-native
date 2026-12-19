@@ -515,7 +515,7 @@ impl Settings {
         vulkan.then(|| match driver.as_str() {
             "" | "system" => None,
             folder if folder.contains(['/', '\\']) => Some(folder.into()),
-            name => Some(drivers_dir().join(name)),
+            name => Some(driver_folder(name)),
         })
     }
 
@@ -953,20 +953,45 @@ pub const TURNIP: &str = "26.3.2";
 /// Drivers.java lists them: the system's, the Turnip the app carries, then
 /// the folders in the drivers folder with a meta.json.
 pub fn drivers(dir: &Path, built_in: bool) -> Vec<(String, String)> {
-    let mut added: Vec<String> = std::fs::read_dir(dir)
-        .into_iter()
-        .flatten()
-        .flatten()
-        .filter_map(|entry| entry.file_name().into_string().ok())
-        .filter(|name| driver_name(name) && !(built_in && name == BUILT_IN) && dir.join(name).join("meta.json").is_file())
-        .collect();
-    added.sort();
+    let listed = |dir: &Path| {
+        let mut names: Vec<String> = std::fs::read_dir(dir)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .filter_map(|entry| entry.file_name().into_string().ok())
+            .filter(|name| driver_name(name) && !(built_in && name == BUILT_IN) && dir.join(name).join("meta.json").is_file())
+            .collect();
+        names.sort();
+        names
+    };
+    let carried = carried_dir();
+    let carried_names = carried.as_deref().map(listed).unwrap_or_default();
     let mut drivers = vec![("system".to_owned(), "System".to_owned())];
     if built_in {
         drivers.push((BUILT_IN.to_owned(), format!("Turnip {TURNIP} (built in)")));
     }
-    drivers.extend(added.into_iter().map(|name| (name.clone(), driver_label(&dir.join(&name), &name))));
+    if let Some(carried) = &carried {
+        drivers.extend(carried_names.iter().filter(|name| !dir.join(name).join("meta.json").is_file()).map(|name| (name.clone(), driver_label(&carried.join(name), name, "built in"))));
+    }
+    drivers.extend(listed(dir).into_iter().map(|name| (name.clone(), driver_label(&dir.join(&name), &name, "added"))));
     drivers
+}
+
+/// the drivers the engine carries in its own folder, on Linux.
+pub fn carried_dir() -> Option<PathBuf> {
+    if cfg!(target_os = "android") {
+        return None;
+    }
+    std::env::var_os("POCKET_NATIVE_CARRIED_DRIVERS").map(PathBuf::from).or_else(|| std::env::current_exe().ok()?.parent().map(|dir| dir.join("drivers")))
+}
+
+/// a driver's folder by name: one added, else one the engine carries.
+fn driver_folder(name: &str) -> PathBuf {
+    let added = drivers_dir().join(name);
+    match carried_dir().map(|dir| dir.join(name)) {
+        Some(carried) if !added.join("meta.json").is_file() && carried.join("meta.json").is_file() => carried,
+        _ => added,
+    }
 }
 
 /// what a driver's folder may be called.
@@ -974,16 +999,16 @@ fn driver_name(name: &str) -> bool {
     !name.is_empty() && name.bytes().enumerate().all(|(at, byte)| byte.is_ascii_alphanumeric() || byte == b'_' || (at > 0 && matches!(byte, b'.' | b'-')))
 }
 
-/// an added driver's name and version from its meta.json, else its folder's
-/// name, marked as added.
-fn driver_label(folder: &Path, name: &str) -> String {
+/// a driver's name and version from its meta.json, else its folder's name,
+/// marked as added or built in.
+fn driver_label(folder: &Path, name: &str, marked: &str) -> String {
     let meta = std::fs::read(folder.join("meta.json")).ok().filter(|bytes| bytes.len() <= 1 << 16).and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok());
     let label = match meta.filter(serde_json::Value::is_object) {
         Some(meta) => format!("{} {}", meta["name"].as_str().unwrap_or(name), meta["driverVersion"].as_str().unwrap_or("")),
         None => name.to_owned(),
     };
     let label: String = label.chars().map(|c| if c.is_control() { ' ' } else { c }).collect();
-    format!("{} (added)", label.trim().chars().take(60).collect::<String>())
+    format!("{} ({marked})", label.trim().chars().take(60).collect::<String>())
 }
 
 pub fn load<T: for<'de> Deserialize<'de> + Default>(path: &Path) -> T {
