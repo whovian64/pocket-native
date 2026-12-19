@@ -7347,7 +7347,7 @@ mod tests {
         let framebuffer = device.framebuffer(pass, &[image.view], (size, size)).unwrap();
         let (vertex_module, fragment_module) = (device.module(&vertex_spirv).unwrap(), device.module(&fragment_spirv).unwrap());
         let (bindings, attributes) = vulkan::triangles_input();
-        let pipeline = device.pipeline(vk::PipelineCache::null(), &layout, pass, vertex_module, fragment_module, Baked { blend: None, color_mask: 0xF, depth_only: false }, (&bindings, &attributes)).unwrap();
+        let pipeline = device.pipeline(vk::PipelineCache::null(), &layout, pass, vertex_module, fragment_module, Baked { blend: None, color_mask: 0xF, depth_only: false }, (&bindings, &attributes, [0x34; 16])).unwrap();
         let fill = |bytes: &[u8], usage| {
             let buffer = device.buffer(bytes.len() as u64, usage).unwrap();
             unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), buffer.mapped, bytes.len()) };

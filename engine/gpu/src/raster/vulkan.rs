@@ -15,6 +15,8 @@ pub(crate) struct Caps {
     pub(crate) fragment_stores: bool,
     pub(crate) logic_op: bool,
     pub(crate) clip_control: bool,
+    /// vertices' whole numbers read as floats, which a driver need not do
+    pub(crate) scaled: bool,
     /// images and semaphores GL can take in through file descriptors
     pub(crate) share: bool,
     /// images in buffers of the display's kernel driver
@@ -152,7 +154,7 @@ impl Device {
         let mut clip_features = vk::PhysicalDeviceDepthClipControlFeaturesEXT::default();
         let mut features2 = vk::PhysicalDeviceFeatures2::default().push_next(&mut dynamic_features).push_next(&mut clip_features);
         unsafe { instance.get_physical_device_features2(physical, &mut features2) };
-        let caps = Caps {
+        let mut caps = Caps {
             d24s8,
             push_descriptor: has(ash::khr::push_descriptor::NAME),
             dynamic_state: has(ash::ext::extended_dynamic_state::NAME) && dynamic_features.extended_dynamic_state == vk::TRUE,
@@ -161,6 +163,8 @@ impl Device {
             pipeline_library: has(ash::ext::graphics_pipeline_library::NAME),
             fragment_stores: features.fragment_stores_and_atomics == vk::TRUE,
             logic_op: features.logic_op == vk::TRUE,
+            scaled: std::env::var_os("ZAKURO_VK_UNSCALED").is_none()
+                && SCALED_FORMATS.into_iter().flatten().all(|format| unsafe { instance.get_physical_device_format_properties(physical, format) }.buffer_features.contains(vk::FormatFeatureFlags::VERTEX_BUFFER)),
             clip_control: has(ash::ext::depth_clip_control::NAME) && clip_features.depth_clip_control == vk::TRUE,
             share: has(ash::khr::external_memory_fd::NAME) && has(ash::khr::external_semaphore_fd::NAME),
             planes: has(ash::khr::external_memory_fd::NAME) && has(ash::ext::external_memory_dma_buf::NAME),
@@ -188,6 +192,9 @@ impl Device {
             let text = |name: Result<&std::ffi::CStr, _>| name.map(|name| name.to_string_lossy().into_owned()).unwrap_or_default();
             ((ids.device_uuid, ids.driver_uuid), if named { format!("{} {} (driver id {})", text(driver.driver_name_as_c_str()), text(driver.driver_info_as_c_str()), driver.driver_id.as_raw()) } else { String::new() })
         };
+        caps.clip_control &= std::env::var_os("ZAKURO_VK_DEPTH").is_none();
+        SCALED.store(caps.scaled, std::sync::atomic::Ordering::Relaxed);
+        GL_DEPTH.store(caps.clip_control, std::sync::atomic::Ordering::Relaxed);
         let priorities = [1.0];
         let queues = [vk::DeviceQueueCreateInfo::default().queue_family_index(family).queue_priorities(&priorities)];
         let enabled = vk::PhysicalDeviceFeatures::default()
@@ -778,6 +785,19 @@ const FACTORS: [vk::BlendFactor; 15] = [
 
 const EQUATIONS: [vk::BlendOp; 5] = [vk::BlendOp::ADD, vk::BlendOp::SUBTRACT, vk::BlendOp::REVERSE_SUBTRACT, vk::BlendOp::MIN, vk::BlendOp::MAX];
 
+/// the driver takes clip space's depth as GL has it, -w to w
+pub(crate) static GL_DEPTH: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+/// as Caps::scaled, else the vertex shaders make the numbers whole again
+pub(crate) static SCALED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+/// bytes, unsigned bytes and shorts, by how many
+pub(crate) const SCALED_FORMATS: [[vk::Format; 4]; 3] = [
+    [vk::Format::R8_SSCALED, vk::Format::R8G8_SSCALED, vk::Format::R8G8B8_SSCALED, vk::Format::R8G8B8A8_SSCALED],
+    [vk::Format::R8_USCALED, vk::Format::R8G8_USCALED, vk::Format::R8G8B8_USCALED, vk::Format::R8G8B8A8_USCALED],
+    [vk::Format::R16_SSCALED, vk::Format::R16G16_SSCALED, vk::Format::R16G16B16_SSCALED, vk::Format::R16G16B16A16_SSCALED],
+];
+/// a constant of a vertex shader's the pipeline gives, the type and count of
+/// the input whose number is in its low byte
+pub(crate) const KIND: u32 = 0xE1A7_0000;
 /// whether the shaders' constants are push constants, as Device::pushes.
 pub(crate) static PUSHES: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
@@ -926,12 +946,15 @@ impl Device {
         unsafe { self.device.create_framebuffer(&info, None) }.map_err(vk_error("create a framebuffer"))
     }
 
-    pub(crate) fn pipeline(&self, cache: vk::PipelineCache, layout: &Layout, pass: vk::RenderPass, vertex: vk::ShaderModule, fragment: vk::ShaderModule, baked: Baked, inputs: (&[vk::VertexInputBindingDescription], &[vk::VertexInputAttributeDescription])) -> Result<vk::Pipeline, String> {
+    pub(crate) fn pipeline(&self, cache: vk::PipelineCache, layout: &Layout, pass: vk::RenderPass, vertex: vk::ShaderModule, fragment: vk::ShaderModule, baked: Baked, inputs: (&[vk::VertexInputBindingDescription], &[vk::VertexInputAttributeDescription], [u8; 16])) -> Result<vk::Pipeline, String> {
         if self.dynamic.is_none() {
             return Err("the driver has no extended dynamic state".into());
         }
+        let kinds: Vec<u8> = inputs.2.iter().flat_map(|&kind| u32::from(kind).to_le_bytes()).collect();
+        let entries: Vec<_> = (0..16).map(|slot| vk::SpecializationMapEntry::default().constant_id(slot).offset(slot * 4).size(4)).collect();
+        let special = vk::SpecializationInfo::default().map_entries(if self.caps.scaled { &[] } else { &entries }).data(&kinds);
         let stages = [
-            vk::PipelineShaderStageCreateInfo::default().stage(vk::ShaderStageFlags::VERTEX).module(vertex).name(c"main"),
+            vk::PipelineShaderStageCreateInfo::default().stage(vk::ShaderStageFlags::VERTEX).module(vertex).name(c"main").specialization_info(&special),
             vk::PipelineShaderStageCreateInfo::default().stage(vk::ShaderStageFlags::FRAGMENT).module(fragment).name(c"main"),
         ];
         let input = vk::PipelineVertexInputStateCreateInfo::default().vertex_binding_descriptions(inputs.0).vertex_attribute_descriptions(inputs.1);
@@ -1022,6 +1045,7 @@ pub(crate) fn spirv(stage: naga::ShaderStage, source: &str) -> Result<Vec<u32>, 
     };
     let words = std::panic::catch_unwind(run).unwrap_or_else(|_| Err("naga panicked".to_owned()))?;
     let words = if swaps { swapped(words)? } else { words };
+    let words = if source.contains("in vec4 raw_") { kinds(words) } else { words };
     let Some(full) = source.lines().find_map(|line| line.strip_prefix("// half but for")) else { return Ok(words) };
     Ok(relaxed(words, &full.split_whitespace().filter_map(|location| location.parse().ok()).collect::<Vec<_>>()))
 }
@@ -1036,6 +1060,18 @@ fn instructions(words: &[u32]) -> Vec<(usize, u32, &[u32])> {
         at += count;
     }
     out
+}
+
+/// the constants of KIND made ones the pipeline gives, which naga can't write.
+fn kinds(mut words: Vec<u32>) -> Vec<u32> {
+    let list = instructions(&words);
+    let found: Vec<(usize, u32, u32)> = list.iter().filter(|(_, op, w)| *op == 43 && w.len() == 4 && w[3] & !0xF == KIND).map(|&(at, _, w)| (at, w[2], w[3] & 0xF)).collect();
+    let Some(&(decorations, ..)) = list.iter().find(|(_, op, _)| *op == 71) else { return words };
+    for &(at, ..) in &found {
+        words[at] = 4 << 16 | 50;
+    }
+    words.splice(decorations..decorations, found.into_iter().flat_map(|(_, id, slot)| [4 << 16 | 71, id, 1, slot]));
+    words
 }
 
 /// the id an OpName gives a name to.
@@ -1410,6 +1446,15 @@ pub(crate) fn aspect(format: vk::Format) -> vk::ImageAspectFlags {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_inputs_kind_is_the_pipelines_to_give() {
+        let source = format!("#version 450\nlayout(location = 3) in vec4 raw_3;\nvec4 whole(vec4 raw, uint kind) {{ return raw * float(kind); }}\nvoid main() {{ gl_Position = whole(raw_3, {}u); }}\n", KIND | 3);
+        let words = spirv(naga::ShaderStage::Vertex, &source).unwrap();
+        let list = instructions(&words);
+        let id = list.iter().find(|(_, op, w)| *op == 50 && w[3] == KIND | 3).map(|(_, _, w)| w[2]).unwrap();
+        assert!(list.iter().any(|(_, op, w)| *op == 71 && w[1..] == [id, 1, 3]));
+    }
 
     #[test]
     fn a_cleared_image_reads_back_as_cleared() {

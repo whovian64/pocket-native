@@ -661,10 +661,12 @@ fn push_constants(constants: &[(String, usize, usize)], values: &[(&str, &[i32])
 fn attribute_format(key: u8) -> vk::Format {
     use vk::Format as F;
     let count = (key & 0xF).clamp(1, 4) as usize - 1;
+    let scaled = vulkan::SCALED.load(std::sync::atomic::Ordering::Relaxed);
     match key >> 4 {
-        0 => [F::R8_SSCALED, F::R8G8_SSCALED, F::R8G8B8_SSCALED, F::R8G8B8A8_SSCALED][count],
-        1 => [F::R8_USCALED, F::R8G8_USCALED, F::R8G8B8_USCALED, F::R8G8B8A8_USCALED][count],
-        2 => [F::R16_SSCALED, F::R16G16_SSCALED, F::R16G16B16_SSCALED, F::R16G16B16A16_SSCALED][count],
+        kind @ 0..=2 if scaled => vulkan::SCALED_FORMATS[kind as usize][count],
+        // threes as fours, a format every driver has: the shader leaves the fourth out
+        0 | 1 => [F::R8_UNORM, F::R8G8_UNORM, F::R8G8B8A8_UNORM, F::R8G8B8A8_UNORM][count],
+        2 => [F::R16_UNORM, F::R16G16_UNORM, F::R16G16B16A16_UNORM, F::R16G16B16A16_UNORM][count],
         _ => [F::R32_SFLOAT, F::R32G32_SFLOAT, F::R32G32B32_SFLOAT, F::R32G32B32A32_SFLOAT][count],
     }
 }
@@ -751,7 +753,7 @@ fn spirv_dir() -> Option<&'static std::path::Path> {
     static DIR: std::sync::OnceLock<Option<std::path::PathBuf>> = std::sync::OnceLock::new();
     DIR.get_or_init(|| {
         let parent = programs::cache_dir()?.join("spirv");
-        let name = format!("{:016x}", TRANSLATOR ^ vulkan::PUSHES.load(std::sync::atomic::Ordering::Relaxed) as u64);
+        let name = format!("{:016x}", TRANSLATOR ^ vulkan::PUSHES.load(std::sync::atomic::Ordering::Relaxed) as u64 ^ (vulkan::GL_DEPTH.load(std::sync::atomic::Ordering::Relaxed) as u64) << 1 ^ (vulkan::SCALED.load(std::sync::atomic::Ordering::Relaxed) as u64) << 2);
         for entry in std::fs::read_dir(&parent).into_iter().flatten().flatten() {
             let old = entry.file_name();
             if old.len() == 16 && old != name.as_str() && old.to_str().is_some_and(|old| old.bytes().all(|b| b.is_ascii_hexdigit())) {
@@ -1952,7 +1954,7 @@ impl VkExec {
             return Ok(pipeline);
         }
         let (bindings, attributes) = if key == TRIANGLES { vulkan::triangles_input() } else { shaded_input(&key[..program.inputs]) };
-        let pipeline = self.device.pipeline(vk::PipelineCache::null(), &self.layout, pass, program.vertex, program.fragment, baked, (&bindings, &attributes))?;
+        let pipeline = self.device.pipeline(vk::PipelineCache::null(), &self.layout, pass, program.vertex, program.fragment, baked, (&bindings, &attributes, key))?;
         program.pipelines.insert((baked, pass, key), pipeline);
         if let (Some(name), Some(&(color, depth))) = (&program.name, self.passes.iter().find(|(_, &made)| made == pass).map(|(formats, _)| formats)) {
             let format = |format: Option<vk::Format>| format.map_or("-".to_owned(), |format| format.as_raw().to_string());
@@ -2061,7 +2063,7 @@ impl VkExec {
                 scope.spawn(|| {
                     while let Some(&(vertex, fragment, inputs)) = stages.get(next.fetch_add(1, std::sync::atomic::Ordering::Relaxed)) {
                         let (bindings, attributes) = shaded_input(&[0x34; 16][..inputs]);
-                        match device.pipeline(cache, layout, pass, vertex, fragment, Baked { blend: None, color_mask: 0xF, depth_only: false }, (&bindings, &attributes)) {
+                        match device.pipeline(cache, layout, pass, vertex, fragment, Baked { blend: None, color_mask: 0xF, depth_only: false }, (&bindings, &attributes, [0x34; 16])) {
                             Ok(pipeline) => {
                                 unsafe { device.device.destroy_pipeline(pipeline, None) };
                                 made.fetch_add(1, std::sync::atomic::Ordering::Relaxed);

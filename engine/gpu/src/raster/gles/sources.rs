@@ -901,6 +901,22 @@ void main() {
 use super::super::vulkan;
 
 #[cfg(feature = "vulkan")]
+/// bytes and shorts, read as parts of one, whole again: the kind is the
+/// type and how many, as the pipeline's key has them
+const WHOLE: &str = "vec4 whole(vec4 raw, uint kind) {
+    if (kind >= 48u) {
+        return raw;
+    }
+    float range = kind < 32u ? 256.0 : 65536.0;
+    vec4 value = roundEven(raw * (range - 1.0));
+    if (kind >> 4u != 1u) {
+        value -= step(vec4(range * 0.5), value) * range;
+    }
+    return vec4(value.xyz, (kind & 15u) < 4u ? 1.0 : value.w);
+}
+";
+
+#[cfg(feature = "vulkan")]
 pub(super) fn vulkan_glsl(gl: &str) -> String {
     let pushes = vulkan::PUSHES.load(std::sync::atomic::Ordering::Relaxed);
     let mut out = String::with_capacity(gl.len() + 1024);
@@ -913,7 +929,23 @@ pub(super) fn vulkan_glsl(gl: &str) -> String {
     }
     // naga drops calls after a return in the same block and then fails them
     let gl = gl.replace("shadow_write(uint(color.g));\n    return;", "shadow_write(uint(color.g));\n    if (gl_FragCoord.x >= 0.0) {\n        return;\n    }");
+    let gl = if vulkan::GL_DEPTH.load(std::sync::atomic::Ordering::Relaxed) { gl } else { gl.replace("-2.0 * position.z - position.w, position.w)", "-position.z, position.w)").replace("(depth * 2.0 - 1.0) * position.w, position.w)", "depth * position.w, position.w)") };
+    let raw = !vulkan::SCALED.load(std::sync::atomic::Ordering::Relaxed);
+    let mut inputs = Vec::new();
     for line in gl.lines().skip(1) {
+        if let Some((slot, _)) = line.strip_prefix("layout(location = ").filter(|_| raw).and_then(|rest| rest.split_once(") in vec4 in_")).filter(|(slot, name)| name.strip_suffix(';') == Some(slot)) {
+            if inputs.is_empty() {
+                out += WHOLE;
+            }
+            out += &format!("layout(location = {slot}) in vec4 raw_{slot};\nvec4 in_{slot};\n");
+            inputs.extend(slot.parse::<u32>());
+            continue;
+        }
+        if line == "void main() {" {
+            out += "void main() {\n";
+            inputs.iter().for_each(|slot| out += &format!("    in_{slot} = whole(raw_{slot}, {}u);\n", vulkan::KIND | slot));
+            continue;
+        }
         if line.starts_with("precision ") || line.starts_with("#extension") {
             continue;
         }
