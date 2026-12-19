@@ -283,6 +283,9 @@ worth knowing first:
   3DS's local wireless play with other Pocket Native devices on the same
   Wi-Fi. More in the [README](README.md).
 - **This game:** options for that game, where it has any.
+- **Device > Graphics API:** OpenGL ES or Vulkan, from the next start.
+  Vulkan may be faster on some devices. If it crashes while a game starts,
+  the next start goes back to OpenGL ES by itself.
 - **Advanced settings > Most compatible:** for a game that crashes or
   looks wrong, then **Restart game**. If that fixes it, the setting
   that broke it is one of the ones it turned off.
@@ -299,7 +302,10 @@ Then:
 
 - **Linux handheld:** copy the `Pocket Native` folder onto the card
   again, over the old one. Only `engine`, `games` and the `.sh` files
-  change, so copying those is enough.
+  change, so copying those is enough. When the release notes say games
+  don't need building again, `pocket-native-handheld-*version*-aarch64.zip`
+  from the release has just the new `engine` folder to put in place of the
+  old one.
 - **Android, games built on the PC:** install the new `.apk`, then add the
   rebuilt `Pocket Native` folder in the app again. A game added again
   keeps its saves and settings.
@@ -440,7 +446,9 @@ Settings), which is off by default: turn it on. Or move only the `.sh`
 files out of `Pocket Native` into the ports folder itself.
 
 **The game is listed but won't start.** The folder arrived in pieces.
-Delete it from the card and copy the whole folder again.
+Delete it from the card and copy the whole folder again. If the
+game's `log.txt` says `engine/pocket-native is damaged`, copying only the
+`engine` folder again is enough.
 
 **The Android app says there's no game there.** Pick the `Pocket
 Native` folder the kit made, the one with `games` inside.

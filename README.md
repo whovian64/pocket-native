@@ -32,8 +32,8 @@ Native does the translating once, ahead of time: the kit on your PC, or the
 Android app on your phone, recompiles each game's code into a native
 program for the handheld's CPU, mostly straight to ARM64. What runs on the
 handheld is that program, plus the parts of an emulator the game still
-needs: the 3DS's system services, its GPU redone in OpenGL ES, sound, and a
-frontend made for handhelds.
+needs: the 3DS's system services, its GPU redone in OpenGL ES and
+Vulkan, sound, and a frontend made for handhelds.
 
 That's enough even for an R36S, a quad Cortex-A35 with a Mali-G31 and
 1 GB of RAM.
@@ -48,7 +48,7 @@ a 3DS emulator built to run recompiled code, and
 [3dsrecomp](https://github.com/fearkov/3dsrecomp), its recompiler, both
 by fearkov. On top of them it adds:
 
-- an OpenGL ES 3.1 renderer, tuned for Mali GPUs
+- an OpenGL ES 3.1 renderer, tuned for Mali GPUs, and a Vulkan one
 - a recompiler that writes most of a game's code as ARM64 itself, with C
   for the rest
 - a frontend for handhelds with no desktop: KMS or the framebuffer for
@@ -212,10 +212,14 @@ Every setting has a line of help at the bottom of the menu.
   same for every game
 - **Device:** the touch controls on Android and **Edit touch controls**,
   touch cursor speed, the touch cursor shown or hidden (on two screens
-  Auto shows it only while the stick moves it), Play Coins, and on
-  Android the graphics API (OpenGL ES or Vulkan) and, with Vulkan on an
-  Adreno, the GPU driver, both from the next start, and on an Adreno
-  **Import driver**, which adds a driver .zip or .so and picks it
+  Auto shows it only while the stick moves it), Play Coins, the
+  **Graphics API** (OpenGL ES or Vulkan) and, with Vulkan on a Linux
+  handheld or an Adreno phone, the **GPU driver**, both from the next
+  start, and on an Adreno phone **Import driver**, which adds a driver
+  .zip or .so and picks it. Vulkan is the default on Adreno phones and on
+  Mali-G52 handhelds with the open driver (Panfrost), like the RG DS under
+  BananaOS. Linux handhelds with a Mali GPU get a Vulkan driver with
+  Pocket Native, others need one in their system
 - **Controls:** **Buttons** (this game's or every game's), **Sticks** (what
   each one moves, turned the other way, dead zone, and the D-pad's job),
   **Shortcuts**, Nintendo or Xbox A/B, and tilt directions
@@ -422,7 +426,8 @@ is tried again in Docker Desktop, if it's running.
 | `scripts/` | The kit's build scripts (`build.sh`, `build.ps1`, `container/`), the scripts that build the APK (`android/`) and what runs on the handheld (`device/`, `migrate.sh` moving a card from before 0.7.0) |
 | `tools/` | Build helpers: title IDs, `.cia` and `.3ds` decryption, the system font, licenses |
 
-Pocket Native builds and runs on a Linux PC too, with Mesa's OpenGL ES:
+Pocket Native builds and runs on a Linux PC too, with Mesa's OpenGL ES or
+Vulkan:
 
 ```bash
 cargo build --release -p pocket-native
