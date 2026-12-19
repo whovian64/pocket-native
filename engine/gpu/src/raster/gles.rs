@@ -5657,10 +5657,19 @@ impl Gles {
                     }
                     return self.up_from_native(index, ranges);
                 }
+                // Panfrost copies these through a buffer of its own and reads a
+                // little past its end: a 240 wide one that fills its last page
+                // has nothing after it and the GPU's job fails (Mesa 25.0.7,
+                // Minecraft's menu). its last row goes by itself
+                let panfrost = RENDERER.get().is_some_and(|renderer| renderer.contains("Panfrost"));
+                let apart = |&(from, to): &(u32, u32)| {
+                    let cut = if panfrost && (to - from) * width * 4 % 4096 == 0 { to - 1 } else { to };
+                    [(from, cut), (cut, to)].into_iter().filter(|(from, to)| from < to)
+                };
                 // SAFETY: as above
                 unsafe {
                     gl.bind_texture(glow::TEXTURE_2D, Some(texture));
-                    for &range in ranges {
+                    for range in ranges.iter().flat_map(apart) {
                         let (top, count, rows) = part(&staging, range);
                         gl.tex_sub_image_2d(
                             glow::TEXTURE_2D,
