@@ -14,9 +14,8 @@ instead of emulated.
 
 ## New in 0.7.0
 
-- **Play together.** Local wireless games play between Pocket Native
-  devices on the same Wi-Fi, Download Play included: Mario Kart 7, Smash,
-  Animal Crossing and Pokémon passersby in my testing.
+- **Multiplayer!** Local wireless games play between Pocket Native devices
+  on the same Wi-Fi, Download Play included!
 - **Save states**, three per game. They're experimental, so keep saving in
   the game too.
 - **A real 60 fps** in Resident Evil: Revelations and Federation Force,
@@ -274,14 +273,13 @@ between Pocket Native devices on the same Wi-Fi, phones, handhelds and PCs
 mixed. Turn on **Local wireless** on the menu's **Multiplayer** page on
 each device, then host and join from the game's own menus like on a 3DS.
 The page lists everyone nearby running Pocket Native, with their game, and
-a player on another network (Tailscale, say) can be added by address.
-Everyone needs the same Pocket Native version.
+a player on another network (using a VPN/Tailscale) can be added by
+address. Everyone needs the same Pocket Native version.
 
 **Download Play.** When a game hosts Download Play, the others start
-**Download Play**, which the kit puts next to every game that has it (on
-Android it's always in the list), and join. The host sends its copy, and
-it's gone once the game ends. Copies only go between devices with the same
-kind of processor.
+**Download Play**, which the kit puts next to every game that has it, and
+join. The host sends its copy, and it's gone once the game ends. Copies
+cannot play across CPU architectures.
 
 **Save states** are experimental: keep saving in the game too. **State
 slot** picks one of three, **Save state** and **Load state** use it. A
