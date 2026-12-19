@@ -30,7 +30,7 @@ run "$linux" sh -c 'cd /src && cargo build -q --release --locked -p recomp3ds --
     python3 tools/third_party.py /work/bin/windows/THIRD_PARTY_LICENSES.txt recomp3ds x86_64-pc-windows-gnu >/dev/null'
 run localhost/pocket-native-kit-windows sh -c 'cd /src && cargo build -q --release --locked --target x86_64-pc-windows-gnu -p recomp3ds --bin 3dsrecomp &&
     x86_64-w64-mingw32-strip -o /work/bin/windows/3dsrecomp.exe $CARGO_TARGET_DIR/x86_64-pc-windows-gnu/release/3dsrecomp.exe'
-# PanVK for handhelds with a Mali Bifrost GPU, the engine's to pick in
+# PanVK for handhelds with a Mali Bifrost GPU, the default on the RG DS, to pick in
 # Device > Graphics, and Mesa's license beside the engine's others
 bash "$repo/kit/build-panvk.sh" "$work/panvk" >/dev/null
 mkdir -p "$work/bin/linux/aarch64/drivers" && cp -r "$work/panvk/out/panvk" "$work/bin/linux/aarch64/drivers/"

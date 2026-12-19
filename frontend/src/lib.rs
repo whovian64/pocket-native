@@ -1622,7 +1622,7 @@ pub static BEFORE_EXIT: std::sync::OnceLock<fn(i32)> = std::sync::OnceLock::new(
 /// before GL names the GPU, none for the system's or OpenGL ES; and the
 /// drivers folder.
 pub fn vulkan_driver(turnip: bool) -> (Option<PathBuf>, PathBuf) {
-    let defaults = settings::Defaults::with_turnip(turnip, settings::crashed() != settings::Crashed::No);
+    let defaults = settings::Defaults::with_vulkan(turnip.then_some(settings::BUILT_IN), settings::crashed() != settings::Crashed::No);
     (settings::load::<Settings>(&settings::config_dir().join("settings.toml")).vulkan(defaults).flatten(), settings::drivers_dir())
 }
 

@@ -526,7 +526,8 @@ impl Settings {
 }
 
 /// what draws where nothing was chosen: in the Android app on an Adreno
-/// Turnip draws on, Vulkan with the built-in Turnip, unless Vulkan crashed
+/// Turnip draws on, Vulkan with the built-in Turnip, on Linux on a GPU the
+/// carried PanVK draws better on, Vulkan with it, unless Vulkan crashed
 /// there by default before; else OpenGL ES, and the system's driver.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Defaults {
@@ -543,14 +544,18 @@ impl Default for Defaults {
 impl Defaults {
     /// on a device with the GPU GL names.
     pub fn of(android: bool, gpu: &str, crashed: bool) -> Defaults {
-        Defaults::with_turnip(android && turnip_draws_on(gpu), crashed)
+        let carried = || carried_dir().is_some_and(|dir| dir.join(PANVK).join("meta.json").is_file());
+        match android {
+            true => Defaults::with_vulkan(turnip_draws_on(gpu).then_some(BUILT_IN), crashed),
+            false => Defaults::with_vulkan((panvk_draws_on(gpu) && carried()).then_some(PANVK), crashed),
+        }
     }
 
-    /// where Turnip draws, or not.
-    pub fn with_turnip(turnip: bool, crashed: bool) -> Defaults {
-        match turnip {
-            true => Defaults { renderer: if crashed { Renderer::Gles } else { Renderer::Vulkan }, driver: BUILT_IN },
-            false => Defaults::default(),
+    /// Vulkan with the driver that draws better there, or none.
+    pub fn with_vulkan(driver: Option<&'static str>, crashed: bool) -> Defaults {
+        match driver {
+            Some(driver) => Defaults { renderer: if crashed { Renderer::Gles } else { Renderer::Vulkan }, driver },
+            None => Defaults::default(),
         }
     }
 }
@@ -576,6 +581,15 @@ pub fn turnip_draws_on(gpu: &str) -> bool {
     let rest = rest.strip_prefix("(TM)").unwrap_or(rest).trim_start();
     let digits = rest.bytes().take_while(u8::is_ascii_digit).count();
     digits == 3 && matches!(rest.as_bytes()[0], b'6'..=b'8')
+}
+
+/// the PanVK Linux engines carry in engine/drivers.
+pub const PANVK: &str = "panvk";
+
+/// whether GL's name for the GPU is one the carried PanVK drew faster on
+/// than OpenGL ES: the Mali-G52 under Panfrost, as on the RG DS.
+pub fn panvk_draws_on(gpu: &str) -> bool {
+    gpu.contains("Mali-G52") && gpu.contains("(Panfrost)")
 }
 
 /// how Vulkan started by default went before: not crashed, crashed the
@@ -1154,6 +1168,7 @@ mod tests {
             ("Adreno X1-85", gles),
             ("Adreno (TM) (OpenGL ES 3.2 V@0615.0)", gles),
             ("Mali-G715-Immortalis MC11 (OpenGL ES 3.2 v1.r48p0)", gles),
+            ("Mali-G52 r1 (Panfrost)", gles),
             ("PowerVR B-Series BXM-8-256", gles),
             ("AMD Radeon RX 9070 XT (radeonsi, gfx1201, LLVM 20.1.2, DRM 3.64, 7.0.0-28-generic)", gles),
             ("", gles),
@@ -1162,7 +1177,12 @@ mod tests {
             assert_eq!(Defaults::of(false, gpu, false), gles, "{gpu}");
             assert_eq!(Defaults::of(true, gpu, true), if android == vulkan { crashed } else { gles }, "{gpu}");
         }
-        assert_eq!(Defaults::with_turnip(true, false), vulkan);
+        assert_eq!(Defaults::with_vulkan(Some(BUILT_IN), false), vulkan);
+        assert_eq!(Defaults::with_vulkan(Some(PANVK), true), Defaults { renderer: Renderer::Gles, driver: PANVK });
+        assert!(panvk_draws_on("Mali-G52 r1 (Panfrost)"));
+        for gpu in ["Mali-G52", "Mali-G31 (Panfrost)", "Mali-G52 MC2 (OpenGL ES 3.2 v1.r32p1)", "Adreno (TM) 740"] {
+            assert!(!panvk_draws_on(gpu), "{gpu}");
+        }
     }
 
     /// the renderer and driver as chosen, explicit ones from before kept,
