@@ -138,6 +138,7 @@ pub(crate) struct Book {
     right_eye_candidate: bool,
     right_eye_seen: u8,
     right_eye_short: u8,
+    right_eye_missed: u8,
     period_target: u32,
     skipped_bottom: bool,
     bottom_from: Option<(u32, u32)>,
@@ -205,6 +206,7 @@ impl crate::Gpu {
             right_eye_candidate: self.right_eye_candidate.clone(),
             right_eye_seen: self.right_eye_seen.clone(),
             right_eye_short: self.right_eye_short.clone(),
+            right_eye_missed: self.right_eye_missed.clone(),
             period_target: self.period_target.clone(),
             skipped_bottom: self.skipped_bottom.clone(),
             bottom_from: self.bottom_from.clone(),
@@ -271,6 +273,7 @@ impl crate::Gpu {
         self.right_eye_candidate.clone_from(&book.right_eye_candidate);
         self.right_eye_seen.clone_from(&book.right_eye_seen);
         self.right_eye_short.clone_from(&book.right_eye_short);
+        self.right_eye_missed.clone_from(&book.right_eye_missed);
         self.period_target.clone_from(&book.period_target);
         self.skipped_bottom.clone_from(&book.skipped_bottom);
         self.bottom_from.clone_from(&book.bottom_from);

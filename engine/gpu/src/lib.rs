@@ -518,6 +518,9 @@ pub struct Gpu {
     right_eye_candidate: bool,
     right_eye_seen: u8,
     right_eye_short: u8,
+    /// misses while paused, since the last long run. three, and a picture
+    /// sent to what looks like the right eye's own buffer is copied again.
+    right_eye_missed: u8,
     /// the color buffer the draws since the last transfer went to, the
     /// first top screen sized one's after passes of other sizes, and
     /// whether they were skipped as the bottom screen's, which a transfer
@@ -625,6 +628,7 @@ impl Gpu {
             right_eye_candidate: false,
             right_eye_seen: 0,
             right_eye_short: 0,
+            right_eye_missed: 0,
             period_target: 0,
             skipped_bottom: false,
             bottom_from: None,
@@ -866,7 +870,7 @@ impl Gpu {
         let reached = self.on_screen(memory, output_paddr, (output_end - output_paddr as u64) as u32);
         // a picture copied to the right eye's own buffer, which the panels
         // never show, as Planet Robobot sends each one to both eyes
-        let right_only = fast() && self.skip_right_eye && matches!(reached, Some((0, buffer)) if self.right_buffers.contains(&buffer));
+        let right_only = fast() && self.skip_right_eye && self.right_eye_known() && matches!(reached, Some((0, buffer)) if self.right_buffers.contains(&buffer));
         if let Some((screen, buffer)) = reached {
             self.stale[screen].retain(|&stale| stale != buffer);
             if self.skipping || right_only {
@@ -909,6 +913,9 @@ impl Gpu {
                     self.right_eye_off("a picture taken for the right eye's went to the left");
                 } else if self.screens_drawn == 2 {
                     self.right_eye_seen = self.right_eye_seen.saturating_add(1);
+                    if self.right_eye_seen >= 60 {
+                        self.right_eye_missed = 0;
+                    }
                 }
             }
             if right {
@@ -1885,6 +1892,12 @@ impl Gpu {
         self.most_skipped = most;
     }
 
+    /// whether the buffers taken for the right eye's own have held up. Naruto
+    /// Powerful Shippuden and Azure Striker Gunvolt keep missing.
+    fn right_eye_known(&self) -> bool {
+        !self.right_eye_wrong && self.right_eye_missed < 3
+    }
+
     fn right_eye_off(&mut self, why: &str) {
         if self.right_eye_wrong {
             return;
@@ -1894,6 +1907,10 @@ impl Gpu {
         // both eyes from then on
         if self.right_eye_seen < 4 {
             (self.right_eye_seen, self.right_eye_candidate) = (0, false);
+            self.right_eye_missed = self.right_eye_missed.saturating_add(1);
+            if self.right_eye_missed == 3 {
+                log::info!("right eye's copies kept, {why}");
+            }
             return;
         }
         if self.right_eye_seen < 60 {
@@ -2653,6 +2670,22 @@ mod tests {
         }
         assert!(!gpu.right_eye_wrong, "nothing was skipped while paused");
         assert_eq!(gpu.right_eye_short, 0);
+    }
+
+    #[test]
+    fn a_right_eye_that_keeps_missing_gets_its_copies() {
+        let mut gpu = Gpu::new();
+        // Shantae's scene change, a long run and two misses after it
+        gpu.right_eye_seen = 195;
+        for _ in 0..3 {
+            gpu.right_eye_off("a scene change");
+        }
+        assert!(gpu.right_eye_known(), "still left out");
+        // Naruto's and Gunvolt's, never four in a row
+        gpu.right_eye_seen = 2;
+        gpu.right_eye_off("missed again");
+        assert!(!gpu.right_eye_known(), "copied from the third miss on");
+        assert!(!gpu.right_eye_wrong, "its draws may still be skipped once it holds up");
     }
 
     #[test]
