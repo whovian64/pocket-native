@@ -518,17 +518,13 @@ impl Settings {
             name => Some(driver_folder(name)),
         })
     }
-
-    /// whether Vulkan starts by default, neither chosen nor set by hand.
-    pub fn vulkan_by_default(&self, defaults: Defaults) -> bool {
-        self.renderer.is_none() && std::env::var_os("ZAKURO_VULKAN").is_none() && defaults.renderer == Renderer::Vulkan
-    }
 }
 
 /// what draws where nothing was chosen: in the Android app on an Adreno
 /// Turnip draws on, Vulkan with the built-in Turnip, on Linux on a GPU the
 /// carried PanVK draws better on, Vulkan with it, unless Vulkan crashed
-/// there by default before; else OpenGL ES, and the system's driver.
+/// there before; else OpenGL ES, and the system's driver, on Linux on a
+/// Mali the carried PanVK.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Defaults {
     pub renderer: Renderer,
@@ -544,11 +540,21 @@ impl Default for Defaults {
 impl Defaults {
     /// on a device with the GPU GL names.
     pub fn of(android: bool, gpu: &str, crashed: bool) -> Defaults {
-        let carried = || carried_dir().is_some_and(|dir| dir.join(PANVK).join("meta.json").is_file());
-        match android {
-            true => Defaults::with_vulkan(turnip_draws_on(gpu).then_some(BUILT_IN), crashed),
-            false => Defaults::with_vulkan((panvk_draws_on(gpu) && carried()).then_some(PANVK), crashed),
+        Defaults::on(android, gpu, crashed, || carried_dir().is_some_and(|dir| dir.join(PANVK).join("meta.json").is_file()))
+    }
+
+    /// of, with whether the engine carries PanVK.
+    fn on(android: bool, gpu: &str, crashed: bool, carried: impl Fn() -> bool) -> Defaults {
+        if android {
+            return Defaults::with_vulkan(turnip_draws_on(gpu).then_some(BUILT_IN), crashed);
         }
+        // on any Mali the carried PanVK, also for Vulkan only turned on
+        let panvk = gpu.contains("Mali") && carried();
+        let mut defaults = Defaults::with_vulkan((panvk && panvk_draws_on(gpu)).then_some(PANVK), crashed);
+        if panvk {
+            defaults.driver = PANVK;
+        }
+        defaults
     }
 
     /// Vulkan with the driver that draws better there, or none.
@@ -618,11 +624,16 @@ pub fn crashed_in(dir: &Path) -> Crashed {
     }
 }
 
-/// vulkan.starting, as Vulkan starts by default.
+/// vulkan.starting, as Vulkan starts.
 pub fn starting_in(dir: &Path) {
     if let Err(error) = std::fs::create_dir_all(dir).and_then(|()| std::fs::write(dir.join("vulkan.starting"), b"")) {
         log::warn!("could not mark Vulkan starting, {error}");
     }
+}
+
+/// whether vulkan.starting is there, Vulkan started this time.
+pub fn starting(dir: &Path) -> bool {
+    dir.join("vulkan.starting").exists()
 }
 
 /// vulkan.starting gone, a picture up or the game ended.
@@ -1180,6 +1191,13 @@ mod tests {
         assert_eq!(Defaults::with_vulkan(Some(BUILT_IN), false), vulkan);
         assert_eq!(Defaults::with_vulkan(Some(PANVK), true), Defaults { renderer: Renderer::Gles, driver: PANVK });
         assert!(panvk_draws_on("Mali-G52 r1 (Panfrost)"));
+        // with the engine carrying PanVK
+        let (panvk, panvk_gles) = (Defaults { renderer: Renderer::Vulkan, driver: PANVK }, Defaults { renderer: Renderer::Gles, driver: PANVK });
+        assert_eq!(Defaults::on(false, "Mali-G52 r1 (Panfrost)", false, || true), panvk);
+        assert_eq!(Defaults::on(false, "Mali-G52 r1 (Panfrost)", true, || true), panvk_gles);
+        assert_eq!(Defaults::on(false, "Mali-G31", false, || true), panvk_gles);
+        assert_eq!(Defaults::on(false, "AMD Radeon RX 9070 XT", false, || true), gles);
+        assert_eq!(Defaults::on(true, "Mali-G52", false, || true), gles);
         for gpu in ["Mali-G52", "Mali-G31 (Panfrost)", "Mali-G52 MC2 (OpenGL ES 3.2 v1.r32p1)", "Adreno (TM) 740"] {
             assert!(!panvk_draws_on(gpu), "{gpu}");
         }
@@ -1194,14 +1212,11 @@ mod tests {
         let turnip = Some(Some(drivers_dir().join(BUILT_IN)));
         let unchosen = Settings::default();
         assert_eq!((unchosen.renderer(adreno), unchosen.gpu_driver(adreno)), (Renderer::Vulkan, BUILT_IN));
-        assert_eq!((unchosen.vulkan(adreno), unchosen.vulkan_by_default(adreno)), (turnip.clone(), true));
-        assert_eq!((unchosen.vulkan(crashed), unchosen.vulkan_by_default(crashed)), (None, false));
-        assert_eq!((unchosen.vulkan(Defaults::default()), unchosen.vulkan_by_default(Defaults::default())), (None, false));
+        assert_eq!((unchosen.vulkan(adreno), unchosen.vulkan(crashed), unchosen.vulkan(Defaults::default())), (turnip.clone(), None, None));
         let saved: Settings = toml::from_str("renderer = \"gles\"\ngpu_driver = \"system\"\n").unwrap();
         assert_eq!((saved.renderer(adreno), saved.gpu_driver(adreno), saved.vulkan(adreno)), (Renderer::Gles, "system", None));
         let vulkan: Settings = toml::from_str("renderer = \"vulkan\"\n").unwrap();
         assert_eq!((vulkan.vulkan(adreno), vulkan.vulkan(crashed), vulkan.vulkan(Defaults::default())), (turnip.clone(), turnip, Some(None)));
-        assert!(!vulkan.vulkan_by_default(adreno));
         let system: Settings = toml::from_str("renderer = \"vulkan\"\ngpu_driver = \"system\"\n").unwrap();
         assert_eq!(system.vulkan(adreno), Some(None));
         let added = Settings { gpu_driver: Some("mesa-25".into()), ..Settings::default() };

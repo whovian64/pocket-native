@@ -1738,7 +1738,7 @@ impl Menu {
                 let index = Shortcut::ALL.iter().position(|&shortcut| input::combos(settings, shortcut, input::osh_pb()).iter().any(|combo| combo[..combo.len() - 1].contains(&key) || combo == &[key]))?;
                 Some(format!("{} is also used by {} in Shortcuts.", input::name(key)?, SHORTCUTS[index].0))
             }
-            Field::Renderer if settings.renderer.is_none() && crate::settings::crashed() == Crashed::LastTime => Some(format!("{CRASHED_NOTE}.")),
+            Field::Renderer if settings.renderer != Some(Renderer::Vulkan) && crate::settings::crashed() == Crashed::LastTime => Some(format!("{CRASHED_NOTE}.")),
             Field::Shortcut(index) if Shortcut::ALL[index] != Shortcut::Menu => {
                 let combos = input::combos(settings, Shortcut::ALL[index], input::osh_pb());
                 let key = combos.iter().find_map(|combo| match combo.as_slice() {

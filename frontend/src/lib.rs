@@ -275,17 +275,22 @@ pub fn run(mut args: Vec<String>) {
     let settings_path = config_dir.join("settings.toml");
     let mut settings: Settings = settings::load(&settings_path);
     settings.upgrade();
-    // what draws, once GL names the GPU, Vulkan by default marked as it
-    // starts so that a crash shows at the next start
+    // what draws, once GL names the GPU, Vulkan marked as it starts so that
+    // a crash shows at the next start, which draws with OpenGL ES, a player's
+    // own choice of Vulkan turned back too for the game to start at all
     if settings::crashed() == settings::Crashed::LastTime {
         log::warn!("Vulkan crashed last time, OpenGL ES by default from now on");
+        if settings.renderer == Some(settings::Renderer::Vulkan) {
+            settings.renderer = Some(settings::Renderer::Gles);
+            settings::save(&settings_path, &settings);
+        }
     }
     let (chosen, marks, crashed) = (settings.clone(), config_dir.clone(), settings::crashed() != settings::Crashed::No);
     zakuro_gpu::choose_vulkan(move |gpu| {
         let defaults = settings::Defaults::of(cfg!(target_os = "android"), gpu, crashed);
         settings::set_defaults(defaults);
         let vulkan = chosen.vulkan(defaults);
-        if vulkan.is_some() && chosen.vulkan_by_default(defaults) {
+        if vulkan.is_some() && std::env::var_os("ZAKURO_VULKAN").is_none() {
             settings::starting_in(&marks);
         }
         vulkan
@@ -599,8 +604,8 @@ pub fn run(mut args: Vec<String>) {
     // ZAKURO_SLOW_FRAMES=ms logs every frame that took longer to run
     let slow: Option<f64> = std::env::var("ZAKURO_SLOW_FRAMES").ok().and_then(|ms| ms.parse().ok());
     prepare_shaders(&mut system, &font, &settings, &pad);
-    // Vulkan started by default, the pictures up before the game's first
-    let mut starting = settings.vulkan_by_default(settings::defaults()).then(zakuro_gpu::shown);
+    // Vulkan marked as it started, the pictures up before the game's first
+    let mut starting = settings::starting(&config_dir).then(zakuro_gpu::shown);
     let hint = if probe.is_none() { hint::Hint::new(frame) } else { None };
     // ZAKURO_PROBE_PACED keeps a probe to the panel's pace, for loads that take real time
     let paced = probe.is_none() || std::env::var_os("ZAKURO_PROBE_PACED").is_some();
@@ -1367,7 +1372,7 @@ pub fn run(mut args: Vec<String>) {
                 if second {
                     last_speed = (ran as f64 * 100.0 / 60.0 / vblank_rate / fps_since.elapsed().as_secs_f64()).round() as u32;
                     (last_fps, fps, fps_since, ran) = (fps, 0, Instant::now(), 0);
-                    let crashed = (settings::crashed() == settings::Crashed::LastTime && settings.renderer.is_none()).then_some(settings::CRASHED_NOTE);
+                    let crashed = (settings::crashed() == settings::Crashed::LastTime && settings.renderer != Some(settings::Renderer::Vulkan)).then_some(settings::CRASHED_NOTE);
                     if zakuro_core::services::host_archive::storage_full() {
                         note = Some(("Storage full, game not saved", Instant::now() + Duration::from_secs(4)));
                     } else if let Some(said) = zakuro_gpu::vulkan_note().or(crashed).filter(|_| !vulkan_said) {
