@@ -384,7 +384,7 @@ impl eframe::App for App {
                 self.saved.store(&self.kit);
             }
             let game_only = egui::Checkbox::new(&mut self.saved.game_only, "Build games only");
-            let hint = "For a handheld or the Android app that already has Pocket Native: the build has just the games, without Pocket Native itself. Copy the \"Pocket Native\" folder it makes over the one you have; the games go in beside the ones there. BananaOS 0.8.0 and older can't play games built this way, leave it off there.";
+            let hint = "For a handheld or the Android app that already has Pocket Native: the build has just the games, without Pocket Native itself. Copy the \"Pocket Native\" folder it makes over the one you have; the games go in beside the ones there. BananaOS 0.8.1 and older can't play games built this way, leave it off there.";
             if ui.add_enabled(idle, game_only).on_hover_text(hint).changed() {
                 self.saved.store(&self.kit);
             }
