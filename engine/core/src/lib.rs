@@ -1287,6 +1287,13 @@ impl System {
         self.gpu.sync_memory_for(&mut guest, addr, len, from);
     }
 
+    /// lets the GPU know the CPU writes a range none of its drawings are in,
+    /// without waiting for it.
+    pub fn cpu_writes_gpu(&mut self, addr: u32, len: u32, from: &'static str) {
+        count_sync(from);
+        self.gpu_work(&[], move |gpu, _, _| gpu.cpu_wrote(addr, len));
+    }
+
     /// lets the GPU know a range is about to be written whole: what it drew
     /// there is dropped rather than read back.
     pub fn overwrite_gpu(&mut self, addr: u32, len: u32, from: &'static str) {
