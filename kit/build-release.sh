@@ -37,7 +37,7 @@ mkdir -p "$work/bin/linux/aarch64/drivers" && cp -r "$work/panvk/out/panvk" "$wo
 cat "$work/panvk/out/panvk/LICENSES.txt" >> "$work/bin/linux/aarch64/THIRD_PARTY_LICENSES.txt"
 rm "$work/bin/linux/aarch64/drivers/panvk/LICENSES.txt"
 # engine/run checks the engine against it after a crash
-(cd "$work/bin/linux/aarch64" && sha256sum pocket-native > pocket-native.sha256)
+(cd "$work/bin/linux/aarch64" && sha256sum pocket-native drivers/*/*.so > pocket-native.sha256)
 cp -r "$work/bin/linux/aarch64/"* "$work/bin/windows/aarch64/"
 tar -czf "$out/pocket-native-bin-$version-linux.tar.gz" -C "$work/bin/linux" .
 rm -f "$out/pocket-native-bin-$version-windows.zip" && (cd "$work/bin/windows" && zip -qr "$out/pocket-native-bin-$version-windows.zip" .)

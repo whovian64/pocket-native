@@ -100,8 +100,10 @@ done
 if [ $status -ne 0 ]; then
     echo "exit status $status" >> "$data/log.txt"
     # a crash of an engine that isn't as it was built, a copy onto the card cut short
-    if [ $status -gt 128 ] && [ -f "$dir/pocket-native.sha256" ] && command -v sha256sum >/dev/null && ! (cd "$dir" && sha256sum -c pocket-native.sha256 >/dev/null 2>&1); then
-        echo "engine/pocket-native is damaged, copy the engine folder onto the card again" >> "$data/log.txt"
+    if [ $status -gt 128 ] && [ -f "$dir/pocket-native.sha256" ] && command -v sha256sum >/dev/null; then
+        (cd "$dir" && while read -r sum file; do
+            [ ! -f "$file" ] || [ "$(sha256sum "$file" | cut -c1-64)" = "$sum" ] || echo "engine/$file is damaged, copy the engine folder onto the card again"
+        done < pocket-native.sha256) >> "$data/log.txt"
     fi
     { dmesg | grep -iE "pocket|segv|sigsegv|fault|Oops|killed" | tail -20; dmesg | tail -10; } >> "$data/log.txt"
 fi
