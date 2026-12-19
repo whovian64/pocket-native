@@ -40,7 +40,9 @@ fn pages(addr: u32, len: u32) -> std::ops::RangeInclusive<usize> {
 
 pub(crate) fn mark_drawn(addr: u32, len: u32) {
     for page in pages(addr, len) {
-        DRAWN[page / 64].fetch_or(1 << (page % 64), std::sync::atomic::Ordering::Release);
+        if DRAWN[page / 64].load(std::sync::atomic::Ordering::Relaxed) & 1 << (page % 64) == 0 {
+            DRAWN[page / 64].fetch_or(1 << (page % 64), std::sync::atomic::Ordering::Release);
+        }
     }
 }
 
