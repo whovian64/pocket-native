@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (c) 2026 whovian. Multiplayer code from Pocket Native, see LICENSE.
 //! nwm::UDS, local wireless: a title hosts a network or finds one and joins
 //! it, then trades data with the consoles in it. the frames go through
 //! wireless's link, to other Pocket Native devices on the LAN, laid out as

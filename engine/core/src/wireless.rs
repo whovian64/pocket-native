@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (c) 2026 whovian. Multiplayer code from Pocket Native, see LICENSE.
 //! the air local wireless goes through: the 802.11 frames consoles send each
 //! other, as Azahar's rooms carry them, here between devices on a LAN over
 //! UDP. devices find each other by hellos, broadcast and sent to the ones

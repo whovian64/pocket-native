@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (c) 2026 whovian. Multiplayer code from Pocket Native, see LICENSE.
 //! ENet's protocol (1.3), the part Azahar's rooms use: connecting, one
 //! channel of reliable packets, cut into fragments past the MTU, pings,
 //! acknowledgements and resends. a host here takes datagrams in and gives

@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (c) 2026 whovian. Multiplayer code from Pocket Native, see LICENSE.
 //! dlp:SRVR and dlp:FKCL, Download Play's session: a title hosts it, others
 //! find it in a scan and join, those with a card of their own as fake
 //! clients that download nothing, and the host then tells them all the

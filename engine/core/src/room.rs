@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (c) 2026 whovian. Multiplayer code from Pocket Native, see LICENSE.
 //! Azahar's rooms: a server consoles join over ENet, which passes each
 //! one's frames on to the others as the air between consoles would. this
 //! device joins one, or is one, its own console a member of it then.

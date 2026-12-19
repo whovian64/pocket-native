@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (c) 2026 whovian. Multiplayer code from Pocket Native, see LICENSE.
 //! Download Play's copies: a host hands the child it built to one joining
 //! with none, as a 3DS hands its child over, and the copy goes once the
 //! child ends.

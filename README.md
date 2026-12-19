@@ -439,9 +439,12 @@ profile and the advanced settings a profile can set.
 
 See [CREDITS.md](CREDITS.md). Pocket Native is under the MIT license,
 like Zakuro, see [LICENSE](LICENSE). The Pocket Native logos are not: they
-are only for my releases and forks I've approved, see the end of
-[LICENSE](LICENSE). The menu font is under the SIL
-Open Font License, see [assets/fonts/OFL.txt](assets/fonts/OFL.txt).
+are only for my releases and forks I've approved. The multiplayer code
+(local wireless, Download Play and Azahar rooms) is under the GPL 3.0 or
+later instead, with credit kept: anyone can use it in a program whose
+source is open too. Both are explained in [LICENSE](LICENSE). The menu
+font is under the SIL Open Font License, see
+[assets/fonts/OFL.txt](assets/fonts/OFL.txt).
 Every build also puts `LICENSE`, `CREDITS.md`, `OFL.txt` and
 `THIRD_PARTY_LICENSES.txt` in `Pocket Native/engine`.
 
