@@ -163,17 +163,22 @@ impl Gles {
             programs += began.elapsed();
             if vulkan() {
                 let (key, name) = ((constants, writes_depth, lighting, vertex), fnv(&[line]));
-                waiting.extend(by_line.remove(&name).into_iter().flatten().map(|pipeline| (key.clone(), Some(pipeline.to_owned()))));
+                // one only ever drawn with through OpenGL has none yet
+                match by_line.remove(&name) {
+                    Some(made) => waiting.extend(made.into_iter().map(|pipeline| (key.clone(), Some(pipeline.to_owned())))),
+                    None => waiting.push((key.clone(), None)),
+                }
                 self.lines.insert(key, name);
             }
         }
         #[cfg(feature = "vulkan")]
         if let Some(text) = &pipelines {
             self.worker.run_keeping(|| vk(|vk| vk.kept_before(text.lines().skip(1))));
-            if !waiting.is_empty() {
-                PIPELINES_LEFT.store(waiting.len(), std::sync::atomic::Ordering::Relaxed);
-                self.kept_pipelines = Some((waiting, 0, std::time::Instant::now()));
-            }
+        }
+        #[cfg(feature = "vulkan")]
+        if !waiting.is_empty() {
+            PIPELINES_LEFT.store(waiting.len(), std::sync::atomic::Ordering::Relaxed);
+            self.kept_pipelines = Some((waiting, 0, std::time::Instant::now()));
         }
         (self.preloading, self.precaching) = (false, false);
         if repeated > 0 {
@@ -245,7 +250,13 @@ impl Gles {
         }
         // built at an earlier start, its programs saved: the manifest has
         // those the game used, the rest load as it needs them
-        let stamp = program_cache_path(&self.name, "precache", &text).map(|path| path.with_extension("precached"));
+        // by this version and, through Vulkan, its driver: what OpenGL built
+        // is no use there
+        #[cfg(feature = "vulkan")]
+        let driver = if vulkan() { self.worker.run_keeping(|| vk(|vk| vk.shaders_for())) } else { String::new() };
+        #[cfg(not(feature = "vulkan"))]
+        let driver = "";
+        let stamp = program_cache_path(&format!("{} {} {driver}", self.name, env!("CARGO_PKG_VERSION")), "precache", &text).map(|path| path.with_extension("precached"));
         if stamp.as_ref().is_some_and(|path| path.exists()) {
             log::info!("the precache list was built at an earlier start, its shaders load as the game needs them");
             return;

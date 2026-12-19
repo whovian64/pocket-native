@@ -35,6 +35,9 @@ pub(crate) struct Device {
     pub(crate) family: u32,
     pub(crate) device: ash::Device,
     pub(crate) queue: vk::Queue,
+    /// where a draw finds the shaders a thread compiled ahead, none when the
+    /// driver has its own place for them
+    pub(crate) cache: vk::PipelineCache,
     pub(crate) memory: vk::PhysicalDeviceMemoryProperties,
     pub(crate) caps: Caps,
     pub(crate) name: String,
@@ -240,6 +243,9 @@ impl Device {
                 return Err(vk_error("create a command pool")(error));
             }
         };
+        // Mesa's drivers keep their shaders on disk, where a draw finds them
+        // as quickly and they take no memory
+        let cache = if driver.contains("Mesa") { vk::PipelineCache::null() } else { unsafe { device.create_pipeline_cache(&vk::PipelineCacheCreateInfo::default(), None) }.unwrap_or_default() };
         let name = properties.device_name_as_c_str().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
         let push = caps.push_descriptor.then(|| ash::khr::push_descriptor::Device::new(&instance, &device));
         let dynamic = caps.dynamic_state.then(|| ash::ext::extended_dynamic_state::Device::new(&instance, &device));
@@ -259,6 +265,7 @@ impl Device {
             family,
             device,
             queue,
+            cache,
             memory,
             caps,
             name,
@@ -956,7 +963,9 @@ impl Device {
         }
         let kinds: Vec<u8> = inputs.2.iter().flat_map(|&kind| u32::from(kind).to_le_bytes()).collect();
         let entries: Vec<_> = (0..16).map(|slot| vk::SpecializationMapEntry::default().constant_id(slot).offset(slot * 4).size(4)).collect();
-        let special = vk::SpecializationInfo::default().map_entries(if self.caps.scaled { &[] } else { &entries }).data(&kinds);
+        // none of it where the shaders read none: drivers go by it when they
+        // look for a shader compiled before
+        let special = if self.caps.scaled { vk::SpecializationInfo::default() } else { vk::SpecializationInfo::default().map_entries(&entries).data(&kinds) };
         let stages = [
             vk::PipelineShaderStageCreateInfo::default().stage(vk::ShaderStageFlags::VERTEX).module(vertex).name(c"main").specialization_info(&special),
             vk::PipelineShaderStageCreateInfo::default().stage(vk::ShaderStageFlags::FRAGMENT).module(fragment).name(c"main"),
@@ -1432,6 +1441,7 @@ impl Drop for Device {
     fn drop(&mut self) {
         unsafe {
             let _ = self.device.device_wait_idle();
+            self.device.destroy_pipeline_cache(self.cache, None);
             self.device.destroy_command_pool(self.pool, None);
             self.device.destroy_device(None);
             self.instance.destroy_instance(None);

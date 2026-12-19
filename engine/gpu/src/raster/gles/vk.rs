@@ -325,7 +325,7 @@ impl VkRing {
 }
 
 pub(super) struct VkExec {
-    pub(super) device: Device,
+    pub(super) device: std::sync::Arc<Device>,
     layout: Layout,
     recorder: Recorder,
     images: Slab<Image>,
@@ -777,16 +777,79 @@ fn saved_spirv(path: &std::path::Path) -> Option<Vec<u32>> {
     (fnv_bytes(words) == u64::from_le_bytes(hash.try_into().ok()?)).then(|| words.chunks_exact(4).map(|word| u32::from_le_bytes([word[0], word[1], word[2], word[3]])).collect())
 }
 
-/// on a translator thread: a program's stages saved, for `module` to read
-pub(super) fn translate(vertex: &str, fragment: &str) -> Result<(), String> {
-    let Some(dir) = spirv_dir() else { return Ok(()) };
-    for (name, stage, source) in [("vertex", naga::ShaderStage::Vertex, vertex), ("fragment", naga::ShaderStage::Fragment, fragment)] {
-        let path = dir.join(format!("{:016x}.spv", fnv(&[name, source])));
-        if !path.exists() {
-            save_spirv(&path, &vulkan::spirv(stage, &vulkan_glsl(source))?);
+/// a stage's SPIR-V, saved by its key for the next time
+fn spirv(key: u64, stage: naga::ShaderStage, source: &str) -> Result<Vec<u32>, String> {
+    let path = spirv_dir().map(|dir| dir.join(format!("{key:016x}.spv")));
+    if let Some(words) = path.as_deref().and_then(saved_spirv) {
+        return Ok(words);
+    }
+    let words = vulkan::spirv(stage, &vulkan_glsl(source))?;
+    if let Some(path) = &path {
+        save_spirv(path, &words);
+    }
+    Ok(words)
+}
+
+/// a program's stages, vertex then fragment, with their keys
+fn stages<'a>(vertex: &'a str, fragment: &'a str) -> [(u64, naga::ShaderStage, &'a str); 2] {
+    [(fnv(&["vertex", vertex]), naga::ShaderStage::Vertex, vertex), (fnv(&["fragment", fragment]), naga::ShaderStage::Fragment, fragment)]
+}
+
+/// how many vertex inputs a program's source takes
+fn inputs_of(vertex: &str) -> usize {
+    vertex.lines().filter_map(|line| line.strip_prefix("layout(location = ")?.split_once(") in ")).filter_map(|(location, _)| location.parse::<usize>().ok()).max().map_or(0, |last| last + 1).min(16)
+}
+
+/// what the compiler threads build programs with: the driver compiles with
+/// the pipeline, a draw's own comes quick once another had its shaders
+pub(super) struct Maker {
+    device: std::sync::Arc<Device>,
+    layout: Layout,
+    pass: vk::RenderPass,
+    /// the last ones made: Mesa shares a living pipeline's shaders, and
+    /// writes them to its disk cache later than a draw may ask for them
+    made: std::sync::Mutex<std::collections::VecDeque<vk::Pipeline>>,
+}
+
+impl Maker {
+    /// a program's SPIR-V saved and, where the game is about to draw with it,
+    /// a pipeline of it made, which leaves its shaders compiled
+    pub(super) fn make(&self, vertex: &str, fragment: &str, drawn: bool) -> Result<(), String> {
+        let device = &self.device.device;
+        let mut modules = Vec::with_capacity(2);
+        let mut made = Ok(());
+        for (key, stage, source) in stages(vertex, fragment) {
+            match spirv(key, stage, source).and_then(|words| self.device.module(&words)) {
+                Ok(module) => modules.push(module),
+                Err(error) => made = made.and(Err(error)),
+            }
+        }
+        if let (&[vertex_module, fragment_module], true) = (modules.as_slice(), drawn) {
+            let (bindings, attributes) = shaded_input(&ANY_INPUT[..inputs_of(vertex)]);
+            let baked = Baked { blend: None, color_mask: 0xF, depth_only: false };
+            made = self.device.pipeline(self.device.cache, &self.layout, self.pass, vertex_module, fragment_module, baked, (&bindings, &attributes, ANY_INPUT)).map(|pipeline| {
+                let mut kept = self.made.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+                kept.push_back(pipeline);
+                if kept.len() > 64 {
+                    kept.pop_front().into_iter().for_each(|oldest| unsafe { device.destroy_pipeline(oldest, None) });
+                }
+            });
+        }
+        modules.into_iter().for_each(|module| unsafe { device.destroy_shader_module(module, None) });
+        made
+    }
+}
+
+impl Drop for Maker {
+    fn drop(&mut self) {
+        unsafe {
+            let made = self.made.get_mut().unwrap_or_else(|poisoned| poisoned.into_inner());
+            made.drain(..).for_each(|pipeline| self.device.device.destroy_pipeline(pipeline, None));
+            self.device.device.destroy_render_pass(self.pass, None);
+            self.device.device.destroy_pipeline_layout(self.layout.pipeline, None);
+            self.device.device.destroy_descriptor_set_layout(self.layout.set, None);
         }
     }
-    Ok(())
 }
 
 fn save_spirv(path: &std::path::Path, words: &[u32]) {
@@ -890,6 +953,10 @@ pub(super) fn start() -> Result<(), String> {
     Ok(())
 }
 
+/// a vertex layout to make a pipeline with before any draw's is known, four
+/// floats a slot
+const ANY_INPUT: [u8; 16] = [0x34; 16];
+
 fn shaded_input(key: &[u8]) -> (Vec<vk::VertexInputBindingDescription>, Vec<vk::VertexInputAttributeDescription>) {
     let bindings = (0..key.len() as u32).map(|slot| vk::VertexInputBindingDescription::default().binding(slot).stride(0).input_rate(vk::VertexInputRate::VERTEX)).collect();
     let attributes = key.iter().enumerate().map(|(slot, &format)| vk::VertexInputAttributeDescription::default().location(slot as u32).binding(slot as u32).format(attribute_format(format)).offset(0)).collect();
@@ -898,7 +965,7 @@ fn shaded_input(key: &[u8]) -> (Vec<vk::VertexInputBindingDescription>, Vec<vk::
 
 impl VkExec {
     pub(super) fn new() -> Result<VkExec, String> {
-        let device = Device::new()?;
+        let device = std::sync::Arc::new(Device::new()?);
         let limits = unsafe { device.instance.get_physical_device_properties(device.physical) }.limits;
         let uniform_align = limits.min_uniform_buffer_offset_alignment.max(16) as usize;
         let storage_align = limits.min_storage_buffer_offset_alignment.max(16) as usize;
@@ -1622,30 +1689,21 @@ impl VkExec {
     }
 
     pub(super) fn program(&mut self, vertex: &str, fragment: &str) -> Result<glow::Program, String> {
-        let inputs = vertex.lines().filter_map(|line| line.strip_prefix("layout(location = ")?.split_once(") in ")).filter_map(|(location, _)| location.parse::<usize>().ok()).max().map_or(0, |last| last + 1).min(16);
-        let stages = [fnv(&["vertex", vertex]), fnv(&["fragment", fragment])];
-        let vertex = self.module(stages[0], naga::ShaderStage::Vertex, vertex)?;
-        let fragment = self.module(stages[1], naga::ShaderStage::Fragment, fragment).inspect_err(|_| self.let_go(stages[0]))?;
+        let inputs = inputs_of(vertex);
+        let [first, second] = stages(vertex, fragment);
+        let vertex = self.module(first)?;
+        let fragment = self.module(second).inspect_err(|_| self.let_go(first.0))?;
+        let stages = [first.0, second.0];
         Ok(glow::NativeProgram(self.programs.insert(Program { vertex, fragment, stages, inputs, pipelines: Default::default(), name: None })))
     }
 
     /// a stage's module, shared by the programs with its source
-    fn module(&mut self, key: u64, stage: naga::ShaderStage, source: &str) -> Result<vk::ShaderModule, String> {
+    fn module(&mut self, (key, stage, source): (u64, naga::ShaderStage, &str)) -> Result<vk::ShaderModule, String> {
         if let Some((module, users)) = self.modules.get_mut(&key) {
             *users += 1;
             return Ok(*module);
         }
-        let path = spirv_dir().map(|dir| dir.join(format!("{key:016x}.spv")));
-        let words = match path.as_deref().and_then(saved_spirv) {
-            Some(words) => words,
-            None => {
-                let words = vulkan::spirv(stage, &vulkan_glsl(source))?;
-                if let Some(path) = &path {
-                    save_spirv(path, &words);
-                }
-                words
-            }
-        };
+        let words = spirv(key, stage, source)?;
         let module = self.device.module(&words)?;
         self.modules.insert(key, (module, 1));
         Ok(module)
@@ -1955,7 +2013,7 @@ impl VkExec {
             return Ok(pipeline);
         }
         let (bindings, attributes) = if key == TRIANGLES { vulkan::triangles_input() } else { shaded_input(&key[..program.inputs]) };
-        let pipeline = self.device.pipeline(vk::PipelineCache::null(), &self.layout, pass, program.vertex, program.fragment, baked, (&bindings, &attributes, key))?;
+        let pipeline = self.device.pipeline(self.device.cache, &self.layout, pass, program.vertex, program.fragment, baked, (&bindings, &attributes, key))?;
         program.pipelines.insert((baked, pass, key), pipeline);
         if let (Some(name), Some(&(color, depth))) = (&program.name, self.passes.iter().find(|(_, &made)| made == pass).map(|(formats, _)| formats)) {
             let format = |format: Option<vk::Format>| format.map_or("-".to_owned(), |format| format.as_raw().to_string());
@@ -2049,6 +2107,18 @@ impl VkExec {
         self.kept.extend(lines.map(|line| fnv_bytes(line.as_bytes())));
     }
 
+    /// what shaders prepared here are good for: this driver, and what
+    /// translates them
+    pub(super) fn shaders_for(&self) -> String {
+        format!("{} {} {TRANSLATOR:x}", self.device.name, self.device.driver)
+    }
+
+    /// the compiler threads' side of this device
+    pub(super) fn maker(&self) -> Result<Maker, String> {
+        let pass = self.device.pass(Some(vk::Format::R8G8B8A8_UNORM), Some(self.device.depth_format()))?;
+        Ok(Maker { device: self.device.clone(), layout: self.device.raster_layout()?, pass, made: Default::default() })
+    }
+
     /// pipelines made and let go of at once with their programs, on a few
     /// threads, for the driver to keep the programs' shaders: the game's own
     /// pipelines with them come quick. says how many were made.
@@ -2063,8 +2133,8 @@ impl VkExec {
             for _ in 0..warmers().min(stages.len()) {
                 scope.spawn(|| {
                     while let Some(&(vertex, fragment, inputs)) = stages.get(next.fetch_add(1, std::sync::atomic::Ordering::Relaxed)) {
-                        let (bindings, attributes) = shaded_input(&[0x34; 16][..inputs]);
-                        match device.pipeline(cache, layout, pass, vertex, fragment, Baked { blend: None, color_mask: 0xF, depth_only: false }, (&bindings, &attributes, [0x34; 16])) {
+                        let (bindings, attributes) = shaded_input(&ANY_INPUT[..inputs]);
+                        match device.pipeline(cache, layout, pass, vertex, fragment, Baked { blend: None, color_mask: 0xF, depth_only: false }, (&bindings, &attributes, ANY_INPUT)) {
                             Ok(pipeline) => {
                                 unsafe { device.device.destroy_pipeline(pipeline, None) };
                                 made.fetch_add(1, std::sync::atomic::Ordering::Relaxed);

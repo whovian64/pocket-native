@@ -3113,7 +3113,7 @@ impl Gles {
                 programs: Default::default(),
                 compiler: match vulkan() {
                     #[cfg(feature = "vulkan")]
-                    true => Compiler::translator(),
+                    true => Compiler::translator(vk(|vk| vk.maker())?),
                     _ => compiler,
                 },
                 spirv_ready: Default::default(),

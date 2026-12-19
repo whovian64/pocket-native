@@ -1112,7 +1112,7 @@ impl Compiler {
     /// under Vulkan: threads that translate programs to SPIR-V, which the GL
     /// thread then only makes modules of
     #[cfg(feature = "vulkan")]
-    pub(super) fn translator() -> Option<Compiler> {
+    pub(super) fn translator(maker: super::vk::Maker) -> Option<Compiler> {
         if crate::switch("ZAKURO_SYNC_SHADERS", "shaders compiled when a draw needs them") {
             return None;
         }
@@ -1120,11 +1120,12 @@ impl Compiler {
         let jobs = Jobs(received.clone());
         let (finished, done) = std::sync::mpsc::channel();
         let mut threads = Vec::new();
-        // no driver is in it, so a core each until the game needs them
+        let maker = std::sync::Arc::new(maker);
+        // a core each until the game needs them
         let kept = compilers();
         let before_play = std::thread::available_parallelism().map_or(1, |cores| cores.get().min(6)).max(kept);
         for index in 0..before_play {
-            let (received, finished) = (received.clone(), finished.clone());
+            let (received, finished, maker) = (received.clone(), finished.clone(), maker.clone());
             let spawned = thread::Builder::new().name(format!("vk-compiler{index}")).spawn(move || {
                 // SAFETY: lowers the priority of this thread alone
                 unsafe { libc::setpriority(libc::PRIO_PROCESS, 0, 10) };
@@ -1132,9 +1133,11 @@ impl Compiler {
                     let result = if job.preload && SKIP.load(std::sync::atomic::Ordering::Relaxed) {
                         Err(SKIPPED.to_owned())
                     } else {
-                        super::vk::translate(&job.vertex, &job.fragment).and_then(|()| Err(TRANSLATED.to_owned()))
+                        maker.make(&job.vertex, &job.fragment, !job.preload || job.key.0[29] != 0).and_then(|()| Err(TRANSLATED.to_owned()))
                     };
-                    BUILDING.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+                    if BUILDING.fetch_sub(1, std::sync::atomic::Ordering::Relaxed) == 1 {
+                        trim_heap();
+                    }
                     if job.key.0[29] != 0 {
                         BUILDING_STAND_INS.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
                     }
