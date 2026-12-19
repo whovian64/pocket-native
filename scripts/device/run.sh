@@ -48,6 +48,10 @@ export POCKET_NATIVE_TITLES="$dir/titles" POCKET_NATIVE_POWER="$dir/power" POCKE
 if [ -d /usr/libexec/banana ]; then
     export ZAKURO_KMS_TOP=${ZAKURO_KMS_TOP:-${BANANA_TOP:-DSI-2}} HOME=/data/home MESA_SHADER_CACHE_DIR=/data/cache/pocket-native/mesa MESA_SHADER_CACHE_MAX_SIZE=512M
     mkdir -p "$HOME" "$MESA_SHADER_CACHE_DIR"
+    # a file per shader takes 128 KB each on a big exFAT card, one game's 8 MB
+    # filled those 512 and the next game threw its shaders out: in one database
+    export MESA_DISK_CACHE_DATABASE=1
+    [ -d /data/cache/pocket-native/mesa/mesa_shader_cache ] && rm -rf /data/cache/pocket-native/mesa/mesa_shader_cache &
 fi
 # draws to leave out besides the game's options, as ZAKURO_DROP_DRAWS takes them
 [ -f "$data/drops.txt" ] && export ZAKURO_DROP_DRAWS="$(cat "$data/drops.txt")"
