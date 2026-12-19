@@ -446,9 +446,10 @@ Settings), which is off by default: turn it on. Or move only the `.sh`
 files out of `Pocket Native` into the ports folder itself.
 
 **The game is listed but won't start.** The folder arrived in pieces.
-Delete it from the card and copy the whole folder again. If the
-game's `log.txt` says `engine/pocket-native is damaged`, copying only the
-`engine` folder again is enough.
+Delete `engine`, `games` and `roms` in it, but keep `saves`, then copy
+the whole folder again. If the game's `log.txt` says
+`engine/pocket-native is damaged`, copying only the `engine` folder again
+is enough.
 
 **The Android app says there's no game there.** Pick the `Pocket
 Native` folder the kit made, the one with `games` inside.
