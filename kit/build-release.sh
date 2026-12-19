@@ -54,6 +54,9 @@ for script in run migrate power 3ds; do cp "$repo/scripts/device/$script.sh" "$h
 chmod 755 "$h/pocket-native" "$h/run" "$h/migrate" "$h/power" "$h/3ds"
 rm -f "$out/pocket-native-handheld-$version-aarch64.zip" && (cd "$work/handheld" && find engine | LC_ALL=C sort | zip -q -X -@ "$out/pocket-native-handheld-$version-aarch64.zip")
 
+# for launchers from before 0.7.2 on a card filled over USB
+install -m 755 "$repo/scripts/device/fix.sh" "$out/Fix-Pocket-Native.sh"
+
 # the kit as git has it with that system's programs in bin/, carried in the
 # window for when there's no kit around
 pack() {

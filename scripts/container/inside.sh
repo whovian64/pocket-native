@@ -209,7 +209,7 @@ named=$(printf %s "$name" | sed 's/: / - /g' | tr -d '\\/:*?"<>|'"'"'!$`' | sed 
 # none. A child has no launcher of its own, Download Play starts it
 # the launcher as folders.rs writes it: the engine beside it, or in the
 # Pocket Native folder beside it where only the launchers were moved up
-launcher() { printf '#!/bin/bash\nd="$(dirname "$0")"; [ -f "$d/engine/run" ] || d="$d/Pocket Native"\nexec "$d/engine/run" %s\n' "$1"; }
+launcher() { printf '#!/bin/bash\nd="$(dirname "$0")"; [ -f "$d/engine/run" ] || d="$d/Pocket Native"\nexec bash "$d/engine/run" %s\n' "$1"; }
 mkdir -p "$top/games/download-play" && printf 'Download Play\n' > "$top/games/download-play/name.txt"
 launcher download-play > "$top/Download Play.sh"
 chmod +x "$top/Download Play.sh"

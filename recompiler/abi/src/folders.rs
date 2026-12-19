@@ -43,9 +43,10 @@ pub fn is_child(id: &str) -> bool {
 
 /// a handheld's launcher for a game, or for Download Play: the engine
 /// beside it, or in the Pocket Native folder beside it where only the
-/// launchers were moved up, as ArkOS lists them.
+/// launchers were moved up, as ArkOS lists them. Through bash, as a copy over
+/// USB leaves nothing in it marked executable (ROCKNIX).
 pub fn launcher(id: &str) -> String {
-    format!("#!/bin/bash\nd=\"$(dirname \"$0\")\"; [ -f \"$d/{ENGINE}/run\" ] || d=\"$d/{FOLDER}\"\nexec \"$d/{ENGINE}/run\" {id}\n")
+    format!("#!/bin/bash\nd=\"$(dirname \"$0\")\"; [ -f \"$d/{ENGINE}/run\" ] || d=\"$d/{FOLDER}\"\nexec bash \"$d/{ENGINE}/run\" {id}\n")
 }
 
 /// a title id as the folders and files go by it.
@@ -162,6 +163,6 @@ mod tests {
         assert_eq!(at(folders.config()), "/card/Pocket Native/config");
         assert_eq!(id(0x0004_0000_0003_0800), "0004000000030800");
         assert!(is_child("0004000100030800") && !is_child("0004000000030800"));
-        assert_eq!(launcher("0004000000030800"), "#!/bin/bash\nd=\"$(dirname \"$0\")\"; [ -f \"$d/engine/run\" ] || d=\"$d/Pocket Native\"\nexec \"$d/engine/run\" 0004000000030800\n");
+        assert_eq!(launcher("0004000000030800"), "#!/bin/bash\nd=\"$(dirname \"$0\")\"; [ -f \"$d/engine/run\" ] || d=\"$d/Pocket Native\"\nexec bash \"$d/engine/run\" 0004000000030800\n");
     }
 }

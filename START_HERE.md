@@ -450,6 +450,14 @@ Delete `engine`, `games` and `roms` in it, but keep `saves`, then copy
 the whole folder again. If the game's `log.txt` says that a file in
 `engine` is damaged, copying only the `engine` folder again is enough.
 
+If you copied the folder over USB on ROCKNIX and there's no `saves`
+folder in it after you tried a game, its files aren't allowed to run
+yet. Copy `Fix-Pocket-Native.sh` from the
+[release](https://github.com/whovian64/pocket-native/releases) next to
+the games' `.sh` files, update your game list and start it once from
+Ports. It goes right back to the menu, then start your game. Games built
+with 0.7.2 or newer don't need it.
+
 **The Android app says there's no game there.** Pick the `Pocket
 Native` folder the kit made, the one with `games` inside.
 Games built with a kit from 0.3.0 or before don't load on Android:

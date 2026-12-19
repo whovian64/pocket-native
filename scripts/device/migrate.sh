@@ -135,7 +135,7 @@ launchers() {
         id="$(tail -n 1 "$launcher")" id="${id##* }"
         case "$id" in ''|*[!0-9A-Za-z-]*) continue ;; esac
         [ "$(cat "$launcher")" = "#!/bin/bash"$'\n'"exec \"\$(dirname \"\$0\")/pocket-native/run.sh\" $id" ] || continue
-        printf '#!/bin/bash\nd="$(dirname "$0")"; [ -f "$d/engine/run" ] || d="$d/Pocket Native"\nexec "$d/engine/run" %s\n' "$id" > "$launcher.part" &&
+        printf '#!/bin/bash\nd="$(dirname "$0")"; [ -f "$d/engine/run" ] || d="$d/Pocket Native"\nexec bash "$d/engine/run" %s\n' "$id" > "$launcher.part" &&
             chmod +x "$launcher.part" && mv "$launcher.part" "$launcher" && say "$(basename "$launcher") starts the engine in engine now"
     done
 }

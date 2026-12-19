@@ -9,6 +9,8 @@ dir="$(cd "$(dirname "$0")" && pwd)"
 root="$(dirname "$dir")"
 # a card from before 0.7.0, its pocket-native folder in this one or beside it
 bash "$dir/migrate" "$root"
+# a copy over USB leaves them not executable (ROCKNIX)
+chmod +x "$dir/pocket-native" "$dir/power" "$dir/3ds" 2>/dev/null
 
 # a game's build folder, a Download Play child's in Download Play's
 folder() {
@@ -30,9 +32,11 @@ mkdir -p "$data" "$root/config"
 for top in "$root" "$(dirname "$root")"; do
     for old in "$top"/000400??????????.sh; do
         id="$(basename "$old" .sh)"
-        ours="exec \"\$d/engine/run\" $id"
-        [ -f "$old" ] && [ "$(cat "$old")" = "#!/bin/bash"$'\n'"d=\"\$(dirname \"\$0\")\"; [ -f \"\$d/engine/run\" ] || d=\"\$d/Pocket Native\""$'\n'"$ours" ] || continue
-        grep -lxF "$ours" "$top"/*.sh 2>/dev/null | grep -qvxF "$old" && rm -f "$old"
+        ours="\"\$d/engine/run\" $id"
+        first="#!/bin/bash"$'\n'"d=\"\$(dirname \"\$0\")\"; [ -f \"\$d/engine/run\" ] || d=\"\$d/Pocket Native\""
+        # without bash up to 0.7.1
+        [ -f "$old" ] && { [ "$(cat "$old")" = "$first"$'\n'"exec bash $ours" ] || [ "$(cat "$old")" = "$first"$'\n'"exec $ours" ]; } || continue
+        grep -lxF -e "exec bash $ours" -e "exec $ours" "$top"/*.sh 2>/dev/null | grep -qvxF "$old" && rm -f "$old"
     done
 done
 
@@ -81,9 +85,22 @@ for c in /sys/devices/system/cpu/cpu[1-9]/online; do
     [ -f "$c" ] && [ "$(cat "$c")" = 0 ] && { offline="$offline $c"; echo 1 > "$c" 2>/dev/null; }
 done
 if [ "$(id -u)" = 0 ]; then echo 1 > /proc/sys/debug/exception-trace 2>/dev/null; else sudo -n sh -c "echo 1 > /proc/sys/debug/exception-trace" 2>/dev/null; fi
+# what in engine isn't as it was built: copied onto the card cut short, or
+# written over there. After each new engine, and after a crash
+damaged() {
+    [ -f "$dir/pocket-native.sha256" ] && command -v sha256sum >/dev/null && (cd "$dir" && while read -r sum file; do
+        [ ! -f "$file" ] || [ "$(sha256sum "$file" | cut -c1-64)" = "$sum" ] || echo "engine/$file is damaged, copy the engine folder onto the card again"
+    done < pocket-native.sha256)
+}
+bad=""
+if ! cmp -s "$dir/pocket-native.sha256" "$root/config/engine.sha256"; then
+    bad="$(damaged)"
+    [ -z "$bad" ] && cp "$dir/pocket-native.sha256" "$root/config/engine.sha256" 2>/dev/null
+fi
 cd "$game"
 while true; do
-    "$dir/pocket-native" "$rom" > "$data/log.txt" 2>&1
+    printf %s "${bad:+$bad$'\n'}" > "$data/log.txt"
+    "$dir/pocket-native" "$rom" >> "$data/log.txt" 2>&1
     status=$?
     # Download Play started a child, which plays from its own folder
     if [ $status -eq 4 ] && [ -f "$game/next" ]; then
@@ -99,12 +116,7 @@ while true; do
 done
 if [ $status -ne 0 ]; then
     echo "exit status $status" >> "$data/log.txt"
-    # a crash of an engine that isn't as it was built, a copy onto the card cut short
-    if [ $status -gt 128 ] && [ -f "$dir/pocket-native.sha256" ] && command -v sha256sum >/dev/null; then
-        (cd "$dir" && while read -r sum file; do
-            [ ! -f "$file" ] || [ "$(sha256sum "$file" | cut -c1-64)" = "$sum" ] || echo "engine/$file is damaged, copy the engine folder onto the card again"
-        done < pocket-native.sha256) >> "$data/log.txt"
-    fi
+    [ $status -gt 128 ] && [ -z "$bad" ] && damaged >> "$data/log.txt"
     { dmesg | grep -iE "pocket|segv|sigsegv|fault|Oops|killed" | tail -20; dmesg | tail -10; } >> "$data/log.txt"
 fi
 "$dir/power" normal
