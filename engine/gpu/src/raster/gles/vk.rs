@@ -34,14 +34,6 @@ const SUBMIT_DRAWS: u32 = 64;
 /// the most draws held back for the open pass to end.
 const HELD_MOST: usize = 64;
 
-/// TRACE
-pub(super) fn trace(line: impl FnOnce() -> String) {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    if *ON.get_or_init(|| std::env::var_os("ZAKURO_VK_TRACE").is_some()) {
-        eprintln!("vkt {}", line());
-    }
-}
-
 fn vk_error(what: &'static str) -> impl Fn(vk::Result) -> String {
     move |error| format!("could not {what}, {error}")
 }
@@ -207,8 +199,7 @@ impl Recorder {
     }
 
     fn end_pass(&mut self, device: &Device) {
-        if let Some(pass) = self.pass.take() {
-            trace(|| format!("end pass {pass}"));
+        if self.pass.take().is_some() {
             unsafe { device.device.cmd_end_render_pass(self.command) };
         }
     }
@@ -1261,7 +1252,6 @@ impl VkExec {
             }
             let (texture, kind, pixel) = self.clears.swap_remove(i);
             let Some(image) = self.images.get(texture) else { continue };
-            trace(|| format!("clear image {texture} {:?}", image.extent));
             let (aspect, value) = clear_value(kind, &pixel);
             let range = vk::ImageSubresourceRange::default().aspect_mask(aspect).level_count(1).layer_count(1);
             unsafe {
@@ -1382,7 +1372,6 @@ impl VkExec {
         // a depth image is read through a sampler, depth and stencil apart
         let used: &[usize] = if source.sampled != source.view { &[1, 2, 3, 4] } else { &[0, 1] };
         let writes: Vec<_> = used.iter().map(|&binding| vk::WriteDescriptorSet::default().dst_binding(binding as u32).descriptor_type(types[binding]).image_info(&infos[binding])).collect();
-        trace(|| format!("dispatch {} -> {} {values:?}", images[0].0, images[1].0));
         unsafe {
             self.device.barrier(command);
             self.device.device.cmd_bind_pipeline(command, vk::PipelineBindPoint::COMPUTE, compute.pipeline);
@@ -1416,7 +1405,6 @@ impl VkExec {
         let writes: Vec<_> = used.iter().map(|&n| vk::WriteDescriptorSet::default().dst_binding(n as u32 + 2).descriptor_type(types[n]).image_info(&infos[n])).collect();
         let begin = vk::RenderPassBeginInfo::default().render_pass(pass).framebuffer(framebuffer).render_area(area);
         let command = recorder.command;
-        trace(|| format!("painted {} -> {} {:?}", images[0].0, images[1].0, [x, y, width, height]));
         unsafe {
             let d = &device.device;
             d.cmd_begin_render_pass(command, &begin, vk::SubpassContents::INLINE);
@@ -1754,7 +1742,6 @@ impl VkExec {
             }
         }
         let staging = self.readback.as_ref().expect("made above");
-        trace(|| format!("read back {}", texture.0));
         let sizes = self.device.record_read(self.recorder.command, image, aspects, staging);
         self.finish()?;
         Ok(self.device.unpack(self.readback.as_ref().expect("made above"), extent, aspects, &sizes))
@@ -2276,7 +2263,6 @@ impl VkExec {
         self.recorder.recorded += 1;
         let device = &self.device;
         let dynamic = device.dynamic.as_ref().ok_or("no extended dynamic state")?;
-        trace(|| format!("draw into {target_id}, sampling {:?}", job.bound.iter().map(|(t, _)| t.0).collect::<Vec<_>>()));
         let push = device.push.as_ref().ok_or("no push descriptors")?;
         let command = self.recorder.command;
         let whole = vk::Rect2D { offset: vk::Offset2D::default(), extent: vk::Extent2D { width: extent.0, height: extent.1 } };
@@ -2303,7 +2289,6 @@ impl VkExec {
             let values = if color.is_none() { &values[1..] } else { &values[..] };
             let info = vk::RenderPassBeginInfo::default().render_pass(pass).framebuffer(framebuffer).render_area(whole).clear_values(values);
             unsafe { device.device.cmd_begin_render_pass(command, &info, vk::SubpassContents::INLINE) };
-            trace(|| format!("begin pass {target_id} color {color:?} depth {depth:?} {extent:?} cleared {cleared:?}"));
             self.recorder.pass = Some(target_id);
         }
         let mut i = 0;
@@ -2316,7 +2301,6 @@ impl VkExec {
             let (aspect, value) = clear_value(*kind, pixel);
             let attachment = vk::ClearAttachment::default().aspect_mask(aspect).color_attachment(0).clear_value(value);
             let rect = vk::ClearRect { rect: whole, base_array_layer: 0, layer_count: 1 };
-            trace(|| format!("clear attachment {texture}"));
             unsafe { device.device.cmd_clear_attachments(command, &[attachment], &[rect]) };
             self.clears.swap_remove(i);
         }
