@@ -101,7 +101,8 @@ impl Device {
         let (entry, custom) = entry()?;
         let app = vk::ApplicationInfo::default().application_name(c"pocket-native").api_version(vk::API_VERSION_1_1);
         let instance = unsafe { entry.create_instance(&vk::InstanceCreateInfo::default().application_info(&app), None) }.map_err(vk_error("create an instance"))?;
-        match Self::on(entry, instance.clone()) {
+        // a handle kept here, the library loaded till a failed start's instance is gone
+        match Self::on(entry.clone(), instance.clone()) {
             Ok(device) => {
                 // adrenotools loads the system's driver when its hook fails
                 let drawing = library_of(device.device.fp_v1_0().cmd_draw as *const std::ffi::c_void);
@@ -176,6 +177,9 @@ impl Device {
             },
             budget: has(ash::ext::memory_budget::NAME),
         };
+        if !caps.push_descriptor {
+            return Err("the driver has no push descriptors".to_owned());
+        }
         let limits = properties.limits;
         let pushes = limits.max_push_constants_size >= PUSHED;
         PUSHES.store(pushes, std::sync::atomic::Ordering::Relaxed);
