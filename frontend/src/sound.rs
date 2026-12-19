@@ -176,6 +176,14 @@ struct Alsa {
     /// recovered and not started again: set_params starts the device only
     /// once its whole buffer is full, 150 ms of silence after every dry run.
     stopped: bool,
+    target: f64,
+}
+
+/// a bit more than a tenth of a second, which the RG52 Mini's device needs to
+/// play without gaps, as upstream found, or all that the device holds.
+#[cfg(not(target_os = "android"))]
+fn alsa_target(buffer: u64) -> f64 {
+    (buffer as f64 / AUDIO_SAMPLE_RATE).min(0.15)
 }
 
 #[cfg(not(target_os = "android"))]
@@ -200,22 +208,24 @@ impl Alsa {
                 log::warn!("could not open the sound device, playing without sound");
                 return None;
             }
+            let mut target = 0.15;
             if let Ok(get) = alsa.get::<unsafe extern "C" fn(*mut u8, *mut u64, *mut u64) -> i32>(b"snd_pcm_get_params\0") {
                 let (mut buffer, mut period) = (0, 0);
                 get(pcm, &mut buffer, &mut period);
+                if buffer > 0 {
+                    target = alsa_target(buffer);
+                }
                 log::info!("sound at {} Hz, the device buffering {buffer} samples in periods of {period}", AUDIO_SAMPLE_RATE.round());
             }
-            Some(Alsa { _library: alsa, pcm, write, recover, delay, start, broken: false, dry: 0, idle: false, stopped: false })
+            Some(Alsa { _library: alsa, pcm, write, recover, delay, start, broken: false, dry: 0, idle: false, stopped: false, target })
         }
     }
 }
 
 #[cfg(not(target_os = "android"))]
 impl Device for Alsa {
-    /// a bit more than a tenth of a second, which the RG52 Mini's device
-    /// needs to play without gaps, as upstream found.
     fn target(&self) -> f64 {
-        0.15
+        self.target
     }
 
     /// past a second behind, and down to a second, as the RG52 Mini's lag
@@ -599,6 +609,78 @@ mod tests {
     fn a_small_buffer_does_not_drift() {
         let behind = run((192, 96, 0.05), 1.0, 5.0, true).0;
         assert!(behind < 0.2, "{:.0} ms behind after five minutes", behind * 1000.0);
+    }
+
+    /// a device with a clock of its own, which plays on a period at a time
+    /// while the title makes its next sound, as the real ones do.
+    struct Timed {
+        capacity: f64,
+        period: f64,
+        now: f64,
+        written: f64,
+        started: Option<f64>,
+        dry: usize,
+    }
+
+    impl Timed {
+        fn played(&self) -> f64 {
+            self.started.map_or(0.0, |at| ((self.now - at) / self.period).floor() * self.period)
+        }
+    }
+
+    impl Device for Timed {
+        fn queued(&mut self) -> i64 {
+            if self.played() > self.written {
+                self.dry += 1;
+                (self.started, self.written) = (None, 0.0);
+            }
+            (self.written - self.played()) as i64
+        }
+
+        fn write(&mut self, frames: &[[i16; 2]]) {
+            let mut left = frames.len() as f64;
+            while left > 0.0 {
+                let taken = (self.capacity - self.queued() as f64).min(left);
+                self.written += taken;
+                left -= taken;
+                if self.queued() as f64 >= self.capacity {
+                    let at = *self.started.get_or_insert(self.now);
+                    if left > 0.0 {
+                        self.now = at + (((self.now - at) / self.period).floor() + 1.0) * self.period + 0.01;
+                    }
+                }
+            }
+        }
+    }
+
+    /// a device that holds less than the target, 3039 frames on dArkOS's
+    /// RK3566 handhelds, is not taken for a short one: stretched all the
+    /// time, the sound ran over a second late and a sixth of it was left out
+    #[test]
+    fn a_device_under_the_target_keeps_up() {
+        for (capacity, period) in [(3039, 759), (4909, 1227), (2048, 512)] {
+            for speed in [1.0, 0.97, 0.9, 0.75, 0.6] {
+                let mut device = Timed { capacity: capacity as f64, period: period as f64, now: 0.0, written: 0.0, started: None, dry: 0 };
+                let mut pacer = Pacer::new(alsa_target(capacity), (1.0, 1.0));
+                let (mut made, mut worst) = (0, 0.0f64);
+                while device.now < AUDIO_SAMPLE_RATE * 120.0 {
+                    let due = |made: usize| made as f64 * 547.0 / speed;
+                    device.now = device.now.max(due(made));
+                    let mut input = Vec::new();
+                    while due(made) <= device.now {
+                        input.extend([[1000; 2]; 547]);
+                        made += 1;
+                    }
+                    let behind = pacer.take(&mut device, &input) / AUDIO_SAMPLE_RATE;
+                    // settled, the device having filled from empty
+                    if device.now > AUDIO_SAMPLE_RATE * 10.0 {
+                        worst = worst.max(behind);
+                    }
+                }
+                assert!(worst < 0.3 && pacer.dropped == 0, "{capacity} at {speed}: {:.0} ms behind, {} frames left out", worst * 1000.0, pacer.dropped);
+                assert!(speed < 1.0 || pacer.applied == 1.0, "{capacity}: stretched {:.2} at full speed", pacer.applied);
+            }
+        }
     }
 
     #[test]
