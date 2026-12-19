@@ -119,6 +119,15 @@ pub enum Aspect {
     Crop,
 }
 
+/// widescreen on, off, or on where the display is wider than 5:3.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum Widescreen {
+    #[default]
+    Auto,
+    On,
+    Off,
+}
+
 impl Aspect {
     pub const ALL: [Aspect; 7] = [Aspect::Original, Aspect::Integer, Aspect::FourThree, Aspect::SixteenTen, Aspect::SixteenNine, Aspect::Stretch, Aspect::Crop];
 
@@ -218,6 +227,17 @@ pub enum Rotation {
     Off,
 }
 
+/// an Azahar room local play goes through: none, one joined, or one this
+/// device opens.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum RoomMode {
+    #[default]
+    Off,
+    Join,
+    Host,
+}
+
 /// what draws the games, from the next start: OpenGL ES, or Vulkan where
 /// the build has it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -255,6 +275,17 @@ impl Default for Screens {
     }
 }
 
+/// a player kept in a list, by their device's address in local play.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Player {
+    pub id: String,
+    pub name: String,
+    /// where they were last heard, for a favorite found again over a VPN.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub address: String,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
@@ -272,6 +303,9 @@ pub struct Settings {
     /// rather than keep their shape with bars.
     pub stretched: Stretch,
     pub aspect: Aspect,
+    /// the top screen's 3D drawn wider for a screen wider than 5:3, which
+    /// is 16:9 where the aspect would keep the 3DS's.
+    pub widescreen: Widescreen,
     /// how many times the console's resolution the GPU draws at, 1 to 10,
     /// from the next start.
     #[serde(deserialize_with = "resolution")]
@@ -331,6 +365,29 @@ pub struct Settings {
     pub touch_controls: bool,
     /// the owner's name games are told.
     pub name: String,
+    /// local play with other devices on the network.
+    pub local_wireless: bool,
+    /// devices to play with that broadcasts don't reach, "192.168.1.20" or
+    /// with a port.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub wireless_peers: Vec<String>,
+    /// players kept, and players nothing is taken from or sent to.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub favorites: Vec<Player>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub blocked: Vec<Player>,
+    /// the first port local play listens on.
+    pub wireless_port: u16,
+    /// this device's address in local play, made the first time it's on.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub wireless_mac: Option<String>,
+    /// an Azahar room in place of the LAN, its address, "host" or
+    /// "host:port", and its password.
+    pub room: RoomMode,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub room_address: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub room_password: String,
     /// the play coins every game is told once set, each game's own until
     /// then.
     pub play_coins: Option<u16>,
@@ -353,6 +410,7 @@ impl Default for Settings {
             smooth: true,
             stretched: Stretch::Off,
             aspect: Aspect::Original,
+            widescreen: Widescreen::Auto,
             resolution: if strong() { 2.0 } else { 1.0 },
             interpolation: false,
             interpolate_to: 0,
@@ -380,6 +438,15 @@ impl Default for Settings {
             shortcuts: BTreeMap::new(),
             touch_controls: cfg!(target_os = "android"),
             name: "Player".into(),
+            local_wireless: false,
+            wireless_peers: Vec::new(),
+            favorites: Vec::new(),
+            blocked: Vec::new(),
+            wireless_port: zakuro_core::wireless::DEFAULT_PORT,
+            wireless_mac: None,
+            room: RoomMode::Off,
+            room_address: String::new(),
+            room_password: String::new(),
             play_coins: None,
             renderer: None,
             gpu_driver: None,
@@ -581,6 +648,9 @@ pub struct GameSettings {
     /// the cheats the menu switched, by name, before their file kept it,
     /// which goes there when the game starts.
     pub cheats: BTreeMap<String, bool>,
+    /// nothing drawn in perspective the last time it ran a while, a 2D
+    /// game, which widescreen's Auto keeps at 5:3.
+    pub(crate) flat: Option<bool>,
 }
 
 /// a handheld button in a game's mapping, or a stick pushed one way, or
@@ -624,7 +694,7 @@ fn known_keys<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<BTree
 
 impl Default for GameSettings {
     fn default() -> Self {
-        GameSettings { language: LANGUAGE_ENGLISH, region: REGION_USA, options: BTreeMap::new(), advanced: None, screens: None, layout: None, swapped: None, frame_cap: None, power: None, buttons: BTreeMap::new(), cheats: BTreeMap::new() }
+        GameSettings { language: LANGUAGE_ENGLISH, region: REGION_USA, options: BTreeMap::new(), advanced: None, screens: None, layout: None, swapped: None, frame_cap: None, power: None, buttons: BTreeMap::new(), cheats: BTreeMap::new(), flat: None }
     }
 }
 
@@ -719,6 +789,8 @@ pub struct Advanced {
     /// the console's second core so too, slower for most games: what runs
     /// there is mostly what the first waits for.
     pub second_core: bool,
+    /// the vblanks coming as fast as the frame cap shows the game's pictures.
+    pub unlock_frame_rate: bool,
 }
 
 impl Default for Advanced {
@@ -765,6 +837,7 @@ impl Default for Advanced {
             new3ds: false,
             third_core: false,
             second_core: false,
+            unlock_frame_rate: false,
         }
     }
 }
@@ -1011,7 +1084,7 @@ mod tests {
     /// the built-in Turnip as Drivers.java has it, which build.sh packs.
     #[test]
     fn the_built_in_turnip_is_the_apps() {
-        let java = std::fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("../scripts/android/java/io/github/pocketnative/Drivers.java")).unwrap();
+        let java = std::fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("../android/app/java/io/github/pocketnative/Drivers.java")).unwrap();
         assert!(java.contains(&format!("String BUILT_IN = \"{BUILT_IN}\";")) && java.contains(&format!("String TURNIP = \"{TURNIP}\";")));
     }
 

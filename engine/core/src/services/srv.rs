@@ -1,10 +1,12 @@
 //! srv:, the service directory.
 
+use serde::{Deserialize, Serialize};
+
 use crate::kernel::ipc::{CommandBuffer, Header};
 use crate::kernel::object::{ClientSession, KObject};
 use crate::System;
 
-#[derive(Default)]
+#[derive(Default, Serialize, Deserialize)]
 pub struct SrvState {
     /// handle of the notification semaphore, created on demand.
     pub notification_semaphore: Option<crate::kernel::object::ObjectId>,

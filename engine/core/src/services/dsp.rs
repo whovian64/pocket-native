@@ -1,5 +1,7 @@
 //! dsp::DSP, the audio DSP.
 
+use serde::{Deserialize, Serialize};
+
 use crate::kernel::ipc::{CommandBuffer, Descriptor, Header};
 use crate::kernel::object::{KObject, ObjectId};
 use crate::kernel::sync::ResetType;
@@ -66,7 +68,7 @@ mod layout {
     pub const UNKNOWN_14: u16 = 0xAC5C;
 }
 
-#[derive(Default)]
+#[derive(Default, Serialize, Deserialize)]
 pub struct DspState {
     pub component_loaded: bool,
     pub running: bool,
@@ -82,9 +84,12 @@ pub struct DspState {
     voices: super::dsp_voices::Voices,
     mixer: super::dsp_mixer::Mixer,
     /// what came out of the speakers since the frontend last took it.
+    #[serde(skip)]
     pub output: Vec<[i16; 2]>,
     /// the thread mixing frames, when there is one.
+    #[serde(skip)]
     sound_thread: Option<SoundThread>,
+    #[serde(skip)]
     pub(crate) aac: super::dsp_aac::Aac,
 }
 
@@ -152,6 +157,11 @@ fn play(dsp: &mut DspState, frame: &super::dsp_voices::Frame) {
 }
 
 impl DspState {
+    /// the sound thread before's, with no frame in flight.
+    pub(crate) fn take_host(&mut self, before: &mut DspState) {
+        self.sound_thread = before.sound_thread.take();
+    }
+
     fn reset_pipes(&mut self) {
         for pipe in &mut self.pipes {
             pipe.clear();

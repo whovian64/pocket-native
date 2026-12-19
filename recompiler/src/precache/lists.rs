@@ -24,24 +24,44 @@ pub(super) fn add(title: &Title, found: &[Shbin], dir: &Path, lists: &[&Path], l
     let files: HashMap<String, usize> = found.iter().enumerate().map(|(n, shbin)| (format!("{:016x}", shbin.key()), n)).collect();
     let raw = raw_programs(title, found.len(), dir, lists)?;
     let mut listed = HashSet::new();
+    let mut ours: Option<HashSet<String>> = None;
     for (k, path) in lists.iter().enumerate() {
         let Some(text) = std::fs::read_to_string(path).ok().filter(|text| text.lines().next() == Some(TITLE_HEADER)) else { continue };
         // a line with no vertex program is the title's own alone
         let own = k == 0;
+        let shared: Vec<(String, &str)> = text.lines().skip(1).filter_map(|line| line.split_once(' ')).filter_map(|(vertex, setup)| Some((numbered(vertex, own, &files, &raw)?, setup))).collect();
+        // another game's list on binaries many games share, its materials
+        // not this one's, goes after what this game's models draw
+        let alike = own || shares_materials(ours.get_or_insert_with(|| lines.keys().filter_map(|line| line.split_once(' ')).map(|(_, setup)| material(setup)).collect()), shared.iter().map(|(_, setup)| *setup));
         let mut known = 0;
-        for line in text.lines().skip(1) {
-            let Some((vertex, setup)) = line.split_once(' ') else { continue };
-            if let Some(line) = numbered(vertex, own, &files, &raw).map(|at| format!("{at} {setup}")).filter(|line| listed.insert(line.clone())) {
+        for (at, setup) in shared {
+            if let Some(line) = Some(format!("{at} {setup}")).filter(|line| listed.insert(line.clone())) {
                 known += 1;
                 let rank = lines.entry(line).or_default();
-                *rank = (*rank).max(if own { usize::MAX } else { usize::MAX - 1 });
+                *rank = (*rank).max(if own { usize::MAX } else if alike { usize::MAX - 1 } else { 0 });
             }
         }
         if known > 0 {
-            println!("{known} shaders from {}", if own { "the title's list".to_owned() } else { path.display().to_string() });
+            println!("{known} shaders from {}{}", if own { "the title's list".to_owned() } else { path.display().to_string() }, if alike { "" } else { ", after the models', few of its materials are this title's" });
         }
     }
     Ok(())
+}
+
+/// a setup's texture combiner stages, their sources and how they combine:
+/// what a material is, whatever else the draw set.
+pub(super) fn material(setup: &str) -> String {
+    let mut stages: Vec<(u32, &str)> = setup.split(' ').filter_map(|field| Some((u32::from_str_radix(field.split_once('=')?.0, 16).ok()?, field))).filter(|&(reg, _)| (0xC0..=0xFF).contains(&reg) && reg & 5 == 0).collect();
+    stages.sort_unstable();
+    stages.iter().map(|&(_, field)| field).collect::<Vec<_>>().join(" ")
+}
+
+/// whether at least a quarter of another list's materials are among ours,
+/// as a game and its other releases share them. with none of ours known
+/// there is nothing to tell by.
+pub(super) fn shares_materials<'a>(ours: &HashSet<String>, theirs: impl Iterator<Item = &'a str>) -> bool {
+    let theirs: HashSet<String> = theirs.map(material).collect();
+    ours.is_empty() || theirs.iter().filter(|material| ours.contains(*material)).count() * 4 >= theirs.len()
 }
 
 /// a list line's vertex program by the number of its file, as the vertex

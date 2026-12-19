@@ -255,6 +255,22 @@ pub struct Title {
 
 impl Title {
     pub fn load(path: impl AsRef<Path>) -> Result<Title, Error> {
+        Title::open(path.as_ref(), false)
+    }
+
+    /// takes the code and how it's laid out from the game's update, the
+    /// game's own RomFS kept, as the console runs an updated game.
+    pub fn with_update(&mut self, path: &Path) -> Result<(), Error> {
+        let update = Title::open(path, true)?;
+        if update.program_id != self.program_id & 0xFFFF_FFFF | 0x0004_000E_0000_0000 {
+            return error(format!("is title {:016X}, not this game's update", update.program_id));
+        }
+        self.patched = Some(update.code()?);
+        self.exheader = update.exheader;
+        Ok(())
+    }
+
+    fn open(path: &Path, update: bool) -> Result<Title, Error> {
         let mut file = File::open(path)?;
         let read = |file: &mut File, offset: u64, len: usize| -> Result<Vec<u8>, Error> {
             let mut bytes = vec![0; len];
@@ -285,7 +301,7 @@ impl Title {
         let program_id = u64_at(&header, 0x118);
         // an update or DLC repacked as a .3ds as well as a .cia
         match program_id >> 32 {
-            0x0004_000E => return error("this is an update, not a game: build from the game itself"),
+            0x0004_000E if !update => return error("this is an update, not a game: build from the game itself"),
             0x0004_008C => return error("this is downloadable content, not a game: build from the game itself"),
             _ => {}
         }

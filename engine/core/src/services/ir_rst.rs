@@ -1,6 +1,8 @@
 //! ir:rst, the New 3DS's ZL, ZR and C-stick, which a title reads from a block
 //! laid out like HID's pad section, updated as often as it asks.
 
+use serde::{Deserialize, Serialize};
+
 use crate::kernel::ipc::{CommandBuffer, Descriptor, Header};
 use crate::kernel::object::{KObject, ObjectId, SharedMemory};
 use crate::kernel::sync::ResetType;
@@ -16,7 +18,7 @@ const ENTRY_COUNT: u32 = 8;
 /// how far the C-stick reports each way.
 const C_STICK_RANGE: f32 = 0x9C as f32;
 
-#[derive(Default)]
+#[derive(Default, Serialize, Deserialize)]
 pub struct IrRstState {
     /// the block and its physical address, and the event each update
     /// signals, made when a title first asks, which may be before it
@@ -28,6 +30,7 @@ pub struct IrRstState {
     next_update: u64,
     /// the entry the next update writes.
     next: u32,
+    #[serde(with = "zakuro_common::serial::flags")]
     previous: PadState,
     /// the tick entry 0 was last written at, and the one before.
     reset_ticks: (u64, u64),

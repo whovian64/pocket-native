@@ -1,11 +1,13 @@
 //! synchronisation primitives.
 
+use serde::{Deserialize, Serialize};
+
 use zakuro_common::VAddr;
 
 use super::thread::ThreadId;
 
 /// how an event or a timer behaves once a waiter picks it up.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ResetType {
     /// releases exactly one waiter and clears itself.
     OneShot,
@@ -26,7 +28,7 @@ impl ResetType {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Event {
     pub name: String,
     pub reset_type: ResetType,
@@ -43,7 +45,7 @@ impl Event {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Mutex {
     pub name: String,
     pub owner: Option<ThreadId>,
@@ -62,14 +64,14 @@ impl Mutex {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Semaphore {
     pub name: String,
     pub count: i32,
     pub max_count: i32,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Timer {
     pub name: String,
     pub reset_type: ResetType,
@@ -82,7 +84,7 @@ pub struct Timer {
 
 /// an address arbiter is the 3DS's futex, threads sleep on a guest address and
 /// are woken by whoever writes to it.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct AddressArbiter {
     pub name: String,
     /// threads currently parked, in the order they arrived.

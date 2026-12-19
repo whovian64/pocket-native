@@ -120,6 +120,8 @@ struct Program {
     stages: [u64; 2],
     inputs: usize,
     pipelines: rustc_hash::FxHashMap<(Baked, vk::RenderPass, [u8; 16]), vk::Pipeline>,
+    /// a hash of its line in the manifest, for the pipelines it makes to be kept
+    name: Option<u64>,
 }
 
 enum Doomed {
@@ -295,8 +297,16 @@ impl VkRing {
         let size = self.buffer.size as usize;
         let quarter = size / 4;
         let align = align.max(self.align);
-        if bytes.is_empty() || bytes.len() + align > quarter {
+        if bytes.is_empty() {
             return Err(format!("{} bytes for a ring of {size}", bytes.len()));
+        }
+        // more than a quarter: a ring that holds it, the old one kept for
+        // the commands that read it
+        if bytes.len() + align > quarter {
+            let bigger = device.buffer(((bytes.len() + align) * 4).next_power_of_two() as u64, self.usage)?;
+            recorder.doomed.push_back((recorder.serial, Doomed::Buffer(std::mem::replace(&mut self.buffer, bigger))));
+            (self.offset, self.laps, self.serials) = (0, self.laps + 1, [0; 4]);
+            return self.push(device, recorder, bytes, align);
         }
         let mut at = self.offset.next_multiple_of(align);
         if at / quarter != (at + bytes.len() - 1) / quarter {
@@ -341,6 +351,10 @@ pub(super) struct VkExec {
     held: Vec<DrawJob>,
     held_targets: Vec<(NonZeroU32, NonZeroU32)>,
     held_sources: Vec<(NonZeroU32, NonZeroU32)>,
+    /// the pipelines kept for the next start, this run's and earlier ones',
+    /// and the file they go in
+    kept: rustc_hash::FxHashSet<u64>,
+    kept_at: Option<std::path::PathBuf>,
     vertices: VkRing,
     uniforms: VkRing,
     shading: VkRing,
@@ -791,6 +805,27 @@ fn save_spirv(path: &std::path::Path, words: &[u32]) {
     }
 }
 
+fn keep_pipeline(path: &std::path::Path, line: &str) {
+    let written = path.parent().map_or(Ok(()), std::fs::create_dir_all).and_then(|()| {
+        use std::io::Write;
+        let new = !path.exists();
+        std::fs::OpenOptions::new().create(true).append(true).open(path).and_then(|mut file| {
+            if new {
+                writeln!(file, "{PIPELINES_HEADER}")?;
+            }
+            writeln!(file, "{line}")
+        })
+    });
+    if let Err(error) = written {
+        log::warn!("could not keep a pipeline in {}, {error}", path.display());
+    }
+}
+
+/// the threads that make pipelines before the game, two cores left over
+pub(super) fn warmers() -> usize {
+    std::thread::available_parallelism().map_or(1, |cores| cores.get().saturating_sub(2).clamp(1, 6))
+}
+
 fn fnv_bytes(bytes: &[u8]) -> u64 {
     bytes.iter().fold(0xcbf2_9ce4_8422_2325, |hash, &byte| (hash ^ byte as u64).wrapping_mul(0x0100_0000_01b3))
 }
@@ -906,6 +941,8 @@ impl VkExec {
             held: Vec::new(),
             held_targets: Vec::new(),
             held_sources: Vec::new(),
+            kept: Default::default(),
+            kept_at: pipelines_path(),
             vertices,
             uniforms,
             shading,
@@ -1134,6 +1171,15 @@ impl VkExec {
         Ok(id)
     }
 
+    fn pass(&mut self, color: Option<vk::Format>, depth: Option<vk::Format>) -> Result<vk::RenderPass, String> {
+        if let Some(&pass) = self.passes.get(&(color, depth)) {
+            return Ok(pass);
+        }
+        let pass = self.device.pass(color, depth)?;
+        self.passes.insert((color, depth), pass);
+        Ok(pass)
+    }
+
     /// a target with nothing attached takes its size from `bare`, for a
     /// shadow map drawn as an image
     pub(super) fn make_target(&mut self, id: glow::Framebuffer, color: Option<glow::Texture>, depth: Option<glow::Texture>, bare: Option<(u32, u32)>) -> Result<(), String> {
@@ -1149,14 +1195,7 @@ impl VkExec {
             }
         }
         let extent = extent.or(bare).ok_or("a framebuffer with nothing to draw to")?;
-        let pass = match self.passes.get(&(formats[0], formats[1])) {
-            Some(&pass) => pass,
-            None => {
-                let pass = self.device.pass(formats[0], formats[1])?;
-                self.passes.insert((formats[0], formats[1]), pass);
-                pass
-            }
-        };
+        let pass = self.pass(formats[0], formats[1])?;
         let framebuffer = self.device.framebuffer(pass, &views, extent)?;
         if let Some(old) = self.targets.fill(id.0, Target { color: color.map(|color| color.0), depth: depth.map(|depth| depth.0), pass, framebuffer, extent }) {
             self.recorder.doomed.push_back((self.recorder.serial, Doomed::Framebuffer(old.framebuffer)));
@@ -1596,7 +1635,7 @@ impl VkExec {
         let stages = [fnv(&["vertex", vertex]), fnv(&["fragment", fragment])];
         let vertex = self.module(stages[0], naga::ShaderStage::Vertex, vertex)?;
         let fragment = self.module(stages[1], naga::ShaderStage::Fragment, fragment).inspect_err(|_| self.let_go(stages[0]))?;
-        Ok(glow::NativeProgram(self.programs.insert(Program { vertex, fragment, stages, inputs, pipelines: Default::default() })))
+        Ok(glow::NativeProgram(self.programs.insert(Program { vertex, fragment, stages, inputs, pipelines: Default::default(), name: None })))
     }
 
     /// a stage's module, shared by the programs with its source
@@ -1926,8 +1965,17 @@ impl VkExec {
             return Ok(pipeline);
         }
         let (bindings, attributes) = if key == TRIANGLES { vulkan::triangles_input() } else { shaded_input(&key[..program.inputs]) };
-        let pipeline = self.device.pipeline(&self.layout, pass, program.vertex, program.fragment, baked, (&bindings, &attributes))?;
+        let pipeline = self.device.pipeline(vk::PipelineCache::null(), &self.layout, pass, program.vertex, program.fragment, baked, (&bindings, &attributes))?;
         program.pipelines.insert((baked, pass, key), pipeline);
+        if let (Some(name), Some(&(color, depth))) = (&program.name, self.passes.iter().find(|(_, &made)| made == pass).map(|(formats, _)| formats)) {
+            let format = |format: Option<vk::Format>| format.map_or("-".to_owned(), |format| format.as_raw().to_string());
+            let blend = baked.blend.map_or("-".to_owned(), |blend| format!("{blend:x}"));
+            let key: String = key.iter().map(|byte| format!("{byte:02x}")).collect();
+            let line = format!("{blend} {:x} {} {} {} {key}\t{name:016x}", baked.color_mask, baked.depth_only as u8, format(color), format(depth));
+            if let Some(path) = self.kept_at.as_deref().filter(|_| self.kept.insert(fnv_bytes(line.as_bytes()))) {
+                keep_pipeline(path, &line);
+            }
+        }
         Ok(pipeline)
     }
 
@@ -1998,7 +2046,70 @@ impl VkExec {
         done
     }
 
-    fn submit(&mut self, job: DrawJob) -> Result<(), String> {
+    /// names a program by its line in the manifest, for the pipelines it
+    /// makes to be kept for the next start
+    pub(super) fn name_program(&mut self, program: glow::Program, name: u64) {
+        if let Some(program) = self.programs.get_mut(program.0) {
+            program.name = Some(name);
+        }
+    }
+
+    /// the pipelines an earlier run kept, not to be kept again
+    pub(super) fn kept_before<'a>(&mut self, lines: impl Iterator<Item = &'a str>) {
+        self.kept.extend(lines.map(|line| fnv_bytes(line.as_bytes())));
+    }
+
+    /// pipelines made and let go of at once with their programs, on a few
+    /// threads, for the driver to keep the programs' shaders: the game's own
+    /// pipelines with them come quick. says how many were made.
+    pub(super) fn warm(&mut self, programs: &[glow::Program]) -> Result<usize, String> {
+        let pass = self.pass(Some(vk::Format::R8G8B8A8_UNORM), Some(self.device.depth_format()))?;
+        let stages: Vec<_> = programs.iter().filter_map(|program| self.programs.get(program.0)).map(|program| (program.vertex, program.fragment, program.inputs)).collect();
+        // a cache of their own, the shaders in the driver's memory gone with it
+        let cache = unsafe { self.device.device.create_pipeline_cache(&vk::PipelineCacheCreateInfo::default(), None) }.map_err(|error| format!("could not make a pipeline cache, {error}"))?;
+        let (device, layout) = (&self.device, &self.layout);
+        let (next, made) = (std::sync::atomic::AtomicUsize::new(0), std::sync::atomic::AtomicUsize::new(0));
+        std::thread::scope(|scope| {
+            for _ in 0..warmers().min(stages.len()) {
+                scope.spawn(|| {
+                    while let Some(&(vertex, fragment, inputs)) = stages.get(next.fetch_add(1, std::sync::atomic::Ordering::Relaxed)) {
+                        let (bindings, attributes) = shaded_input(&[0x34; 16][..inputs]);
+                        match device.pipeline(cache, layout, pass, vertex, fragment, Baked { blend: None, color_mask: 0xF, depth_only: false }, (&bindings, &attributes)) {
+                            Ok(pipeline) => {
+                                unsafe { device.device.destroy_pipeline(pipeline, None) };
+                                made.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            }
+                            Err(error) => log::warn!("could not make a pipeline before the game, {error}"),
+                        }
+                    }
+                });
+            }
+        });
+        unsafe { self.device.device.destroy_pipeline_cache(cache, None) };
+        programs.iter().for_each(|&program| self.delete_program(program));
+        Ok(made.into_inner())
+    }
+
+    /// a pipeline an earlier run kept, made before the game draws
+    pub(super) fn make_kept(&mut self, program: glow::Program, line: &str) -> Result<(), String> {
+        let fields: Vec<&str> = line.split('\t').next().unwrap_or_default().split(' ').collect();
+        let &[blend, mask, depth_only, color, depth, key] = fields.as_slice() else { return Err("a kept pipeline's line has the wrong fields".into()) };
+        let number = |field: &str| u32::from_str_radix(field, 16).map_err(|_| "a kept pipeline's line has a bad number".to_owned());
+        let format = |field: &str| if field == "-" { Ok(None) } else { field.parse().map(|raw| Some(vk::Format::from_raw(raw))).map_err(|_| "a kept pipeline's line has a bad format".to_owned()) };
+        let blend = if blend == "-" { None } else { Some(number(blend)?) };
+        let baked = Baked { blend, color_mask: number(mask)?, depth_only: depth_only == "1" };
+        let mut bytes = [0u8; 16];
+        if key.len() != 32 {
+            return Err("a kept pipeline's line has a bad key".into());
+        }
+        for (n, byte) in bytes.iter_mut().enumerate() {
+            *byte = u8::from_str_radix(&key[n * 2..n * 2 + 2], 16).map_err(|_| "a kept pipeline's line has a bad key".to_owned())?;
+        }
+        let pass = self.pass(format(color)?, format(depth)?)?;
+        self.pipeline(program.0, baked, pass, bytes).map(|_| ())
+    }
+
+    pub(super) fn submit(&mut self, job: DrawJob) -> Result<(), String> {
         let viewport = match &job.geometry {
             Submit::Triangles { viewport, .. } | Submit::Shaded { viewport, .. } => *viewport,
         };
@@ -2471,7 +2582,7 @@ impl Drop for VkExec {
 
 #[cfg(test)]
 mod tests {
-    use super::tests_support::fragments;
+    use super::tests_support::{fragments, small_draw};
     use super::*;
 
     const SIZE: i32 = 64;
@@ -2606,6 +2717,51 @@ mod tests {
             let nearest: Vec<u8> = [9, 12, 14, 33, 36, 38].into_iter().flat_map(|i| texel(i, depth)).collect();
             assert_eq!(read(&mut exec, odd, depth), nearest, "{depth}");
         }
+    }
+
+    #[test]
+    fn kept_pipelines_are_the_ones_draws_take() {
+        let start = |kept_at: &std::path::Path| {
+            let mut exec = VkExec::new().inspect_err(|error| eprintln!("no Vulkan here, skipped: {error}")).ok()?;
+            exec.kept_at = Some(kept_at.to_owned());
+            let color = exec.texture(vk::Format::R8G8B8A8_UNORM, (256, 256)).unwrap();
+            let depth = exec.texture(exec.device.depth_format(), (256, 256)).unwrap();
+            let blank = exec.texture(vk::Format::R8G8B8A8_UNORM, (1, 1)).unwrap();
+            let framebuffer = exec.target(color, Some(depth)).unwrap();
+            let program = exec.program(VERTEX_SOURCE, &fragments().0).unwrap();
+            exec.name_program(program, 0xa);
+            Some((exec, framebuffer, blank, program))
+        };
+        let unused = glow::NativeVertexArray(NonZeroU32::new(1).unwrap());
+        let draw = |exec: &mut VkExec, framebuffer, blank, program| {
+            for i in 0..4 {
+                exec.submit(small_draw(framebuffer, program, blank, (unused, unused), i)).unwrap();
+            }
+            exec.finish().unwrap();
+        };
+        let path = std::env::temp_dir().join(format!("pn-kept-pipelines-{}.txt", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let Some((mut exec, framebuffer, blank, program)) = start(&path) else { return };
+        draw(&mut exec, framebuffer, blank, program);
+        drop(exec);
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert_eq!(text.lines().next(), Some(PIPELINES_HEADER));
+        let lines: Vec<&str> = text.lines().skip(1).collect();
+        assert_eq!(lines.len(), 2, "one blended, one not:\n{text}");
+        assert!(lines.iter().all(|line| line.ends_with("\t000000000000000a")), "{text}");
+        // the next start makes them before the draws, which make none and keep none again
+        let (mut exec, framebuffer, blank, program) = start(&path).unwrap();
+        exec.kept_before(lines.iter().copied());
+        for line in &lines {
+            exec.make_kept(program, line).unwrap();
+        }
+        let made = |exec: &VkExec| exec.programs.get(program.0).unwrap().pipelines.len();
+        assert_eq!(made(&exec), 2);
+        draw(&mut exec, framebuffer, blank, program);
+        assert_eq!(made(&exec), 2);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), text);
+        assert!(exec.make_kept(program, "nonsense").is_err());
+        let _ = std::fs::remove_file(&path);
     }
 
     #[test]

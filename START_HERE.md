@@ -138,7 +138,7 @@ are its update and rebuild.
    [latest release](https://github.com/whovian64/pocket-native/releases/latest)
    onto the phone and open it. The first time, Android asks you to allow
    installing apps from your browser or file manager.
-2. **Open Build games** in the app. It checks the phone first, and says so
+2. **Open Build** in the app. It checks the phone first, and says so
    if it's too weak to build or may struggle.
 3. **Add console keys** if your games need them (a `.cia`, or an
    encrypted game).
@@ -169,30 +169,35 @@ keeps ports in:
 | Knulli | `roms/ports` on the SHARE partition |
 | muOS | `ROMS/Ports` |
 | ROCKNIX | `roms/ports` on the GAMES partition (`/storage/roms/ports`) |
+| BananaOS | `roms/3ds`, the 3DS shelf |
 
 On ArkOS it ends up like this:
 
 ```
 roms/ports/Pocket Native/Pokémon Omega Ruby.sh
-roms/ports/Pocket Native/pocket-native/
+roms/ports/Pocket Native/engine/
+roms/ports/Pocket Native/games/
+roms/ports/Pocket Native/roms/
 ```
 
-The `.sh` files are the launchers, one per game, and `pocket-native`
-holds the program and the games. They only work together, so copy the
-folder as it is: don't rename anything or move files between the two.
+The `.sh` files are the launchers, one per game, `engine` holds the
+program, `games` the games' builds and `roms` their ROMs. Playing adds
+`saves`, and you can add `mods`, `cheats`, `textures`, `amiibo` and
+`filters` (see the [README](README.md)). Copy the folder as it is and
+don't rename anything in it.
 
 If the games don't show up under Ports (dArkOS lists only what is right
 in `ports`, ArkOS needs **Scan Ports folder on boot** for folders), move
-what's inside `Pocket Native` up one level instead, the launchers and
-`pocket-native` side by side:
+only the `.sh` files up one level, into `ports`, and leave the rest in
+`Pocket Native`:
 
 ```
 roms/ports/Pokémon Omega Ruby.sh
-roms/ports/pocket-native/
+roms/ports/Pocket Native/engine/
 ```
 
 Put the card back, restart the handheld's frontend (EmulationStation on
-ArkOS), and your games are under Ports.
+ArkOS), and your games are under Ports, or Nintendo 3DS on BananaOS.
 
 ### On Android
 
@@ -200,7 +205,7 @@ ArkOS), and your games are under Ports.
 2. **Copy your games over.** Copy the `Pocket Native` folder from the
    kit's build folder onto the device, for example into `Download`
    over USB.
-3. **Add them in the app.** Tap **Add game**, pick **A folder the kit
+3. **Add them in the app.** On **Games**, tap **Add game**, pick **A folder the kit
    built**, choose that `Pocket Native` folder, tap **Use this folder**
    and **Allow**. The app adds every game it finds in there, so one go
    does them all.
@@ -210,14 +215,16 @@ the original location afterwards.
 
 Uninstalling the app deletes the games and saves it holds, Android
 removes an app's folder along with it. To update, install a newer
-`.apk` over the old one instead.
+`.apk` over the old one instead. **Settings > Games and storage > Keep
+games in a PocketNative folder** puts them on the device's storage
+instead, where a file manager can reach them and uninstalling leaves them.
 
 ### For frontends and themes
 
-Each game's folder, `pocket-native/games/<title id>/`, also holds what the
+Each game's folder, `games/<title id>/`, also holds what the
 3DS HOME Menu shows for it: `icon.png` and `name.txt`, and from the game's
 banner `banner.cgfx` (the 3D banner's model and its animations, with
-`banner.<region>.cgfx` where a region has its own), `banner.wav` (its
+`banner.<region>-<language>.cgfx` where one has its own), `banner.wav` (its
 jingle), and `banner.bin` and `banner.bcwav` as the game has them.
 
 ## 4. Play
@@ -225,7 +232,7 @@ jingle), and `banner.bin` and `banner.bcwav` as the game has them.
 **The first start of each game is slow.** It builds the GPU programs
 the game needs, which can take a few minutes with a black screen or a
 stuttering title screen. Let it run. After that, each start shows
-**Loading shaders** for a few seconds while it loads the ones it built
+**Preparing shaders** for a few seconds while it loads the ones it built
 before (B skips it), and any that were still missing get built as you
 play.
 
@@ -252,11 +259,11 @@ you touch the screen.
   move and resize every button and stick, separately for holding the
   device upright and sideways: tap one, then drag it, or its corner to
   resize it. New 3DS games get a C-stick and ZL/ZR.
-- **Device**, at the top right of the app, sets the orientation, touch
-  controls, aspect ratio, resolution and smooth scaling for every game,
-  and on a handheld with two screens (AYN Thor, RG DS) whether the
-  bottom screen goes on the second one. **Copy game logs to Downloads**
-  is there too, for reports.
+- **Settings** in the app is for every game: **Display** has the
+  orientation, aspect ratio, resolution, smooth scaling and, on a handheld
+  with two screens (AYN Thor, RG DS), whether the bottom screen goes on
+  the second one. **Device** has the touch controls and graphics, and
+  **Games and storage** has **Copy game logs to Downloads**, for reports.
 - Long-press a game to put it on your home screen, with launchers that
   take shortcuts.
 
@@ -272,6 +279,9 @@ worth knowing first:
 - **Settings > Layout:** both screens, one big screen, side by side and
   more. FN + R1 switches between both screens and one big one in game
   on a Linux handheld.
+- **Multiplayer:** with **Local wireless** on, games that play over the
+  3DS's local wireless play with other Pocket Native devices on the same
+  Wi-Fi. More in the [README](README.md).
 - **This game:** options for that game, where it has any.
 - **Advanced settings > Most compatible:** for a game that crashes or
   looks wrong, then **Restart game**. If that fixes it, the setting
@@ -288,20 +298,33 @@ so you don't need your game files for it.
 Then:
 
 - **Linux handheld:** copy the `Pocket Native` folder onto the card
-  again, over the old one.
+  again, over the old one. Only `engine`, `games` and the `.sh` files
+  change, so copying those is enough.
 - **Android, games built on the PC:** install the new `.apk`, then add the
   rebuilt `Pocket Native` folder in the app again. A game added again
   keeps its saves and settings.
 
+0.7.0 lays the folder out anew. The kit moves your build folder over by
+itself before it builds, and a handheld moves its card the first time a
+game starts: the `pocket-native` folder's saves go to `saves`, mods to
+`mods`, cheats to `cheats`, texture packs to `textures` and the ROMs to
+`roms`, all moved, not copied. Nothing already in the new place gets
+written over: what can't move stays where it was, and `migration.txt` in
+`Pocket Native` lists everything. The old `pocket-native` folder goes once
+only the old program is left in it. If you had moved everything up out of
+`Pocket Native` before, copy the new `Pocket Native` folder in and move
+only its `.sh` files up: the old `pocket-native` folder beside them moves
+in as well. The Android app moves its own games by itself.
+
 **The Android app** looks for a new version itself and offers to download
 and install it, your games and saves stay. Games built on the phone:
-**Update games** on the Build games page builds them again with the new
+**Update games** on the **Build** tab builds them again with the new
 version, from their own copies.
 
 The menu shows which version you're running, at the top.
 
 A game that ran parts of itself slowly, interpreted, writes down where in
-`title.hints` beside it on the card. Copy the `Pocket Native` folder from
+`title.hints` in its folder in `games` on the card. Copy the `Pocket Native` folder from
 the card back over the one in the kit's build folder, then **Rebuild all
 games** in the kit, and the build makes those parts run at full speed too. Copy the
 folder onto the card again after. Games built on the phone keep their
@@ -309,8 +332,9 @@ hints themselves, **Update games** builds them in.
 
 On Android with games built on the PC, the app keeps `title.hints` in the
 game's own folder, `Android/data/io.github.pocketnative/files/games/<title id>/`
-on the card (or on the phone's storage without one). Copy it into the same
-game's folder in the kit's build folder, `Pocket Native/pocket-native/games/<title id>/`,
+on the card (or on the phone's storage without one), or
+`PocketNative/games/<title id>/` with a PocketNative folder. Copy it into the same
+game's folder in the kit's build folder, `Pocket Native/games/<title id>/`,
 then **Rebuild all games** and add the rebuilt game in the app again: its
 saves, settings and hints stay.
 
@@ -323,20 +347,20 @@ game creates on first use.
 
 1. Quit the game. Keep a copy of the imported save on your PC. If the
    handheld already has progress, back up its whole
-   `pocket-native/games/<title-id>/data/user/` folder first.
+   `saves/<title-id>/user/` folder first.
 2. In a fresh slot for the same title, start the game and let it
    initialize its own save. Quit. Under
-   `pocket-native/games/<title-id>/data/user/savedata/`, look for both
+   `saves/<title-id>/user/savedata/`, look for both
    `<title-id>.format` and the `<title-id>/` directory.
 3. With the game closed, copy the imported `main` into that directory,
    keeping the game's `.format` file beside the directory. Start the game
    and check the trainer and location under **Continue**.
 
-When backing up a Pocket Native save, copy the whole `data/user/`
-folder so the archive information travels with the save.
+When backing up a Pocket Native save, copy the whole `user/` folder in
+`saves/<title-id>/` so the archive information travels with the save.
 
-On Android the game's folder is out of a file manager's reach: start the
-game once and save, then use **Import save** on the game's page.
+On Android, start the game once and save, then use **Import save** on the
+game's page.
 
 **Windows says it protected your PC, or asks whether to run the file.**
 It does that for anything from the internet. Click **More info**, then
@@ -412,15 +436,14 @@ the frontend hasn't been restarted. The whole `Pocket Native` folder
 goes inside the ports folder. If it still doesn't show, your system may
 only list launchers sitting directly in the ports folder. On ArkOS
 that's EmulationStation's **Scan Ports folder on boot** (Start > UI
-Settings), which is off by default: turn it on. Or move the `.sh` files
-and the `pocket-native` folder out of `Pocket Native`, side by side
-into the ports folder itself.
+Settings), which is off by default: turn it on. Or move only the `.sh`
+files out of `Pocket Native` into the ports folder itself.
 
 **The game is listed but won't start.** The folder arrived in pieces.
 Delete it from the card and copy the whole folder again.
 
 **The Android app says there's no game there.** Pick the `Pocket
-Native` folder the kit made, the one with `pocket-native` inside.
+Native` folder the kit made, the one with `games` inside.
 Games built with a kit from 0.3.0 or before don't load on Android:
 update the kit and build them again.
 
@@ -459,9 +482,10 @@ on the [Discord](https://discord.gg/fZ7Q9hmWCd), and say:
 
 and attach the game's `log.txt`:
 
-- **Linux handheld:** `Pocket Native/pocket-native/games/<title id>/data/log.txt`
+- **Linux handheld:** `Pocket Native/saves/<title id>/log.txt`
   on the card
-- **Android:** **Device > Copy game logs to Downloads** makes a
+- **Android:** **Settings > Games and storage > Copy game logs to
+  Downloads** makes a
   `pocket-native-logs.txt` in Downloads, with the last run's log too.
 
 Copy it off right after the problem, the next start of that game

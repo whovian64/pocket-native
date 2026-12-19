@@ -1,26 +1,50 @@
 #!/bin/bash
-# run.sh <title id> [rom]: plays a game Pocket Native was built with, from the
-# launcher scripts/build.sh puts beside this folder, or from 3ds.sh with the
-# ROM it was given. EmulationStation waits, stopped, while the game runs, and
-# the game starts again when its menu's Reset asks for it.
+# engine/run <title id> [rom]: plays a game Pocket Native was built with, from the
+# launcher scripts/build.sh puts in the Pocket Native folder this engine
+# folder is in, or from engine/3ds with the ROM it was given. EmulationStation
+# waits, stopped, while the game runs, and the game starts again when its
+# menu's Reset asks for it. The folders are as recompiler/abi/src/folders.rs
+# lays them out.
 dir="$(cd "$(dirname "$0")" && pwd)"
-game="$dir/games/$1"
-rom="${2:-$game/game.3ds}"
-data="$game/data"
-mkdir -p "$data" "$dir/config"
+root="$(dirname "$dir")"
+# a card from before 0.7.0, its pocket-native folder in this one or beside it
+bash "$dir/migrate" "$root"
+
+# a game's build folder, a Download Play child's in Download Play's
+folder() {
+    case "$1" in
+        download-play) echo "$root/games/download-play" ;;
+        00040001*) echo "$root/games/download-play/$1" ;;
+        *) echo "$root/games/$1" ;;
+    esac
+}
+game="$(folder "$1")"
+rom="${2:-$root/roms/$1.3ds}"
+# Download Play's folder has no game of its own, its children are in it
+[ -e "$rom" ] || rom="$game"
+data="$root/saves/$1"
+mkdir -p "$data" "$root/config"
 
 # launchers an earlier build named by the title id, beside the one named as the
 # game: the ports list would have it twice. Only one as we wrote it goes
-top="$(dirname "$dir")"
-for old in "$top"/000400??????????.sh; do
-    id="$(basename "$old" .sh)"
-    ours="exec \"\$(dirname \"\$0\")/pocket-native/run.sh\" $id"
-    [ -f "$old" ] && [ "$(cat "$old")" = "#!/bin/bash"$'\n'"$ours" ] || continue
-    grep -lxF "$ours" "$top"/*.sh 2>/dev/null | grep -qvxF "$old" && rm -f "$old"
+for top in "$root" "$(dirname "$root")"; do
+    for old in "$top"/000400??????????.sh; do
+        id="$(basename "$old" .sh)"
+        ours="exec \"\$d/engine/run\" $id"
+        [ -f "$old" ] && [ "$(cat "$old")" = "#!/bin/bash"$'\n'"d=\"\$(dirname \"\$0\")\"; [ -f \"\$d/engine/run\" ] || d=\"\$d/Pocket Native\""$'\n'"$ours" ] || continue
+        grep -lxF "$ours" "$top"/*.sh 2>/dev/null | grep -qvxF "$old" && rm -f "$old"
+    done
 done
 
-export ZAKURO_FAST=1 ZAKURO_KMS=1 ZAKURO_DATA="$data" ZAKURO_RECOMPILED="$game/title.so" ZAKURO_SHADER_MANIFEST="$data/shaders.txt" ZAKURO_VERTEX_LIST="$game/vertex/vertex.txt"
-export POCKET_NATIVE_TITLES="$dir/titles" POCKET_NATIVE_POWER="$dir/power.sh" POCKET_NATIVE_CONFIG="$dir/config"
+export ZAKURO_FAST=1 ZAKURO_KMS=1 ZAKURO_ROOT="$root" ZAKURO_DATA="$data" ZAKURO_RECOMPILED="$game/title.so" ZAKURO_SHADER_MANIFEST="$data/shaders.txt" ZAKURO_VERTEX_LIST="$game/vertex/vertex.txt"
+export POCKET_NATIVE_TITLES="$dir/titles" POCKET_NATIVE_POWER="$dir/power" POCKET_NATIVE_CONFIG="$root/config"
+# BananaOS: its launcher names the top panel and keeps Mesa's shaders on the
+# card, and runs this one in its place for Download Play and for launchers it
+# doesn't read, which all are from 0.7.0 on
+if [ -d /usr/libexec/banana ]; then
+    export ZAKURO_KMS_TOP=${ZAKURO_KMS_TOP:-${BANANA_TOP:-DSI-2}} HOME=/data/home MESA_SHADER_CACHE_DIR=/data/cache/pocket-native/mesa MESA_SHADER_CACHE_MAX_SIZE=512M
+    mkdir -p "$HOME" "$MESA_SHADER_CACHE_DIR"
+fi
 # draws to leave out besides the game's options, as ZAKURO_DROP_DRAWS takes them
 [ -f "$data/drops.txt" ] && export ZAKURO_DROP_DRAWS="$(cat "$data/drops.txt")"
 
@@ -30,15 +54,26 @@ es=$(pgrep -f "^/usr/bin/emulationstation/emulationstation( |$)" || true)
 # seatd take them from it for the game, and switching back gives them back.
 # tty12 stays a text console, cleared, as the kernel ignores switches from
 # one in graphics mode
-vt=""
+vt="" kwin="" dark=""
 if systemctl is-active -q sway.service 2>/dev/null && command -v chvt >/dev/null; then
     vt=$(fgconsole 2>/dev/null)
     [ -z "$vt" ] || [ "$vt" = 12 ] && vt=1
     printf '\033[2J\033[H\033[?25l' > /dev/tty12 2>/dev/null
     chvt 12
-    # a blanked console turns the panels off under the game
-    echo 0 > /sys/class/graphics/fb0/blank 2>/dev/null
+elif systemctl is-active -q kwin.service 2>/dev/null; then
+    # ROCKNIX 20261208 on: kwin opens the panels itself, in no logind session,
+    # so a VT switch takes nothing from it and it stops for the game. Alone:
+    # the menu's unit needs it, and this script's unit goes with that one
+    kwin=1
+    systemctl stop --job-mode=ignore-requirements kwin.service
+    printf '\033[2J\033[H' > /dev/tty0 2>/dev/null
+    # a second panel kwin had nothing on has its light off
+    for b in /sys/class/backlight/*/bl_power; do
+        [ -f "$b" ] && [ "$(cat "$b")" != 0 ] && { dark="$dark $b"; echo 0 > "$b" 2>/dev/null; }
+    done
 fi
+# a blanked console turns the panels off under the game
+[ -n "$vt$kwin" ] && echo 0 > /sys/class/graphics/fb0/blank 2>/dev/null
 # spruceOS (Miyoo Flip) keeps two of the four cores offline to save battery;
 # wake them for the game and put them back as they were afterwards
 offline=""
@@ -50,13 +85,23 @@ cd "$game"
 while true; do
     "$dir/pocket-native" "$rom" > "$data/log.txt" 2>&1
     status=$?
+    # Download Play started a child, which plays from its own folder
+    if [ $status -eq 4 ] && [ -f "$game/next" ]; then
+        next="$(cat "$game/next")"
+        rm -f "$game/next"
+        game="$(folder "$next")" rom="$root/roms/$next.3ds" data="$root/saves/$next"
+        mkdir -p "$data"
+        export ZAKURO_DATA="$data" ZAKURO_RECOMPILED="$game/title.so" ZAKURO_SHADER_MANIFEST="$data/shaders.txt" ZAKURO_VERTEX_LIST="$game/vertex/vertex.txt"
+        cd "$game"
+        continue
+    fi
     [ $status -eq 3 ] || break
 done
 if [ $status -ne 0 ]; then
     echo "exit status $status" >> "$data/log.txt"
     { dmesg | grep -iE "pocket|segv|sigsegv|fault|Oops|killed" | tail -20; dmesg | tail -10; } >> "$data/log.txt"
 fi
-"$dir/power.sh" normal
+"$dir/power" normal
 for c in $offline; do echo 0 > "$c" 2>/dev/null; done
 if [ -n "$vt" ]; then
     chvt "$vt"
@@ -77,6 +122,13 @@ if [ -n "$vt" ]; then
             sleep 0.05
         done
     fi
+fi
+# the menu drew through the kwin that stopped, so it starts again after kwin,
+# which waits for kwin's panels, queued before the menu wakes: it can end then
+# and take this script's unit with it
+if [ -n "$kwin" ]; then
+    for b in $dark; do echo 4 > "$b" 2>/dev/null; done
+    systemd-run --no-block --collect sh -c 'systemctl start kwin.service; systemctl restart essway.service' >/dev/null 2>&1
 fi
 [ -n "$es" ] && kill -CONT $es
 sudo -n systemctl restart oga_events >/dev/null 2>&1 &

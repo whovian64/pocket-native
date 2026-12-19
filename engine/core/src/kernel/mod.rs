@@ -6,6 +6,7 @@ pub mod svc;
 pub mod sync;
 pub mod thread;
 
+use serde::{Deserialize, Serialize};
 use zakuro_common::memory_map::{TLS_AREA_VADDR, TLS_ENTRY_SIZE};
 use zakuro_common::VAddr;
 use zakuro_cpu::Cpu;
@@ -27,7 +28,7 @@ const SPIN_SAMPLES: u32 = 4;
 const SPIN_SHARE: u32 = 8;
 
 /// the threads, counting each time one could have changed.
-#[derive(Default)]
+#[derive(Default, Serialize, Deserialize)]
 pub struct Threads {
     list: Vec<Thread>,
     changes: u64,
@@ -56,13 +57,16 @@ impl std::fmt::Debug for Threads {
 type Outlook = (Option<u64>, bool, bool, bool);
 type OutlookFrom = (u64, Option<ThreadId>, u8, bool, usize, bool, u64, usize);
 
+#[derive(Serialize, Deserialize)]
 pub struct Kernel {
     pub objects: ObjectStore,
     pub handles: HandleTable,
     pub threads: Threads,
     /// what outlook found, and what it found it from.
+    #[serde(skip)]
     outlook: std::cell::Cell<Option<(OutlookFrom, Outlook)>>,
     /// what core1_ready found, and from what.
+    #[serde(skip)]
     core1: std::cell::Cell<Option<((u64, usize, bool), bool)>>,
     /// the threads not dead yet, in the order they were made.
     live: Vec<ThreadId>,
@@ -104,6 +108,8 @@ pub struct Kernel {
     /// thread taking the time since one the first core read, or the shared
     /// page's, would go below zero.
     pub clock_floor: u64,
+    /// each core's last clock read and how many came that close in a row.
+    pub(crate) spins: [(u64, u32); 3],
     /// a thread began or stopped waiting, or a mutex changed hands, so the
     /// priorities lent have to be worked out again.
     priorities_stale: bool,
@@ -158,6 +164,7 @@ impl Kernel {
             core: 0,
             two_cores: std::env::var_os("ZAKURO_ONE_CORE").is_none(),
             clock_floor: 0,
+            spins: [(0, 0); 3],
             priorities_stale: false,
             thread_objects: Default::default(),
             process_object: None,
@@ -807,6 +814,17 @@ impl Kernel {
         thread.status = ThreadStatus::Sleeping;
         self.timeout_at(tick.saturating_add(ticks));
         self.reschedule_pending = true;
+    }
+
+    /// ends a sleep early, the thread running again from tick, a service
+    /// answering a request it made the thread wait on.
+    pub fn wake_early(&mut self, id: ThreadId, tick: u64) {
+        let thread = &mut self.threads[id as usize];
+        if thread.status == ThreadStatus::Sleeping {
+            thread.wakeup_at = Some(tick);
+            self.timeout_at(tick);
+            self.reschedule_pending = true;
+        }
     }
 
     /// ends a thread, which gives back every mutex it holds, all the way

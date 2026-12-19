@@ -267,8 +267,19 @@ pub fn decrypt(input: &Path, output: &Path, keys: Option<&Keys>) -> Result<(), S
         let table: Vec<(u64, u64)> = (0..8).map(|i| (word(&header, 0x120 + 8 * i) * MU, word(&header, 0x124 + 8 * i) * MU)).collect();
         let first = table.iter().filter(|(_, size)| *size > 0).map(|(at, _)| *at).min().ok_or("the card image has no partitions")?;
         copy_region(&mut src, 0, &mut dst, 0, first, None).map_err(io)?;
+        let length = src.metadata().map_err(io)?.len();
         let mut end = 0;
         for (i, &(at, size)) in table.iter().enumerate().filter(|(_, (_, size))| *size > 0) {
+            if at + size > length {
+                if i == 0 {
+                    return Err(format!("the file stops at {} MB, before the game's end at {} MB: it looks cut short, copy or dump it again", length >> 20, (at + size) >> 20));
+                }
+                // a trimmed copy can lose the manual or update at its end,
+                // the game does without them
+                println!("partition {i} isn't all in the file, left out");
+                dst.seek(SeekFrom::Start(0x120 + 8 * i as u64)).and_then(|_| dst.write_all(&[0; 8])).map_err(io)?;
+                continue;
+            }
             ncch(&mut src, at, &mut dst, at, size, keys, i == 0)?;
             end = end.max(at + size);
         }
@@ -327,6 +338,29 @@ pub fn decrypt(input: &Path, output: &Path, keys: Option<&Keys>) -> Result<(), S
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// a card trimmed past its game: what's missing at the end is left out,
+    /// a game cut short is named so.
+    #[test]
+    fn a_trimmed_card_keeps_its_game() {
+        let dir = std::env::temp_dir().join(format!("pn-trimmed-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut card = vec![0u8; 0x600];
+        card[0x100..0x104].copy_from_slice(b"NCSD");
+        card[0x120..0x128].copy_from_slice(&[1, 0, 0, 0, 2, 0, 0, 0]);
+        card[0x158..0x160].copy_from_slice(&[3, 0, 0, 0, 8, 0, 0, 0]);
+        card[0x300..0x304].copy_from_slice(b"NCCH");
+        card[0x38F] = 0x04;
+        let (input, output) = (dir.join("in.3ds"), dir.join("out.3ds"));
+        std::fs::write(&input, &card).unwrap();
+        decrypt(&input, &output, None).unwrap();
+        let out = std::fs::read(&output).unwrap();
+        assert_eq!((out.len(), &out[0x158..0x160]), (0x600, &[0u8; 8][..]));
+        card[0x124] = 9;
+        std::fs::write(&input, &card).unwrap();
+        assert!(decrypt(&input, &output, None).unwrap_err().contains("cut short"));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 
     /// FIPS-197's AES-128 example, encrypting through CTR's counter block and
     /// decrypting through CBC.

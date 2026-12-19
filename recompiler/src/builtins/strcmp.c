@@ -6,7 +6,8 @@
 #include "overrides.h"
 
 /* rvct's strcmp done natively, a word at a time when both strings are
-   aligned, with the same odd result and the registers it leaves */
+   aligned, with the same odd result and the registers it leaves, and with
+   mov pc, lr for its returns an older rvct's */
 RECOMP_OVERRIDE(ADDRESS) {
     uint32_t a = ctx->r[0], b = ctx->r[1], x, y;
     if ((a | b) & 3) {

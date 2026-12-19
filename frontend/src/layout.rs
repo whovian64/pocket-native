@@ -6,7 +6,7 @@ use std::sync::Arc;
 
 use crate::font::{rgba, Canvas, Font};
 use crate::input;
-use crate::settings::{Aspect, Corner, Layout, Settings, Spot, Stretch};
+use crate::settings::{Aspect, Corner, Layout, Settings, Spot, Stretch, Widescreen};
 use zakuro_gpu::Look;
 
 /// whether a gamepad has been used, which hides the touch controls.
@@ -31,7 +31,46 @@ pub fn shown(settings: &crate::settings::Settings) -> [Option<[i32; 4]>; 2] {
     let (shown, look) = places(settings, zakuro_gpu::layout_size());
     // once, the panel's thread reads it at any time
     zakuro_gpu::set_look(look);
+    zakuro_gpu::set_wide(match shown[0] {
+        Some([_, _, width, height]) if widescreen(settings) && width * 3 > height * 5 => ((5 * height) as f32 / (3 * width) as f32, 1.0),
+        Some([_, _, width, height]) if widescreen(settings) && width * 3 < height * 5 && settings.aspect != Aspect::Crop => (1.0, (3 * width) as f32 / (5 * height) as f32),
+        _ => (1.0, 1.0),
+    });
     shown
+}
+
+/// a 2D game, which Auto leaves at 5:3.
+static FLAT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+pub fn set_flat(flat: bool) {
+    FLAT.store(flat, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// widescreen as the game started with it, which its programs were made
+/// for, and since then only turned off. Auto has it on a panel wider than
+/// 5:3, once there is one, for a game not 2D.
+fn widescreen(settings: &Settings) -> bool {
+    static STARTED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let (width, height) = zakuro_gpu::layout_size();
+    let on = match settings.widescreen {
+        Widescreen::Auto if !zakuro_gpu::laid_out() => return false,
+        Widescreen::Auto => width * 3 > height * 5 && !FLAT.load(std::sync::atomic::Ordering::Relaxed),
+        Widescreen::On => true,
+        Widescreen::Off => false,
+    };
+    *STARTED.get_or_init(|| on) && on
+}
+
+/// the aspect with widescreen where it would keep the 3DS's: 16:9, or 4:3
+/// on a display that shape, as the R36S's and each of the RG DS's.
+fn aspect(settings: &Settings) -> Aspect {
+    let (width, height) = zakuro_gpu::layout_size();
+    let height = if zakuro_gpu::stacked() { height / 2 } else { height };
+    match settings.aspect {
+        Aspect::Original | Aspect::Integer if widescreen(settings) && width >= height && width * 3 < height * 5 => Aspect::FourThree,
+        Aspect::Original | Aspect::Integer if widescreen(settings) => Aspect::SixteenNine,
+        aspect => aspect,
+    }
 }
 
 fn places(settings: &crate::settings::Settings, size: (u32, u32)) -> Places {
@@ -71,7 +110,7 @@ fn on_one(settings: &Settings, size: (u32, u32), controls: bool) -> Places {
         Layout::Overlay => overlaid(settings, room),
         Layout::Hybrid => hybrid(settings, room),
         Layout::Custom => return placed(&spots(settings, size), size),
-        layout => (areas(layout, settings.screens.swapped, settings.aspect, room), Look::default()),
+        layout => (areas(layout, settings.screens.swapped, aspect(settings), room), Look::default()),
     };
     if controls {
         let top = shown.iter().flatten().map(|area| area[1]).min().unwrap_or(0);
@@ -89,7 +128,7 @@ pub fn typing(settings: &crate::settings::Settings) -> [Option<[i32; 4]>; 2] {
         return shown;
     }
     zakuro_gpu::set_look(Look::default());
-    areas(Layout::TopOnly, true, settings.aspect, zakuro_gpu::layout_size())
+    areas(Layout::TopOnly, true, aspect(settings), zakuro_gpu::layout_size())
 }
 
 /// both panels of a dual-screen handheld as one window, stacked: a screen
@@ -97,7 +136,7 @@ pub fn typing(settings: &crate::settings::Settings) -> [Option<[i32; 4]>; 2] {
 /// aspect ratio gives it, or stretched over its half as the settings say.
 fn stacked(settings: &crate::settings::Settings, (width, height): (u32, u32)) -> [Option<[i32; 4]>; 2] {
     let (width, half) = (width as i32, height as i32 / 2);
-    let aspect = settings.aspect;
+    let aspect = aspect(settings);
     // a whole number of the panel's pixels to each of the screen's
     let pixels = zakuro_gpu::layout_scale();
     let place = |screen: [f32; 2], top: bool, stretched: bool| {
@@ -175,7 +214,7 @@ pub fn areas(layout: Layout, swapped: bool, aspect: Aspect, (width, height): (u3
 /// the big screen as big as fits, the small one in a corner of the display,
 /// the big one over on the other side, where it covers the least of it.
 fn overlaid(settings: &Settings, room: (u32, u32)) -> Places {
-    let mut shown = areas(Layout::TopOnly, settings.screens.swapped, settings.aspect, room);
+    let mut shown = areas(Layout::TopOnly, settings.screens.swapped, aspect(settings), room);
     let (big, small) = if settings.screens.swapped { (1, 0) } else { (0, 1) };
     let shape = if small == 0 { TOP[0] / TOP[1] } else { BOTTOM[0] / BOTTOM[1] };
     let (width, height) = (room.0 as i32, room.1 as i32);
@@ -192,7 +231,7 @@ fn overlaid(settings: &Settings, room: (u32, u32)) -> Places {
 
 /// the big screen, and beside it both at half its size, one over the other.
 fn hybrid(settings: &Settings, (width, height): (u32, u32)) -> Places {
-    let top = [TOP[1] * settings.aspect.ratio(), TOP[1]];
+    let top = [TOP[1] * aspect(settings).ratio(), TOP[1]];
     let (first, second) = if settings.screens.swapped { (BOTTOM, top) } else { (top, BOTTOM) };
     let column = first[0].max(second[0]) / 2.0;
     let scale = (width as f32 / (first[0] + column)).min(height as f32 / first[1]);
@@ -436,6 +475,8 @@ mod tests {
         let rg_ds = (640, 960);
         let mut settings = Settings::default();
         assert_eq!(stacked(&settings, rg_ds), [Some([0, 48, 640, 384]), Some([0, 480, 640, 480])]);
+        // the RG DS Plus's 1024x768 panels
+        assert_eq!(stacked(&settings, (1024, 1536)), [Some([0, 77, 1024, 614]), Some([0, 768, 1024, 768])]);
         settings.screens.swapped = true;
         assert_eq!(stacked(&settings, rg_ds), [Some([0, 528, 640, 384]), Some([0, 0, 640, 480])]);
         settings.screens.swapped = false;
@@ -464,5 +505,12 @@ mod tests {
         assert_eq!(with(&mut settings, Aspect::Integer), [Some([120, 120, 400, 240]), Some([0, 480, 640, 480])]);
         assert_eq!(with(&mut settings, Aspect::Stretch), [Some([0, 0, 640, 480]), Some([0, 480, 640, 480])]);
         assert_eq!(Aspect::Crop.crop(), 0.1);
+    }
+
+    #[test]
+    fn widescreen_fills_a_4_3_panel_taller() {
+        let mut settings = crate::settings::Settings::default();
+        settings.widescreen = Widescreen::On;
+        assert_eq!(stacked(&settings, (640, 960))[0], Some([0, 0, 640, 480]));
     }
 }

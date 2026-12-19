@@ -14,11 +14,15 @@ zakuro-fs.workspace = true
 zakuro-gpu = { workspace = true, features = ["gles"] }
 rayon.workspace = true
 log.workspace = true
+serde.workspace = true
+serde_json = "1"
+flate2 = "1.1.10"
 thiserror.workspace = true
 bitflags.workspace = true
 recomp-abi.workspace = true
 libc = "0.2"
 rustc-hash = "1.1"
+aes = "0.8"
 
 [dev-dependencies]
 libloading = "0.8"

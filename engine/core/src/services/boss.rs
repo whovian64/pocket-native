@@ -5,6 +5,8 @@
 //! from it. New Super Mario Bros. 2 unregisters its task on starting with a
 //! save and stops when that fails.
 
+use serde::{Deserialize, Serialize};
+
 use crate::kernel::ipc::{CommandBuffer, Descriptor, Header};
 use crate::kernel::object::{KObject, ObjectId};
 use crate::kernel::sync::{Event, ResetType};
@@ -20,7 +22,7 @@ const TOTAL_TASKS: u32 = 0x35;
 const TASK_ID_LIST: u32 = 0x36;
 const TASK_ID_SIZE: usize = 8;
 
-#[derive(Default)]
+#[derive(Default, Serialize, Deserialize)]
 pub struct BossState {
     /// whether the player turned the title's SpotPass off.
     optout: u32,

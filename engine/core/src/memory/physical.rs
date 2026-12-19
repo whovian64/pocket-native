@@ -1,9 +1,11 @@
 //! physical memory and the FCRAM page allocator.
 
+use serde::{Deserialize, Serialize};
+
 use zakuro_common::memory_map::*;
 
 /// which of the kernel's three FCRAM regions an allocation comes from.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum MemoryRegion {
     Application,
     System,
@@ -11,7 +13,7 @@ pub enum MemoryRegion {
 }
 
 /// a contiguous run of physical pages.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PhysicalBlock {
     pub addr: u32,
     pub size: u32,
@@ -293,6 +295,43 @@ impl PhysicalMemory {
 
     fn fill(&mut self, paddr: u32, size: u32) -> bool {
         self.host_slice_mut(paddr, size).map(|slice| slice.fill(0)).is_some()
+    }
+
+    /// the physical address a host pointer into one of the memories is at.
+    pub fn paddr_of(&self, ptr: *const u8) -> Option<u32> {
+        [(FCRAM_PADDR, &self.fcram), (VRAM_PADDR, &self.vram), (DSP_RAM_PADDR, &self.dsp_ram), (AXI_WRAM_PADDR, &self.axi_wram)]
+            .into_iter()
+            .find_map(|(paddr, store)| (ptr as usize).checked_sub(store.ptr as usize).filter(|&offset| offset < store.len).map(|offset| paddr + offset as u32))
+    }
+
+    /// the memories in the order a saved state keeps them, where each starts.
+    pub fn stores(&mut self) -> [(u32, &mut Store); 4] {
+        [(FCRAM_PADDR, &mut self.fcram), (VRAM_PADDR, &mut self.vram), (DSP_RAM_PADDR, &mut self.dsp_ram), (AXI_WRAM_PADDR, &mut self.axi_wram)]
+    }
+
+    /// the allocated FCRAM pages as runs, the first and how many, and the
+    /// regions, for a saved state.
+    pub(crate) fn allocations(&self) -> (Vec<(u32, u32)>, [(u32, u32); 3]) {
+        let mut runs: Vec<(u32, u32)> = Vec::new();
+        for (page, _) in self.allocated.iter().enumerate().filter(|(_, &allocated)| allocated) {
+            match runs.last_mut() {
+                Some((first, count)) if *first + *count == page as u32 => *count += 1,
+                _ => runs.push((page as u32, 1)),
+            }
+        }
+        (runs, self.regions)
+    }
+
+    /// what allocations gave, false when the regions are not these.
+    pub(crate) fn set_allocations(&mut self, runs: &[(u32, u32)], regions: [(u32, u32); 3]) -> bool {
+        if regions != self.regions || runs.iter().any(|&(first, count)| first as usize + count as usize > self.allocated.len()) {
+            return false;
+        }
+        self.allocated.fill(false);
+        for &(first, count) in runs {
+            self.allocated[first as usize..(first + count) as usize].fill(true);
+        }
+        true
     }
 
 }

@@ -1,5 +1,7 @@
 //! VFPv2 floating point.
 
+use serde::{Deserialize, Serialize};
+
 use zakuro_common::bits::{bit, bits};
 
 use crate::{Bus, Cpu, Exit};
@@ -11,7 +13,7 @@ const FPSCR_FZ: u32 = 1 << 24;
 /// default NaN mode.
 const FPSCR_DN: u32 = 1 << 25;
 
-#[derive(Clone)]
+#[derive(Clone, Serialize, Deserialize)]
 pub struct Vfp {
     /// s0..s31 as raw bits. dN occupies s(2N) (low word) and s(2N+1).
     pub regs: [u32; 32],

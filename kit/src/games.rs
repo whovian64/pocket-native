@@ -4,6 +4,7 @@
 
 use std::path::{Path, PathBuf};
 
+use zakuro_fs::extras::Extra;
 use zakuro_fs::{Cia, ExeFs, NcchHeader, RomImage};
 
 /// the files the build takes.
@@ -21,6 +22,8 @@ pub struct Game {
     /// 48x48 RGBA, from a decrypted game's icon data.
     pub icon: Option<Vec<u8>>,
     pub selected: bool,
+    /// its updates and mods found beside it, each ticked or not.
+    pub extras: Vec<(Extra, bool)>,
 }
 
 pub fn is_game(path: &Path) -> bool {
@@ -58,7 +61,7 @@ pub fn detect(path: &Path, kit: &Path, list: &[(String, String)]) -> Game {
         .or_else(|| smdh.as_ref().map(|(name, _)| name.clone()))
         .unwrap_or_else(|| path.file_stem().map_or_else(String::new, |s| s.to_string_lossy().into_owned()));
     let status = status_of(&name, list);
-    Game { path: path.to_path_buf(), id, name, size, status, encrypted, icon: smdh.map(|(_, icon)| icon), selected: true }
+    Game { path: path.to_path_buf(), id, name, size, status, encrypted, icon: smdh.map(|(_, icon)| icon), selected: true, extras: Vec::new() }
 }
 
 /// the title id and the executable's header with where it starts, for a

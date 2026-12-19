@@ -1,5 +1,7 @@
 //! PICA200 GPU emulation.
 
+use serde::{Deserialize, Serialize};
+
 mod overlay;
 pub mod blend;
 pub mod fog;
@@ -9,6 +11,7 @@ pub mod pack;
 pub mod preset;
 pub mod journal;
 pub mod lighting;
+mod mid;
 pub mod raster;
 pub mod registers;
 pub mod renderer;
@@ -20,8 +23,78 @@ use format::ColorFormat;
 use registers::*;
 pub use overlay::{fitted, Overlay, OverlayMesh, OverlayTexture, OverlayVertex};
 pub use renderer::{DrawCall, Renderer, SoftwareRenderer};
+/// draw a quarter step under the set resolution, the GPU falling behind.
+static SMALLER: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+pub fn smaller(smaller: bool) {
+    SMALLER.store(smaller, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// how much narrower the top screen's 3D is drawn, for a screen shown wider
+/// than 5:3 to show more at its sides, 1 as the game draws it; and how much
+/// lower, for one shown taller to show more above and below.
+static WIDE: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0x3F80_0000);
+static TALL: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0x3F80_0000);
+
+/// the programs made from then on widen, those made before only once the
+/// game starts again.
+pub fn set_wide((wide, tall): (f32, f32)) {
+    if wide < 1.0 || tall < 1.0 {
+        may_widen();
+    }
+    WIDE.store(wide.to_bits(), std::sync::atomic::Ordering::Relaxed);
+    TALL.store(tall.to_bits(), std::sync::atomic::Ordering::Relaxed);
+}
+
+/// the programs made from now on able to widen, before the panel says how
+/// much, for those the start prepares.
+pub fn may_widen() {
+    #[cfg(feature = "gles")]
+    shader::glsl::WIDE.store(true, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// whether the game drew in perspective where widescreen widens yet, 3D.
+static PERSPECTIVE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+pub fn drew_in_perspective() -> bool {
+    PERSPECTIVE.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+pub(crate) fn saw_perspective() {
+    if !PERSPECTIVE.swap(true, std::sync::atomic::Ordering::Relaxed) {
+        log::info!("the game draws in perspective, widescreen widens it");
+    }
+}
+
+/// what a draw's clip x and y are multiplied by when its vertex is in
+/// perspective, w not 1: the long side of a viewport the top screen's shape,
+/// (0, 0) for none.
+pub(crate) fn widened(width: f32, height: f32) -> (f32, f32) {
+    let (wide, tall) = (f32::from_bits(WIDE.load(std::sync::atomic::Ordering::Relaxed)), f32::from_bits(TALL.load(std::sync::atomic::Ordering::Relaxed)));
+    match top_shaped(width, height) {
+        _ if wide >= 1.0 && tall >= 1.0 => (0.0, 0.0),
+        Some(true) => (tall, wide),
+        Some(false) => (wide, tall),
+        None => (0.0, 0.0),
+    }
+}
+
+/// whether a viewport has the top screen's shape, at its size or twice it
+/// one way, as Ocarina of Time 3D and Smash draw for smoother edges and halve
+/// after: its long side the height, or the width.
+pub(crate) fn top_shaped(width: f32, height: f32) -> Option<bool> {
+    let shaped = |long: f32, short: f32| [(1.0, 1.0), (2.0, 1.0), (1.0, 2.0)].iter().any(|(times_long, times_short)| (long / times_long * 3.0 - short / times_short * 5.0).abs() < 1.0);
+    if shaped(height, width) {
+        Some(true)
+    } else if shaped(width, height) {
+        Some(false)
+    } else {
+        None
+    }
+}
+
 #[cfg(feature = "gles")]
-pub use raster::gles::{set_filter, set_filter_failed, filter_failed, set_look, Look, clipboard, compiling, compiling_stand_ins, preparing, skip_preparing, waited_draws, layout_scale, layout_size, note_compiler_crash, panel_timing, paste, second_window, set_drops, set_second_shows_top, set_second_stretched, set_second_window, set_stacked, set_top_crop, set_typing, set_window, stacked, typed, vulkan_note, vulkan_usable, adreno, choose_vulkan, shown, Typed, VULKAN_BUILT, ask_frame_rate, asked_frame_rate, refresh_rate, set_refresh_rate};
+pub use raster::gles::{set_filter, set_filter_failed, filter_failed, set_look, Look, clipboard, compiling, compiling_stand_ins, preparing, skip_preparing, waited_draws, laid_out, layout_scale, layout_size, note_compiler_crash, panel_timing, paste, second_window, set_drops, set_second_shows_top, set_second_stretched, set_second_window, set_stacked, set_top_crop, set_typing, set_window, stacked, typed, vulkan_note, vulkan_usable, adreno, choose_vulkan, shown, Typed, VULKAN_BUILT, ask_frame_rate, asked_frame_rate, refresh_rate, set_refresh_rate};
 
 /// when a present goes up, for the top screen's pictures between its last
 /// two: the game's frame it goes up in, with the fraction of that frame
@@ -75,7 +148,7 @@ type Span = (u32, u32);
 /// the buffers the pair was first found drawing into, and the other eye's
 /// take a copy of those before anything else touches them. Metroid: Samus
 /// Returns draws its whole scene so.
-#[derive(Default)]
+#[derive(Default, Clone, Serialize, Deserialize)]
 struct Twins {
     /// buffers filled since anything drew into them, with the value.
     fresh: Vec<(Span, u32)>,
@@ -90,6 +163,7 @@ struct Twins {
     off: bool,
     seen: bool,
     /// twin_ahead's lists, kept from draw to draw rather than made for each
+    #[serde(skip)]
     scratch: (Vec<(usize, u32)>, Vec<u32>, Vec<u16>),
 }
 
@@ -102,7 +176,7 @@ fn overlap(a: Span, b: Span) -> bool {
 /// stereo), at most what a replay of what they drew could spare: the data
 /// the words point to isn't looked at. the lists a picture starts with in
 /// the same order as one of those are what a replay could put back whole.
-#[derive(Default)]
+#[derive(Default, Clone)]
 struct ListStats {
     last: [Vec<u64>; 2],
     now: Vec<u64>,
@@ -116,7 +190,7 @@ fn fold(hash: u64, words: &[u32]) -> u64 {
 }
 
 /// what one LCD controller holds.
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize)]
 pub struct FramebufferConfig {
     pub address_a_left: u32,
     pub address_a_right: u32,
@@ -161,7 +235,7 @@ impl FramebufferConfig {
 
 /// vertices a title sends one attribute at a time, by selecting fixed attribute
 /// 15 and writing to the fixed attribute data registers.
-#[derive(Default)]
+#[derive(Default, Clone, Serialize, Deserialize)]
 struct Immediate {
     /// the vertex being assembled.
     attributes: [shader::Vec4; 16],
@@ -285,6 +359,7 @@ fn turned_off(speedup: u32) -> bool {
     off & speedup != 0
 }
 
+#[derive(Serialize, Deserialize)]
 pub struct Gpu {
     /// external registers, 0x1EF00000 upwards, indexed by word.
     pub external: Box<[u32]>,
@@ -304,6 +379,7 @@ pub struct Gpu {
     /// where a command list asked execution to continue, as (physical
     /// address, size in bytes), taken once the current command finishes.
     pending_jump: Option<(u32, u32)>,
+    #[serde(skip)]
     list: Vec<u32>,
 
     /// one config per screen, index 0 is the top screen, 1 the bottom.
@@ -322,6 +398,7 @@ pub struct Gpu {
     /// through, the pictures of the title's that are shown.
     pub top_pictures: u64,
 
+    #[serde(skip)]
     list_stats: Option<Box<ListStats>>,
     /// counters for the diagnostics overlay.
     pub command_lists: u64,
@@ -346,6 +423,7 @@ pub struct Gpu {
     /// draw call with a degenerate vertex count still counts as a call.
     pub vertices_drawn: u64,
     /// host time spent running command lists and display transfers.
+    #[serde(skip)]
     pub busy: std::time::Duration,
     /// skips the next frames the title draws while set, their draws and the
     /// display transfers that would show them, for a frontend that cannot
@@ -371,6 +449,8 @@ pub struct Gpu {
     /// hash to, and the last two bottom pictures', which tell a bottom
     /// screen standing still, and how many were skipped since one was drawn.
     picture_hash: u64,
+    /// lists of a picture drawing the top screen left out of its hash
+    unhashed: bool,
     bottom_hashes: [u64; 2],
     /// the hash at the last bottom picture's first draw, its first command
     /// list read whole by then.
@@ -433,6 +513,7 @@ pub struct Gpu {
     /// the host's GPU showing the screens on the panel while the software
     /// rasterizer draws them.
     #[cfg(feature = "gles")]
+    #[serde(skip)]
     panel: Option<raster::HostRenderer>,
     /// the transfer count when the frontend last skipped a picture, behind
     /// real time.
@@ -442,6 +523,9 @@ pub struct Gpu {
     bottom_shown: Option<u32>,
     /// bottom pictures drawn.
     pub bottom_pictures: u64,
+    /// geometry interpolation, while the panel interpolates
+    #[serde(skip)]
+    mid: Option<Box<mid::Mid>>,
     /// decoded textures and the lighting tables, kept across draws.
     resources: raster::Resources,
 }
@@ -495,6 +579,7 @@ impl Gpu {
             skipping: false,
             drawing: false,
             picture_hash: 0,
+            unhashed: false,
             bottom_hashes: [0, 1],
             bottom_first: 0,
             bottom_skipped: 0,
@@ -526,6 +611,7 @@ impl Gpu {
             skipped_at: 0,
             bottom_shown: None,
             bottom_pictures: 0,
+            mid: None,
             busy: std::time::Duration::ZERO,
             resources: raster::Resources::default(),
         }
@@ -646,6 +732,7 @@ impl Gpu {
         value: u32,
         width: u32,
     ) {
+        self.mid_record(mid::Op::Fill(start, end, value, width));
         if end <= start {
             return;
         }
@@ -768,6 +855,10 @@ impl Gpu {
             }
         }
         let shown_on = reached.map(|(screen, _)| screen);
+        let mid_top = shown_on == Some(0) && !right_only && self.mid.as_ref().is_some_and(|mid| !mid.replaying);
+        if shown_on != Some(0) || right_only {
+            self.mid_record(mid::Op::Transfer(input_paddr, output_paddr, input_dimensions, output_dimensions, flags));
+        }
         let screen = shown_on.is_some();
         // the draws name their color buffers by physical address, which
         // translate takes where transfers name them
@@ -821,7 +912,9 @@ impl Gpu {
             }
         }
         if fast() && shown_on == Some(1) {
-            self.bottom_hashes = [self.picture_hash, self.bottom_hashes[0]];
+            // one partly hashed matches none
+            let hash = if self.unhashed { !self.bottom_hashes[0] } else { self.picture_hash };
+            self.bottom_hashes = [hash, self.bottom_hashes[0]];
             if self.skipping {
                 self.bottom_skipped += 1;
             } else {
@@ -830,8 +923,13 @@ impl Gpu {
                 self.bottom_pictures += 1;
             }
         }
-        self.picture_hash = 0;
+        (self.picture_hash, self.unhashed) = (0, false);
         if right_only || self.skipping && (screen || from_skipped) {
+            if mid_top {
+                if let Some(mid) = self.mid.as_mut() {
+                    mid.next();
+                }
+            }
             self.transfers += 1;
             return;
         }
@@ -892,7 +990,7 @@ impl Gpu {
 
         // what the host GPU drew it transfers itself, keeping the output
         #[cfg(feature = "gles")]
-        if let Some(hardware) = self.resources.hardware.as_mut() {
+        if self.resources.hardware.is_some() {
             let transfer = raster::host::Transfer {
                 input: input_base,
                 output: output_base,
@@ -909,8 +1007,13 @@ impl Gpu {
                 output_format,
                 column: 0,
             };
+            let halfway = mid_top && self.mid_replay(memory, &transfer);
+            let Some(hardware) = self.resources.hardware.as_mut() else { return };
             match hardware.display_transfer(memory, &transfer) {
                 Ok(true) => {
+                    if halfway {
+                        hardware.tag_mid(transfer.output);
+                    }
                     self.transfers += 1;
                     return;
                 }
@@ -1037,6 +1140,7 @@ impl Gpu {
         input_gap: u32,
         output_gap: u32,
     ) {
+        self.mid_record(mid::Op::Copy(input_paddr, output_paddr, size, input_gap, output_gap));
         self.twins_settle();
         let input_width = (input_gap & 0xFFFF) * 16;
         let input_skip = (input_gap >> 16) * 16;
@@ -1071,36 +1175,76 @@ impl Gpu {
             "texture copy: 0x{input_paddr:08X} -> 0x{output_paddr:08X} size 0x{size:X}"
         );
 
-        let (mut src, mut dst) = (input, output);
+        copy_lines(memory, input, output, size, (input_width, input_skip), (output_width, output_skip));
+        self.transfers += 1;
+    }
 
-        // a zero width means one contiguous run.
-        if input_width == 0 || output_width == 0 {
-            let mut buffer = vec![0u8; size as usize];
-            memory.read(src, &mut buffer);
-            memory.write(dst, &buffer);
-            self.transfers += 1;
+    fn mid_record(&mut self, op: mid::Op) {
+        if self.mid.as_ref().is_none_or(|mid| mid.replaying) {
             return;
         }
-
-        // one run of bytes, each side's lines ending where its own width
-        // says: MK7 copies lines of 4 KiB into one line of 128 KiB
-        let (mut remaining, mut input_left, mut output_left) = (size, input_width, output_width);
-        let mut buffer = Vec::new();
-        while remaining > 0 {
-            let step = remaining.min(input_left).min(output_left);
-            buffer.resize(step as usize, 0);
-            memory.read(src, &mut buffer);
-            memory.write(dst, &buffer);
-            (src, dst, remaining) = (src + step, dst + step, remaining - step);
-            (input_left, output_left) = (input_left - step, output_left - step);
-            if input_left == 0 {
-                (src, input_left) = (src + input_skip, input_width);
-            }
-            if output_left == 0 {
-                (dst, output_left) = (dst + output_skip, output_width);
+        if self.mid.as_ref().is_some_and(|mid| mid.start.is_none()) {
+            let book = Box::new(self.book());
+            if let Some(mid) = self.mid.as_mut() {
+                mid.start = Some(book);
             }
         }
-        self.transfers += 1;
+        if let Some(mid) = self.mid.as_mut() {
+            mid.ops.push(op);
+        }
+    }
+
+    fn mid_run<M: GpuMemory>(&mut self, memory: &mut M, ops: &[mid::Op]) {
+        let mut renderer = SoftwareRenderer::default();
+        for op in ops {
+            match op {
+                mid::Op::List(paddr, size, words) => {
+                    if let Some(mid) = self.mid.as_mut() {
+                        mid.words = Some(words.clone());
+                    }
+                    self.process_command_list(memory, &mut renderer, *paddr, *size);
+                }
+                &mid::Op::Fill(start, end, value, width) => self.memory_fill(memory, start, end, value, width),
+                &mid::Op::Copy(input, output, size, input_gap, output_gap) => self.texture_copy(memory, input, output, size, input_gap, output_gap),
+                &mid::Op::Transfer(input, output, input_dims, output_dims, flags) => self.display_transfer(memory, input, output, input_dims, output_dims, flags),
+            }
+        }
+    }
+
+    /// the top picture's work again, blended halfway to the picture before and kept as the picture between, then
+    /// as it is so the title's buffers hold it, whether there is a picture between
+    #[cfg(feature = "gles")]
+    fn mid_replay<M: GpuMemory>(&mut self, memory: &mut M, transfer: &raster::host::Transfer) -> bool {
+        let Some(mut mid) = self.mid.take() else { return false };
+        let worth = mid.worth();
+        let ops = std::mem::take(&mut mid.ops);
+        let start = mid.start.take();
+        self.mid = Some(mid);
+        if let (true, Some(start)) = (worth, start) {
+            static SAID: std::sync::Once = std::sync::Once::new();
+            SAID.call_once(|| log::info!("switch: frame interpolation draws the pictures between from the geometry"));
+            let end = self.book();
+            for blend in [true, false] {
+                if let Some(mid) = self.mid.as_mut() {
+                    mid.blend(blend);
+                }
+                self.rebook(&start);
+                self.mid_run(memory, &ops);
+                if blend {
+                    if let Some(hardware) = self.resources.hardware.as_mut() {
+                        let _ = hardware.display_transfer(memory, transfer);
+                        if let Err(error) = hardware.keep_mid(transfer.output) {
+                            log::warn!("no picture between, {error}");
+                        }
+                    }
+                }
+            }
+            self.rebook(&end);
+        }
+        if let Some(mid) = self.mid.as_mut() {
+            mid.next();
+        }
+        worth
     }
 
     // -- command lists ------------------------------------------------------
@@ -1114,6 +1258,17 @@ impl Gpu {
         paddr: u32,
         size: u32,
     ) {
+        if self.mid.as_ref().is_some_and(|mid| !mid.replaying) {
+            let mut words = Vec::new();
+            read_command_buffer(memory, paddr, size, &mut words);
+            self.mid_record(mid::Op::List(paddr, size, words));
+        }
+        #[cfg(feature = "gles")]
+        if let Some(hardware) = self.resources.hardware.as_mut() {
+            if let Err(error) = hardware.follow_scale(memory) {
+                log::error!("could not change the resolution, {error}");
+            }
+        }
         let start = std::time::Instant::now();
         self.resources.textures.begin_list();
         self.run_command_list(memory, renderer, paddr, size);
@@ -1165,6 +1320,20 @@ impl Gpu {
     /// over them, the top screen filtered when smooth and, when interpolated,
     /// blended between its last two as the present's time says.
     pub fn present_panel(&mut self, shown: [Option<(PanelImage, [i32; 4])>; 2], cursor: Option<(i32, i32)>, overlays: Vec<std::sync::Arc<Overlay>>, smooth: bool, interpolate: Option<Timing>, frames: u32) {
+        #[cfg(feature = "gles")]
+        {
+            // the geometry drawn twice more a picture costs more than the frames it fills, so only when asked for
+            static GEOMETRY: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+            let geometry = *GEOMETRY.get_or_init(|| switch("ZAKURO_GEOMETRY_BETWEEN", "frame interpolation may draw the pictures between from the geometry"));
+            match self.mid.as_mut() {
+                _ if interpolate.is_some() && self.resources.hardware.as_ref().is_some_and(|hardware| hardware.keeps_mid()) && geometry => {
+                    let mid = self.mid.get_or_insert_with(Default::default);
+                    (mid.idle, mid.presents) = (0, mid.presents + 1);
+                }
+                Some(mid) if mid.idle < 120 => mid.idle += 1,
+                _ => self.mid = None,
+            }
+        }
         #[cfg(feature = "gles")]
         if let Some(hardware) = self.resources.hardware.as_mut().or(self.panel.as_mut()) {
             hardware.present(shown, cursor, overlays, smooth, interpolate, frames);
@@ -1257,6 +1426,46 @@ impl Gpu {
         let _ = (memory, flushed);
     }
 
+    /// writes back everything the host's GPU drew, so that memory holds
+    /// the pictures, as a saved state needs.
+    pub fn write_back_all<M: GpuMemory>(&mut self, memory: &mut M) {
+        #[cfg(feature = "gles")]
+        if let Some(hardware) = self.resources.hardware.as_mut() {
+            if let Err(error) = hardware.flush(memory) {
+                log::error!("the GPU could not write back its buffers, {error}");
+            }
+        }
+        #[cfg(not(feature = "gles"))]
+        let _ = memory;
+    }
+
+    /// takes the place of before, a loaded state's, keeping what is the
+    /// host's: its GPU, the panel, the texture pack.
+    pub fn take_host(&mut self, before: &mut Gpu) {
+        self.resources.take_host(&mut before.resources);
+        #[cfg(feature = "gles")]
+        {
+            self.panel = before.panel.take();
+        }
+        self.list_stats = before.list_stats.take();
+        self.busy = before.busy;
+    }
+
+    /// memory replaced whole, as by a loaded state: what the host's GPU
+    /// drew goes without being written back, and every write since any
+    /// stamp counts.
+    pub fn forget_memory<M: GpuMemory>(&mut self, memory: &mut M) {
+        #[cfg(feature = "gles")]
+        if let Some(hardware) = self.resources.hardware.as_mut() {
+            if let Err(error) = hardware.forget(memory) {
+                log::error!("the GPU could not let go of its buffers, {error}");
+            }
+        }
+        #[cfg(not(feature = "gles"))]
+        let _ = memory;
+        journal::forget();
+    }
+
     pub fn before_overwrite<M: GpuMemory>(&mut self, memory: &mut M, addr: u32, len: u32) {
         self.twins_touch((addr, len), None);
         #[cfg(feature = "gles")]
@@ -1277,7 +1486,10 @@ impl Gpu {
         size: u32,
     ) {
         let mut words = std::mem::take(&mut self.list);
-        read_command_buffer(memory, paddr, size, &mut words);
+        match self.mid.as_mut().and_then(|mid| mid.words.take()) {
+            Some(recorded) => words = recorded,
+            None => read_command_buffer(memory, paddr, size, &mut words),
+        }
         self.hash_words(&words);
         let (drawn, mut hash) = (self.draw_calls, self.list_stats.as_ref().map(|_| fold(0, &words)));
         // buffers jump into each other, and a buffer jumping to itself
@@ -1404,6 +1616,10 @@ impl Gpu {
         #[cfg(not(feature = "gles"))]
         let hardware = false;
         if !hardware || self.twins.off || !self.immediate.vertices.is_empty() {
+            return false;
+        }
+        if self.twins.pair.is_none() && self.twins.fresh.is_empty() {
+            self.twins.behind = false;
             return false;
         }
         let here = self.draw_buffers(memory);
@@ -1591,6 +1807,11 @@ impl Gpu {
         if !fast() || !self.skip_bottom || self.both_screens {
             return;
         }
+        // a top screen picture's hash goes unused
+        if self.drawing && self.screens_drawn == 2 {
+            self.unhashed = true;
+            return;
+        }
         // two words a step
         let step = |hash: u64, word: u64| (hash.rotate_left(5) ^ word).wrapping_mul(0x517c_c1b7_2722_0a95);
         let (blocks, rest) = words.as_chunks::<8>();
@@ -1645,6 +1866,8 @@ impl Gpu {
         }
         if self.right_eye_seen < 60 {
             self.right_eye_short += 1;
+        } else {
+            self.right_eye_short = 0;
         }
         if self.right_eye_short < 3 {
             log::info!("right eye skipping paused after {} pictures, {why}", self.right_eye_seen);
@@ -1774,6 +1997,11 @@ impl Gpu {
             registers: &self.internal,
         });
         self.prepare_shaders();
+        let blended = match self.mid.as_mut() {
+            Some(mid) => mid.uniforms(raster::draw_key(&self.internal, &self.vertex_shader, indexed), &self.vertex_shader.float_uniforms),
+            None => None,
+        };
+        let own = blended.map(|blended| std::mem::replace(&mut self.vertex_shader.float_uniforms, blended));
         let vertices = raster::draw(
             &self.internal,
             &self.vertex_shader,
@@ -1783,6 +2011,9 @@ impl Gpu {
             &mut self.resources,
             indexed,
         );
+        if let Some(own) = own {
+            self.vertex_shader.float_uniforms = own;
+        }
         self.vertices_drawn += vertices as u64;
     }
 
@@ -2390,5 +2621,53 @@ mod tests {
         }
         assert!(!gpu.right_eye_wrong, "nothing was skipped while paused");
         assert_eq!(gpu.right_eye_short, 0);
+    }
+
+    #[test]
+    fn a_long_right_eye_run_clears_earlier_short_misses() {
+        let mut gpu = Gpu::new();
+        for _ in 0..2 {
+            gpu.right_eye_seen = 5;
+            gpu.right_eye_off("a short run broke");
+        }
+        assert!(!gpu.right_eye_wrong);
+        // a normal scene runs cleanly, resetting the consecutive short-miss count
+        gpu.right_eye_seen = 200;
+        gpu.right_eye_off("scene transition after a long run");
+        assert!(!gpu.right_eye_wrong);
+        // another brief transition later must not trip the permanent cutoff
+        for _ in 0..2 {
+            gpu.right_eye_seen = 5;
+            gpu.right_eye_off("save screen transition");
+        }
+        assert!(!gpu.right_eye_wrong, "short misses separated by a long run only pause skipping");
+    }
+}
+
+/// TextureCopy's bytes, each side's lines (bytes, skip) ending where its own
+/// width says: MK7 copies lines of 4 KiB into one line of 128 KiB. a zero
+/// width means one contiguous run.
+pub(crate) fn copy_lines<M: GpuMemory>(memory: &mut M, mut src: u32, mut dst: u32, size: u32, (input_width, input_skip): (u32, u32), (output_width, output_skip): (u32, u32)) {
+    if input_width == 0 || output_width == 0 {
+        let mut buffer = vec![0u8; size as usize];
+        memory.read(src, &mut buffer);
+        memory.write(dst, &buffer);
+        return;
+    }
+    let (mut remaining, mut input_left, mut output_left) = (size, input_width, output_width);
+    let mut buffer = Vec::new();
+    while remaining > 0 {
+        let step = remaining.min(input_left).min(output_left);
+        buffer.resize(step as usize, 0);
+        memory.read(src, &mut buffer);
+        memory.write(dst, &buffer);
+        (src, dst, remaining) = (src + step, dst + step, remaining - step);
+        (input_left, output_left) = (input_left - step, output_left - step);
+        if input_left == 0 {
+            (src, input_left) = (src + input_skip, input_width);
+        }
+        if output_left == 0 {
+            (dst, output_left) = (dst + output_skip, output_width);
+        }
     }
 }

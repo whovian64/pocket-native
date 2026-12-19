@@ -1,9 +1,15 @@
+/* words: E92D41F0 E5914004 E0245864 E3C558FF E1A04464 E0244425 E1A02004 E2811010 E3A05000 E3A0EA01
+   E24EE001 E1B050A5 1A000001 E4D16001 E3A05080 E1160005 1A000011 E4D13001 E4D17001 E0873403
+   E1B07623 E003300E E2833001 E2877002 1A000001 E4D17001 E2877012 E0444007 E750C003 E2577001
+   E4C0C001 1AFFFFFB E3540000 1AFFFFE8 EA000003 E4D1C001 E2544001 E4C0C001 1AFFFFE3 E8BD41F0
+   E1A00002 E12FFF1E */
 #include "overrides.h"
 
-/* the game's Yaz0 decompressor, (destination, source), the size it wrote
-   back in r0 and r2, done natively: the hottest function of the game thread in a race.
+/* a Yaz0 decompressor, (destination, source), the size it wrote back in
+   r0 and r2, done natively: Mario Kart 7's and Super Mario 3D Land's, and
+   with a rev for the size A Link Between Worlds'.
    the registers it leaves are the original's, r1 past the source */
-RECOMP_OVERRIDE(0x00115E88) {
+RECOMP_OVERRIDE(ADDRESS) {
 #ifdef RECOMP_FASTMEM
     uint8_t *const view = RECOMP_VIEW(ctx);
 #define READ(address) view[(uint32_t)(address)]

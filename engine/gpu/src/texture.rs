@@ -182,12 +182,29 @@ pub fn pack_texels(data: &[u8], format: TextureFormat, width: u32, height: u32) 
 /// every texel as straight RGBA8, row by row, what sample_texel reads at
 /// each, worked out tile by tile and an ETC1 block's colors once a block.
 pub fn decode_texels(data: &[u8], format: TextureFormat, width: u32, height: u32) -> Vec<[u8; 4]> {
-    if !width.is_multiple_of(8) || !height.is_multiple_of(8) {
-        return (0..height).flat_map(|y| (0..width).map(move |x| sample_texel(data, format, width, x, y))).collect();
-    }
     let mut out = vec![[0u8; 4]; (width * height) as usize];
-    let tiles_across = width / 8;
+    decode_texels_into(data, format, width, height, &mut out);
+    out
+}
+
+/// decode_texels into out, width times height texels long.
+pub fn decode_texels_into(data: &[u8], format: TextureFormat, width: u32, height: u32, out: &mut [[u8; 4]]) {
+    if !width.is_multiple_of(8) || !height.is_multiple_of(8) {
+        for (at, texel) in out.iter_mut().enumerate() {
+            *texel = sample_texel(data, format, width, at as u32 % width, at as u32 / width);
+        }
+        return;
+    }
     let bits = format.bits_per_pixel();
+    match format {
+        TextureFormat::Etc1 | TextureFormat::Etc1A4 => {}
+        TextureFormat::Rgba8 => return decode_tiles::<4>(data, width, height, out, |b| decode_bytes(TextureFormat::Rgba8, b)),
+        TextureFormat::Rgb8 => return decode_tiles::<3>(data, width, height, out, |b| decode_bytes(TextureFormat::Rgb8, b)),
+        _ if bits == 16 => return decode_tiles::<2>(data, width, height, out, |b| decode_bytes(format, b)),
+        _ if bits == 8 => return decode_tiles::<1>(data, width, height, out, |b| decode_bytes(format, b)),
+        _ => {}
+    }
+    let tiles_across = width / 8;
     let etc1a4 = format == TextureFormat::Etc1A4;
     for tile in 0..tiles_across * (height / 8) {
         let (tile_x, tile_y) = (tile % tiles_across * 8, tile / tiles_across * 8);
@@ -213,19 +230,44 @@ pub fn decode_texels(data: &[u8], format: TextureFormat, width: u32, height: u32
                 for y in 0..8 {
                     for x in 0..8 {
                         let texel = (tile * 64 + morton_interleave(x, y)) as usize;
-                        let decoded = if bits >= 8 {
-                            let bytes = (bits / 8) as usize;
-                            data.get(texel * bytes..(texel + 1) * bytes).map_or([0; 4], |b| decode_bytes(format, b))
-                        } else {
-                            data.get(texel / 2).map_or([0; 4], |&byte| decode_nibble(format, if texel.is_multiple_of(2) { byte & 0xF } else { byte >> 4 }))
-                        };
+                        let decoded = data.get(texel / 2).map_or([0; 4], |&byte| decode_nibble(format, if texel.is_multiple_of(2) { byte & 0xF } else { byte >> 4 }));
                         out[((tile_y + y) * width + tile_x + x) as usize] = decoded;
                     }
                 }
             }
         }
     }
-    out
+}
+
+/// a tiled texture of B bytes a texel decoded, a tile's bytes taken at once.
+fn decode_tiles<const B: usize>(data: &[u8], width: u32, height: u32, out: &mut [[u8; 4]], decode: impl Fn(&[u8]) -> [u8; 4]) {
+    // where each of a tile's 64 texels sits, in the order they're stored
+    const ORDER: [(u32, u32); 64] = {
+        let mut order = [(0, 0); 64];
+        let mut i = 0;
+        while i < 64 {
+            order[i] = ((i & 1 | (i >> 1) & 2 | (i >> 2) & 4) as u32, ((i >> 1) & 1 | (i >> 2) & 2 | (i >> 3) & 4) as u32);
+            i += 1;
+        }
+        order
+    };
+    let tiles_across = width / 8;
+    for tile in 0..(tiles_across * (height / 8)) as usize {
+        let (tile_x, tile_y) = (tile as u32 % tiles_across * 8, tile as u32 / tiles_across * 8);
+        let at = tile * 64 * B;
+        match data.get(at..at + 64 * B) {
+            Some(bytes) => {
+                for (b, &(x, y)) in bytes.chunks_exact(B).zip(&ORDER) {
+                    out[((tile_y + y) * width + tile_x + x) as usize] = decode(b);
+                }
+            }
+            None => {
+                for (i, &(x, y)) in ORDER.iter().enumerate() {
+                    out[((tile_y + y) * width + tile_x + x) as usize] = data.get(at + i * B..at + (i + 1) * B).map_or([0; 4], &decode);
+                }
+            }
+        }
+    }
 }
 
 pub fn sample_texel(data: &[u8], format: TextureFormat, width: u32, x: u32, y: u32) -> [u8; 4] {
@@ -267,6 +309,7 @@ fn sample_uncompressed(
     }
 }
 
+#[inline(always)]
 fn decode_bytes(format: TextureFormat, b: &[u8]) -> [u8; 4] {
     match format {
         // textures store components in the same reversed byte order the
@@ -313,6 +356,7 @@ fn decode_bytes(format: TextureFormat, b: &[u8]) -> [u8; 4] {
     }
 }
 
+#[inline(always)]
 fn decode_nibble(format: TextureFormat, nibble: u8) -> [u8; 4] {
     match format {
         TextureFormat::L4 => {

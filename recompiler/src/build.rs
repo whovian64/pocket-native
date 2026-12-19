@@ -32,11 +32,13 @@ pub struct Options<'a> {
     pub dir: Option<&'a Path>,
     /// C files of functions written by hand, see docs/overrides.md.
     pub overrides: Option<&'a Path>,
-    /// a built game's folder, whose code mods and code cheats that are on
-    /// go into the code.
-    pub mods: Option<&'a Path>,
+    /// the folder of the games, whose code mods and code cheats on for
+    /// the title go into the code.
+    pub mods: Option<&'a abi::folders::Folders>,
     /// set from elsewhere to stop it.
     pub cancel: Option<&'a AtomicBool>,
+    /// the game's update, decrypted, whose code it builds.
+    pub update: Option<&'a Path>,
 }
 
 /// the title's code written as C.
@@ -48,17 +50,21 @@ pub struct Generated {
 }
 
 /// writes the title at rom as C in the dir pick chooses, the overrides with
-/// it, and the code with the code mods in the game's folder mods.
+/// it, and the code with the game's code mods in the folder mods.
 pub fn generate(
     rom: &Path,
     pick: impl FnOnce(&Title) -> PathBuf,
     overrides: Option<&Path>,
-    mods: Option<&Path>,
+    mods: Option<&abi::folders::Folders>,
+    update: Option<&Path>,
     events: &(dyn Fn(Event) + Sync),
 ) -> Result<Generated, String> {
     let mut title = Title::load(rom).map_err(|error| format!("could not load {}, {error}", rom.display()))?;
+    if let Some(update) = update {
+        title.with_update(update).map_err(|error| format!("could not take the update {}, {error}", update.display()))?;
+    }
     let patch = match mods {
-        Some(folder) => code_mods(&mut title, folder, events)?,
+        Some(folders) => code_mods(&mut title, folders, events)?,
         None => None,
     };
     let mut programs = crate::programs(&title).map_err(|error| format!("could not read the code, {error}"))?;
@@ -79,7 +85,7 @@ pub fn generate(
     }
 
     let mut analyses: Vec<Analysis> = programs.iter().map(|(_, program)| discover::analyze(program)).collect();
-    let (labels, functions) = apply_hints(&title, &mut programs, &mut analyses);
+    let (labels, functions) = apply_hints(&hints(title.program_id()), &mut programs, &mut analyses);
     if labels + functions > 0 {
         events(Event::Note(format!(
             "of the places Zakuro interpreted, {labels} become ways into functions and {functions} start new ones"
@@ -126,7 +132,7 @@ pub fn generate(
     let fresh: std::collections::BTreeSet<&str> = generated.iter().map(|(name, _)| name.as_str()).collect();
     for entry in std::fs::read_dir(&dir).into_iter().flatten().flatten() {
         let file = entry.file_name().to_string_lossy().into_owned();
-        let stem = file.strip_suffix(".o").or_else(|| file.strip_suffix(".c")).or_else(|| file.strip_suffix(".S")).unwrap_or("");
+        let stem = file.strip_suffix(".o").or_else(|| file.strip_suffix(".c")).or_else(|| file.strip_suffix(".S")).or_else(|| file.strip_suffix(".key")).unwrap_or("");
         let ours = (stem.starts_with("code") || stem.starts_with("a64_")) && stem.len() > 4 && stem[4..].bytes().all(|b| b.is_ascii_digit() || b == b'_');
         if ours && !fresh.contains(format!("{stem}.c").as_str()) && !fresh.contains(format!("{stem}.S").as_str()) {
             let _ = std::fs::remove_file(entry.path());
@@ -156,14 +162,14 @@ pub fn generate(
     Ok(Generated { title, dir, sources })
 }
 
-/// puts the code mods and code cheats on in a game's folder into the
-/// title's code, giving their stamp and the patch of what they changed,
-/// none when there are none.
-pub fn code_mods(title: &mut Title, folder: &Path, events: &(dyn Fn(Event) + Sync)) -> Result<Option<(u64, Vec<u8>)>, String> {
+/// puts the game's code mods and code cheats on into the title's code,
+/// giving their stamp and the patch of what they changed, none when there
+/// are none.
+pub fn code_mods(title: &mut Title, folders: &abi::folders::Folders, events: &(dyn Fn(Event) + Sync)) -> Result<Option<(u64, Vec<u8>)>, String> {
     let text = title.exheader.text;
     let text = text.address..text.address + text.num_pages * 0x1000;
     let original = title.code().map_err(|error| format!("could not read the code, {error}"))?;
-    let mut mods = abi::mods::CodeMods::find(folder, title.program_id(), &text, &original)?;
+    let mut mods = abi::mods::CodeMods::find(folders, title.program_id(), &text, &original)?;
     for name in &mods.lost {
         events(Event::Note(format!("{name} doesn't fit this version of the game, it is built without it")));
     }
@@ -203,7 +209,7 @@ pub fn build(rom: &Path, options: &Options, events: &(dyn Fn(Event) + Sync)) -> 
     compile::check()?;
     let stopped = || options.cancel.is_some_and(|cancel| cancel.load(Ordering::Relaxed));
     let pick = |title: &Title| options.dir.map(Path::to_owned).unwrap_or_else(|| cache_dir(title.program_id()));
-    let generated = generate(rom, pick, options.overrides, options.mods, events)?;
+    let generated = generate(rom, pick, options.overrides, options.mods, options.update, events)?;
     if stopped() {
         return Err("stopped".to_owned());
     }
@@ -233,11 +239,11 @@ pub fn build(rom: &Path, options: &Options, events: &(dyn Fn(Event) + Sync)) -> 
 /// which only ever ran code. a place inside a function found already
 /// becomes a way into it, and the rest start functions, found by analyzing
 /// the executable again. says how many of each.
-pub fn apply_hints(title: &Title, programs: &mut [(String, Program)], analyses: &mut [Analysis]) -> (usize, usize) {
+pub fn apply_hints(hints: &[u32], programs: &mut [(String, Program)], analyses: &mut [Analysis]) -> (usize, usize) {
     let Some(index) = programs.iter().position(|(name, _)| name == "executable") else { return (0, 0) };
     let program = &mut programs[index].1;
     let text = program.text.base..program.text.end();
-    let hinted: Vec<u32> = hints(title.program_id()).into_iter().filter(|&address| text.contains(&(address & !1))).collect();
+    let hinted: Vec<u32> = hints.iter().copied().filter(|&address| text.contains(&(address & !1))).collect();
     if hinted.is_empty() {
         return (0, 0);
     }
@@ -260,10 +266,26 @@ pub fn apply_hints(title: &Title, programs: &mut [(String, Program)], analyses: 
         analyses[index] = discover::analyze(program);
     }
     let owners = owners(&analyses[index]);
+    // the instruction after a way in is where the interpreter got to when a
+    // block was more than the budget left, no code missing there: engines
+    // before 0.7.0 wrote those down too, and each build took them in and
+    // split its blocks further
+    let hinted_at: std::collections::HashSet<u32> = hinted.iter().map(|address| address & !1).collect();
+    let stepped = |address: u32, entry: u32, function: &discover::Function| {
+        let (at, thumb) = (address & !1, function.mode == Mode::Thumb);
+        [2, 4].into_iter().filter(|&back| thumb || back == 4).any(|back| {
+            let before = at.wrapping_sub(back);
+            let size = if thumb { program.text.read16(before).map(|half| crate::thumb::decode(half, program.text.read16(before + 2), before).1) } else { Some(4) };
+            size == Some(back) && owners.get(&(before | thumb as u32)) == Some(&entry) && (function.labels.contains(&before) || hinted_at.contains(&before))
+        })
+    };
     let mut labels = 0;
     for address in hinted.iter().filter(|address| !outside.contains(address)) {
-        let Some(entry) = owners.get(address) else { continue };
-        if let Some(function) = analyses[index].functions.get_mut(entry) {
+        let Some(&entry) = owners.get(address) else { continue };
+        if analyses[index].functions.get(&entry).is_some_and(|function| stepped(*address, entry, function)) {
+            continue;
+        }
+        if let Some(function) = analyses[index].functions.get_mut(&entry) {
             labels += function.labels.insert(address & !1) as usize;
         }
     }
@@ -341,23 +363,42 @@ mod tests {
         image
     }
 
-    /// the code mods on in the game's folder go into the code that is
-    /// translated, and the patch of them into the library's sources.
+    /// a hint one instruction past a way in, or past another such hint, is
+    /// where the interpreter stepped for want of budget, not missing code.
+    #[test]
+    fn hints_past_ways_in_are_not_taken() {
+        let dir = std::env::temp_dir().join(format!("recomp-build-hints-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let rom = dir.join("game.cxi");
+        // cmp; addeq; add; mov; mov; bx lr
+        std::fs::write(&rom, cxi(&[0xE350_0000, 0x0280_0001, 0xE281_1001, 0xE3A0_2000, 0xE3A0_3000, 0xE12F_FF1E])).unwrap();
+        let title = Title::load(&rom).unwrap();
+        let mut programs = crate::programs(&title).unwrap();
+        let mut analyses: Vec<Analysis> = programs.iter().map(|(_, program)| discover::analyze(program)).collect();
+        assert_eq!(apply_hints(&[0x0010_0004, 0x0010_0008, 0x0010_0010], &mut programs, &mut analyses), (1, 0));
+        let labels = &analyses[0].functions[&0x0010_0000].labels;
+        assert!(labels.contains(&0x0010_0010) && !labels.contains(&0x0010_0004) && !labels.contains(&0x0010_0008));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// the game's code mods on go into the code that is translated, and the
+    /// patch of them into the library's sources.
     #[test]
     fn code_mods_are_translated_and_carried() {
         let dir = std::env::temp_dir().join(format!("recomp-build-mods-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
-        let folder = dir.join("0004000000055D00");
-        std::fs::create_dir_all(folder.join("mods").join("one")).unwrap();
-        std::fs::create_dir_all(folder.join("cheats")).unwrap();
+        let folder = abi::folders::Folders::new(dir.join("Pocket Native"));
+        std::fs::create_dir_all(folder.mods("0004000000055D00").join("one")).unwrap();
+        std::fs::create_dir_all(folder.cheats_folder()).unwrap();
         let rom = dir.join("game.cxi");
         // mov r0, #0; bx lr, which the mod makes mov r0, #7 and the cheat
         // mov r1, #9 after it
         std::fs::write(&rom, cxi(&[0xE3A0_0000, 0xE12F_FF1E])).unwrap();
-        std::fs::write(folder.join("mods").join("one").join("code.ips"), b"PATCH\x00\x00\x00\x00\x04\x07\x00\xA0\xE3EOF").unwrap();
-        std::fs::write(folder.join("cheats").join("0004000000055D00.txt"), "[Code]\n*citra_enabled\n00100004 E3A01009\n00100008 E12FFF1E\n").unwrap();
+        std::fs::write(folder.mods("0004000000055D00").join("one").join("code.ips"), b"PATCH\x00\x00\x00\x00\x04\x07\x00\xA0\xE3EOF").unwrap();
+        std::fs::write(folder.cheats("0004000000055D00"), "[Code]\n*citra_enabled\n00100004 E3A01009\n00100008 E12FFF1E\n").unwrap();
         let events = |_| {};
-        let generated = generate(&rom, |_| dir.join("c"), None, Some(&folder), &events).unwrap();
+        let generated = generate(&rom, |_| dir.join("c"), None, Some(&folder), None, &events).unwrap();
         assert!(generated.sources.contains(&"mods.c".to_owned()));
         let code = generated.title.code().unwrap();
         assert_eq!(code[..12], [0x07, 0x00, 0xA0, 0xE3, 0x09, 0x10, 0xA0, 0xE3, 0x1E, 0xFF, 0x2F, 0xE1]);
@@ -368,9 +409,9 @@ mod tests {
         let stamp = abi::mods::CodeMods::find(&folder, 0x0004_0000_0005_5D00, &text, &[]).unwrap().stamp();
         assert!(mods.contains(&format!("0x{stamp:016X}ull")));
         // and with none on, none
-        std::fs::write(folder.join("mods").join("one").join("off"), b"").unwrap();
-        std::fs::remove_file(folder.join("cheats").join("0004000000055D00.txt")).unwrap();
-        let generated = generate(&rom, |_| dir.join("c"), None, Some(&folder), &events).unwrap();
+        std::fs::write(folder.mods("0004000000055D00").join("one").join("off"), b"").unwrap();
+        std::fs::remove_file(folder.cheats("0004000000055D00")).unwrap();
+        let generated = generate(&rom, |_| dir.join("c"), None, Some(&folder), None, &events).unwrap();
         assert!(!generated.sources.contains(&"mods.c".to_owned()) && !dir.join("c").join("mods.c").exists());
         assert_eq!(generated.title.code().unwrap()[..4], [0x00, 0x00, 0xA0, 0xE3]);
         std::fs::remove_dir_all(dir).unwrap();

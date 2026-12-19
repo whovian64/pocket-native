@@ -2504,7 +2504,7 @@ dependencies = [
 
 [[package]]
 name = "pocket-native"
-version = "0.6.6"
+version = "0.7.0"
 dependencies = [
  "env_logger",
  "libc",
@@ -2521,7 +2521,7 @@ dependencies = [
 
 [[package]]
 name = "pocket-native-android"
-version = "0.6.6"
+version = "0.7.0"
 dependencies = [
  "android-activity",
  "jni 0.21.1",
@@ -2529,12 +2529,13 @@ dependencies = [
  "pocket-native",
  "recomp3ds",
  "ruzstd",
+ "zakuro-fs",
  "zakuro-gpu",
 ]
 
 [[package]]
 name = "pocket-native-kit"
-version = "0.6.6"
+version = "0.7.0"
 dependencies = [
  "eframe",
  "miniz_oxide 0.8.9",
@@ -2701,20 +2702,21 @@ dependencies = [
 
 [[package]]
 name = "recomp-abi"
-version = "0.6.6"
+version = "0.7.0"
 dependencies = [
  "libloading",
 ]
 
 [[package]]
 name = "recomp3ds"
-version = "0.6.6"
+version = "0.7.0"
 dependencies = [
  "aes",
  "miniz_oxide 0.8.9",
  "recomp-abi",
  "ruzstd",
  "zakuro-cpu",
+ "zakuro-fs",
 ]
 
 [[package]]
@@ -4213,26 +4215,31 @@ checksum = "e450f9b2ed1dff33c94c12589a87338689467b9c4f5d8a5710bd09a847d2c8a7"
 
 [[package]]
 name = "zakuro-common"
-version = "0.6.6"
+version = "0.7.0"
 dependencies = [
  "bitflags 2.13.2",
  "log",
+ "serde",
  "thiserror 2.0.20",
 ]
 
 [[package]]
 name = "zakuro-core"
-version = "0.6.6"
+version = "0.7.0"
 dependencies = [
+ "aes",
  "bitflags 2.13.2",
  "chrono",
  "env_logger",
+ "flate2",
  "libc",
  "libloading",
  "log",
  "rayon",
  "recomp-abi",
  "rustc-hash 1.1.0",
+ "serde",
+ "serde_json",
  "symphonia-codec-aac",
  "symphonia-core",
  "thiserror 2.0.20",
@@ -4244,25 +4251,27 @@ dependencies = [
 
 [[package]]
 name = "zakuro-cpu"
-version = "0.6.6"
+version = "0.7.0"
 dependencies = [
  "log",
+ "serde",
  "zakuro-common",
 ]
 
 [[package]]
 name = "zakuro-fs"
-version = "0.6.6"
+version = "0.7.0"
 dependencies = [
  "log",
  "memmap2",
+ "miniz_oxide 0.8.9",
  "thiserror 2.0.20",
  "zakuro-common",
 ]
 
 [[package]]
 name = "zakuro-gpu"
-version = "0.6.6"
+version = "0.7.0"
 dependencies = [
  "ash",
  "bitflags 2.13.2",
@@ -4276,6 +4285,7 @@ dependencies = [
  "png",
  "rayon",
  "rustc-hash 1.1.0",
+ "serde",
  "serde_json",
  "thiserror 2.0.20",
  "wide",

@@ -37,10 +37,10 @@ It presses A now and then and Start once in a while. It writes
 - both screens at eight points through the run, as BMPs
 
 On the handheld, from the game's folder
-(`Pocket Native/pocket-native/games/<title id>`):
+(`Pocket Native/games/<title id>`):
 
 ```bash
-ZAKURO_KMS=1 ZAKURO_RECOMPILED=title.so ZAKURO_DATA=data ../../pocket-native --probe game.3ds 3600
+ZAKURO_KMS=1 ZAKURO_ROOT=../.. ZAKURO_RECOMPILED=title.so ../../engine/pocket-native --probe ../../roms/<title id>.3ds 3600
 ```
 
 The number is how many frames to run. 3600 is a minute of the console's
@@ -149,7 +149,7 @@ new3ds = false            # a game with a New 3DS mode run as on a New 3DS
 ```
 
 Only the ones that differ from these need to be listed. A game's
-`data/log.txt` lists every switch it ran with that is off its default,
+`saves/<title id>/log.txt` lists every switch it ran with that is off its default,
 on lines starting with `switch:`.
 
 ## Overrides

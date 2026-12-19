@@ -1,5 +1,7 @@
 //! gsp::Gpu, the GPU service.
 
+use serde::{Deserialize, Serialize};
+
 use zakuro_common::memory_map::{FCRAM_PADDR, FCRAM_SIZE_NEW3DS, PAGE_SIZE};
 use zakuro_cpu::Bus;
 
@@ -25,7 +27,7 @@ const FRAMEBUFFER_ENTRY_BASE: u32 = 0x04;
 const FRAMEBUFFER_ENTRY_STRIDE: u32 = 0x1C;
 
 /// interrupts GSP relays to the client.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[repr(u8)]
 pub enum InterruptId {
     Psc0 = 0,
@@ -42,13 +44,13 @@ pub enum InterruptId {
 }
 
 /// one entry from the GX command ring.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
 pub struct GxCommand {
     pub id: u8,
     pub data: [u32; 7],
 }
 
-#[derive(Default)]
+#[derive(Default, Serialize, Deserialize)]
 pub struct GspState {
     /// the block, the service's to keep: each registration gets a handle
     /// of its own, a title closing one and registering again a new one

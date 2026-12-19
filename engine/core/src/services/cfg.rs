@@ -11,7 +11,8 @@ pub const REGION_EUROPE: u8 = 2;
 /// language codes.
 pub const LANGUAGE_ENGLISH: u8 = 1;
 
-/// what GenHashConsoleUnique answers for every salt, this console's hash.
+/// what GenHashConsoleUnique answers for every salt on a console without an
+/// identity.
 pub const CONSOLE_HASH: u64 = 0x0000_5255_3341_5A55;
 
 /// the user agreement version the console accepted, minor then major,
@@ -39,9 +40,17 @@ pub fn handle(system: &mut System, buffer: &CommandBuffer, header: Header) -> bo
             buffer.reply(&mut system.memory, 0x0002, &[system.config.region as u32]);
             true
         }
-        // GenHashConsoleUnique(salt) -> a 64-bit hash.
+        // GenHashConsoleUnique(salt) -> a 64-bit hash of this console and
+        // the salt's low 20 bits, the same for no two consoles
         0x0003 => {
-            buffer.reply(&mut system.memory, 0x0003, &[CONSOLE_HASH as u32, (CONSOLE_HASH >> 32) as u32]);
+            let salt = buffer.get(&mut system.memory, 1) & 0xF_FFFF;
+            // salt 0 is the one a Mii carries as made on this console, kept
+            // the same so the console's Mii and the Miis saved stay its own
+            let hash = system.config.identity.filter(|_| salt != 0).map_or(CONSOLE_HASH, |mac| {
+                let digest = crate::services::uds_frames::sha1(&[&mac[..], &salt.to_le_bytes()].concat());
+                u64::from_le_bytes(digest[12..].try_into().unwrap())
+            });
+            buffer.reply(&mut system.memory, 0x0003, &[hash as u32, (hash >> 32) as u32]);
             true
         }
         // GetRegionCanadaUSA
@@ -200,6 +209,26 @@ mod tests {
             handle_request(&mut system, Target::service("cfg:u".into(), 0));
             assert_eq!((buffer.get(&mut system.memory, 1), buffer.get(&mut system.memory, 2)), (0, expected), "{info:08X} {direction}");
         }
+    }
+
+    /// another console's hash is another, and so is another salt's.
+    #[test]
+    fn each_console_hashes_its_own() {
+        let (mut system, buffer) = system_with_thread();
+        let mut hash = |system: &mut crate::System, salt: u32| {
+            buffer.set(&mut system.memory, 0, Header::new(0x0003, 1, 0).0);
+            buffer.set(&mut system.memory, 1, salt);
+            handle_request(system, Target::service("cfg:u".into(), 0));
+            buffer.get(&mut system.memory, 2) as u64 | (buffer.get(&mut system.memory, 3) as u64) << 32
+        };
+        assert_eq!(hash(&mut system, 5), super::CONSOLE_HASH);
+        system.config.identity = Some([0x40, 0xF4, 0x07, 1, 2, 3]);
+        let mine = hash(&mut system, 5);
+        assert_eq!(hash(&mut system, 0x10_0005), mine);
+        assert_ne!(hash(&mut system, 6), mine);
+        system.config.identity = Some([0x40, 0xF4, 0x07, 1, 2, 4]);
+        assert_ne!(hash(&mut system, 5), mine);
+        assert_eq!(hash(&mut system, 0), super::CONSOLE_HASH);
     }
 
     /// a country's letters by id and back, as the CFG module has them.

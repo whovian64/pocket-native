@@ -237,7 +237,7 @@ pub fn objects(dir: &Path, sources: &[String], progress: Progress, say: Say) -> 
     // the files that took longest, for the log: MH3U sat at 215 of 218 for
     // the best part of an hour on a phone
     let slowest = Mutex::new(Vec::<(Duration, String)>::new());
-    let compiles = |source: &String, mine: usize| -> Option<bool> {
+    let compile = |source: &String, mine: usize| -> Option<bool> {
         let began = Instant::now();
         let mut told = 0;
         let path = dir.join(source);
@@ -293,6 +293,25 @@ pub fn objects(dir: &Path, sources: &[String], progress: Progress, say: Say) -> 
         }
         say(errors.trim_end().to_owned());
         Some(false)
+    };
+    // a build cut short keeps what it compiled: an object whose commands,
+    // source and headers are as they were when it was made isn't made again
+    let headers = headers(dir);
+    let kept = AtomicUsize::new(0);
+    let compiles = |source: &String, mine: usize| -> Option<bool> {
+        let path = dir.join(source);
+        let (object, made_from) = (path.with_extension("o"), path.with_extension("key"));
+        let key = key(&steps(&compiler, dir, source), &path, headers);
+        if key.is_some() && object.is_file() && std::fs::read_to_string(&made_from).ok() == key {
+            kept.fetch_add(1, Ordering::Relaxed);
+            return Some(true);
+        }
+        let _ = std::fs::remove_file(&made_from);
+        let compiled = compile(source, mine);
+        if let (Some(true), Some(key)) = (compiled, &key) {
+            let _ = std::fs::write(&made_from, key);
+        }
+        compiled
     };
     std::thread::scope(|scope| {
         for _ in 0..jobs {
@@ -351,6 +370,10 @@ pub fn objects(dir: &Path, sources: &[String], progress: Progress, say: Say) -> 
     let mut slowest = slowest.into_inner().unwrap();
     slowest.sort_unstable_by(|a, b| b.0.cmp(&a.0));
     let slowest: Vec<String> = slowest.iter().take(3).filter(|(took, _)| took.as_secs() >= 60).map(|(took, source)| format!("{source} {} s", took.as_secs())).collect();
+    let kept = kept.into_inner();
+    if kept > 0 {
+        say(format!("{kept} of {} files kept from a build cut short", sources.len()));
+    }
     if !slowest.is_empty() {
         say(format!("slowest to compile: {}", slowest.join(", ")));
     }
@@ -359,6 +382,29 @@ pub fn objects(dir: &Path, sources: &[String], progress: Progress, say: Say) -> 
         return Err(format!("{} failed to compile, {}", failures.len(), failures.join(" ")));
     }
     Ok(sources.iter().map(|source| dir.join(source).with_extension("o")).collect())
+}
+
+/// what an object is made from, its commands, its source and the headers
+/// beside it, as kept in its .key once it compiled.
+fn key(steps: &[Command], source: &Path, headers: u64) -> Option<String> {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::hash::DefaultHasher::new();
+    steps.iter().for_each(|step| format!("{step:?}").hash(&mut hasher));
+    std::fs::read(source).ok()?.hash(&mut hasher);
+    headers.hash(&mut hasher);
+    Some(format!("{:016x}\n", hasher.finish()))
+}
+
+/// the headers in dir, which its sources include.
+fn headers(dir: &Path) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut found: Vec<PathBuf> = std::fs::read_dir(dir).into_iter().flatten().flatten().map(|entry| entry.path()).filter(|path| path.extension().is_some_and(|extension| extension == "h")).collect();
+    found.sort();
+    let mut hasher = std::hash::DefaultHasher::new();
+    for header in found {
+        (header.file_name(), std::fs::read(&header).ok()).hash(&mut hasher);
+    }
+    hasher.finish()
 }
 
 /// what the assembler says of a branch gcc took for in reach and wasn't,
@@ -510,6 +556,29 @@ pub fn archive(objects: &[PathBuf], library: &Path) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// a build cut short goes on from the objects it made, and a header
+    /// changed since makes them again.
+    #[test]
+    fn objects_made_before_are_kept_until_a_header_changes() {
+        let dir = std::env::temp_dir().join(format!("pn-compile-kept-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("a.h"), "#define A 1\n").unwrap();
+        std::fs::write(dir.join("x.c"), "#include \"a.h\"\nint x(void) { return A; }\n").unwrap();
+        let said = Mutex::new(Vec::new());
+        let kept = || {
+            said.lock().unwrap().clear();
+            objects(&dir, &["x.c".to_owned()], &|_, _| true, &|text| said.lock().unwrap().push(text)).unwrap();
+            said.lock().unwrap().iter().any(|text| text.starts_with("1 of 1 files kept"))
+        };
+        assert!(!kept());
+        assert!(kept());
+        std::fs::write(dir.join("a.h"), "#define A 2\n").unwrap();
+        assert!(!kept());
+        assert!(kept());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 
     #[test]
     fn a_branch_out_of_reach_goes_over_a_plain_one() {

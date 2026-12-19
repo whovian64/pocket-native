@@ -8,7 +8,9 @@ use std::time::{Duration, Instant};
 use crate::font::{rgba, Canvas};
 use crate::input::{self, Shortcut, A, B, DOWN, FN, LEFT, MAPPED, RIGHT, UP, X};
 use crate::profile::Profile;
-use crate::settings::{defaults, Advanced, Aspect, Buttons, Corner, Crashed, Cursor, Dpad, GameSettings, Invert, Key, Layout, Power, Renderer, RightStick, Rotation, Settings, Speed, Stick, Stretch, CRASHED_NOTE};
+use zakuro_core::services::dlp::{Download, Session};
+use zakuro_core::wireless::{mac_string, parse_mac, Found, Mac};
+use crate::settings::{defaults, Advanced, Aspect, Buttons, Corner, Crashed, Cursor, Dpad, GameSettings, Invert, Key, Layout, Power, Renderer, RightStick, RoomMode, Rotation, Settings, Speed, Stick, Stretch, Widescreen, CRASHED_NOTE};
 
 const PANEL: [u8; 3] = [13, 20, 32];
 const EDGE: [u8; 3] = [40, 110, 210];
@@ -27,6 +29,7 @@ const ROW: f32 = 19.0;
 enum Field {
     Layout,
     Aspect,
+    Widescreen,
     Resolution,
     Smooth,
     /// a filter built in by its place, one of the player's own or a folder of
@@ -46,6 +49,36 @@ enum Field {
     ShowClock,
     ShowBuilding,
     ShowSaving,
+    Wireless,
+    /// what local wireless is doing, its port, a player's address and
+    /// adding one, and this device's address.
+    WirelessStatus,
+    Port,
+    Peer(usize),
+    AddPeer,
+    /// a player nearby, one kept but not nearby, one blocked.
+    Found(usize),
+    NoPlayers,
+    Favorite(usize),
+    Blocked(usize),
+    /// the player picked, then what to do with them.
+    Player,
+    Invite,
+    Favorited,
+    Kick,
+    Block,
+    Session(usize),
+    NoSessions,
+    Joining,
+    Leave,
+    Accept,
+    Identity,
+    /// an Azahar room: joined, opened here or none, its address, its
+    /// password and how it stands.
+    Room,
+    RoomAddress,
+    RoomPassword,
+    RoomStatus,
     Rotation,
     FrameCap,
     FastForward,
@@ -63,6 +96,9 @@ enum Field {
     EditControls,
     EditLayout,
     Resume,
+    StateSlot,
+    SaveState,
+    LoadState,
     Reset,
     Quit,
     Toggle(usize),
@@ -116,7 +152,7 @@ const ON_OFF: [&str; 2] = ["Off", "On"];
 /// the advanced settings that turn on and off, see settings::Advanced: the
 /// name, the setting, what off and on show as, and the help under the list.
 #[allow(clippy::type_complexity)]
-const TOGGLES: [(&str, fn(&mut Advanced) -> &mut bool, [&str; 2], &str); 36] = [
+const TOGGLES: [(&str, fn(&mut Advanced) -> &mut bool, [&str; 2], &str); 37] = [
     ("Skip bottom screen", |a| &mut a.skip_bottom, ON_OFF, "Redraws the bottom screen less often when it's still. Turn off if it flickers or goes black."),
     ("Speed hacks", |a| &mut a.fast, ON_OFF, "Turns all speed hacks below on or off. Turn off first if a game looks wrong."),
     ("Quick surface checks", |a| &mut a.quick_checks, ON_OFF, "Checks fewer spots for changed images. Turn off if old images or garbage linger."),
@@ -153,6 +189,7 @@ const TOGGLES: [(&str, fn(&mut Advanced) -> &mut bool, [&str; 2], &str); 36] = [
     ("While shaders build", |a| &mut a.stand_ins, ["Leave out", "Stand-in"], "Stand-in draws a plain version until the shader is ready. Leave out is faster."),
     ("New 3DS third core", |a| &mut a.third_core, ON_OFF, "Runs the New 3DS third core on its own thread. Helps on 6+ cores."),
     ("3DS second core", |a| &mut a.second_core, ON_OFF, "Runs the 3DS second core on its own thread. Worth trying on slow games."),
+    ("Unlock frame rate", |a| &mut a.unlock_frame_rate, ON_OFF, "Lets the game draw up to the frame cap. Games that count frames run faster."),
 ];
 
 /// the paused page, the pages it opens and the pages those open.
@@ -163,6 +200,7 @@ enum Page {
     Settings,
     Device,
     Controls,
+    Multiplayer,
     Game,
     Advanced,
     Hacks,
@@ -177,6 +215,8 @@ enum Page {
     Adding,
     Mods,
     Filters,
+    Player,
+    DownloadPlay,
 }
 
 impl Page {
@@ -188,6 +228,8 @@ impl Page {
             Page::Cheats | Page::Mods => Page::Game,
             Page::Adding => Page::Cheats,
             Page::Filters => Page::Settings,
+            Page::Player => Page::Multiplayer,
+            Page::DownloadPlay => Page::DownloadPlay,
             _ => Page::Main,
         }
     }
@@ -199,6 +241,7 @@ impl Page {
             Page::Settings => ("Settings", "Paused"),
             Page::Device => ("Device", "Paused"),
             Page::Controls => ("Controls", "Paused"),
+            Page::Multiplayer => ("Multiplayer", "All games"),
             Page::Game => ("This game", "Paused"),
             Page::Advanced => ("Advanced", "This game"),
             Page::Hacks => ("Speed hacks", "This game"),
@@ -213,6 +256,8 @@ impl Page {
             Page::Adding => ("Add cheats", "This game"),
             Page::Mods => ("Mods", "This game"),
             Page::Filters => ("Filter", "Settings"),
+            Page::Player => ("Player", "Multiplayer"),
+            Page::DownloadPlay => ("Download Play", ""),
         }
     }
 }
@@ -220,7 +265,7 @@ impl Page {
 impl Field {
     /// picked with A rather than changed with left and right.
     fn action(self) -> bool {
-        matches!(self, Field::Resume | Field::Reset | Field::Quit | Field::Restart | Field::Compatible | Field::Defaults | Field::Back | Field::EditControls | Field::EditLayout | Field::BuiltIn(_) | Field::Filter(_) | Field::AboveFilters | Field::NoFilters | Field::SetDefault | Field::Name | Field::Open(_) | Field::Unmap | Field::Import | Field::NoCheats | Field::Shortcut(_) | Field::Unbind | Field::Add | Field::Adding(_) | Field::NotCode(_) | Field::Save | Field::Edit | Field::ImportDriver)
+        matches!(self, Field::Resume | Field::SaveState | Field::LoadState | Field::Reset | Field::Quit | Field::Restart | Field::Compatible | Field::Defaults | Field::Back | Field::EditControls | Field::EditLayout | Field::BuiltIn(_) | Field::Filter(_) | Field::AboveFilters | Field::NoFilters | Field::SetDefault | Field::Name | Field::Open(_) | Field::Unmap | Field::Import | Field::NoCheats | Field::Shortcut(_) | Field::Unbind | Field::Add | Field::Adding(_) | Field::NotCode(_) | Field::Save | Field::Edit | Field::ImportDriver | Field::WirelessStatus | Field::Peer(_) | Field::AddPeer | Field::Identity | Field::Found(_) | Field::NoPlayers | Field::Favorite(_) | Field::Blocked(_) | Field::Player | Field::Invite | Field::Favorited | Field::Kick | Field::Block | Field::Session(_) | Field::NoSessions | Field::Joining | Field::Leave | Field::RoomAddress | Field::RoomPassword | Field::RoomStatus)
     }
 }
 
@@ -230,6 +275,9 @@ pub enum Action {
     /// a setting changed, which the game takes up at once.
     Changed,
     Resume,
+    /// the game's state to save in its slot, or to load from it.
+    SaveState,
+    LoadState,
     Reset,
     Quit,
     /// the touch controls to move and size.
@@ -237,8 +285,23 @@ pub enum Action {
     EditLayout,
     /// the owner's name to type.
     EditName,
+    /// a player's address to type.
+    AddPlayer,
+    /// a room's address or password to type.
+    RoomAddress,
+    RoomPassword,
     /// cheats to type in.
     TypeCheats,
+    /// a player asked to play this game, or sent out of its network.
+    Invite(Mac),
+    /// a Download Play session to join, by its host.
+    Join(Mac),
+    /// one whose game isn't here: the host's copy asked for.
+    Download(Mac),
+    /// the host's copy taken.
+    Accept,
+    Leave,
+    Kick(Mac),
 }
 
 /// the layouts the menu goes through, with the screens swapped or not.
@@ -276,7 +339,12 @@ pub struct Menu {
     binding: Option<Binding>,
     /// what the help line says in place of the help, until the next key.
     said: Option<&'static str>,
+    /// the save state slot picked, from 0, and when each was saved.
+    slot: usize,
+    slots: [Option<std::time::SystemTime>; STATE_SLOTS],
 }
+
+pub const STATE_SLOTS: usize = 3;
 
 /// a row of the buttons or shortcuts page waiting for a key, or a combo.
 struct Binding {
@@ -315,6 +383,7 @@ fn useful(field: Field, settings: &Settings) -> bool {
         Field::Renderer => zakuro_gpu::vulkan_usable() || (zakuro_gpu::VULKAN_BUILT && settings.renderer(defaults()) == Renderer::Vulkan),
         Field::GpuDriver => useful(Field::Renderer, settings) && settings.renderer(defaults()) == Renderer::Vulkan && drivers().len() > 1 && (!cfg!(target_os = "android") || zakuro_gpu::adreno()),
         Field::ImportDriver => adds_drivers(cfg!(target_os = "android"), zakuro_gpu::adreno(), settings),
+        Field::Identity => settings.wireless_mac.is_some(),
         _ => true,
     }
 }
@@ -378,20 +447,21 @@ fn pick_driver() {
 }
 
 /// a page's sections, titled, with every field it has on any handheld.
-fn every(page: Page, profile: &Profile) -> Vec<(&'static str, Vec<Field>)> {
+fn every(page: Page, profile: &Profile, settings: &Settings) -> Vec<(&'static str, Vec<Field>)> {
     let toggles = |range: std::ops::RangeInclusive<usize>| range.map(Field::Toggle).collect();
     let back = ("", vec![Field::Back]);
     let restart = "Requires restart";
     match page {
         Page::Main => vec![
-            ("", vec![Field::Resume, Field::Open(Page::Settings), Field::Open(Page::Device), Field::Open(Page::Controls), Field::Open(Page::Game), Field::Open(Page::Advanced)]),
+            ("", vec![Field::Resume, Field::Open(Page::Settings), Field::Open(Page::Device), Field::Open(Page::Controls), Field::Open(Page::Multiplayer), Field::Open(Page::Game), Field::Open(Page::Advanced)]),
+            ("", vec![Field::StateSlot, Field::SaveState, Field::LoadState]),
             ("", vec![Field::Reset, Field::Quit]),
         ],
         Page::Settings => vec![
             ("Layout and filter", vec![Field::Layout, Field::SmallCorner, Field::SmallSize, Field::SmallSolid, Field::EditLayout, Field::Open(Page::Filters), Field::OwnScreens, Field::SetDefault]),
-            ("Screens", vec![Field::Aspect, Field::Resolution, Field::Smooth, Field::Stretch, Field::Interpolate, Field::Rotation]),
+            ("Screens", vec![Field::Aspect, Field::Widescreen, Field::Resolution, Field::Smooth, Field::Stretch, Field::Interpolate, Field::Rotation]),
             ("Overlay", vec![Field::ShowFps, Field::ShowClock, Field::ShowBuilding, Field::ShowSaving]),
-            ("Speed", vec![Field::FrameCap, Field::Power, Field::Toggle(0), Field::Toggle(29), Field::Toggle(30), Field::FrameSkip, Field::FastForward]),
+            ("Speed", vec![Field::FrameCap, Field::Toggle(36), Field::Power, Field::Toggle(0), Field::Toggle(29), Field::Toggle(30), Field::FrameSkip, Field::FastForward]),
             back,
         ],
         Page::Device => vec![
@@ -400,6 +470,50 @@ fn every(page: Page, profile: &Profile) -> Vec<(&'static str, Vec<Field>)> {
             ("Graphics", vec![Field::Renderer, Field::GpuDriver, Field::ImportDriver]),
             back,
         ],
+        Page::Multiplayer => {
+            let peers = (0..settings.wireless_peers.len()).map(Field::Peer);
+            let mut sections = vec![("Local", vec![Field::Wireless, Field::WirelessStatus])];
+            if settings.local_wireless {
+                let nearby: Vec<Field> = (0..WIRELESS.lock().unwrap_or_else(PoisonError::into_inner).found.len()).map(Field::Found).collect();
+                sections.push(("Nearby", if nearby.is_empty() { vec![Field::NoPlayers] } else { nearby }));
+                let away: Vec<Field> = away(settings).into_iter().map(Field::Favorite).collect();
+                if !away.is_empty() {
+                    sections.push(("Favorites", away));
+                }
+            }
+            if !settings.blocked.is_empty() {
+                sections.push(("Blocked", (0..settings.blocked.len()).map(Field::Blocked).collect()));
+            }
+            let online = [
+                Some(Field::Room),
+                (settings.room != RoomMode::Off).then_some(Field::RoomAddress),
+                (settings.room != RoomMode::Off).then_some(Field::RoomPassword),
+                (settings.room != RoomMode::Off && settings.local_wireless).then_some(Field::RoomStatus),
+            ];
+            sections.push(("Online", online.into_iter().flatten().collect()));
+            sections.push(("Connection", [Field::Port].into_iter().chain(peers).chain([Field::AddPeer, Field::Identity]).collect()));
+            sections.push(back);
+            sections
+        }
+        Page::Player => {
+            let picked = chosen();
+            let near = picked.as_ref().and_then(|(mac, _)| nearby(*mac)).is_some();
+            let hosting = matches!(WIRELESS.lock().unwrap_or_else(PoisonError::into_inner).activity, zakuro_core::services::uds::Activity::Hosting(_));
+            let in_room = picked.as_ref().is_some_and(|(mac, _)| WIRELESS.lock().unwrap_or_else(PoisonError::into_inner).room.contains(mac));
+            let fields = [Some(Field::Player), near.then_some(Field::Invite), Some(Field::Favorited), (hosting && in_room).then_some(Field::Kick), Some(Field::Block)];
+            vec![("", fields.into_iter().flatten().collect()), back]
+        }
+        Page::DownloadPlay => {
+            let download = DOWNLOAD.lock().unwrap_or_else(PoisonError::into_inner);
+            match download.state {
+                Download::Searching | Download::Lost if download.fetch == Fetch::None => {
+                    let sessions: Vec<Field> = (0..download.sessions.len()).map(Field::Session).collect();
+                    vec![("Nearby", if sessions.is_empty() { vec![Field::NoSessions] } else { sessions }), ("", vec![Field::Quit])]
+                }
+                _ if matches!(download.fetch, Fetch::Offer(_)) => vec![("", vec![Field::Accept, Field::Leave]), ("", vec![Field::Quit])],
+                _ => vec![("", vec![Field::Joining, Field::Leave]), ("", vec![Field::Quit])],
+            }
+        }
         Page::Controls => vec![
             ("", vec![Field::Open(Page::Buttons), Field::Open(Page::Sticks), Field::Open(Page::Shortcuts), Field::Buttons]),
             ("Tilt", vec![Field::ReverseTiltX, Field::ReverseTiltY]),
@@ -466,7 +580,7 @@ fn every(page: Page, profile: &Profile) -> Vec<(&'static str, Vec<Field>)> {
 /// the same with the fields that do something on this handheld, a section
 /// left with none gone.
 fn sections(page: Page, profile: &Profile, settings: &Settings) -> Vec<(&'static str, Vec<Field>)> {
-    every(page, profile)
+    every(page, profile, settings)
         .into_iter()
         .filter_map(|(section, fields)| {
             let useful: Vec<Field> = fields.iter().copied().filter(|&field| useful(field, settings)).collect();
@@ -509,6 +623,7 @@ fn label(field: Field, settings: &Settings, game: &GameSettings, profile: &Profi
         ),
         Field::Resolution => ("Resolution", if settings.resolution == 1.0 { "Native".into() } else { format!("{}x", settings.resolution) }),
         Field::Smooth => ("Smooth scaling", if settings.smooth { "On" } else { "Off" }.into()),
+        Field::Widescreen => ("Widescreen", format!("{:?}", settings.widescreen)),
         Field::Stretch => (
             "Fill the display",
             match settings.stretched {
@@ -629,6 +744,9 @@ fn label(field: Field, settings: &Settings, game: &GameSettings, profile: &Profi
         Field::SmallSize => ("Small screen size", format!("{}%", settings.screens.small_size)),
         Field::SmallSolid => ("Small screen opacity", format!("{}%", settings.screens.small_solid)),
         Field::Resume => ("Resume", String::new()),
+        Field::StateSlot => ("State slot", String::new()),
+        Field::SaveState => ("Save state", String::new()),
+        Field::LoadState => ("Load state", String::new()),
         Field::Reset => ("Reset", String::new()),
         Field::Quit => ("Quit", String::new()),
         Field::Toggle(index) => {
@@ -644,6 +762,57 @@ fn label(field: Field, settings: &Settings, game: &GameSettings, profile: &Profi
         Field::Region => ("Region", REGIONS.get(game.region as usize).copied().unwrap_or("?").into()),
         Field::Name => ("Your name", settings.name.clone()),
         Field::PlayCoins => ("Play Coins", play_coins(settings).to_string()),
+        Field::Wireless => ("Local wireless", if settings.local_wireless { "On" } else { "Off" }.into()),
+        Field::WirelessStatus => ("Status", wireless_status(settings)),
+        Field::Port => ("Port", settings.wireless_port.to_string()),
+        Field::Room => ("Room", ["Off", "Join", "Host"][settings.room as usize].into()),
+        Field::RoomAddress if settings.room == RoomMode::Host => ("Address", zakuro_core::room::local_address().map_or("None".into(), |address| address.to_string())),
+        Field::RoomAddress => ("Address", if settings.room_address.is_empty() { "None".into() } else { settings.room_address.clone() }),
+        Field::RoomPassword => ("Password", if settings.room_password.is_empty() { "None" } else { "Set" }.into()),
+        Field::RoomStatus => ("Status", WIRELESS.lock().unwrap_or_else(PoisonError::into_inner).online.clone().unwrap_or_else(|| "Off".into())),
+        Field::Peer(index) => return (settings.wireless_peers.get(index).cloned().unwrap_or_default(), String::new()),
+        Field::Found(index) => {
+            let player = WIRELESS.lock().unwrap_or_else(PoisonError::into_inner).found.get(index).cloned();
+            return player.map(|player| (shown_name(&player.name), player.game)).unwrap_or_default();
+        }
+        Field::NoPlayers => ("Nobody nearby", String::new()),
+        Field::Favorite(index) => return (settings.favorites.get(index).map(|player| shown_name(&player.name)).unwrap_or_default(), "Not nearby".into()),
+        Field::Blocked(index) => return (settings.blocked.get(index).map(|player| shown_name(&player.name)).unwrap_or_default(), String::new()),
+        Field::Player => {
+            let (mac, name) = chosen().unwrap_or_default();
+            return (shown_name(&name), nearby(mac).map_or("Not nearby".into(), |player| player.game));
+        }
+        Field::Invite => ("Invite", String::new()),
+        Field::Favorited => ("Favorite", if chosen().is_some_and(|(mac, _)| settings.favorites.iter().any(|player| player.id == mac_string(&mac))) { "Yes" } else { "No" }.into()),
+        Field::Kick => ("Kick", String::new()),
+        Field::Session(index) => {
+            return match DOWNLOAD.lock().unwrap_or_else(PoisonError::into_inner).sessions.get(index) {
+                Some((session, _)) => (session.title.clone(), session.player.clone()),
+                None => Default::default(),
+            };
+        }
+        Field::NoSessions => ("Nobody is hosting", String::new()),
+        Field::Joining => {
+            let download = DOWNLOAD.lock().unwrap_or_else(PoisonError::into_inner);
+            let state = match (download.fetch, download.state) {
+                (Fetch::Asking, _) => "Asking the host".into(),
+                (Fetch::Getting(done, size), _) => format!("Downloading {}%", done * 100 / size.max(1)),
+                (_, Download::Joining) => "Joining".into(),
+                (_, Download::Joined) => "Waiting for the host".into(),
+                _ => "Starting".into(),
+            };
+            return (download.joined.clone(), state);
+        }
+        Field::Leave if DOWNLOAD.lock().unwrap_or_else(PoisonError::into_inner).fetch != Fetch::None => ("Cancel", String::new()),
+        Field::Leave => ("Leave", String::new()),
+        Field::Accept => {
+            let download = DOWNLOAD.lock().unwrap_or_else(PoisonError::into_inner);
+            let Fetch::Offer(size) = download.fetch else { return Default::default() };
+            return (format!("Download {}", download.joined), format!("{} MB", size.div_ceil(1_000_000)));
+        }
+        Field::Block => ("Block", String::new()),
+        Field::AddPeer => ("Add player", String::new()),
+        Field::Identity => ("This device", settings.wireless_mac.as_deref().map_or("", |mac| mac.get(9..).unwrap_or(mac)).into()),
         Field::Amiibo => ("amiibo", crate::amiibo::label()),
         Field::Renderer => ("Graphics API", if settings.renderer(defaults()) == Renderer::Vulkan { "Vulkan" } else { "OpenGL ES" }.into()),
         Field::GpuDriver => {
@@ -756,6 +925,7 @@ fn change(field: Field, by: isize, settings: &mut Settings, game: &mut GameSetti
         Field::Resolution if settings.resolution.fract() != 0.0 => settings.resolution = if by > 0 { settings.resolution.ceil() } else { settings.resolution.floor() },
         Field::Resolution => settings.resolution = step(&RESOLUTIONS, settings.resolution, by),
         Field::Smooth => settings.smooth = !settings.smooth,
+        Field::Widescreen => settings.widescreen = step(&[Widescreen::Auto, Widescreen::On, Widescreen::Off], settings.widescreen, by),
         Field::BuiltIn(index) => settings.screens.filter = crate::filters::built_in().nth(index).unwrap_or_default().to_owned(),
         Field::Filter(index) => {
             let row = crate::filters::lock().rows.get(index).cloned();
@@ -779,6 +949,34 @@ fn change(field: Field, by: isize, settings: &mut Settings, game: &mut GameSetti
         Field::ShowClock => settings.show_clock = !settings.show_clock,
         Field::ShowBuilding => settings.show_building = !settings.show_building,
         Field::ShowSaving => settings.show_saving = !settings.show_saving,
+        Field::Wireless => {
+            settings.local_wireless = !settings.local_wireless;
+            if settings.wireless_mac.is_none() {
+                change(Field::Identity, by, settings, game, profile);
+            }
+        }
+        Field::Port => settings.wireless_port = (settings.wireless_port as isize + by).clamp(1024, 65528) as u16,
+        Field::Room => {
+            settings.room = step(&[RoomMode::Off, RoomMode::Join, RoomMode::Host], settings.room, by);
+            if settings.room != RoomMode::Off && !settings.local_wireless {
+                change(Field::Wireless, by, settings, game, profile);
+            }
+        }
+        Field::Peer(index) if index < settings.wireless_peers.len() => _ = settings.wireless_peers.remove(index),
+        Field::Favorited => {
+            if let Some(picked) = chosen() {
+                let kept = !settings.favorites.iter().any(|player| player.id == mac_string(&picked.0));
+                keep(&mut settings.favorites, &picked, kept);
+            }
+        }
+        Field::Block => {
+            if let Some(picked) = chosen() {
+                keep(&mut settings.favorites, &picked, false);
+                keep(&mut settings.blocked, &picked, true);
+            }
+        }
+        Field::Blocked(index) if index < settings.blocked.len() => _ = settings.blocked.remove(index),
+        Field::Identity => settings.wireless_mac = Some(zakuro_core::wireless::mac_string(&zakuro_core::wireless::new_mac())),
         Field::Rotation => settings.rotation = step(&[Rotation::Auto, Rotation::Clockwise, Rotation::CounterClockwise, Rotation::UpsideDown, Rotation::Off], settings.rotation, by),
         Field::FrameCap => game.frame_cap = Some(step(&crate::pacing::caps(zakuro_gpu::refresh_rate()), frame_cap(game, settings), by)),
         Field::FastForward => settings.fast_forward = step(&crate::pacing::FAST_SPEEDS, settings.fast_forward, by),
@@ -837,8 +1035,9 @@ fn change(field: Field, by: isize, settings: &mut Settings, game: &mut GameSetti
         Field::Import => {
             crate::cheats::lock().import();
         }
-        Field::NoCheats | Field::NoMods | Field::Add | Field::Adding(_) | Field::NotCode(_) | Field::Save | Field::Edit | Field::ImportDriver => {}
-        Field::Resume | Field::Reset | Field::Quit | Field::Restart | Field::Back | Field::EditControls | Field::EditLayout | Field::AboveFilters | Field::NoFilters | Field::Name | Field::Open(_) | Field::Layer | Field::Shortcut(_) => {}
+        Field::NoCheats | Field::NoMods | Field::Add | Field::Adding(_) | Field::NotCode(_) | Field::Save | Field::Edit | Field::ImportDriver | Field::WirelessStatus | Field::Peer(_) | Field::AddPeer | Field::RoomAddress | Field::RoomPassword | Field::RoomStatus => {}
+        Field::Found(_) | Field::NoPlayers | Field::Favorite(_) | Field::Blocked(_) | Field::Player | Field::Invite | Field::Kick | Field::Session(_) | Field::NoSessions | Field::Joining | Field::Leave | Field::Accept => {}
+        Field::Resume | Field::StateSlot | Field::SaveState | Field::LoadState | Field::Reset | Field::Quit | Field::Restart | Field::Back | Field::EditControls | Field::EditLayout | Field::AboveFilters | Field::NoFilters | Field::Name | Field::Open(_) | Field::Layer | Field::Shortcut(_) => {}
     }
     settings.keep_screens(game);
 }
@@ -850,8 +1049,9 @@ fn help(field: Field, profile: &Profile) -> &str {
         Field::Aspect => "Screen shape: original, integer scale, 4:3, 16:10, 16:9, stretch or crop.",
         Field::Resolution => "Internal resolution. Higher is sharper but heavier. Needs a restart.",
         Field::Smooth => "Smooths the image when scaling. Off is sharper, pixels may be uneven.",
+        Field::Widescreen => "More 3D at the sides, or above and below on 4:3, the HUD stretched. Auto: on for wide screens. From next start.",
         Field::Stretch => "On two displays, stretches each screen to fill its display.",
-        Field::Interpolate => "Adds in-between frames, up to the frame cap.",
+        Field::Interpolate => "Adds in-between frames. Under a cap of 60, fills up to 60.",
         Field::ShowFps => "Shows fps and temperatures.",
         Field::ShowClock => "Shows battery and time in the bottom left.",
         Field::ShowBuilding => "Shows a notice while shaders build.",
@@ -887,6 +1087,9 @@ fn help(field: Field, profile: &Profile) -> &str {
         Field::SmallSolid => "Lower shows more of the game behind it.",
         Field::EditControls => "Add, remove, move and resize controls for this orientation.",
         Field::Resume => "Return to the game.",
+        Field::StateSlot => "Experimental. The slot Save state and Load state use.",
+        Field::SaveState => "Experimental. Saves the game exactly as it is now in the slot.",
+        Field::LoadState => "Experimental. Goes back to the state in the slot. Unsaved progress is lost.",
         Field::Reset => "Restart the game from the beginning.",
         Field::Quit => if cfg!(target_os = "android") { "Return to the game list." } else { "Return to EmulationStation." },
         Field::Toggle(index) => TOGGLES[index].3,
@@ -895,6 +1098,30 @@ fn help(field: Field, profile: &Profile) -> &str {
         Field::Region => "System region reported to the game.",
         Field::Name => "Console and Mii name for all games. Existing saves keep theirs.",
         Field::PlayCoins => "Play Coins for all games, 0 to 300. Some games need a restart.",
+        Field::Wireless => "Local play with devices on the same network.",
+        Field::WirelessStatus => "What local wireless is doing now.",
+        Field::Port => "Devices that play together use the same port.",
+        Field::Room => "Play through an Azahar room, joined or hosted here.",
+        Field::RoomAddress => "The room's address, like 192.168.1.20 or host:24872.",
+        Field::RoomPassword => "The room's password, if it has one.",
+        Field::RoomStatus => "What the room connection is doing now.",
+        Field::Peer(_) => "A player broadcasts don't reach. A removes it.",
+        Field::Found(_) => "Playing now. A to invite, favorite or block.",
+        Field::NoPlayers => "Players with multiplayer on show up here.",
+        Field::Favorite(_) => "A favorite who isn't nearby now.",
+        Field::Blocked(_) => "Can't see or join your games. A unblocks.",
+        Field::Player => "The game they're playing.",
+        Field::Invite => "Asks them to play this game.",
+        Field::Favorited => "Keeps them in Favorites.",
+        Field::Kick => "Sends them out of your game.",
+        Field::Session(_) => "Hosting Download Play. A to join.",
+        Field::NoSessions => "Games hosting Download Play show up here.",
+        Field::Joining => "The game starts when the host starts it.",
+        Field::Leave => "Back to the list.",
+        Field::Accept => "Deleted once you stop playing.",
+        Field::Block => "They can't see or join your games.",
+        Field::AddPeer => "An address broadcasts don't reach, like 192.168.1.20.",
+        Field::Identity => "This device's address in local play. A makes a new one.",
         Field::Amiibo => "Puts an amiibo on the reader. Add .bin dumps to the amiibo folder.",
         Field::Renderer => "Vulkan may be faster on some devices. Needs a restart.",
         Field::GpuDriver => "Vulkan driver to use. Needs a restart.",
@@ -909,6 +1136,7 @@ fn help(field: Field, profile: &Profile) -> &str {
             Page::Device if zakuro_gpu::VULKAN_BUILT => "Touch controls, touch cursor, Play Coins and graphics.",
             Page::Device => "Touch controls, touch cursor and Play Coins.",
             Page::Controls => "Buttons, sticks, shortcuts and tilt.",
+            Page::Multiplayer => "Local wireless and players.",
             Page::Game => "Game options, amiibo, cheats and mods.",
             Page::Advanced => "Per-game tweaks for speed and compatibility.",
             Page::Hacks => "Speed hacks. Turn them off first if a game looks wrong.",
@@ -920,7 +1148,7 @@ fn help(field: Field, profile: &Profile) -> &str {
             Page::Sticks => "Stick assignment, invert and dead zone.",
             Page::Shortcuts => "Shortcuts for the menu, quitting, screens, sticks and fast forward.",
             Page::Cheats => "Turn cheats on or off, or import more.",
-            Page::Adding => "",
+            Page::Adding | Page::Player | Page::DownloadPlay => "",
             Page::Mods => "Turn mods on or off.",
             Page::Filters => "A look for the screens, or one of your own.",
         },
@@ -1043,6 +1271,103 @@ fn wrap(canvas: &Canvas, face: usize, text: &str, width: f32) -> Vec<String> {
     lines
 }
 
+/// what local wireless is doing and the devices it found, while the menu
+/// is open.
+static WIRELESS: Mutex<Wireless> = Mutex::new(Wireless { activity: zakuro_core::services::uds::Activity::Off, found: Vec::new(), room: Vec::new(), online: None });
+
+#[derive(PartialEq)]
+struct Wireless {
+    activity: zakuro_core::services::uds::Activity,
+    found: Vec<Found>,
+    room: Vec<Mac>,
+    online: Option<String>,
+}
+
+/// the players nearby, favorites first, and the consoles in this one's
+/// network; true when it changed, for the menu to be drawn again.
+pub fn set_wireless(activity: zakuro_core::services::uds::Activity, mut found: Vec<Found>, room: Vec<Mac>, online: Option<String>, settings: &Settings) -> bool {
+    found.sort_by_key(|player| !settings.favorites.iter().any(|favorite| favorite.id == mac_string(&player.mac)));
+    let now = Wireless { activity, found, room, online };
+    let mut wireless = WIRELESS.lock().unwrap_or_else(PoisonError::into_inner);
+    let changed = *wireless != now;
+    *wireless = now;
+    changed
+}
+
+static DOWNLOAD: Mutex<DownloadPlay> = Mutex::new(DownloadPlay { state: Download::Searching, sessions: Vec::new(), joined: String::new(), fetch: Fetch::None });
+
+#[derive(PartialEq)]
+struct DownloadPlay {
+    state: Download,
+    /// the sessions found, each with whether its child is built here.
+    sessions: Vec<(Session, bool)>,
+    joined: String,
+    fetch: Fetch,
+}
+
+/// the host's copy of a game not here: asked for, offered at its size,
+/// coming.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Fetch {
+    None,
+    Asking,
+    Offer(u64),
+    Getting(u64, u64),
+}
+
+/// where Download Play is and what it found; true when it changed, for the
+/// menu to be drawn again.
+pub fn set_download(state: Download, sessions: Vec<(Session, bool)>, joined: &str, fetch: Fetch) -> bool {
+    let now = DownloadPlay { state, sessions, joined: joined.to_owned(), fetch };
+    let mut download = DOWNLOAD.lock().unwrap_or_else(PoisonError::into_inner);
+    let changed = *download != now;
+    *download = now;
+    changed
+}
+
+/// the player the player page is about, by address and name.
+static PLAYER: Mutex<Option<(Mac, String)>> = Mutex::new(None);
+
+fn chosen() -> Option<(Mac, String)> {
+    PLAYER.lock().unwrap_or_else(PoisonError::into_inner).clone()
+}
+
+fn nearby(mac: Mac) -> Option<Found> {
+    WIRELESS.lock().unwrap_or_else(PoisonError::into_inner).found.iter().find(|player| player.mac == mac).cloned()
+}
+
+fn shown_name(name: &str) -> String {
+    if name.is_empty() { "Player".into() } else { name.into() }
+}
+
+/// the favorites not nearby, by their place in the list.
+fn away(settings: &Settings) -> Vec<usize> {
+    let wireless = WIRELESS.lock().unwrap_or_else(PoisonError::into_inner);
+    (0..settings.favorites.len()).filter(|&index| !wireless.found.iter().any(|player| mac_string(&player.mac) == settings.favorites[index].id)).collect()
+}
+
+/// the picked player kept in, or taken out of, a list.
+fn keep(list: &mut Vec<crate::settings::Player>, (mac, name): &(Mac, String), kept: bool) {
+    let id = mac_string(mac);
+    list.retain(|player| player.id != id);
+    if kept {
+        let address = nearby(*mac).map(|player| player.address.to_string()).unwrap_or_default();
+        list.push(crate::settings::Player { id, name: name.clone(), address });
+    }
+}
+
+fn wireless_status(settings: &Settings) -> String {
+    use zakuro_core::services::uds::Activity;
+    let players = |count: u8| if count == 1 { "1 player".to_owned() } else { format!("{count} players") };
+    match WIRELESS.lock().unwrap_or_else(PoisonError::into_inner).activity {
+        _ if !settings.local_wireless => "Off".into(),
+        Activity::Off | Activity::Idle => "Idle".into(),
+        Activity::Searching => "Searching".into(),
+        Activity::Hosting(count) => format!("Hosting ({})", players(count)),
+        Activity::Connected(count) => format!("Connected ({})", players(count)),
+    }
+}
+
 /// the play coins the game had when it started, shown until the menu sets
 /// them for every game.
 static PLAY_COINS: std::sync::OnceLock<Option<u16>> = std::sync::OnceLock::new();
@@ -1057,6 +1382,16 @@ fn play_coins(settings: &Settings) -> u16 {
 
 impl Menu {
     /// opens on the paused page, on Resume unless it was closed there.
+    /// Download Play's own page, the app's only one.
+    /// a line said under the menu, as one of its own.
+    pub fn say(&mut self, said: &'static str) {
+        self.said = Some(said);
+    }
+
+    pub fn download_play(&mut self) {
+        (self.open, self.page, self.cursor, self.confirm, self.said) = (true, Page::DownloadPlay, 0, None, None);
+    }
+
     pub fn show(&mut self) {
         if self.page != Page::Main {
             self.cursor = 0;
@@ -1065,6 +1400,16 @@ impl Menu {
     }
 
     /// whether a row waits for a key to bind, which the shortcuts leave be.
+    /// the save state slot picked, from 0.
+    pub fn slot(&self) -> usize {
+        self.slot
+    }
+
+    /// when each save state slot was saved.
+    pub fn set_slots(&mut self, slots: [Option<std::time::SystemTime>; STATE_SLOTS]) {
+        self.slots = slots;
+    }
+
     pub fn binding(&self) -> bool {
         self.open && self.binding.is_some()
     }
@@ -1188,13 +1533,72 @@ impl Menu {
                 self.open = false;
                 Action::EditLayout
             }
-            Field::Reset | Field::Quit | Field::Restart if self.confirm != Some(self.cursor) => {
+            Field::Reset | Field::Quit | Field::Restart | Field::Peer(_) | Field::Identity if self.confirm != Some(self.cursor) && self.page != Page::DownloadPlay => {
                 self.confirm = Some(self.cursor);
                 Action::Redraw
             }
             Field::Reset | Field::Restart => Action::Reset,
+            Field::SaveState => Action::SaveState,
+            Field::LoadState => Action::LoadState,
             Field::Name => Action::EditName,
+            Field::AddPeer => Action::AddPlayer,
+            Field::RoomAddress if settings.room == RoomMode::Join => Action::RoomAddress,
+            Field::RoomPassword => Action::RoomPassword,
+            Field::Found(index) | Field::Favorite(index) => {
+                let player = match field {
+                    Field::Found(_) => WIRELESS.lock().unwrap_or_else(PoisonError::into_inner).found.get(index).map(|player| (player.mac, player.name.clone())),
+                    _ => settings.favorites.get(index).and_then(|player| Some((parse_mac(&player.id)?, player.name.clone()))),
+                };
+                *PLAYER.lock().unwrap_or_else(PoisonError::into_inner) = player;
+                (self.page, self.cursor, self.confirm) = (Page::Player, 0, None);
+                Action::Redraw
+            }
+            Field::Invite => match chosen() {
+                Some((mac, _)) => {
+                    self.said = Some("Invite sent");
+                    Action::Invite(mac)
+                }
+                None => Action::None,
+            },
+            Field::Kick => match chosen() {
+                Some((mac, _)) => {
+                    self.back(profile, settings);
+                    Action::Kick(mac)
+                }
+                None => Action::None,
+            },
+            Field::Favorited => {
+                self.change(field, 1, settings, game, profile);
+                Action::Changed
+            }
+            Field::Block | Field::Blocked(_) if self.confirm != Some(self.cursor) => {
+                self.confirm = Some(self.cursor);
+                Action::Redraw
+            }
+            Field::Block => {
+                self.change(field, 1, settings, game, profile);
+                self.back(profile, settings);
+                Action::Changed
+            }
+            Field::Blocked(_) => {
+                self.confirm = None;
+                self.change(field, 1, settings, game, profile);
+                self.cursor = self.cursor.min(crate::menu::fields(self.page, profile, settings).len().saturating_sub(1));
+                Action::Changed
+            }
+            Field::Peer(_) | Field::Identity => {
+                self.confirm = None;
+                self.change(field, 1, settings, game, profile);
+                Action::Changed
+            }
             Field::Quit => Action::Quit,
+            Field::Session(index) => match DOWNLOAD.lock().unwrap_or_else(PoisonError::into_inner).sessions.get(index) {
+                Some((session, true)) => Action::Join(session.host),
+                Some((session, false)) => Action::Download(session.host),
+                None => Action::None,
+            },
+            Field::Leave => Action::Leave,
+            Field::Accept => Action::Accept,
             // the cheats added go above, the cursor stays on the import
             Field::Import => {
                 change(field, 1, settings, game, profile);
@@ -1228,6 +1632,7 @@ impl Menu {
     fn change(&mut self, field: Field, by: isize, settings: &mut Settings, game: &mut GameSettings, profile: &Profile) {
         match field {
             Field::Layer => self.all_games = !self.all_games,
+            Field::StateSlot => self.slot = (self.slot as isize + by).rem_euclid(STATE_SLOTS as isize) as usize,
             Field::Map(index) if self.all_games => map_step(&mut settings.mapping, MAPPED[index].0, by),
             Field::Unmap if self.all_games => settings.mapping.clear(),
             field => change(field, by, settings, game, profile),
@@ -1310,6 +1715,10 @@ impl Menu {
                 (SHORTCUTS[index].0.to_owned(), combos, !set)
             }
             Field::Layer => ("Apply to".into(), if self.all_games { "All games" } else { "This game" }.into(), false),
+            Field::StateSlot => {
+                let saved = self.slots[self.slot].map_or_else(|| "Empty".to_owned(), saved_at);
+                ("State slot".into(), format!("{} \u{b7} {saved}", self.slot + 1), false)
+            }
             Field::Unmap if self.all_games => ("Reset to defaults".into(), String::new(), false),
             field => {
                 let (name, value) = label(field, settings, game, profile);
@@ -1353,14 +1762,16 @@ impl Menu {
         let state = if self.page == Page::Buttons && self.all_games { "All games" } else { state };
         canvas.text(BIG, heading, x0 + 14.0, y0 + 7.0, rgba(TEXT, 255), false);
         let mut left = x0 + 14.0 + canvas.measure(BIG, heading) + 16.0;
-        if self.page == Page::Main {
+        if matches!(self.page, Page::Main | Page::DownloadPlay) {
             let version = concat!("v", env!("CARGO_PKG_VERSION"));
             canvas.text(SMALL, version, left - 8.0, y0 + 9.0, rgba(DIM, 255), false);
             left += canvas.measure(SMALL, version);
         }
         let state = format!(" · {state}");
         let title = shortened(canvas, SMALL, title, x1 - 14.0 - left - canvas.measure(SMALL, &state));
-        canvas.text(SMALL, &format!("{title}{state}"), x1 - 14.0, y0 + 9.0, rgba(DIM, 255), true);
+        if self.page != Page::DownloadPlay {
+            canvas.text(SMALL, &format!("{title}{state}"), x1 - 14.0, y0 + 9.0, rgba(DIM, 255), true);
+        }
 
         // the headings and fields from the top of the list, scrolled to keep
         // the selected field in view
@@ -1418,6 +1829,10 @@ impl Menu {
                 let ask = match field {
                     Field::Quit => "Quit? Unsaved progress is lost",
                     Field::Restart => "Restart? Unsaved progress is lost",
+                    Field::Peer(_) => "Remove this player?",
+                    Field::Block => "Block this player?",
+                    Field::Blocked(_) => "Unblock this player?",
+                    Field::Identity => "Make a new address?",
                     _ => "Reset? Unsaved progress is lost",
                 };
                 canvas.text(BIG, ask, x0 + 22.0, y, rgba(WARNING, 255), false);
@@ -1439,8 +1854,20 @@ impl Menu {
                     (false, true) => DIM,
                     (false, false) => ACCENT,
                 };
-                let value = shortened(canvas, BIG, &value, x1 - 18.0 - (x0 + 22.0) - canvas.measure(BIG, &name) - 16.0);
-                canvas.text(BIG, &value, x1 - 18.0, y, rgba(color, 255), true);
+                // a player's connection, three bars at the right
+                let right = match field {
+                    Field::Found(index) => {
+                        let bars = WIRELESS.lock().unwrap_or_else(PoisonError::into_inner).found.get(index).map_or(0, |player| player.bars);
+                        for bar in 0..3u8 {
+                            let (left, tall) = (x1 - 34.0 + f32::from(bar) * 6.0, 6.0 + f32::from(bar) * 4.0);
+                            canvas.fill([left, y + 14.0 - tall, left + 4.0, y + 14.0], rgba(if bar < bars { color } else { DIM }, 255));
+                        }
+                        x1 - 42.0
+                    }
+                    _ => x1 - 18.0,
+                };
+                let value = shortened(canvas, BIG, &value, right - (x0 + 22.0) - canvas.measure(BIG, &name) - 16.0);
+                canvas.text(BIG, &value, right, y, rgba(color, 255), true);
             }
         }
         canvas.fill([x0 + 10.0, help_top, x1 - 10.0, help_top + 1.0], rgba([32, 48, 72], 255));
@@ -1500,7 +1927,7 @@ pub struct Status {
     battery: Option<i64>,
     clock: Option<String>,
     /// what a hotkey just did, at the top.
-    pub note: Option<&'static str>,
+    pub note: Option<String>,
     /// how many shaders are still building, at the top left, and how many
     /// of the generic stand-ins of how many, a first run's long build.
     building: Option<(usize, (usize, usize))>,
@@ -1512,7 +1939,7 @@ pub struct Status {
 impl Status {
     /// none when the settings show nothing.
     /// the speed, in percent, beside the fps when given.
-    pub fn now(settings: &Settings, fps: u32, speed: Option<u32>, note: Option<&'static str>, building: Option<(usize, (usize, usize))>, saving: bool) -> Option<Status> {
+    pub fn now(settings: &Settings, fps: u32, speed: Option<u32>, note: Option<&str>, building: Option<(usize, (usize, usize))>, saving: bool) -> Option<Status> {
         let read = |path: &str| std::fs::read_to_string(path).ok().and_then(|text| text.trim().parse::<i64>().ok());
         let status = Status {
             fps: settings.show_fps.then(|| {
@@ -1527,7 +1954,7 @@ impl Status {
             }),
             battery: settings.show_clock.then(battery).flatten(),
             clock: settings.show_clock.then(clock),
-            note,
+            note: note.map(str::to_owned),
             building: building.filter(|_| settings.show_building),
             saving: saving && settings.show_saving,
         };
@@ -1538,7 +1965,7 @@ impl Status {
         let (width, height) = (width as f32, height as f32);
         let (top, bottom) = (height - 32.0, height - 8.0);
         let backing = rgba([0, 0, 0], 160);
-        if let Some(note) = self.note {
+        if let Some(note) = &self.note {
             let half = canvas.measure(BIG, note) / 2.0 + 6.0;
             canvas.fill([width / 2.0 - half, 8.0, width / 2.0 + half, 32.0], backing);
             canvas.text(BIG, note, width / 2.0 - half + 6.0, 11.0, rgba(TEXT, 255), false);
@@ -1597,6 +2024,19 @@ fn battery() -> Option<i64> {
     std::fs::read_to_string(capacity.as_ref()?).ok()?.trim().parse().ok()
 }
 
+/// a save state's time, as "Dec 16 11:52 AM".
+fn saved_at(time: std::time::SystemTime) -> String {
+    let at = time.duration_since(std::time::UNIX_EPOCH).map_or(0, |since| since.as_secs()) as libc::time_t;
+    // SAFETY: localtime_r fills a tm of this function's
+    let tm = unsafe {
+        let mut tm: libc::tm = std::mem::zeroed();
+        libc::localtime_r(&at, &mut tm);
+        tm
+    };
+    const MONTHS: [&str; 12] = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+    format!("{} {} {}:{:02} {}", MONTHS[tm.tm_mon.clamp(0, 11) as usize], tm.tm_mday, (tm.tm_hour + 11) % 12 + 1, tm.tm_min, if tm.tm_hour < 12 { "AM" } else { "PM" })
+}
+
 fn clock() -> String {
     // SAFETY: time and localtime_r fill a tm of this function's
     let tm = unsafe {
@@ -1613,21 +2053,23 @@ mod tests {
     use super::*;
     use crate::font::Font;
 
-    const PAGES: [Page; 18] = [Page::Main, Page::Settings, Page::Device, Page::Controls, Page::Game, Page::Advanced, Page::Hacks, Page::Graphics, Page::Cpu, Page::Loading, Page::System, Page::Buttons, Page::Sticks, Page::Shortcuts, Page::Cheats, Page::Adding, Page::Mods, Page::Filters];
+    const PAGES: [Page; 19] = [Page::Main, Page::Settings, Page::Device, Page::Controls, Page::Multiplayer, Page::Game, Page::Advanced, Page::Hacks, Page::Graphics, Page::Cpu, Page::Loading, Page::System, Page::Buttons, Page::Sticks, Page::Shortcuts, Page::Cheats, Page::Adding, Page::Mods, Page::Filters];
 
     /// the tests that set the game's cheats, one at a time.
     static CHEATS: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
-    /// the tests that set the drivers listed or the picker's, one at a time.
+    /// the tests that set the drivers listed or the picker's, or read its
+    /// news through the menu's input, one at a time.
     static PICKER: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
     /// every field each page can have, on any handheld.
     fn everywhere(profile: &Profile) -> Vec<Field> {
-        PAGES.into_iter().flat_map(|page| every(page, profile).into_iter().flat_map(|(_, fields)| fields)).collect()
+        PAGES.into_iter().flat_map(|page| every(page, profile, &Settings::default()).into_iter().flat_map(|(_, fields)| fields)).collect()
     }
 
     /// a button pressed and let go.
     fn press(menu: &mut Menu, key: u16, settings: &mut Settings, game: &mut GameSettings, profile: &Profile) -> Action {
+        let _one = PICKER.lock().unwrap_or_else(PoisonError::into_inner);
         let action = menu.input(&HashSet::from([key]), settings, game, profile);
         menu.input(&HashSet::new(), settings, game, profile);
         action
@@ -1669,13 +2111,101 @@ mod tests {
     fn every_setting_has_its_place() {
         let fields = everywhere(&Profile::default());
         let settings = [
-            Field::Layout, Field::Aspect, Field::Resolution, Field::Smooth, Field::OwnScreens, Field::SetDefault, Field::SmallCorner, Field::SmallSize, Field::SmallSolid, Field::EditLayout, Field::Stretch, Field::Interpolate, Field::ShowFps, Field::ShowClock, Field::ShowBuilding, Field::ShowSaving, Field::Rotation,
+            Field::Layout, Field::Aspect, Field::Widescreen, Field::Resolution, Field::Smooth, Field::OwnScreens, Field::SetDefault, Field::SmallCorner, Field::SmallSize, Field::SmallSolid, Field::EditLayout, Field::Stretch, Field::Interpolate, Field::ShowFps, Field::ShowClock, Field::ShowBuilding, Field::ShowSaving, Field::Rotation,
             Field::FrameCap, Field::FastForward, Field::Power, Field::FrameSkip, Field::TouchSpeed, Field::Cursor, Field::Buttons, Field::LeftStick, Field::Dpad, Field::RightStick, Field::ReverseTiltX, Field::ReverseTiltY,
-            Field::TouchControls, Field::EditControls, Field::Language, Field::Region, Field::Name, Field::PlayCoins, Field::Amiibo, Field::Renderer, Field::GpuDriver, Field::ImportDriver, Field::Resume, Field::Reset, Field::Quit, Field::Restart, Field::Compatible, Field::Defaults, Field::Unmap,
+            Field::TouchControls, Field::EditControls, Field::Language, Field::Region, Field::Name, Field::PlayCoins, Field::Wireless, Field::WirelessStatus, Field::Port, Field::AddPeer, Field::Identity, Field::Room, Field::Amiibo, Field::Renderer, Field::GpuDriver, Field::ImportDriver, Field::Resume, Field::StateSlot, Field::SaveState, Field::LoadState, Field::Reset, Field::Quit, Field::Restart, Field::Compatible, Field::Defaults, Field::Unmap,
         ];
         for setting in settings {
             assert_eq!(fields.iter().filter(|&&field| field == setting).count(), 1, "{setting:?}");
         }
+    }
+
+    /// local wireless switched on gets this device an address, a player's
+    /// address goes with A pressed twice, and the port stays in range.
+    #[test]
+    fn players_and_the_address_on_the_multiplayer_page() {
+        let (mut settings, mut game, profile) = (Settings::default(), GameSettings::default(), Profile::default());
+        settings.wireless_peers = vec!["192.168.1.20".into(), "192.168.1.21".into()];
+        let mut menu = Menu { page: Page::Multiplayer, ..Menu::default() };
+        assert!(!fields(menu.page, &profile, &settings).contains(&Field::Identity));
+        select(&mut menu, Field::Wireless, &profile);
+        press(&mut menu, A, &mut settings, &mut game, &profile);
+        assert!(settings.local_wireless && settings.wireless_mac.as_deref().and_then(zakuro_core::wireless::parse_mac).is_some());
+        menu.cursor = fields(menu.page, &profile, &settings).iter().position(|&field| field == Field::Peer(0)).unwrap();
+        press(&mut menu, A, &mut settings, &mut game, &profile);
+        assert_eq!(settings.wireless_peers.len(), 2);
+        press(&mut menu, A, &mut settings, &mut game, &profile);
+        assert_eq!(settings.wireless_peers, ["192.168.1.21"]);
+        assert_eq!(fields(menu.page, &profile, &settings)[menu.cursor], Field::Peer(0));
+        settings.wireless_port = 65528;
+        change(Field::Port, 1, &mut settings, &mut game, &profile);
+        assert_eq!(settings.wireless_port, 65528);
+    }
+
+    /// a player nearby picked: an invite goes to them, a favorite is kept
+    /// with where they are, a block, A twice, takes them out of the
+    /// favorites, and an unblock, A twice, lets them back.
+    #[test]
+    fn a_player_nearby_invited_kept_and_blocked() {
+        let (mut settings, mut game, profile) = (Settings { local_wireless: true, ..Settings::default() }, GameSettings::default(), Profile::default());
+        let guest = Found { mac: [0x40, 0xF4, 0x07, 1, 2, 3], name: "Guest".into(), game: "Mario Kart 7".into(), address: "100.64.0.5:24880".parse().unwrap(), bars: 2 };
+        set_wireless(zakuro_core::services::uds::Activity::Idle, vec![guest.clone()], Vec::new(), None, &settings);
+        let at = |menu: &mut Menu, field: Field, settings: &Settings| menu.cursor = fields(menu.page, &profile, settings).iter().position(|&at| at == field).unwrap();
+        let mut menu = Menu { page: Page::Multiplayer, ..Menu::default() };
+        at(&mut menu, Field::Found(0), &settings);
+        press(&mut menu, A, &mut settings, &mut game, &profile);
+        assert_eq!(menu.page, Page::Player);
+        assert_eq!(label(Field::Player, &settings, &game, &profile), ("Guest".into(), "Mario Kart 7".into()));
+        assert!(!fields(menu.page, &profile, &settings).contains(&Field::Kick));
+        at(&mut menu, Field::Invite, &settings);
+        assert!(matches!(press(&mut menu, A, &mut settings, &mut game, &profile), Action::Invite(mac) if mac == guest.mac));
+        at(&mut menu, Field::Favorited, &settings);
+        press(&mut menu, A, &mut settings, &mut game, &profile);
+        let kept = crate::settings::Player { id: mac_string(&guest.mac), name: "Guest".into(), address: "100.64.0.5:24880".into() };
+        assert_eq!(settings.favorites, [kept.clone()]);
+        at(&mut menu, Field::Block, &settings);
+        press(&mut menu, A, &mut settings, &mut game, &profile);
+        assert!(settings.blocked.is_empty());
+        press(&mut menu, A, &mut settings, &mut game, &profile);
+        assert_eq!((settings.blocked.len(), settings.favorites.len(), menu.page), (1, 0, Page::Multiplayer));
+        at(&mut menu, Field::Blocked(0), &settings);
+        press(&mut menu, A, &mut settings, &mut game, &profile);
+        press(&mut menu, A, &mut settings, &mut game, &profile);
+        assert!(settings.blocked.is_empty());
+        set_wireless(zakuro_core::services::uds::Activity::Off, Vec::new(), Vec::new(), None, &settings);
+    }
+
+    /// Download Play's page: a session whose game is built joined, one not
+    /// built asks the host for its copy, offered at its size, and Leave once
+    /// joined.
+    #[test]
+    fn download_play_joins_a_built_game_and_leaves() {
+        let (mut settings, mut game, profile) = (Settings::default(), GameSettings::default(), Profile::default());
+        let host = [0x40, 0xF4, 0x07, 1, 2, 3];
+        let session = |child| Session { host, child, title: "MARIO KART 7".into(), player: "Stephen".into() };
+        set_download(Download::Searching, vec![(session(0x0004_0001_0003_0800), true), (session(0x0004_0001_0003_0900), false)], "", Fetch::None);
+        let mut menu = Menu::default();
+        menu.download_play();
+        assert_eq!(menu.page, Page::DownloadPlay);
+        menu.cursor = 1;
+        assert!(matches!(press(&mut menu, A, &mut settings, &mut game, &profile), Action::Download(mac) if mac == host));
+        set_download(Download::Searching, Vec::new(), "MARIO KART 7", Fetch::Offer(116_400_000));
+        assert_eq!(fields(menu.page, &profile, &settings)[..2], [Field::Accept, Field::Leave]);
+        assert_eq!(label(Field::Accept, &settings, &game, &profile), ("Download MARIO KART 7".into(), "117 MB".into()));
+        assert_eq!(label(Field::Leave, &settings, &game, &profile).0, "Cancel");
+        menu.cursor = 0;
+        assert!(matches!(press(&mut menu, A, &mut settings, &mut game, &profile), Action::Accept));
+        set_download(Download::Searching, Vec::new(), "MARIO KART 7", Fetch::Getting(58_200_000, 116_400_000));
+        assert_eq!(label(Field::Joining, &settings, &game, &profile).1, "Downloading 50%");
+        set_download(Download::Searching, vec![(session(0x0004_0001_0003_0800), true)], "", Fetch::None);
+        menu.cursor = 0;
+        assert!(matches!(press(&mut menu, A, &mut settings, &mut game, &profile), Action::Join(mac) if mac == host));
+        set_download(Download::Joined, Vec::new(), "MARIO KART 7", Fetch::None);
+        assert_eq!(fields(menu.page, &profile, &settings)[..2], [Field::Joining, Field::Leave]);
+        assert_eq!(label(Field::Joining, &settings, &game, &profile), ("MARIO KART 7".into(), "Waiting for the host".into()));
+        menu.cursor = 1;
+        assert!(matches!(press(&mut menu, A, &mut settings, &mut game, &profile), Action::Leave));
+        set_download(Download::Searching, Vec::new(), "", Fetch::None);
     }
 
     /// a layout or filter picked is the game's own, a new default leaves
@@ -1706,7 +2236,7 @@ mod tests {
     fn every_page_opens_from_its_parent_and_goes_back() {
         let (settings, profile) = (Settings::default(), Profile::default());
         for page in PAGES.into_iter().skip(1).filter(|&page| page != Page::Adding) {
-            let opened = every(page.parent(), &profile).into_iter().flat_map(|(_, fields)| fields).filter(|&field| field == Field::Open(page)).count();
+            let opened = every(page.parent(), &profile, &settings).into_iter().flat_map(|(_, fields)| fields).filter(|&field| field == Field::Open(page)).count();
             assert_eq!(opened, 1, "{page:?}");
             if page.parent() != Page::Main {
                 assert_eq!(page.parent().parent(), Page::Main, "{page:?}");
@@ -1753,8 +2283,8 @@ mod tests {
     #[test]
     fn the_settings_page_keeps_this_games_own() {
         let (mut settings, mut game, profile) = (Settings { frame_cap: 20, power: Power::Saver, ..Settings::default() }, GameSettings::default(), Profile::default());
-        let speed = every(Page::Settings, &profile).into_iter().find(|(section, _)| *section == "Speed").unwrap().1;
-        assert_eq!(speed, [Field::FrameCap, Field::Power, Field::Toggle(0), Field::Toggle(29), Field::Toggle(30), Field::FrameSkip, Field::FastForward]);
+        let speed = every(Page::Settings, &profile, &Settings::default()).into_iter().find(|(section, _)| *section == "Speed").unwrap().1;
+        assert_eq!(speed, [Field::FrameCap, Field::Toggle(36), Field::Power, Field::Toggle(0), Field::Toggle(29), Field::Toggle(30), Field::FrameSkip, Field::FastForward]);
         assert_eq!(label(Field::FrameCap, &settings, &game, &profile).1, "20 fps");
         let before = settings.clone();
         let skip = Advanced::of(&game, &profile).skip_right_eye;
@@ -1911,7 +2441,7 @@ mod tests {
             assert!(!useful(Field::ImportDriver, settings));
             assert!(!fields(Page::Device, &profile, settings).contains(&Field::ImportDriver));
         }
-        let graphics = every(Page::Device, &profile).into_iter().find(|(section, _)| *section == "Graphics").map(|(_, fields)| fields);
+        let graphics = every(Page::Device, &profile, &Settings::default()).into_iter().find(|(section, _)| *section == "Graphics").map(|(_, fields)| fields);
         assert_eq!(graphics, Some(vec![Field::Renderer, Field::GpuDriver, Field::ImportDriver]));
     }
 
@@ -1987,17 +2517,17 @@ mod tests {
     #[test]
     fn the_cheats_page_imports_switches_them_and_goes_back() {
         let _one = CHEATS.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        let root = std::env::temp_dir().join(format!("pn-menu-cheats-{}", std::process::id()));
-        let data = root.join("pocket-native").join("games").join("0004000000055D00").join("data");
+        let root = zakuro_core::folders::Folders::new(std::env::temp_dir().join(format!("pn-menu-cheats-{}", std::process::id())).join("Pocket Native"));
+        let data = root.saves("0004000000055D00");
         std::fs::create_dir_all(&data).unwrap();
-        std::fs::create_dir_all(root.join("pocket-native").join("cheats")).unwrap();
-        std::fs::write(root.join("pocket-native").join("cheats").join("0004000000055D00.txt"), "[Max money]\n*citra_enabled\n08123456 0098967F\n[Code patch]\n00101000 E3A00001\n[Code jump]\nDD000000 00000002\n00101000 E3A00001\nD0000000 00000000\n").unwrap();
-        let (cheats, _) = crate::cheats::Cheats::load(&data, 0x0004_0000_0005_5D00, 0x0010_0000..0x0020_0000, &mut Default::default());
+        let (cheats, _) = crate::cheats::Cheats::load(&root, &data, 0x0004_0000_0005_5D00, 0x0010_0000..0x0020_0000, &mut Default::default());
         crate::cheats::set(cheats);
+        std::fs::create_dir_all(root.cheats_folder()).unwrap();
+        std::fs::write(root.cheats("0004000000055D00"), "[Max money]\n*citra_enabled\n08123456 0098967F\n[Code patch]\n00101000 E3A00001\n[Code jump]\nDD000000 00000002\n00101000 E3A00001\nD0000000 00000000\n").unwrap();
         let (mut settings, mut game, profile) = (Settings::default(), GameSettings::default(), Profile::default());
         let mut menu = Menu { page: Page::Cheats, ..Menu::default() };
         assert_eq!(fields(Page::Cheats, &profile, &settings), [Field::NoCheats, Field::Import, Field::Add, Field::Back]);
-        assert_eq!(label(Field::NoCheats, &settings, &game, &profile).1, "pocket-native/cheats");
+        assert_eq!(label(Field::NoCheats, &settings, &game, &profile).1, "Pocket Native/cheats");
         assert_eq!(label(Field::Import, &settings, &game, &profile).1, "0004000000055D00.txt");
         select(&mut menu, Field::Import, &profile);
         press(&mut menu, A, &mut settings, &mut game, &profile);
@@ -2017,7 +2547,7 @@ mod tests {
         }
         menu.back(&profile, &settings);
         assert_eq!((menu.page, fields(menu.page, &profile, &settings)[menu.cursor]), (Page::Game, Field::Open(Page::Cheats)));
-        std::fs::remove_dir_all(root).unwrap();
+        std::fs::remove_dir_all(root.root().parent().unwrap()).unwrap();
     }
 
     /// a row of the buttons page binds the next key pressed, or stick
@@ -2071,7 +2601,10 @@ mod tests {
         let mut menu = Menu { open: true, page: Page::Shortcuts, ..Menu::default() };
         select(&mut menu, Field::Shortcut(2), &profile);
         press(&mut menu, A, &mut settings, &mut game, &profile);
-        let mut hold = |keys: &[u16], menu: &mut Menu| menu.input(&keys.iter().copied().collect(), &mut settings, &mut game, &profile);
+        let mut hold = |keys: &[u16], menu: &mut Menu| {
+            let _one = PICKER.lock().unwrap_or_else(PoisonError::into_inner);
+            menu.input(&keys.iter().copied().collect(), &mut settings, &mut game, &profile)
+        };
         hold(&[input::SELECT], &mut menu);
         hold(&[input::SELECT, input::R1], &mut menu);
         hold(&[input::R1], &mut menu);
@@ -2084,6 +2617,7 @@ mod tests {
         assert_eq!((settings.shortcuts.get("Swap").map(Vec::len), menu.binding()), (Some(1), false));
         press(&mut menu, A, &mut settings, &mut game, &profile);
         for keys in [&[input::L3][..], &[input::L3, input::R2], &[]] {
+            let _one = PICKER.lock().unwrap_or_else(PoisonError::into_inner);
             menu.input(&keys.iter().copied().collect(), &mut settings, &mut game, &profile);
         }
         assert_eq!(settings.shortcuts.get("Swap"), Some(&vec!["Select+R1".to_owned()]));
@@ -2122,11 +2656,11 @@ mod tests {
     fn add_cheats_shows_what_goes_in_then_adds_them_off() {
         let _one = CHEATS.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         let root = std::env::temp_dir().join(format!("pn-menu-add-{}", std::process::id()));
-        let folder = root.join("pocket-native").join("games").join("0004000000055D00");
-        std::fs::create_dir_all(folder.join("data")).unwrap();
-        std::fs::create_dir_all(folder.join("cheats")).unwrap();
-        std::fs::write(folder.join("cheats").join("0004000000055D00.txt"), "[Max money]\n*citra_enabled\n08123456 0098967F\n").unwrap();
-        let (cheats, _) = crate::cheats::Cheats::load(&folder.join("data"), 0x0004_0000_0005_5D00, 0x0010_0000..0x0020_0000, &mut Default::default());
+        let folder = zakuro_core::folders::Folders::new(&root);
+        std::fs::create_dir_all(folder.saves("0004000000055D00")).unwrap();
+        std::fs::create_dir_all(folder.cheats_folder()).unwrap();
+        std::fs::write(folder.cheats("0004000000055D00"), "[Max money]\n*citra_enabled\n08123456 0098967F\n").unwrap();
+        let (cheats, _) = crate::cheats::Cheats::load(&folder, &folder.saves("0004000000055D00"), 0x0004_0000_0005_5D00, 0x0010_0000..0x0020_0000, &mut Default::default());
         crate::cheats::set(cheats);
         let (mut settings, mut game, profile) = (Settings::default(), GameSettings::default(), Profile::default());
         let mut menu = Menu { page: Page::Cheats, ..Menu::default() };
@@ -2155,7 +2689,7 @@ mod tests {
         assert_eq!((menu.page, fields(menu.page, &profile, &settings)[menu.cursor]), (Page::Cheats, Field::Cheat(1)));
         let labels = [Field::Cheat(0), Field::Cheat(1), Field::Add].map(|field| label(field, &settings, &game, &profile));
         assert_eq!(labels, [("Max money", "On"), ("Moon jump", "Off"), ("Add cheats", "1 added")].map(|(name, value)| (name.to_owned(), value.to_owned())));
-        assert_eq!(std::fs::read_to_string(folder.join("cheats").join("0004000000055D00.txt")).unwrap(), "[Max money]\n*citra_enabled\n08123456 0098967F\n\n[Moon jump]\nDD000000 00000002\n10001000 0000FFFF\n\n");
+        assert_eq!(std::fs::read_to_string(folder.cheats("0004000000055D00")).unwrap(), "[Max money]\n*citra_enabled\n08123456 0098967F\n\n[Moon jump]\nDD000000 00000002\n10001000 0000FFFF\n\n");
         std::fs::remove_dir_all(root).unwrap();
     }
 }

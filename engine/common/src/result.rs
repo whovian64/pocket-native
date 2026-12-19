@@ -6,9 +6,11 @@
 //! Userland checks the sign bit for failure, but games also compare against
 //! exact values, so the individual fields have to be right.
 
+use serde::{Deserialize, Serialize};
+
 use std::fmt;
 
-#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct ResultCode(pub u32);
 
 /// result of an HLE operation, either a value or a 3DS error code.

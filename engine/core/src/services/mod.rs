@@ -1,5 +1,8 @@
 //! high-level service emulation.
 
+use serde::{Deserialize, Serialize};
+
+pub mod ac;
 pub mod apt;
 pub mod boss;
 pub mod cam;
@@ -25,8 +28,12 @@ pub mod misc;
 pub mod nfc;
 pub mod shared_font;
 pub mod host_archive;
+pub mod soc;
 pub mod srv;
 pub mod system_archives;
+pub mod dlp;
+pub mod uds;
+pub mod uds_frames;
 pub mod y2r;
 
 use std::collections::BTreeMap;
@@ -61,7 +68,7 @@ impl Target {
 }
 
 /// per-service state that outlives a single request.
-#[derive(Default)]
+#[derive(Default, Serialize, Deserialize)]
 pub struct ServiceState {
     pub srv: srv::SrvState,
     pub apt: apt::AptState,
@@ -77,9 +84,31 @@ pub struct ServiceState {
     pub cecd: cecd::CecdState,
     pub boss: boss::BossState,
     pub cam: cam::CamState,
+    pub uds: uds::UdsState,
+    pub dlp: dlp::DlpState,
+    #[serde(default)]
+    pub ac: ac::AcState,
+    #[serde(default)]
+    pub frd: frd::FrdState,
+    /// the host's sockets, which a state can't keep
+    #[serde(skip)]
+    pub soc: soc::SocState,
     /// commands we logged as unimplemented, so the log stays readable and the
     /// diagnostics overlay can show what a title is actually asking for.
+    #[serde(with = "zakuro_common::serial::pairs")]
     pub unimplemented: BTreeMap<(String, u16), u32>,
+}
+
+impl ServiceState {
+    /// takes the place of before, a loaded state's, keeping what is the
+    /// host's: where saves go, the mods, the sound thread and the link.
+    pub(crate) fn take_host(&mut self, before: &mut ServiceState) {
+        self.fs.user_dir = std::mem::take(&mut before.fs.user_dir);
+        self.fs.mods = before.fs.mods.take();
+        self.dsp.take_host(&mut before.dsp);
+        self.uds.take_host(&mut before.uds);
+        self.soc.take_host(&mut before.soc);
+    }
 }
 
 /// entry point from svcSendSyncRequest.
@@ -117,6 +146,10 @@ pub fn handle_request(system: &mut System, target: Target) {
         "cecd:u" | "cecd:s" => cecd::handle(system, &buffer, header),
         "boss:U" | "boss:P" => boss::handle(system, &buffer, header),
         "cam:u" => cam::handle(system, &buffer, header),
+        "nwm::UDS" => uds::handle(system, &buffer, header),
+        "ac:u" | "ac:i" => ac::handle(system, &buffer, header),
+        "soc:U" => soc::handle(system, &buffer, header),
+        "dlp:SRVR" | "dlp:FKCL" => dlp::handle(system, &buffer, header, &name),
         _ => misc::handle(system, &buffer, header, &name),
     };
 
@@ -157,6 +190,7 @@ fn is_network_service(name: &str) -> bool {
         name,
         "frd:u" | "frd:a"
             | "nwm::UDS"
+            | "dlp:SRVR" | "dlp:FKCL"
             | "http:C"
             | "ssl:C"
             | "nim:aoc" | "nim:s" | "nim:u"
@@ -175,7 +209,7 @@ fn offline(system: &mut System, buffer: &CommandBuffer, header: Header, service:
         // a player can switch wireless off at any time, so a title knows
         // exactly what local wireless says then, a code from another module
         // is just a failure it never expected.
-        "nwm::UDS" => ("WIRELESS_OFF", errors::UDS_WIRELESS_OFF),
+        "nwm::UDS" | "dlp:SRVR" | "dlp:FKCL" => ("WIRELESS_OFF", errors::UDS_WIRELESS_OFF),
         _ => ("NOT_CONNECTED", errors::NOT_CONNECTED),
     };
     let count = system
@@ -306,6 +340,42 @@ pub(crate) mod tests {
 
         assert_eq!(buffer.get(&mut system.memory, 1), 0);
         assert_eq!(buffer.get(&mut system.memory, 2), 0);
+    }
+
+    /// players met in local play are looked up among friends, none of them.
+    #[test]
+    fn local_friend_codes_are_strangers() {
+        use crate::kernel::ipc::Descriptor;
+        let (mut system, buffer) = system_with_thread();
+        let tls = system.kernel.current().unwrap().tls;
+        buffer.set(&mut system.memory, 0x40, Descriptor::static_buffer(16, 0));
+        buffer.set(&mut system.memory, 0x41, tls + 0x400);
+        system.memory.write_bytes(tls + 0x400, &[0xFF; 16]);
+        // frd:u UnscrambleLocalFriendCode
+        buffer.set(&mut system.memory, 0, Header::new(0x001C, 1, 2).0);
+        buffer.set(&mut system.memory, 1, 2);
+
+        handle_request(&mut system, Target::service("frd:u".into(), 0));
+
+        assert_eq!(buffer.get(&mut system.memory, 1), 0);
+        assert_eq!(buffer.get(&mut system.memory, 2), Descriptor::static_buffer(16, 0));
+        let mut codes = [0xFFu8; 16];
+        system.memory.read_bytes(tls + 0x400, &mut codes);
+        assert_eq!(codes, [0; 16]);
+    }
+
+    /// the console's own Mii is the user's, sent along in local play.
+    #[test]
+    fn my_mii_is_the_consoles() {
+        let (mut system, buffer) = system_with_thread();
+        // frd:u GetMyMii
+        buffer.set(&mut system.memory, 0, Header::new(0x000A, 0, 0).0);
+
+        handle_request(&mut system, Target::service("frd:u".into(), 0));
+
+        assert_eq!(buffer.header(&mut system.memory), Header::new(0x000A, 25, 0));
+        let mii: Vec<u8> = (2..26).flat_map(|i| buffer.get(&mut system.memory, i).to_le_bytes()).collect();
+        assert_eq!(mii, super::mii_selector::console_mii(&system.config.user_name));
     }
 
     /// titles wait on the infrared link's events, which have to be real

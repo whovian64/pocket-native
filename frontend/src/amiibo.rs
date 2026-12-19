@@ -1,4 +1,4 @@
-//! the amiibo dumps in pocket-native/amiibo, beside games, and the one the
+//! the amiibo dumps in the amiibo folder, beside games, and the one the
 //! menu put on the reader.
 
 use std::path::{Path, PathBuf};
@@ -22,11 +22,9 @@ fn shelf() -> MutexGuard<'static, Shelf> {
     SHELF.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-/// the amiibo folder of the game whose data folder this is,
-/// pocket-native/games/<title id>/data.
-pub fn load(data: &Path) {
-    let data = std::path::absolute(data).unwrap_or_else(|_| data.to_path_buf());
-    shelf().folder = data.ancestors().nth(3).map(|root| root.join("amiibo"));
+/// the amiibo folder among the folders.
+pub fn load(folders: &zakuro_core::folders::Folders) {
+    shelf().folder = Some(std::path::absolute(folders.amiibo()).unwrap_or_else(|_| folders.amiibo()));
 }
 
 /// the dumps in a folder, by name.
@@ -77,14 +75,12 @@ pub fn apply(system: &mut System) {
 mod tests {
     use super::*;
 
-    /// the menu goes through the dumps beside games, by name, and None,
+    /// the menu goes through the dumps in the amiibo folder, by name, and None,
     /// leaving out files that are not dumps.
     #[test]
     fn the_menu_goes_through_the_folders_dumps() {
         let root = std::env::temp_dir().join(format!("pn-amiibo-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
-        let data = root.join("games").join("0004000000055D00").join("data");
-        std::fs::create_dir_all(&data).unwrap();
         let folder = root.join("amiibo");
         std::fs::create_dir_all(folder.join("data")).unwrap();
         std::fs::write(folder.join("Mario.bin"), [0u8; 540]).unwrap();
@@ -92,7 +88,7 @@ mod tests {
         std::fs::write(folder.join("notes.txt"), [0u8; 540]).unwrap();
         std::fs::write(folder.join("half.bin"), [0u8; 100]).unwrap();
 
-        load(&data);
+        load(&zakuro_core::folders::Folders::new(&root));
         assert_eq!(label(), "None");
         let mut seen = Vec::new();
         for _ in 0..3 {

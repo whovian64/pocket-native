@@ -59,6 +59,39 @@ pub fn parse(text: &str) -> Vec<Cheat> {
     cheats
 }
 
+/// the file of the cheats, as Azahar writes one.
+pub fn file(cheats: &[Cheat]) -> String {
+    let mut text = String::new();
+    for cheat in cheats {
+        text.push_str(&format!("[{}]\n", cheat.name));
+        if cheat.enabled {
+            text.push_str(ENABLED);
+            text.push('\n');
+        }
+        for note in &cheat.notes {
+            text.push_str(&format!("*{note}\n"));
+        }
+        for code in &cheat.codes {
+            text.push_str(code);
+            text.push('\n');
+        }
+        text.push('\n');
+    }
+    text
+}
+
+/// adds the cheats whose names the list doesn't have, on or off as they
+/// come, and gives how many.
+pub fn merge(into: &mut Vec<Cheat>, from: Vec<Cheat>) -> usize {
+    let before = into.len();
+    for cheat in from {
+        if !into.iter().any(|have| have.name == cheat.name) {
+            into.push(cheat);
+        }
+    }
+    into.len() - before
+}
+
 /// the writes a cheat makes whatever the game's memory holds, which a
 /// build can put in the code: codes 0, 1 and 2 outside any condition or
 /// loop, with no offset set, as the line, the address and the bytes.

@@ -120,7 +120,7 @@ if [ -n "$native" ]; then
     for rom in "${roms[@]}"; do
         keys_for "$rom"
         RECOMP_TARGET=aarch64-linux-gnu CC="$zig" RECOMP_A64=1 RECOMP_CFLAGS=-DRECOMP_FASTMEM \
-            "$recomp" kit "$rom" "$out" --kit "$repo" --work "$out/.work" ${rom_keys:+--keys "$rom_keys"} ${PN_PRECACHE:+--precache} ${PN_GAME_ONLY:+--game-only} || failed+=("$rom")
+            "$recomp" kit "$rom" "$out" --kit "$repo" --work "$out/.work" ${rom_keys:+--keys "$rom_keys"} ${PN_PRECACHE:+--precache} ${PN_GAME_ONLY:+--game-only} ${PN_EXTRAS:+--extras "$PN_EXTRAS"} || failed+=("$rom")
     done
     roms=()
     if [ ${#failed[@]} -gt 0 ] && [ -n "$engine" ] && "$engine" info >/dev/null 2>&1; then
@@ -145,13 +145,19 @@ if [ ${#roms[@]} -gt 0 ]; then
 fi
 for rom in ${roms[@]+"${roms[@]}"}; do
     mounts=(-v "$repo:/src:ro,Z" -v "$out/.work:/work" -v "$out:/out" -v "$(dirname "$rom"):/rom:ro,Z")
+    # the picks as the container sees them, the game's folder at /rom
+    picks=()
+    if [ -n "${PN_EXTRAS:-}" ] && [ -f "$PN_EXTRAS" ]; then
+        awk -F'\t' -v OFS='\t' -v d="$(dirname "$rom")/" 'index($3, d) == 1 { $3 = "/rom/" substr($3, length(d) + 1) } 1' "$PN_EXTRAS" > "$out/.work/extras-container.txt"
+        picks=(-e PN_EXTRAS=/out/.work/extras-container.txt)
+    fi
     args=("/rom/$(basename "$rom")")
     keys_for "$rom"
     if [ -n "$rom_keys" ]; then
         mounts+=(-v "$(dirname "$rom_keys"):/keys:ro")
         args+=("/keys/$(basename "$rom_keys")")
     fi
-    "$engine" run --rm ${platform[@]+"${platform[@]}"} "${user[@]}" "${mounts[@]}" -e CARGO_HOME=/work/cargo -e CARGO_TARGET_DIR=/work/target -e HOME=/work -e PN_PRECACHE="${PN_PRECACHE:-}" -e PN_GAME_ONLY="${PN_GAME_ONLY:-}" \
+    "$engine" run --rm ${platform[@]+"${platform[@]}"} "${user[@]}" "${mounts[@]}" -e CARGO_HOME=/work/cargo -e CARGO_TARGET_DIR=/work/target -e HOME=/work -e PN_PRECACHE="${PN_PRECACHE:-}" -e PN_GAME_ONLY="${PN_GAME_ONLY:-}" ${picks[@]+"${picks[@]}"} \
         "$image" bash /src/scripts/container/inside.sh "${args[@]}" || failed+=("$rom")
 done
 bash "$repo/scripts/update.sh" --check || true

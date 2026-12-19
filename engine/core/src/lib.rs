@@ -9,10 +9,15 @@ pub mod live;
 pub mod kernel;
 pub mod loader;
 pub mod memory;
-pub use recomp_abi::{found, mods};
+pub use recomp_abi::{folders, found, mods};
 pub mod replay;
 pub mod recompiled;
 pub mod services;
+pub mod state;
+pub mod wireless;
+pub mod enet;
+pub mod room;
+pub mod nasc;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
@@ -72,6 +77,11 @@ pub struct Config {
     /// a mod's exheader.bin with its name, which lays the game's code out
     /// with room for the mod's own.
     pub exheader: Option<(String, std::path::PathBuf)>,
+    /// local wireless and where it goes, switched off when none.
+    pub wireless: Option<wireless::Settings>,
+    /// the address this console keeps, what tells it from other consoles,
+    /// the one fixed console when none.
+    pub identity: Option<wireless::Mac>,
 }
 
 impl Default for Config {
@@ -94,6 +104,8 @@ impl Default for Config {
             play_coins: services::fs::FIRST_PLAY_COINS,
             romfs_mods: Vec::new(),
             exheader: None,
+            wireless: None,
+            identity: None,
         }
     }
 }
@@ -183,6 +195,8 @@ pub struct System {
     pub(crate) boot_clock: u64,
     /// cycle count at which the next end-of-frame work is due.
     next_frame_boundary: u64,
+    /// the cycles from one vertical blank to the next.
+    frame_cycles: u64,
     /// cycle count at which the frame being run began.
     frame_began: u64,
     /// cycle count at which the DSP next finishes an audio frame.
@@ -288,6 +302,7 @@ impl System {
             frames: 0,
             boot_clock,
             next_frame_boundary: CYCLES_PER_FRAME,
+            frame_cycles: CYCLES_PER_FRAME,
             frame_began: 0,
             frame_due: None,
             next_audio_frame: CYCLES_PER_AUDIO_FRAME,
@@ -353,7 +368,7 @@ impl System {
                 StepOutcome::Faulted => return FrameOutcome::Faulted,
             }
         }
-        self.next_frame_boundary = self.cpu.cycles + CYCLES_PER_FRAME;
+        self.next_frame_boundary = self.cpu.cycles + self.frame_cycles;
         self.end_frame();
         // the third core done with the frame too, the system the program's
         // until the next
@@ -363,6 +378,11 @@ impl System {
             }
         }
         FrameOutcome::Completed
+    }
+
+    /// vertical blanks so many times a second, the clock and the sound as they were.
+    pub fn set_vblanks(&mut self, per_second: f64) {
+        self.frame_cycles = (kernel::thread::CPU_CLOCK_HZ as f64 / per_second) as u64;
     }
 
     /// advances the machine by one instruction, doing whatever scheduling is
@@ -378,7 +398,7 @@ impl System {
         // fire the end-of-frame work on schedule even when a tool is stepping,
         // or a title waiting on vertical blank would never be woken.
         if self.cpu.cycles >= self.next_frame_boundary {
-            self.next_frame_boundary = self.cpu.cycles + CYCLES_PER_FRAME;
+            self.next_frame_boundary = self.cpu.cycles + self.frame_cycles;
             self.end_frame();
         }
         if self.cpu.cycles >= self.next_audio_frame {
@@ -446,7 +466,7 @@ impl System {
         }
         if self.kernel.current_thread.is_none() {
             // everything is blocked.
-            let mut limit = deadline.unwrap_or(self.cpu.cycles + CYCLES_PER_FRAME);
+            let mut limit = deadline.unwrap_or(self.cpu.cycles + self.frame_cycles);
             // the second core working on, the first idles a window at a
             // time, the second catching up after each, rather than past what
             // the first waits on from it
@@ -545,7 +565,8 @@ impl System {
                 let (pc, thumb) = (self.cpu.regs[15], self.cpu.cpsr.thumb);
                 interpreted_at(pc | thumb as u32);
                 if let (Some(hints), Some(library)) = (&mut self.hints, &self.recompiled) {
-                    if !library.has_code(pc | thumb as u32) && !library.taken_out(pc | thumb as u32) && hints.interpreted(pc, thumb) && self.hints_logged < 300 {
+                    let missing = !library.has_code(pc | thumb as u32) && !library.taken_out(pc | thumb as u32);
+                    if hints.interpreted(pc, thumb, missing) && self.hints_logged < 300 {
                         self.hints_logged += 1;
                         let before = self.history[(self.history_index + HISTORY_LENGTH - 2) % HISTORY_LENGTH];
                         let (left, why, thread) = self.library_left;
@@ -984,6 +1005,10 @@ impl System {
         // fine enough for
         services::ir_rst::tick(self);
         services::ir::tick(self);
+        services::uds::tick(self);
+        services::soc::tick(self);
+        services::frd::tick(self);
+        services::dlp::tick(self);
     }
 
     /// the stereo samples the console played since the last call, at

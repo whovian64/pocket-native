@@ -116,6 +116,7 @@ if ($native) {
         if ($gameKeys) { $arguments += @("--keys", $gameKeys) }
         if ($env:PN_PRECACHE) { $arguments += "--precache" }
         if ($env:PN_GAME_ONLY) { $arguments += "--game-only" }
+        if ($env:PN_EXTRAS) { $arguments += @("--extras", $env:PN_EXTRAS) }
         $env:RECOMP_TARGET = "aarch64-linux-gnu"; $env:CC = $zig; $env:RECOMP_A64 = "1"; $env:RECOMP_CFLAGS = "-DRECOMP_FASTMEM"
         & $recomp @arguments
         if ($LASTEXITCODE -ne 0) { $failed += $file }
@@ -175,7 +176,23 @@ foreach ($file in $Rom) {
         $mounts += @("-v", "$(Split-Path -Parent $gameKeys):/keys:ro")
         $arguments += "/keys/$(Split-Path -Leaf $gameKeys)"
     }
-    & $engine run --rm @mounts -e CARGO_HOME=/work/cargo -e CARGO_TARGET_DIR=/work/target -e HOME=/work -e "PN_PRECACHE=$env:PN_PRECACHE" -e "PN_GAME_ONLY=$env:PN_GAME_ONLY" `
+    # the picks as the container sees them, the game's folder at /rom
+    $picks = @()
+    if ($env:PN_EXTRAS -and (Test-Path -LiteralPath $env:PN_EXTRAS)) {
+        $dir = (Split-Path -Parent $file).TrimEnd('\') + '\'
+        $lines = @(Get-Content -LiteralPath $env:PN_EXTRAS -Encoding UTF8 | ForEach-Object {
+            $parts = $_ -split "`t"
+            if ($parts.Count -ge 3 -and $parts[2].StartsWith($dir, [System.StringComparison]::OrdinalIgnoreCase)) {
+                $parts[2] = "/rom/" + $parts[2].Substring($dir.Length).Replace('\', '/')
+            }
+            $parts -join "`t"
+        })
+        $inside = Join-Path $Out ".work\extras-container.txt"
+        New-Item -ItemType Directory -Force -Path (Split-Path -Parent $inside) | Out-Null
+        [System.IO.File]::WriteAllLines($inside, [string[]]$lines)
+        $picks = @("-e", "PN_EXTRAS=/out/.work/extras-container.txt")
+    }
+    & $engine run --rm @mounts -e CARGO_HOME=/work/cargo -e CARGO_TARGET_DIR=/work/target -e HOME=/work -e "PN_PRECACHE=$env:PN_PRECACHE" -e "PN_GAME_ONLY=$env:PN_GAME_ONLY" @picks `
         $image bash /src/scripts/container/inside.sh @arguments
     if ($LASTEXITCODE -ne 0) { $failed += $file }
 }

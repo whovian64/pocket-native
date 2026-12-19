@@ -3,7 +3,7 @@
 # handheld over adb, by any part of a game's name.
 #
 #   games                    the games added, with their title ids
-#   env <game> NAME=value... sets the game's switches in data/env.txt
+#   env <game> NAME=value... sets the game's switches in its saves' env.txt
 #                            (none clears them), read when it next starts
 #   fresh <game> [compilers] switches for a first run's shader building:
 #                            a new, empty program cache, compiler threads
@@ -27,9 +27,15 @@ shift
 command -v adb >/dev/null || { echo "adb is not installed (Android platform-tools)"; exit 1; }
 adb get-state >/dev/null 2>&1 || { echo "no handheld over adb: plug it in with USB debugging on"; exit 1; }
 
-# every game folder the app has, on each storage volume
+# every game's build folder the app has, on each storage volume, laid out as
+# recompiler/abi/src/folders.rs says
 folders() {
-    adb shell "for d in /storage/*/Android/data/$package/files/games/* /sdcard/Android/data/$package/files/games/*; do [ -f \"\$d/game.3ds\" ] && echo \"\$d\"; done" 2>/dev/null | tr -d '\r' | awk '!seen[$0]++'
+    adb shell "for d in /storage/*/Android/data/$package/files/games/* /sdcard/Android/data/$package/files/games/*; do [ -f \"\${d%/games/*}/roms/\${d##*/}.3ds\" ] && echo \"\$d\"; done" 2>/dev/null | tr -d '\r' | awk '!seen[$0]++'
+}
+
+# a game's saves, beside games
+saves() {
+    echo "${1%/games/*}/saves/${1##*/}"
 }
 
 name_of() {
@@ -73,11 +79,12 @@ set_env() {
     file=$(mktemp)
     for setting in "$@"; do echo "$setting"; done > "$file"
     if [ $# -eq 0 ]; then
-        adb shell "rm -f '$folder/data/env.txt'"
+        adb shell "rm -f '$(saves "$folder")/env.txt'"
         echo "== no switches for $(name_of "$folder")"
     else
-        adb push "$file" "$folder/data/env.txt" >/dev/null
-        adb shell "chmod 666 '$folder/data/env.txt'" 2>/dev/null || true
+        adb shell "mkdir -p '$(saves "$folder")'"
+        adb push "$file" "$(saves "$folder")/env.txt" >/dev/null
+        adb shell "chmod 666 '$(saves "$folder")/env.txt'" 2>/dev/null || true
         echo "== $(name_of "$folder") starts with: $*"
     fi
     rm -f "$file"
@@ -105,14 +112,14 @@ case "$what" in
     log)
         folder=$(find_game "${1:?which game}")
         if [ -n "${2:-}" ]; then
-            adb shell "grep -E '$2' '$folder/data/log.txt'" | tr -d '\r'
+            adb shell "grep -E '$2' '$(saves "$folder")/log.txt'" | tr -d '\r'
         else
-            adb shell "cat '$folder/data/log.txt'" | tr -d '\r'
+            adb shell "cat '$(saves "$folder")/log.txt'" | tr -d '\r'
         fi
         ;;
     shaders)
         folder=$(find_game "${1:?which game}")
-        adb shell "grep -E 'prepared|slow program|threads compiling|programs compiled|shader compiling' '$folder/data/log.txt'" | tr -d '\r' | tail -25
+        adb shell "grep -E 'prepared|slow program|threads compiling|programs compiled|shader compiling' '$(saves "$folder")/log.txt'" | tr -d '\r' | tail -25
         ;;
     *) sed -n '2,17p' "$0"; exit 2 ;;
 esac

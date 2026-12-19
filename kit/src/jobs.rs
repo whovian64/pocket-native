@@ -165,8 +165,13 @@ fn command(kit: &Path, kind: Kind, out: &Path, keys: Option<&Path>, precache: bo
 }
 
 impl Job {
-    pub fn start(kit: &Path, kind: Kind, out: &Path, keys: Option<&Path>, precache: bool, game_only: bool, roms: &[PathBuf]) -> std::io::Result<Job> {
-        let mut child = command(kit, kind, out, keys, precache, game_only, roms).spawn()?;
+    pub fn start(kit: &Path, kind: Kind, out: &Path, keys: Option<&Path>, precache: bool, game_only: bool, roms: &[PathBuf], extras: Option<&Path>) -> std::io::Result<Job> {
+        let mut command = command(kit, kind, out, keys, precache, game_only, roms);
+        match extras.filter(|_| kind == Kind::Build) {
+            Some(file) => command.env("PN_EXTRAS", file),
+            None => command.env_remove("PN_EXTRAS"),
+        };
+        let mut child = command.spawn()?;
         let (send, lines) = channel();
         for stream in [child.stdout.take().map(|s| Box::new(s) as Box<dyn std::io::Read + Send>), child.stderr.take().map(|s| Box::new(s) as Box<dyn std::io::Read + Send>)].into_iter().flatten() {
             let send = send.clone();
@@ -290,24 +295,42 @@ impl Job {
     }
 }
 
-/// what batch-rebuild's Restore does: each game moved to the kit's
-/// .update\games goes back to its folder, or goes where one as big is back.
+/// what batch-rebuild does first: each game a rebuild from before 0.7.0
+/// moved to the kit's .update\games goes to roms, or goes where the same
+/// one is there.
 #[cfg_attr(not(windows), allow(dead_code))]
 fn restore(kit: &Path, out: &Path) {
-    let games = out.join("Pocket Native").join("pocket-native").join("games");
+    let roms = out.join("Pocket Native").join("roms");
     let staging = kit.join(".update").join("games");
     let Ok(copies) = std::fs::read_dir(&staging) else { return };
     for copy in copies.flatten().map(|entry| entry.path()).filter(|path| path.extension().is_some_and(|extension| extension == "3ds")) {
-        let Some(id) = copy.file_stem() else { continue };
-        let game = games.join(id).join("game.3ds");
-        let size = |path: &Path| std::fs::metadata(path).map(|meta| meta.len()).ok();
-        if size(&game).is_some() && size(&game) == size(&copy) {
+        let Some(name) = copy.file_name() else { continue };
+        let rom = roms.join(name);
+        if !rom.exists() {
+            let _ = std::fs::create_dir_all(&roms).and_then(|()| std::fs::rename(&copy, &rom));
+        } else if same(&rom, &copy) {
             let _ = std::fs::remove_file(&copy);
-        } else if std::fs::create_dir_all(games.join(id)).is_ok() {
-            let _ = std::fs::rename(&copy, &game);
         }
     }
     let _ = std::fs::remove_dir(&staging).and_then(|()| std::fs::remove_dir(kit.join(".update")));
+}
+
+/// whether two files hold the same bytes.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn same(a: &Path, b: &Path) -> bool {
+    use std::io::Read;
+    let size = |path: &Path| std::fs::metadata(path).map(|meta| meta.len()).ok();
+    let (Ok(mut a), Ok(mut b), true) = (std::fs::File::open(a), std::fs::File::open(b), size(a).is_some() && size(a) == size(b)) else { return false };
+    let (mut one, mut two) = (vec![0u8; 1 << 20], vec![0u8; 1 << 20]);
+    loop {
+        let read = a.read(&mut one).unwrap_or(0);
+        if read == 0 {
+            return true;
+        }
+        if b.read_exact(&mut two[..read]).is_err() || one[..read] != two[..read] {
+            return false;
+        }
+    }
 }
 
 /// how far a game is through its build: the recompiling most of it.
@@ -406,17 +429,22 @@ mod tests {
         let root = std::env::temp_dir().join(format!("pn-kit-restore-{}", std::process::id()));
         let (kit, out) = (root.join("kit"), root.join("out"));
         let staging = kit.join(".update").join("games");
-        let games = out.join("Pocket Native").join("pocket-native").join("games");
+        let roms = out.join("Pocket Native").join("roms");
         std::fs::create_dir_all(&staging).unwrap();
-        std::fs::create_dir_all(games.join("A")).unwrap();
-        // A's build had copied it back already, B's had not started
-        std::fs::write(games.join("A").join("game.3ds"), b"aaaa").unwrap();
+        std::fs::create_dir_all(&roms).unwrap();
+        // A's build had copied it back already, B's had not started, C's
+        // differs from the one there, which stays
+        std::fs::write(roms.join("A.3ds"), b"aaaa").unwrap();
         std::fs::write(staging.join("A.3ds"), b"aaaa").unwrap();
         std::fs::write(staging.join("B.3ds"), b"bbbb").unwrap();
+        std::fs::write(roms.join("C.3ds"), b"cccc").unwrap();
+        std::fs::write(staging.join("C.3ds"), b"older").unwrap();
         restore(&kit, &out);
-        assert_eq!(std::fs::read(games.join("A").join("game.3ds")).unwrap(), b"aaaa");
-        assert_eq!(std::fs::read(games.join("B").join("game.3ds")).unwrap(), b"bbbb");
-        assert!(!kit.join(".update").exists(), "nothing left for the next rebuild to bring back");
+        assert_eq!(std::fs::read(roms.join("A.3ds")).unwrap(), b"aaaa");
+        assert_eq!(std::fs::read(roms.join("B.3ds")).unwrap(), b"bbbb");
+        assert_eq!(std::fs::read(roms.join("C.3ds")).unwrap(), b"cccc");
+        assert_eq!(std::fs::read(staging.join("C.3ds")).unwrap(), b"older");
+        assert!(!staging.join("A.3ds").exists() && !staging.join("B.3ds").exists());
         std::fs::remove_dir_all(&root).unwrap();
     }
 

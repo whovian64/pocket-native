@@ -4,9 +4,14 @@
 //! offsets left out since those move between builds, and the words changed
 //! at fixed distances from it, each as it must be before. one goes in only
 //! where each anchor is in the code once and each word is as it must be.
-//! titles/<title id>/patches.txt has them a line each, "name = patch", and
-//! a cheat made from one keeps its patch in a note, so a build finds it
-//! again in the code it builds.
+//! a new word written @n+distance is the game's own word that far from the
+//! patch's nth anchor, such as an address in another function's literals,
+//! and fps or ms the pictures a second the game is let make, or the
+//! milliseconds a picture, as a float.
+//! titles/patches.txt has those looked for in every game and
+//! titles/<title id>/patches.txt a game's own, a line each, "name =
+//! patch", and a cheat made from one keeps its patch in a note, so a build
+//! finds it again in the code it builds.
 
 use crate::cheats::Cheat;
 
@@ -50,31 +55,55 @@ fn once(words: &[u64], count: usize, hash: u64) -> Option<usize> {
     found
 }
 
-/// the cheat's codes the patch makes in the code at base: a 32-bit write
-/// each, none when it doesn't fit.
-pub fn find(patch: &str, code: &[u8], base: u32) -> Option<Vec<(u32, u32)>> {
+/// whether a patch's words follow the pictures a second.
+pub fn follows_rate(patch: &str) -> bool {
+    patch.split_whitespace().any(|part| part.ends_with(":fps") || part.ends_with(":ms"))
+}
+
+/// the cheat's codes the patch makes in the code at base, at rate pictures
+/// a second: a 32-bit write each, none when it doesn't fit.
+pub fn find(patch: &str, code: &[u8], base: u32, rate: u32) -> Option<Vec<(u32, u32)>> {
     let words: Vec<u32> = code.as_chunks::<4>().0.iter().map(|word| u32::from_le_bytes(*word)).collect();
     let masks: Vec<u64> = words.iter().map(|&word| masked(word)).collect();
     let hex = |text: &str| u32::from_str_radix(text, 16).ok();
-    let mut anchor: Option<usize> = None;
+    let mut anchors: Vec<usize> = Vec::new();
     let mut codes = Vec::new();
+    // the word a distance from an anchor, written +4 or -4
+    let from = |anchor: usize, place: &str| {
+        let (sign, distance) = place.split_at_checked(1)?;
+        let distance = hex(distance).filter(|distance| distance.is_multiple_of(4))? as usize / 4;
+        match sign {
+            "+" => anchor.checked_add(distance),
+            "-" => anchor.checked_sub(distance),
+            _ => None,
+        }
+    };
     for part in patch.split_whitespace() {
-        if let Some((sign, rest)) = part.split_at_checked(1).filter(|(sign, _)| *sign == "+" || *sign == "-") {
-            let mut fields = rest.split(':');
-            let (distance, before, after) = (hex(fields.next()?)?, fields.next()?, hex(fields.next()?)?);
+        if part.starts_with(['+', '-']) {
+            let mut fields = part.split(':');
+            let at = from(*anchors.last()?, fields.next()?)?;
+            let (before, after) = (fields.next()?, fields.next()?);
             let (was, mask) = match before.split_once('/') {
                 Some((was, mask)) => (hex(was)?, hex(mask)?),
                 None => (hex(before)?, u32::MAX),
             };
-            let steps = distance as usize / 4;
-            let at = if sign == "+" { anchor?.checked_add(steps)? } else { anchor?.checked_sub(steps)? };
-            if !distance.is_multiple_of(4) || fields.next().is_some() || words.get(at)? & mask != was {
+            let after = match after.strip_prefix('@') {
+                _ if after == "fps" => (rate as f32).to_bits(),
+                _ if after == "ms" => ((1000 / rate.max(1)) as f32).to_bits(),
+                Some(place) => {
+                    let split = place.find(['+', '-'])?;
+                    let nth: usize = place[..split].parse().ok()?;
+                    *words.get(from(*anchors.get(nth.checked_sub(1)?)?, &place[split..])?)?
+                }
+                None => hex(after)?,
+            };
+            if fields.next().is_some() || words.get(at)? & mask != was {
                 return None;
             }
             codes.push((base.checked_add(at as u32 * 4)?, after));
         } else {
             let (count, hash) = part.split_once(':')?;
-            anchor = Some(once(&masks, count.parse().ok()?, u64::from_str_radix(hash, 16).ok()?)?);
+            anchors.push(once(&masks, count.parse().ok()?, u64::from_str_radix(hash, 16).ok()?)?);
         }
     }
     (!codes.is_empty()).then_some(codes)
@@ -110,11 +139,11 @@ pub fn set(cheat: &mut Cheat, codes: &[(u32, u32)]) {
 
 /// the cheats found by a patch, each with its codes as the code has them
 /// now: the names of those it doesn't fit, which are left out.
-pub fn refresh(cheats: &mut Vec<Cheat>, code: &[u8], base: u32) -> Vec<String> {
+pub fn refresh(cheats: &mut Vec<Cheat>, code: &[u8], base: u32, rate: u32) -> Vec<String> {
     let mut lost = Vec::new();
     cheats.retain_mut(|cheat| {
         let Some(patch) = patch_of(cheat).map(str::to_owned) else { return true };
-        match find(&patch, code, base) {
+        match find(&patch, code, base, rate) {
             Some(codes) => {
                 set(cheat, &codes);
                 true
@@ -150,19 +179,47 @@ mod tests {
         let mut words = vec![0xE1A0_0000; 7];
         words.extend([0xBF80_0000, 0x3F80_0000]);
         words.extend(anchor);
-        assert_eq!(find(&patch, &code(&words), BASE), Some(vec![(BASE + 28, 0), (BASE + 32, 0), (BASE + 40, 0xE320_F000)]));
+        assert_eq!(find(&patch, &code(&words), BASE, 60), Some(vec![(BASE + 28, 0), (BASE + 32, 0), (BASE + 40, 0xE320_F000)]));
         // another build: moved, with another call target and load offset
         let mut moved = vec![0xE1A0_0000; 3];
         moved.extend([0xBF80_0000, 0x3F80_0000, 0xE92D_4010, 0xEB00_0456, 0xE59F_0024, 0xE1A0_0004, 0xE8BD_8010, 0xE1A0_0000]);
-        assert_eq!(find(&patch, &code(&moved), BASE), Some(vec![(BASE + 12, 0), (BASE + 16, 0), (BASE + 24, 0xE320_F000)]));
+        assert_eq!(find(&patch, &code(&moved), BASE, 60), Some(vec![(BASE + 12, 0), (BASE + 16, 0), (BASE + 24, 0xE320_F000)]));
         // not where a word isn't as it must be, nor where the anchor is twice
         let mut changed = moved.clone();
         changed[4] = 0x4000_0000;
-        assert_eq!(find(&patch, &code(&changed), BASE), None);
+        assert_eq!(find(&patch, &code(&changed), BASE, 60), None);
         let mut twice = words.clone();
         twice.extend(anchor);
-        assert_eq!(find(&patch, &code(&twice), BASE), None);
-        assert_eq!(find(&patch, &code(&anchor[..4]), BASE), None);
+        assert_eq!(find(&patch, &code(&twice), BASE, 60), None);
+        assert_eq!(find(&patch, &code(&anchor[..4]), BASE, 60), None);
+    }
+
+    /// a word can be the pictures a second or the milliseconds a picture.
+    #[test]
+    fn a_new_word_can_follow_the_rate() {
+        let anchor = [0xE92D_4010, 0xE1A0_0004, 0xE8BD_8010];
+        let patch = format!("3:{:x} +0:E92D4010:fps +4:E1A00004:ms", hash(&anchor));
+        assert!(follows_rate(&patch) && !follows_rate("3:1 +0:0:0"));
+        assert_eq!(find(&patch, &code(&anchor), BASE, 120), Some(vec![(BASE, 120f32.to_bits()), (BASE + 4, 8f32.to_bits())]));
+        assert_eq!(find(&patch, &code(&anchor), BASE, 60), Some(vec![(BASE, 60f32.to_bits()), (BASE + 4, 16f32.to_bits())]));
+    }
+
+    #[test]
+    fn a_new_word_can_be_the_games_own_from_another_anchor() {
+        // a function with an address in its literals, and another that wants it
+        let first = [0xE59F_1000, 0xE591_0000, 0xE12F_FF1E, 0x004B_DEF0];
+        let second = [0xE92D_4010, 0xE1A0_0004, 0xE8BD_8010, 0x0000_0000];
+        let patch = format!("3:{:x} 3:{:x} +C:0:@1+C", hash(&first[..3]), hash(&second[..3]));
+        let mut words = vec![0xE1A0_0000; 2];
+        words.extend(first);
+        words.extend(second);
+        assert_eq!(find(&patch, &code(&words), BASE, 60), Some(vec![(BASE + 36, 0x004B_DEF0)]));
+        // another build, the address elsewhere
+        let mut moved = second.to_vec();
+        moved.extend([0xE1A0_0000, 0xE59F_1000, 0xE591_0000, 0xE12F_FF1E, 0x0050_0000]);
+        assert_eq!(find(&patch, &code(&moved), BASE, 60), Some(vec![(BASE + 12, 0x0050_0000)]));
+        assert_eq!(find(&patch.replace("@1+C", "@3+C"), &code(&words), BASE, 60), None);
+        assert_eq!(find(&patch.replace("@1+C", "@1+2"), &code(&words), BASE, 60), None);
     }
 
     #[test]
@@ -173,17 +230,17 @@ mod tests {
         assert_eq!((name.as_str(), file.as_str()), ("No outlines", patch.as_str()));
         let mut first = vec![0x3F80_0000];
         first.extend(anchor);
-        let mut found = cheat(&name, &patch, &find(&patch, &code(&first), BASE).unwrap());
+        let mut found = cheat(&name, &patch, &find(&patch, &code(&first), BASE, 60).unwrap());
         assert_eq!((found.codes.as_slice(), patch_of(&found)), (&["00100000 00000000".to_owned()][..], Some(patch.as_str())));
         let parsed = crate::cheats::parse(&format!("[No outlines]\n*{NOTE}{patch}\n00100000 00000000\n"));
         assert!(parsed[0].same(&found));
         let mut cheats = vec![found.clone(), Cheat { name: "mine".into(), codes: vec!["00100000 00000001".into()], lines: vec![(BASE, 1)], ..Cheat::default() }];
         let mut moved = vec![0; 3];
         moved.extend(&first);
-        assert!(refresh(&mut cheats, &code(&moved), BASE).is_empty());
+        assert!(refresh(&mut cheats, &code(&moved), BASE, 60).is_empty());
         set(&mut found, &[(BASE + 12, 0)]);
         assert_eq!(cheats[0], found);
-        assert_eq!(refresh(&mut cheats, &code(&anchor), BASE), ["No outlines"]);
+        assert_eq!(refresh(&mut cheats, &code(&anchor), BASE, 60), ["No outlines"]);
         assert_eq!(cheats.len(), 1);
     }
 }

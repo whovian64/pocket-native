@@ -12,16 +12,15 @@ instead of emulated.
 [![Discord](https://img.shields.io/badge/Discord-join-5865F2?logo=discord&logoColor=white)](https://discord.gg/fZ7Q9hmWCd)
 [![Ko-fi](https://img.shields.io/badge/Ko--fi-support-FF5E5B?logo=ko-fi&logoColor=white)](https://ko-fi.com/whovian64)
 
-## New in 0.6.5
+## New in 0.7.0
 
-- **No Docker or Podman any more.** The kit builds games on your PC by
-  itself, on Windows or Linux, and on Windows on Arm laptops in my testing.
-- **Build games on your phone.** The Android app has a Build games page:
-  pick a folder with your games and it builds them right there (hardware
-  limitations may prevent your device from recompiling).
-- **Minecraft: New Nintendo 3DS Edition** has improved a lot.
-- Faster on Mali handhelds like the R36S, a few percent up to around 10 in
-  my testing, depending on the game.
+- **Multiplayer!** Local wireless games play between Pocket Native devices
+  on the same Wi-Fi, Download Play included!
+- **Save states**, three per game. They're experimental, so keep saving in
+  the game too.
+- **A real 60 fps** in Resident Evil: Revelations and Federation Force,
+  and 90 or 120 on screens that fast.
+- A new menu, layouts, filters, mods, cheats and amiibo.
 
 The full list is in the [release notes](https://github.com/whovian64/pocket-native/releases/latest).
 
@@ -92,7 +91,7 @@ first start.
 | Anbernic RG351P and RG351M | RK3326, Mali-G31 | ArkOS, ROCKNIX | The OSH PB board's buttons and sticks are mapped, under ROCKNIX too |
 | Anbernic H700 handhelds: RG35XX and RG40XX families, RG CubeXX | H700, Mali-G31 | Knulli, muOS | Played by testers: Super Mario 3D Land, A Link Between Worlds, Smash, Project X Zone 1 and 2, Shantae and the Pirate's Curse, Dragon Ball Z: Extreme Butoden, Kingdom Hearts 3D, Pokémon Omega Ruby, Donkey Kong Country Returns 3D, Bravely Default |
 | Anbernic RG353 and RG503 | RK3566, Mali-G52 | ArkOS, ROCKNIX | Buttons mapped, no tester report yet |
-| Miyoo Flip | RK3566, Mali-G52 | spruceOS 4.2 | Played: Ocarina of Time 3D, Majora's Mask 3D, Pokémon Omega Ruby/Sun/Y, Metroid: Samus Returns, Mario Kart 7, NSMB2, SM3DL, ALBW. Pad `MIYOO Player1`; spruce leaves two cores offline, `run.sh` wakes them |
+| Miyoo Flip | RK3566, Mali-G52 | spruceOS 4.2 | Played: Ocarina of Time 3D, Majora's Mask 3D, Pokémon Omega Ruby/Sun/Y, Metroid: Samus Returns, Mario Kart 7, NSMB2, SM3DL, ALBW. Pad `MIYOO Player1`; spruce leaves two cores offline, `engine/run` wakes them |
 | Anbernic RG52 Mini | RK3562 | dArkOS | Played by testers |
 | Anbernic RG DS and RG DS Plus | RK3568, Mali-G52, two screens | ROCKNIX, BananaOS, Android | Both screens and both touch screens. Played under ROCKNIX: Pokémon Alpha Sapphire at full speed. Anbernic's own Linux not yet: one screen only, buttons not found |
 | TrimUI handhelds | PowerVR | TrimUI's own firmware | Draws on the PowerVR GPU since 0.6.0 ([#70](https://github.com/whovian64/pocket-native/pull/70), AleWiccan) |
@@ -133,8 +132,8 @@ Sway, ROCKNIX's desktop, keeps running while you play: the launcher
 switches the console away from it, which hands the panels to the game,
 and switches back when you quit.
 
-If something comes out wrong, these go in `run.sh` next to the other
-`export` lines:
+If something comes out wrong, these go in `engine/run` (a text file, any
+text editor opens it) next to the other `export` lines:
 
 | Setting | Does |
 |---|---|
@@ -143,8 +142,8 @@ If something comes out wrong, these go in `run.sh` next to the other
 | `ZAKURO_TOUCH_BOTTOM=...` | Names the bottom panel's touch screen by its place in `/sys` (`fe5e0000.i2c` by default) |
 | `ZAKURO_TOUCH_FLIP=x`, `y` or `xy` | Mirrors the touch screens, for touches landing on the wrong side |
 
-The game's log is `log.txt` in its `data` folder: please add it to a
-report.
+The game's log is `log.txt` in its saves folder, `saves/<title id>/`:
+please add it to a report.
 
 ## Controls
 
@@ -248,15 +247,45 @@ and the third core is a bit slower.
 off, a little bigger than the whole of it would be: on a 4:3 panel the
 top screen fills it.
 
+**Widescreen** draws the top screen's 3D wider so a 16:9 screen shows
+more of it at the sides, in any game, with the aspect ratio at 16:9 by
+itself (or 16:10, or Stretch to the panel's shape). The HUD is stretched
+a little, and things the game only draws for the 3DS's own view can pop
+in at the edges. It takes effect the next time the game starts. Auto,
+the default, turns it on for screens wider than 5:3, such as phones and
+the Thor, and leaves it off on 4:3 handhelds and for 2D games: a game
+that drew nothing in 3D the last time it ran five minutes or more starts
+at 5:3. Turn it off with a widescreen cheat, or the 3D is widened twice.
+
 **Frame interpolation** draws in-between pictures for a game running
 below the frame cap: a 30 fps game at 60, or a 60 fps game at 90 or 120
-on a display that fast. It follows motion in 16 pixel blocks, so slow
-scenes come out smooth and fast ones can smear thin details. It's off by
-default.
+on a display that fast. With the frame cap under 60 the game is drawn at
+the cap and filled up to 60, which looks smooth while the GPU does less.
+It follows motion in 16 pixel blocks, so slow scenes come out smooth and
+fast ones can smear thin details. It's off by default.
 
 **Fast forward** has no buttons until you set some under **Controls >
 Shortcuts**. It runs the game at 2x, 3x, 4x or as fast as it goes, set
 under **Settings > Speed**, and the sound skips along with it.
+
+**Local wireless.** Games that play over the 3DS's local wireless play
+between Pocket Native devices on the same Wi-Fi, phones, handhelds and PCs
+mixed. Turn on **Local wireless** on the menu's **Multiplayer** page on
+each device, then host and join from the game's own menus like on a 3DS.
+The page lists everyone nearby running Pocket Native, with their game, and
+a player on another network (using a VPN/Tailscale) can be added by
+address. Everyone needs the same Pocket Native version.
+
+**Download Play.** When a game hosts Download Play, the others start
+**Download Play**, which the kit puts next to every game that has it, and
+join. The host sends its copy, and it's gone once the game ends. Copies
+cannot play across CPU architectures.
+
+**Save states** are experimental: keep saving in the game too. **State
+slot** picks one of three, **Save state** and **Load state** use it. A
+state loads only in the same game and Pocket Native version, and not with
+the second or third core on, during local wireless or with the keyboard
+open. Loading one doesn't take the game's own save file back with it.
 
 **Typing.** A game that asks for a name or other text opens a keyboard
 over the bottom screen, the game waiting under it: the d-pad and A type,
@@ -269,25 +298,26 @@ screen with both small ones beside it. Custom is experimental: **Edit
 layout** moves and resizes both screens, by touch or with the buttons, for
 the way the device is held then.
 
-**Filters.** LCD grid and Scanlines are built in. Your own go in a `filters`
-folder beside `games`, in folders as their packs come: RetroArch's presets
+**Filters.** LCD grid and Scanlines are built in. Your own go in the
+`filters` folder in `Pocket Native`, in folders as their packs come: RetroArch's presets
 and shaders (`.glslp`, `.slangp`, `.glsl`, `.slang`) and the one file shaders
 of Dolphin, Citra and Azahar. In the Android app, Import filters is under
 Settings > Display. Not every shader works on OpenGL ES, the menu says "Not
 supported" for one that doesn't, and big presets are too slow for handhelds.
 A filter that takes a game down at the start is off the next time.
 
-**Texture packs.** A Citra or Azahar texture pack goes in a `textures`
-folder in the game's `data` folder, next to its `log.txt`: what the pack
-puts in `load/textures/<title id>/`, its PNGs and `pack.json`. It needs
+**Texture packs.** A Citra or Azahar texture pack goes in
+`textures/<title id>/` in `Pocket Native`: what the pack puts in
+`load/textures/<title id>/`, its PNGs and `pack.json`. Only PNG
+pictures load for now, not DDS or KTX. It needs
 the GPU drawing, and its pictures take memory, so a big pack may be too
-much for a handheld with 1 GB. On Android the game's folder is in the
+much for a handheld with 1 GB. On Android these folders are in the
 app's own storage, out of a file manager's reach: Import texture pack on
 the game's page picks that folder.
 
 **Mods.** A Luma3DS or Citra mod, a fan translation say, goes in a folder
-of its own in a `mods` folder in the game's folder:
-`games/<title id>/mods/<any name>/`, with the mod's `romfs` folder inside.
+of its own in the game's mods folder:
+`mods/<title id>/<any name>/`, with the mod's `romfs` folder inside.
 A mod laid out for Luma (`luma/titles/<title id>/romfs`) should work as it
 is. The game reads the mod's files in place of its own, the names matched
 whatever their case like on the console's SD card, and nothing gets
@@ -296,8 +326,8 @@ other in name order, a later one's files over an earlier one's. **This
 game > Mods** turns each one on or off, from the next start of the game.
 On Android, Import mod on the game's page picks the mod's folder.
 
-A mod's `code.ips` or `code.bps` (beside its `romfs`, or in `exefs/`)
-changes the game's code. It goes in when the game starts, with no
+A mod's `code.ips`, `code.bps` or whole `code.bin` (beside its `romfs`,
+or in `exefs/`) changes the game's code. It goes in when the game starts, with no
 rebuild: the parts it changes run interpreted and the rest stays
 recompiled. That's slower for those parts, so if a mod that changes a lot
 of code slows your game down, rebuild the game with the mod on and its
@@ -312,23 +342,23 @@ Keep it beside the patch, the mod needs it. Their code always runs
 interpreted, a rebuild doesn't change that. If a mod comes in a folder
 per version of the game, copy only the one for yours.
 
-**amiibo.** Dumps of your own amiibo, the `.bin` files, go in an `amiibo`
-folder beside `games` (`pocket-native/amiibo/`), or Import amiibo on the
+**amiibo.** Dumps of your own amiibo, the `.bin` files, go in the `amiibo`
+folder in `Pocket Native`, or Import amiibo on the
 Android app's game page. **This game > amiibo** puts one on the reader
 while the game runs. The dump is read without keys, so it shows up as
 registered to your name, and what a game saves on it is kept in
 `amiibo/data/` rather than written into your dump.
 
 **Cheats.** Cheats are kept the way Citra and Azahar keep them: one file
-per game named after its title id, `cheats/<title id>.txt` in the game's
-folder, with Gateway (Action Replay) codes and a `*citra_enabled` line on
-the ones that are on, so the same file should work in either. To add
-some, put Citra's or Azahar's file for the game, or their whole `cheats`
-folder, in a `cheats` folder beside `games` (`pocket-native/cheats/` on a
-Linux handheld), then pick **This game > Cheats > Import cheats**. It
-adds the ones the game doesn't have yet and leaves the rest, on or off,
-as they are. A `cheats.txt` put in the game's folder is taken in when
-the game starts. Codes that write into the game's own code work right
+per game named after its title id, `cheats/<title id>.txt` in
+`Pocket Native`, with Gateway (Action Replay) codes and a `*citra_enabled`
+line on the ones that are on, so the same file should work in either, and
+Citra's whole `cheats` folder can go there as it is. To add some to a game
+that has cheats already, put Citra's or Azahar's file for the game there,
+then pick **This game > Cheats > Import cheats**. It adds the ones the game
+doesn't have yet and leaves the rest, on or off, as they are. A
+`cheats.txt` put in the game's saves folder is taken in when the game
+starts. Codes that write into the game's own code work right
 away too, also ones under a condition, like a button held. Only games
 built with 0.6.6 or before need one rebuild first; the menu marks those
 codes there.
@@ -378,14 +408,18 @@ is tried again in Docker Desktop, if it's running.
 | Path | What's in it |
 |---|---|
 | `engine/` | The Zakuro emulator: CPU, GPU, file systems, system services |
+| `engine/core/src/wireless.rs` | Local wireless between devices over UDP; the 3DS's side in `services/uds.rs`, Download Play's in `services/dlp.rs` |
+| `engine/core/src/state.rs` | Save states |
+| `engine/gpu/src/raster.rs` | The software renderer, its vertices, textures and pixels in `raster/` |
 | `engine/gpu/src/raster/gles.rs` | The OpenGL ES renderer: surfaces, textures, draws and transfers |
 | `engine/gpu/src/raster/gles/` | Its parts: the GLSL (`sources.rs`), building programs and the compiler threads (`programs.rs`), getting pictures onto the panels (`display.rs`) |
 | `recompiler/` | 3dsrecomp, which turns a game's code into ARM64 and C, and the kit's build (`kit.rs`, `compile.rs`) |
-| `frontend/` | The `pocket-native` program: panel, input, sound, menu, probe |
-| `android/` | The Android app's native side, the build on the phone included |
+| `recompiler/abi/src/folders.rs` | Where everything goes in the `Pocket Native` folder; `recompiler/src/migrate.rs` moves a folder from before 0.7.0 into it |
+| `frontend/` | The `pocket-native` program: panel, input, sound, menu, probe, Download Play (`download_play.rs`), mods, cheats and filters |
+| `android/` | The Android app: its Java (`app/java`, the launcher's pages in `Launcher.java`, the game in `Game.java`), pictures and manifest (`app/`), and its native side (`src/`), the build on the phone included |
 | `kit/` | The kit's window |
 | `titles/<title id>/` | Per-game profiles, shader lists and hand-written code overrides |
-| `scripts/` | The kit's build scripts (`build.sh`, `build.ps1`, `container/`), the Android build (`android/`) and what runs on the handheld (`device/`) |
+| `scripts/` | The kit's build scripts (`build.sh`, `build.ps1`, `container/`), the scripts that build the APK (`android/`) and what runs on the handheld (`device/`, `migrate.sh` moving a card from before 0.7.0) |
 | `tools/` | Build helpers: title IDs, `.cia` and `.3ds` decryption, the system font, licenses |
 
 Pocket Native builds and runs on a Linux PC too, with Mesa's OpenGL ES:
@@ -405,11 +439,14 @@ profile and the advanced settings a profile can set.
 
 See [CREDITS.md](CREDITS.md). Pocket Native is under the MIT license,
 like Zakuro, see [LICENSE](LICENSE). The Pocket Native logos are not: they
-are only for my releases and forks I've approved, see the end of
-[LICENSE](LICENSE). The menu font is under the SIL
-Open Font License, see [assets/fonts/OFL.txt](assets/fonts/OFL.txt).
+are only for my releases and forks I've approved. The multiplayer code
+(local wireless, Download Play and Azahar rooms) is under the GPL 3.0 or
+later instead, with credit kept: anyone can use it in a program whose
+source is open too. Both are explained in [LICENSE](LICENSE). The menu
+font is under the SIL Open Font License, see
+[assets/fonts/OFL.txt](assets/fonts/OFL.txt).
 Every build also puts `LICENSE`, `CREDITS.md`, `OFL.txt` and
-`THIRD_PARTY_LICENSES.txt` in `Pocket Native/pocket-native`.
+`THIRD_PARTY_LICENSES.txt` in `Pocket Native/engine`.
 
 Pocket Native is not affiliated with or endorsed by Nintendo. Nintendo
 3DS and the game names are trademarks of their owners.

@@ -11,6 +11,7 @@ use std::sync::mpsc::{channel, Receiver, TryRecvError};
 
 use eframe::egui;
 use games::Game;
+use zakuro_fs::extras::{self, Extra};
 use jobs::{Engine, Job, Kind};
 
 const LOGO: &[u8] = include_bytes!("../../assets/logo/colour.rgba");
@@ -88,7 +89,7 @@ struct App {
     icons: Vec<Option<egui::TextureHandle>>,
     logo: egui::TextureHandle,
     /// games still being read, off the window's thread.
-    detecting: Option<Receiver<Game>>,
+    detecting: Option<Receiver<Found>>,
     job: Option<Job>,
     show_log: bool,
     engine: Option<Engine>,
@@ -99,6 +100,12 @@ struct App {
     /// the file dialog open, on a thread of its own: the window goes on
     /// reading its events meanwhile, as Wayland drops a window that stops
     picking: Option<Receiver<Option<Picked>>>,
+}
+
+/// a game read, or at the end the updates and mods beside the games.
+enum Found {
+    Game(Game),
+    Extras(Vec<Extra>),
 }
 
 impl App {
@@ -150,19 +157,41 @@ impl App {
         self.message = None;
         let (send, receive) = channel();
         let (kit, list) = (self.kit.clone(), self.list.clone());
+        let mut known: Vec<(u64, PathBuf)> = self.games.iter().filter_map(|game| Some((game.id?, game.path.clone()))).collect();
         std::thread::spawn(move || {
             for path in paths {
-                if send.send(games::detect(&path, &kit, &list)).is_err() {
+                let game = games::detect(&path, &kit, &list);
+                // an update or DLC goes under its game, not as one
+                if game.id.is_some_and(|id| matches!(id >> 32, 0x0004_000E | 0x0004_008C)) {
+                    continue;
+                }
+                known.extend(game.id.map(|id| (id, game.path.clone())));
+                if send.send(Found::Game(game)).is_err() {
                     return;
                 }
             }
+            let _ = send.send(Found::Extras(extras::scan(&known)));
         });
         self.detecting = Some(receive);
     }
 
     fn start(&mut self, kind: Kind) {
         let roms: Vec<PathBuf> = self.games.iter().filter(|game| game.selected).map(|game| game.path.clone()).collect();
-        match Job::start(&self.kit, kind, &self.saved.out, self.saved.keys.as_deref(), self.saved.precache, self.saved.game_only, &roms) {
+        // the ticks, none ticked too, so the build takes no others
+        let picks: Vec<(u64, &Extra)> = self
+            .games
+            .iter()
+            .filter(|game| game.selected)
+            .flat_map(|game| game.extras.iter().filter(|(_, on)| *on).filter_map(|(extra, _)| Some((game.id?, extra))))
+            .collect();
+        let file = self.saved.out.join(".work").join("extras.txt");
+        if kind == Kind::Build {
+            if let Err(error) = std::fs::create_dir_all(self.saved.out.join(".work")).and_then(|_| std::fs::write(&file, extras::lines(&picks))) {
+                self.message = Some(format!("Could not write {}: {error}", file.display()));
+                return;
+            }
+        }
+        match Job::start(&self.kit, kind, &self.saved.out, self.saved.keys.as_deref(), self.saved.precache, self.saved.game_only, &roms, Some(&file)) {
             Ok(job) => {
                 self.job = Some(job);
                 self.message = None;
@@ -194,10 +223,30 @@ impl eframe::App for App {
             self.add(dropped);
         }
         if let Some(detecting) = &self.detecting {
-            while let Ok(game) = detecting.try_recv() {
-                let icon = game.icon.as_ref().map(|pixels| ctx.load_texture(game.path.display().to_string(), egui::ColorImage::from_rgba_unmultiplied([48, 48], pixels), egui::TextureOptions::LINEAR));
-                self.icons.push(icon);
-                self.games.push(game);
+            while let Ok(found) = detecting.try_recv() {
+                match found {
+                    Found::Game(game) => {
+                        let icon = game.icon.as_ref().map(|pixels| ctx.load_texture(game.path.display().to_string(), egui::ColorImage::from_rgba_unmultiplied([48, 48], pixels), egui::TextureOptions::LINEAR));
+                        self.icons.push(icon);
+                        self.games.push(game);
+                    }
+                    // ticks given before kept
+                    Found::Extras(found) => {
+                        for game in &mut self.games {
+                            let Some(id) = game.id else { continue };
+                            let before = std::mem::take(&mut game.extras);
+                            game.extras = found
+                                .iter()
+                                .filter(|extra| extra.games.contains(&id))
+                                .map(|extra| {
+                                    let on = before.iter().find(|(old, _)| old.path == extra.path && old.inner == extra.inner);
+                                    (extra.clone(), on.map_or(extra.ticked(), |(_, on)| *on))
+                                })
+                                .collect();
+                            game.extras.sort_by_key(|(extra, _)| extra.kind == extras::Kind::Mod);
+                        }
+                    }
+                }
             }
         }
         let picked = match self.picking.as_ref().map(Receiver::try_recv) {
@@ -335,7 +384,7 @@ impl eframe::App for App {
                 self.saved.store(&self.kit);
             }
             let game_only = egui::Checkbox::new(&mut self.saved.game_only, "Build games only");
-            let hint = "For a handheld or the Android app that already has Pocket Native: the build has just the games, without Pocket Native itself. Copy the \"Pocket Native\" folder it makes over the one you have; the games go in beside the ones there.";
+            let hint = "For a handheld or the Android app that already has Pocket Native: the build has just the games, without Pocket Native itself. Copy the \"Pocket Native\" folder it makes over the one you have; the games go in beside the ones there. BananaOS 0.8.0 and older can't play games built this way, leave it off there.";
             if ui.add_enabled(idle, game_only).on_hover_text(hint).changed() {
                 self.saved.store(&self.kit);
             }
@@ -413,6 +462,21 @@ impl eframe::App for App {
                             None => ui.label(egui::RichText::new("not tried yet").weak()),
                         };
                         ui.end_row();
+                        for (extra, on) in &mut game.extras {
+                            ui.label("");
+                            ui.add_enabled(!running && game.selected, egui::Checkbox::without_text(on));
+                            ui.vertical(|ui| {
+                                ui.label(&extra.name).on_hover_text(extra.path.display().to_string());
+                                let file = extra.path.file_name().map_or_else(String::new, |name| name.to_string_lossy().into_owned());
+                                let detail = match extra.kind {
+                                    extras::Kind::Update { .. } => file,
+                                    extras::Kind::Mod => format!("Mod · {file}"),
+                                };
+                                ui.label(egui::RichText::new(detail).weak().small());
+                            });
+                            ui.label("");
+                            ui.end_row();
+                        }
                     }
                 });
             });

@@ -4,6 +4,8 @@
 //! the game data a game keeps on it goes in a file of its own, the dump is
 //! never written.
 
+use serde::{Deserialize, Serialize};
+
 use std::path::{Path, PathBuf};
 
 use crate::kernel::ipc::{CommandBuffer, Descriptor, Header};
@@ -37,6 +39,7 @@ pub const DUMP_SIZES: [usize; 3] = [532, 540, 572];
 const APP_DATA_SIZE: usize = 0xD8;
 
 /// an amiibo on the reader.
+#[derive(Serialize, Deserialize)]
 pub struct Amiibo {
     uid: [u8; 7],
     /// the identification block: character, variant, figure type, model
@@ -104,7 +107,7 @@ impl Amiibo {
     }
 }
 
-#[derive(Default)]
+#[derive(Default, Serialize, Deserialize)]
 pub struct NfcState {
     tag_state: u32,
     /// the tag in range and out of range events.

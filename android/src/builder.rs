@@ -25,6 +25,53 @@ extern "system" fn Java_io_github_pocketnative_Builder_judge(env: JNIEnv, _class
     text(env, &format!("{tier}\n{}\n{}", verdict.jobs, verdict.why))
 }
 
+/// the updates and mods beside the games in a picked folder, the folder as
+/// Launcher lists it: roms by their paths in it, entries a line each, the
+/// path, D for a folder or F and what opens the file. Answers a line for each
+/// game's update or mod, the game's path then the kit's line for it, and
+/// "skip" and the path for an update or DLC taken for a game.
+#[no_mangle]
+extern "system" fn Java_io_github_pocketnative_Builder_extras<'a>(mut env: JNIEnv<'a>, _class: JClass<'a>, roms: JObjectArray<'a>, entries: JObjectArray<'a>) -> jstring {
+    let mut strings = |array: &JObjectArray<'a>| -> Vec<String> {
+        let count = env.get_array_length(array).unwrap_or(0);
+        (0..count)
+            .filter_map(|i| {
+                let item = env.get_object_array_element(array, i).ok()?;
+                env.get_string(&JString::from(item)).ok().map(String::from)
+            })
+            .collect()
+    };
+    let (roms, entries) = (strings(&roms), strings(&entries));
+    let listing = zakuro_fs::extras::Listing::new(entries.iter().filter_map(|line| {
+        let mut parts = line.split('\t');
+        let path = std::path::PathBuf::from(parts.next()?);
+        let folder = parts.next()? == "D";
+        let opener = parts.next().filter(|opener| !opener.is_empty()).map(std::path::PathBuf::from);
+        Some((path, folder, opener))
+    }));
+    let openers: std::collections::HashMap<&str, &str> = entries.iter().filter_map(|line| {
+        let mut parts = line.split('\t');
+        let path = parts.next()?;
+        (parts.next()? == "F").then_some(())?;
+        Some((path, parts.next().filter(|opener| !opener.is_empty())?))
+    }).collect();
+    let mut answer = String::new();
+    let mut games = Vec::new();
+    for rom in &roms {
+        match openers.get(rom.as_str()).and_then(|opener| zakuro_fs::extras::title_of(Path::new(opener))) {
+            Some((id, _)) if matches!(id >> 32, 0x0004_000E | 0x0004_008C) => answer += &format!("skip\t{rom}\n"),
+            Some((id, _)) => games.push((id, std::path::PathBuf::from(rom))),
+            None => {}
+        }
+    }
+    for extra in zakuro_fs::extras::scan_listed(&games, &listing) {
+        for (id, rom) in games.iter().filter(|(id, _)| extra.games.contains(id)) {
+            answer += &format!("{}\t{}", rom.display(), zakuro_fs::extras::lines(&[(*id, &extra)]));
+        }
+    }
+    text(env, &answer)
+}
+
 fn text(env: JNIEnv, text: &str) -> jstring {
     env.new_string(text).map_or(std::ptr::null_mut(), JString::into_raw)
 }
@@ -102,7 +149,12 @@ extern "system" fn Java_io_github_pocketnative_Builder_build<'a>(mut env: JNIEnv
             let item = env.get_object_array_element(&paths, i).map_err(|e| e.to_string())?;
             env.get_string(&JString::from(item)).map(String::from).map_err(|e| e.to_string())
         };
-        let [rom, out, kit, work, keys, tools] = [path(0)?, path(1)?, path(2)?, path(3)?, path(4)?, path(5)?];
+        let [rom, out, kit, work, keys, tools, extras] = [path(0)?, path(1)?, path(2)?, path(3)?, path(4)?, path(5)?, path(6)?];
+        // the updates and mods ticked, or for a game built again none given
+        let picked = match extras.as_str() {
+            "" => None,
+            file => Some(std::fs::read_to_string(file).map(|text| zakuro_fs::extras::from_lines(&text)).map_err(|e| format!("{file}, {e}"))?),
+        };
         let tools = Path::new(&tools);
         std::env::set_var("RECOMP_LOADER", "/system/bin/linker64");
         std::env::set_var("CC", tools.join("bin/clang"));
@@ -159,6 +211,7 @@ extern "system" fn Java_io_github_pocketnative_Builder_build<'a>(mut env: JNIEnv
             keys,
             game_only: true,
             fetch: Some(&fetch),
+            extras: picked.as_deref(),
         };
         let read = |path: &str| std::fs::read_to_string(path).unwrap_or_default();
         tell(format!("this phone: {}", phone::judge(&read("/proc/cpuinfo"), &read("/proc/meminfo")).cores));

@@ -75,6 +75,7 @@ impl Gles {
         if text.lines().next() != Some(MANIFEST_HEADER) {
             log::info!("{} is from another version, starting it over", path.display());
             let _ = std::fs::remove_file(&path);
+            let _ = pipelines_path().map(std::fs::remove_file);
             let _ = vertex_path(&path, 0).parent().map(std::fs::remove_dir_all);
             return;
         }
@@ -90,6 +91,15 @@ impl Gles {
         // a program built again after it was let go was written in again by
         // earlier versions: the list is kept with each program once
         let (mut kept, mut repeated, mut capped) = (vec![MANIFEST_HEADER], 0, false);
+        // the pipelines an earlier run made through Vulkan, by their program's line
+        let pipelines = if vulkan() { pipelines_path().and_then(|path| std::fs::read_to_string(path).ok()).filter(|text| text.lines().next() == Some(PIPELINES_HEADER)) } else { None };
+        let mut by_line: HashMap<u64, Vec<&str>> = HashMap::new();
+        for pipeline in pipelines.iter().flat_map(|text| text.lines().skip(1)) {
+            if let Some(name) = pipeline.split_once('\t').and_then(|(_, name)| u64::from_str_radix(name, 16).ok()) {
+                by_line.entry(name).or_default().push(pipeline);
+            }
+        }
+        let mut waiting = Vec::new();
         for line in text.lines().skip(1) {
             // past the driver's cap the rest build as they're drawn, or on a
             // Panfrost short of memory now, saved and let go of
@@ -105,6 +115,7 @@ impl Gles {
                 Some("0") => 0,
                 Some(field) => {
                     let Some((field, switches)) = switched(field) else { continue };
+                    let switches = switches.filter(|_| !switches_kept());
                     let Ok(parts) = field.split(':').map(|part| u64::from_str_radix(part, 16)).collect::<Result<Vec<u64>, _>>() else { continue };
                     let Some((&[fingerprint, entry], rest)) = parts.split_first_chunk::<2>() else { continue };
                     // the key of the binary the title uploaded may follow, for the kit
@@ -150,6 +161,19 @@ impl Gles {
                 Err(error) => log::warn!("could not prepare a shader from {}, {error}", path.display()),
             }
             programs += began.elapsed();
+            if vulkan() {
+                let (key, name) = ((constants, writes_depth, lighting, vertex), fnv(&[line]));
+                waiting.extend(by_line.remove(&name).into_iter().flatten().map(|pipeline| (key.clone(), Some(pipeline.to_owned()))));
+                self.lines.insert(key, name);
+            }
+        }
+        #[cfg(feature = "vulkan")]
+        if let Some(text) = &pipelines {
+            self.worker.run_keeping(|| vk(|vk| vk.kept_before(text.lines().skip(1))));
+            if !waiting.is_empty() {
+                PIPELINES_LEFT.store(waiting.len(), std::sync::atomic::Ordering::Relaxed);
+                self.kept_pipelines = Some((waiting, 0, std::time::Instant::now()));
+            }
         }
         (self.preloading, self.precaching) = (false, false);
         if repeated > 0 {
@@ -231,6 +255,86 @@ impl Gles {
         self.precache = Some(precache);
     }
 
+    /// makes the pipelines an earlier run kept for a while, each once its
+    /// program is translated, so the game's first draws with them don't
+    /// wait on the driver. a skip, or the game drawing, leaves the rest for
+    /// its draws.
+    #[cfg(feature = "vulkan")]
+    pub(super) fn make_kept_pipelines(&mut self, budget: std::time::Duration) {
+        let Some((mut waiting, mut made, started)) = self.kept_pipelines.take() else { return };
+        if SKIP.load(std::sync::atomic::Ordering::Relaxed) || self.pictures > 0 {
+            log::info!("{made} pipelines made before the game, {} left for its draws", waiting.len());
+            // the precache list's shaders the driver didn't get, the next start's
+            if waiting.iter().any(|(_, pipeline)| pipeline.is_none()) {
+                self.precache_stamp = None;
+            }
+            PIPELINES_LEFT.store(0, std::sync::atomic::Ordering::Relaxed);
+            return;
+        }
+        let began = std::time::Instant::now();
+        self.take_compiled(false);
+        self.preloading = true;
+        let warm = |this: &mut Self, warming: &mut Vec<(ProgramKey, glow::Program)>| {
+            let warming = std::mem::take(warming);
+            if warming.is_empty() {
+                return 0;
+            }
+            let programs: Vec<glow::Program> = warming.iter().map(|&(_, program)| program).collect();
+            let made = this.worker.run_keeping(|| vk(|vk| vk.warm(&programs))).unwrap_or_else(|error| {
+                log::warn!("could not make pipelines before the game, {error}");
+                0
+            });
+            // gone till the game draws with one, built then from its saved SPIR-V
+            for (key, program) in warming {
+                this.programs.remove(&key);
+                this.program_used.remove(&program);
+                this.fingerprints.1.remove(&program);
+                this.spirv_ready.insert(key);
+            }
+            this.fragment = None;
+            this.stamped = None;
+            made
+        };
+        let mut warming = Vec::new();
+        let mut at = 0;
+        while at < waiting.len() && began.elapsed() < budget {
+            if self.compiler.as_ref().is_some_and(|compiler| compiler.pending.contains(&waiting[at].0)) {
+                at += 1;
+                continue;
+            }
+            let (key, pipeline) = waiting.swap_remove(at);
+            let program = match self.program(&key.0, key.1, &key.2, key.3, true, None) {
+                Ok(Some(program)) => program,
+                _ => continue,
+            };
+            let Some(pipeline) = pipeline else {
+                warming.push((key, program));
+                if warming.len() >= 2 * vk::warmers() {
+                    made += warm(self, &mut warming);
+                }
+                continue;
+            };
+            match self.worker.run_keeping(|| vk(|vk| vk.make_kept(program, &pipeline))) {
+                Ok(()) => made += 1,
+                Err(error) => log::warn!("could not make a pipeline before the game, {error}"),
+            }
+        }
+        made += warm(self, &mut warming);
+        self.preloading = false;
+        PIPELINES_LEFT.store(waiting.len(), std::sync::atomic::Ordering::Relaxed);
+        if waiting.is_empty() {
+            log::info!("{made} pipelines made before the game in {:.1} s", started.elapsed().as_secs_f64());
+            // the compile threads' memory, freed, back to the system
+            #[cfg(all(target_os = "linux", target_env = "gnu"))]
+            // SAFETY: only lets go of free pages, from any thread
+            unsafe {
+                libc::malloc_trim(0);
+            }
+            return;
+        }
+        self.kept_pipelines = Some((waiting, made, started));
+    }
+
     /// hands out the precache list's lines for a while, each one of the
     /// vertex list's shaders, file:entry, and a setup as the manifest keeps
     /// them. what it missed, or a skip left, is built as the game needs it.
@@ -274,6 +378,13 @@ impl Gles {
             match self.program(&key.0, key.1, &key.2, key.3, !queue, None) {
                 Ok(_) => {
                     precache.count += 1;
+                    // through Vulkan the driver builds its shaders with a pipeline
+                    #[cfg(feature = "vulkan")]
+                    if vulkan() {
+                        PREPARING.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        PIPELINES_LEFT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        self.kept_pipelines.get_or_insert_with(|| (Vec::new(), 0, std::time::Instant::now())).0.push((key.clone(), None));
+                    }
                     self.precached.insert(key, rest);
                 }
                 Err(error) => log::warn!("could not prepare a shader from {}, {error}", precache.dir.join("precache.txt").display()),
@@ -288,7 +399,7 @@ impl Gles {
         if queue {
             self.precache_stamp = precache.stamp;
         } else if let Some(path) = precache.stamp {
-            let _ = std::fs::write(path, "");
+            let _ = path.parent().map_or(Ok(()), std::fs::create_dir_all).and_then(|()| std::fs::write(&path, ""));
         }
     }
 
@@ -391,8 +502,9 @@ mod tests {
         };
         let dir = std::env::temp_dir().join(format!("pn-precache-switches-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
-        // four ifs on switches 0-3, each moving another input to o0, and a
-        // word past the end that tells the three files apart
+        // four ifs on switches 0-3, each moving another input to o0, 1 from
+        // inputs of its own, and a word past the end that tells the three
+        // files apart
         let units: Vec<ShaderUnit> = (0..3)
             .map(|n| {
                 let mut unit = ShaderUnit::new();
@@ -400,7 +512,7 @@ mod tests {
                     let at = 3 * k as usize;
                     unit.program[at] = 0x27 << 26 | k << 22 | (at as u32 + 2) << 10 | 1;
                     unit.program[at + 1] = 0x13 << 26 | k << 12;
-                    unit.program[at + 2] = 0x13 << 26 | (k + 4) << 12;
+                    unit.program[at + 2] = 0x13 << 26 | (k + 4 + 4 * (n == 1) as u32) << 12;
                 }
                 unit.program[12] = 0x22 << 26;
                 unit.program[13 + n] = 0x21 << 26;
@@ -446,6 +558,24 @@ mod tests {
         assert!((8..16).all(|bools| drawn(&mut gles, 0, bools) == whole));
         let whole = gles.translated[&(program(1), None)].expect("translated");
         assert!((0..4).all(|bools| drawn(&mut gles, 1, bools) == whole));
+        // 1 with more the title left past its end, its whole one all the same
+        let more = |at: usize, bools: u16| {
+            let mut unit = ShaderUnit::new();
+            unit.program = units[1].program.clone();
+            unit.descriptors = units[1].descriptors.clone();
+            unit.program[at] = 0x21 << 26;
+            unit.bool_uniforms = bools;
+            unit.prepare();
+            unit
+        };
+        assert_ne!(more(20, 0).fingerprint(), units[1].fingerprint());
+        assert!((0..4).all(|bools| gles.drawn_vertex_stage(&more(20, bools), semantics) == Ok(whole)));
+        // with nothing precached a variant, but whole for generic shaders
+        gles.precached.clear();
+        assert_ne!(gles.drawn_vertex_stage(&more(21, 1), semantics), Ok(whole));
+        gles.generic = true;
+        assert_eq!(gles.drawn_vertex_stage(&more(22, 1), semantics), Ok(whole));
+        gles.generic = false;
         assert_eq!(drawn(&mut gles, 2, 3), gles.translated[&(program(2), Some(3))].expect("translated"));
         let whole = gles.vertex_stage(&units[2], semantics, None).expect("translated");
         assert!((8..12).all(|bools| drawn(&mut gles, 2, bools) == whole));

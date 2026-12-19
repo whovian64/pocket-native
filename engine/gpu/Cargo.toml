@@ -12,6 +12,7 @@ vulkan = ["dep:ash", "dep:naga", "dep:libloading"]
 [dependencies]
 zakuro-common.workspace = true
 log.workspace = true
+serde.workspace = true
 bitflags.workspace = true
 thiserror.workspace = true
 rayon.workspace = true

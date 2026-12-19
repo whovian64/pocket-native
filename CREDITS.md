@@ -56,9 +56,14 @@ pull requests:
 - **AleWiccan**: TrimUI handhelds on their stock firmware's PowerVR driver ([#70](https://github.com/whovian64/pocket-native/pull/70))
 - **buffgwen**: nuubOS's Wayland window ([#82](https://github.com/whovian64/pocket-native/pull/82))
 - **Marlos001**: homebrew saves on the SD card ([#78](https://github.com/whovian64/pocket-native/pull/78))
-  and vertex buffers kept alive through index uploads ([#87](https://github.com/whovian64/pocket-native/pull/87))
-- **jacob-sl**: draws merged on Panfrost handhelds ([#151](https://github.com/whovian64/pocket-native/pull/151))
-  and less memory used there ([#150](https://github.com/whovian64/pocket-native/pull/150))
+  vertex buffers kept alive through index uploads ([#87](https://github.com/whovian64/pocket-native/pull/87)),
+  stale textures from overlapping rows ([#79](https://github.com/whovian64/pocket-native/pull/79)),
+  Mario Kart 7's Time Trials ghosts ([#116](https://github.com/whovian64/pocket-native/pull/116))
+  and the guides to restoring a Pokémon save and Emerald 3DS's map tiles ([#117](https://github.com/whovian64/pocket-native/pull/117), [#118](https://github.com/whovian64/pocket-native/pull/118))
+- **jacob-sl**: draws merged on Panfrost handhelds ([#151](https://github.com/whovian64/pocket-native/pull/151)),
+  less memory used there ([#150](https://github.com/whovian64/pocket-native/pull/150)),
+  right eye skipping that lasts a whole session ([#153](https://github.com/whovian64/pocket-native/pull/153))
+  and Mario Kart 7's lens flare without reading back the whole depth buffer ([#154](https://github.com/whovian64/pocket-native/pull/154))
 
 ## Menu font
 

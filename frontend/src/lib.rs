@@ -2,7 +2,12 @@
 //! window system, an R36S under ArkOS: the screens on the panel through KMS,
 //! the buttons from evdev, the sound through ALSA.
 //!
-//! ZAKURO_KMS=1 ZAKURO_RECOMPILED=title.so ZAKURO_DATA=dir pocket-native <rom>
+//! ZAKURO_KMS=1 ZAKURO_ROOT="Pocket Native" ZAKURO_RECOMPILED=title.so pocket-native <rom>
+//!
+//! ZAKURO_ROOT is the folder whose layout recompiler/abi/src/folders.rs
+//! gives, the current one where it isn't set: the game's saves in
+//! saves/<title id> unless ZAKURO_DATA names another folder, its mods,
+//! cheats and texture pack, the amiibo and the filters.
 //!
 //! A tap of FN, or L3 and R2 together, opens the menu, FN+Start quits (Select+Start on the RG351P/M), a tap
 //! of L2 or FN+L1 swaps the screens, FN+R1 shows both or one big, FN+Select
@@ -19,6 +24,7 @@ mod amiibo;
 mod busy;
 mod cheats;
 mod crash;
+mod download_play;
 mod filters;
 mod font;
 mod hint;
@@ -41,6 +47,7 @@ use std::path::PathBuf;
 use std::sync::{mpsc, Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use zakuro_core::folders::Folders;
 use zakuro_core::services::hid::{parse_input_script, scripted_input, InputState};
 use zakuro_core::{loader, Config, FrameOutcome, System};
 use zakuro_gpu::Overlay;
@@ -49,11 +56,19 @@ use crate::font::{Canvas, Font};
 use crate::input::{Pad, Shortcut, B, FN, START};
 use crate::menu::{Action, Menu, Status};
 use crate::profile::Profile;
-use crate::settings::{Advanced, Cursor, Dpad, GameSettings, Layout, Power, RightStick, Rotation, Settings};
+use crate::settings::{Advanced, Cursor, Dpad, GameSettings, Layout, Power, RightStick, RoomMode, Rotation, Settings, Widescreen};
 
 /// the exit code that asks the launcher to start the game again.
 const RESET: i32 = 3;
+/// Download Play started a child, which its folder's next names.
+const NEXT: i32 = 4;
+
+/// Download Play, which has local wireless on for itself.
+const DOWNLOAD_PLAY_NAME: &str = "Download Play";
+static DOWNLOAD_PLAY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 const PANEL: (u32, u32) = (640, 480);
+/// frames drawn a quarter step smaller before the set resolution is tried again.
+const SMALLER_FRAMES: u64 = 1800;
 
 /// takes up the game's options: the draws they leave out, on top of
 /// ZAKURO_DROP_DRAWS, the bottom screen's rate and skipping, and the right
@@ -75,7 +90,89 @@ fn apply_options(system: &mut System, game: &GameSettings, profile: &Profile, ba
     system.set_skip_right_eye(advanced.skip_right_eye);
 }
 
+/// Tailscale's devices that are on, every 15 s while local wireless is, for
+/// hellos to find the ones playing over it; the watch ends without Tailscale.
+fn watch_tailnet(on: bool) {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    static ON: AtomicBool = AtomicBool::new(false);
+    static STARTED: std::sync::Once = std::sync::Once::new();
+    ON.store(on, Ordering::Relaxed);
+    if on && !cfg!(target_os = "android") {
+        STARTED.call_once(|| {
+            std::thread::spawn(|| loop {
+                if ON.load(Ordering::Relaxed) {
+                    let Some(addresses) = tailnet() else { return };
+                    zakuro_core::wireless::set_tailnet(addresses);
+                }
+                std::thread::sleep(Duration::from_secs(15));
+            });
+        });
+    }
+}
+
+/// the addresses of the Tailscale devices that are on, none when Tailscale
+/// isn't installed.
+fn tailnet() -> Option<Vec<std::net::IpAddr>> {
+    let mut command = std::process::Command::new("tailscale");
+    command.args(["status", "--json"]).stdin(std::process::Stdio::null()).stderr(std::process::Stdio::null());
+    #[cfg(windows)]
+    std::os::windows::process::CommandExt::creation_flags(&mut command, 0x0800_0000);
+    let output = command.output().ok()?;
+    let status: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap_or_default();
+    let online = status["Peer"].as_object().into_iter().flat_map(|peers| peers.values()).filter(|peer| peer["Online"] == true);
+    Some(online.flat_map(|peer| peer["TailscaleIPs"].as_array().cloned().unwrap_or_default()).filter_map(|ip| ip.as_str()?.parse().ok()).collect())
+}
+
+/// local wireless from the settings, ZAKURO_WIRELESS=0 or 1 over them, and
+/// ZAKURO_WIRELESS_PORT and ZAKURO_WIRELESS_PEERS for tests, ZAKURO_ROOM
+/// (an address to join), ZAKURO_ROOM_HOST (a port to open one on) and
+/// ZAKURO_ROOM_PASSWORD for a room. the device's address is made once and
+/// kept with the settings.
+fn wireless(settings: &mut Settings, path: &std::path::Path, game: &str, title: u64) -> Option<zakuro_core::wireless::Settings> {
+    let on = std::env::var("ZAKURO_WIRELESS").map_or(settings.local_wireless, |value| value != "0") || DOWNLOAD_PLAY.load(std::sync::atomic::Ordering::Relaxed);
+    if let Some(wireless) = WIRELESS.get() {
+        wireless(on);
+    }
+    watch_tailnet(on);
+    if !on {
+        return None;
+    }
+    let mut wireless = zakuro_core::wireless::Settings::default();
+    let mac = settings.wireless_mac.as_deref().and_then(zakuro_core::wireless::parse_mac).unwrap_or_else(|| {
+        let mac = zakuro_core::wireless::new_mac();
+        settings.wireless_mac = Some(zakuro_core::wireless::mac_string(&mac));
+        settings::save(path, settings);
+        mac
+    });
+    (wireless.mac, wireless.port, wireless.name, wireless.game) = (Some(mac), settings.wireless_port, settings.name.clone(), game.to_owned());
+    wireless.blocked = settings.blocked.iter().filter_map(|player| zakuro_core::wireless::parse_mac(&player.id)).collect();
+    if let Some(port) = std::env::var("ZAKURO_WIRELESS_PORT").ok().and_then(|port| port.parse().ok()) {
+        wireless.port = port;
+    }
+    wireless.parse_peers(&settings.wireless_peers.join(","));
+    // a favorite found again where it was last, on a VPN too
+    wireless.parse_peers(&settings.favorites.iter().map(|player| player.address.as_str()).collect::<Vec<_>>().join(","));
+    wireless.parse_peers(&std::env::var("ZAKURO_WIRELESS_PEERS").unwrap_or_default());
+    wireless.title = title;
+    let password = std::env::var("ZAKURO_ROOM_PASSWORD").unwrap_or_else(|_| settings.room_password.clone());
+    wireless.room = match (std::env::var("ZAKURO_ROOM").ok(), std::env::var("ZAKURO_ROOM_HOST").ok().and_then(|port| port.parse().ok())) {
+        (_, Some(port)) => Some(zakuro_core::wireless::Room::Host { port, password }),
+        (Some(address), _) => Some(zakuro_core::wireless::Room::Join { address, password }),
+        _ => match settings.room {
+            RoomMode::Join if !settings.room_address.trim().is_empty() => Some(zakuro_core::wireless::Room::Join { address: settings.room_address.trim().to_owned(), password }),
+            RoomMode::Host => Some(zakuro_core::wireless::Room::Host { port: zakuro_core::room::PORT, password }),
+            _ => None,
+        },
+    };
+    Some(wireless)
+}
+
 /// a .3ds/.cci image's title id from its header, 0 for anything else.
+/// the game's name, its profile's, else its title ID.
+fn game_name(profile: &profile::Profile, title_id: u64) -> String {
+    if profile.name.is_empty() { format!("{title_id:016X}") } else { profile.name.clone() }
+}
+
 fn title_id_of(path: &str) -> u64 {
     let mut header = [0u8; 0x110];
     let read = std::fs::File::open(path).and_then(|mut file| std::io::Read::read_exact(&mut file, &mut header));
@@ -137,12 +234,22 @@ pub fn run(mut args: Vec<String>) {
         eprintln!("usage: pocket-native <rom>, or pocket-native --probe <rom> [frames]");
         std::process::exit(2);
     };
-    let data = PathBuf::from(std::env::var_os("ZAKURO_DATA").unwrap_or_else(|| ".".into()));
+    // Download Play's folder in place of a game, the children it can start in it
+    let download_play = std::path::Path::new(&path).is_dir();
+    let folders = Folders::from_env().unwrap_or_else(|| Folders::new("."));
+    // the game's id as its folders go by it
+    let id = if download_play { zakuro_core::folders::DOWNLOAD_PLAY.to_owned() } else { zakuro_core::folders::id(title_id_of(&path)) };
+    let data = std::env::var_os("ZAKURO_DATA").map_or_else(|| folders.saves(&id), PathBuf::from);
+    // a child Download Play started, where its host is
+    let rebooted: Option<[u8; 16]> = std::fs::read(data.join("wireless-reboot")).ok().and_then(|info| info.try_into().ok());
+    let _ = std::fs::remove_file(data.join("wireless-reboot"));
+    DOWNLOAD_PLAY.store(download_play || rebooted.is_some(), std::sync::atomic::Ordering::Relaxed);
     let game_path = data.join("settings.toml");
     let mut game: GameSettings = settings::load(&game_path);
     // a game made only for Europe or Australia starts on a console of its own
     // region, one only for Korea, China or Taiwan in its language too
     let told = settings::told(&game_path);
+    layout::set_flat(game.flat == Some(true));
     if let (false, Some(regions)) = (told.1, loader::region_lockout(&path)) {
         let (region, language, name) = match regions {
             _ if regions & 2 != 0 => (game.region, game.language, ""),
@@ -188,6 +295,10 @@ pub fn run(mut args: Vec<String>) {
         settings.name = "Player".into();
     }
     settings.show_screens_of(&mut game);
+    // on any display, the programs the start prepares made able to widen
+    if settings.widescreen == Widescreen::On {
+        zakuro_gpu::may_widen();
+    }
     // the menu's rotation over ZAKURO_PANEL_ROTATE, before the panel starts
     let rotate = match settings.rotation {
         Rotation::Auto => None,
@@ -200,9 +311,8 @@ pub fn run(mut args: Vec<String>) {
         std::env::set_var("ZAKURO_PANEL_ROTATE", rotate);
     }
     // the mods that are on, laid over the game's RomFS
-    let folder = data.parent().unwrap_or(std::path::Path::new("."));
-    let mods = mods::Mods::load(&folder.join("mods"));
-    let (romfs_mods, exheader) = (mods.romfs(), zakuro_core::mods::exheader(folder));
+    let mods = mods::Mods::load(&folders, title_id_of(&path));
+    let (romfs_mods, exheader) = (mods.romfs(), zakuro_core::mods::exheader(&folders, title_id_of(&path)));
     mods::set(mods);
     let config = Config {
         romfs_mods,
@@ -221,6 +331,8 @@ pub fn run(mut args: Vec<String>) {
         // takes it, so that a scripted run meets the same encounters
         clock: std::env::var("ZAKURO_CLOCK").ok().and_then(|v| v.parse().ok()),
         play_coins: settings.play_coins.unwrap_or(zakuro_core::services::fs::FIRST_PLAY_COINS),
+        wireless: wireless(&mut settings, &settings_path, &if download_play { DOWNLOAD_PLAY_NAME.to_owned() } else { game_name(&profile, title_id_of(&path)) }, title_id_of(&path)),
+        identity: settings.wireless_mac.as_deref().and_then(zakuro_core::wireless::parse_mac),
         ..Config::default()
     };
     // the play coins every game shares once the menu set them
@@ -228,27 +340,40 @@ pub fn run(mut args: Vec<String>) {
         Some(coins) => zakuro_core::services::fs::set_play_coins(&data, coins),
         None => menu::set_play_coins(zakuro_core::services::fs::play_coins(&data)),
     }
-    let mut system = match loader::load(&path, config) {
-        Ok(system) => system,
-        Err(error) => {
-            eprintln!("failed to load {path}: {error}");
-            std::process::exit(1);
+    let mut system = if download_play {
+        loader::empty(config)
+    } else {
+        match loader::load(&path, config) {
+            Ok(system) => system,
+            Err(error) => {
+                eprintln!("failed to load {path}: {error}");
+                std::process::exit(1);
+            }
         }
     };
 
-    // a Citra or Azahar texture pack in the game's data folder, what the pack
+    if let Some(info) = rebooted {
+        system.services.apt.wireless_reboot = info;
+    }
+
+    // a Citra or Azahar texture pack in textures/<title id>, what the pack
     // puts in load/textures/<title id>/
-    let pack_dir = data.join("textures");
+    let pack_dir = folders.textures(&id);
+    let mut pack_note = None;
     if let Some(pack) = zakuro_gpu::pack::Pack::open(&pack_dir) {
         if system.gpu.set_texture_pack(Some(std::sync::Arc::new(pack))) {
             log::info!("texture pack from {}", pack_dir.display());
         } else {
             log::warn!("a texture pack in {} needs the GPU drawing", pack_dir.display());
+            pack_note = Some("Texture packs need GPU drawing");
         }
+    }
+    if zakuro_gpu::pack::unread() > 0 {
+        pack_note = Some("Texture pack: only PNG loads, not DDS or KTX");
     }
 
     let title_id = system.title.as_ref().map_or(0, |title| title.program_id());
-    let title = if profile.name.is_empty() { format!("{title_id:016X}") } else { profile.name.clone() };
+    let title = if download_play { DOWNLOAD_PLAY_NAME.to_owned() } else { game_name(&profile, title_id) };
     log::info!("Pocket Native {}, {title}, {} options", env!("CARGO_PKG_VERSION"), profile.options.len());
     let base_drops = std::env::var("ZAKURO_DROP_DRAWS").unwrap_or_default();
     apply_options(&mut system, &game, &profile, &base_drops);
@@ -279,16 +404,22 @@ pub fn run(mut args: Vec<String>) {
     };
     let (sound, samples) = mpsc::channel();
     sound::play(samples);
-    // cheats/<title id>.txt in the game's folder, as Citra and Azahar keep them
+    // cheats/<title id>.txt, as Citra and Azahar keep them
     let code = system.title.as_ref().map_or(0..0, |title| title.exheader.text.address..title.exheader.text.address + title.exheader.text.num_pages * 0x1000);
-    let (mut cheats, switched) = cheats::Cheats::load(&data, title_id, code, &mut game.cheats);
+    let (mut cheats, switched) = cheats::Cheats::load(&folders, &data, title_id, code, &mut game.cheats);
     if switched {
         settings::save(&game_path, &game);
     }
-    let shipped = std::fs::read_to_string(profile::titles_dir().join(format!("{title_id:016X}")).join("patches.txt")).map(|text| zakuro_core::found::parse(&text)).unwrap_or_default();
+    let mut rate = pacing::rate(game.frame_cap(&settings), settings.interpolation);
+    let titles = profile::titles_dir();
+    let shipped: Vec<(String, String)> = [titles.join("patches.txt"), titles.join(format!("{title_id:016X}")).join("patches.txt")]
+        .iter()
+        .filter_map(|file| std::fs::read_to_string(file).ok())
+        .flat_map(|text| zakuro_core::found::parse(&text))
+        .collect();
     if !shipped.is_empty() || cheats.list.iter().any(|cheat| zakuro_core::found::patch_of(cheat).is_some()) {
         if let Some(Ok(code)) = system.title.as_ref().map(|title| title.code()) {
-            cheats.found(&shipped, &code);
+            cheats.found(&shipped, &profile.cheats_on, &code, rate);
         }
     }
     cheats.live = system.code_changes();
@@ -301,9 +432,8 @@ pub fn run(mut args: Vec<String>) {
     // the code mods and code cheats on put in the game's code, which a
     // library from before the engine could runs without, until it is built
     // again with them
-    let folder = std::path::absolute(&data).unwrap_or_else(|_| data.clone());
-    let mut mods_note = None;
-    match cheats.code_mods(folder.parent().unwrap_or(&folder)) {
+    let mut mods_note = pack_note;
+    match cheats.code_mods(&folders, title_id) {
         Ok(mut now) => {
             let built = system.recompiled.as_ref().and_then(|library| library.code_mods()).map_or(0, |(stamp, _)| stamp);
             let code = !now.patches.is_empty() || !now.cheats.is_empty();
@@ -323,15 +453,29 @@ pub fn run(mut args: Vec<String>) {
         Err(error) => log::warn!("could not read the code mods, {error}"),
     }
     cheats::set(cheats);
-    amiibo::load(&data);
+    amiibo::load(&folders);
 
     let font = Font::load();
     let mut menu = Menu::default();
+    let mut joined: Option<zakuro_core::services::dlp::Session> = None;
+    // a game not here, the host's copy asked for or coming
+    let mut fetching: Option<(zakuro_core::services::dlp::Session, std::net::SocketAddr, std::sync::mpsc::Receiver<download_play::Fetched>)> = None;
+    let mut fetch = menu::Fetch::None;
+    let mut hosting = download_play::Host::default();
+    let recompiled = PathBuf::from(std::env::var_os("ZAKURO_RECOMPILED").unwrap_or_default());
+    let child_of = |id: u64| download_play::Child::of(&folders, &recompiled, id);
+    if download_play {
+        download_play::sweep(&folders, &recompiled);
+        zakuro_core::services::dlp::search(&mut system);
+        menu.download_play();
+    }
     let mut overlay: Option<Arc<Overlay>> = None;
+    // the menu over a game that runs on under it
+    let mut menu_shown: Option<Arc<Overlay>> = None;
     let mut controls = touch::Controls::load();
     let mut arranging: Option<layout::Editor> = None;
     // a filter that took the last start down stays off
-    let hung = filters::load(&data);
+    let hung = filters::load(&folders);
     if let Some(hung) = &hung {
         log::warn!("the filter {hung} ended the last start, it is off now");
         if settings.screens.filter == *hung {
@@ -346,7 +490,7 @@ pub fn run(mut args: Vec<String>) {
     }
     filters::apply(&settings.screens.filter);
     // whether the menu went up, and with which of the touch controls' overlays
-    let (mut menu_drawn, mut menu_controls) = (false, None);
+    let (mut menu_drawn, mut menu_controls, mut wireless_checked) = (false, None, Instant::now());
     // the software keyboard a title or the menu has open, whether it went
     // up, and what for
     let (mut typing, mut typing_drawn, mut purpose): (Option<keyboard::Keyboard>, bool, Typing) = (None, false, Typing::Game);
@@ -354,6 +498,7 @@ pub fn run(mut args: Vec<String>) {
     // since when shaders have been building, said on screen after a second
     let mut building_since: Option<Instant> = None;
     // what the screen says for a moment after a hotkey, and since when
+    let mut invited: Option<(String, Instant)> = None;
     let mut note: Option<(&str, Instant)> = hung.map(|_| ("Filter off, the last start crashed", Instant::now() + Duration::from_secs(4)));
     // the shortcuts, and what they go by
     let mut hotkeys = input::Hotkeys::default();
@@ -377,6 +522,7 @@ pub fn run(mut args: Vec<String>) {
     let fixed_skip: Option<u32> = std::env::var("ZAKURO_FRAMESKIP").ok().and_then(|value| value.parse().ok());
     let mut most_skipped = fixed_skip.unwrap_or(advanced.frame_skip);
     let mut shown_only = advanced.shown_only;
+    let mut unlock = advanced.unlock_frame_rate;
     // a probe timing as a player plays leaves out the unshown frames too
     let as_played = !probing || std::env::var_os("ZAKURO_PROBE_NO_WATCH").is_some();
     let mut skipped = 0;
@@ -391,9 +537,18 @@ pub fn run(mut args: Vec<String>) {
     let mut gpu_share = 1.0;
     // interpolation waits for a second without skipping, it has no time then
     let mut last_skip = 0u64;
+    // skips before counts_from (shader builds, a change just made) don't count
+    let (mut smaller_at, mut bigger_at, mut smaller_for, mut counts_from) = (None::<u64>, 0u64, SMALLER_FRAMES, 300u64);
+    zakuro_gpu::smaller(false);
     // fast forward, since when, and the sound kept of it; the frames run
     // in the second the fps counter counts, and how fast they went
     let mut fast: Option<(Instant, pacing::Skipping)> = None;
+    let to_cap_on = std::env::var_os("ZAKURO_SPEED_TO_CAP");
+    let vblanks_only = to_cap_on.as_ref().is_none_or(|on| on != "1");
+    if let Some(on) = &to_cap_on {
+        log::info!("switch: the game goes as fast as the frame cap with interpolation off ({})", on.to_string_lossy());
+    }
+    let (mut pinned, mut vblank_rate, mut to_cap_speed, mut console) = (None, 1.0, pacing::ToCap::default(), 0.0f64);
     let (mut ran, mut last_speed) = (0u32, 100u32);
     // the seconds a frame takes going as fast as it goes
     let mut fast_frame = 1.0 / 60.0;
@@ -437,6 +592,10 @@ pub fn run(mut args: Vec<String>) {
     let (mut counted, mut rendered, mut since) = (0u32, 0u32, Instant::now());
     let mut busy = busy::Busy::start();
     let mut logs = 0u32;
+    // ZAKURO_STATE_SAVE_AT=frame and ZAKURO_STATE_LOAD_AT=frame save and
+    // load the game's state as those frames begin
+    let state_at = |name: &str| std::env::var(name).ok().and_then(|frame| frame.parse::<u64>().ok());
+    let (save_at, load_at) = (state_at("ZAKURO_STATE_SAVE_AT"), state_at("ZAKURO_STATE_LOAD_AT"));
     // ZAKURO_SLOW_FRAMES=ms logs every frame that took longer to run
     let slow: Option<f64> = std::env::var("ZAKURO_SLOW_FRAMES").ok().and_then(|ms| ms.parse().ok());
     prepare_shaders(&mut system, &font, &settings, &pad);
@@ -581,6 +740,21 @@ pub fn run(mut args: Vec<String>) {
                             settings.name = text.clone();
                             settings::save(&settings_path, &settings);
                         }
+                        Typing::Player if button == 1 => {
+                            let address = text.trim().to_owned();
+                            if !settings.wireless_peers.contains(&address) {
+                                settings.wireless_peers.push(address);
+                            }
+                            settings::save(&settings_path, &settings);
+                        }
+                        Typing::RoomAddress if button == 1 => {
+                            settings.room_address = text.trim().to_owned();
+                            settings::save(&settings_path, &settings);
+                        }
+                        Typing::RoomPassword if button == 1 => {
+                            settings.room_password = text.clone();
+                            settings::save(&settings_path, &settings);
+                        }
                         Typing::Game => {
                             log::info!("keyboard: answered with button {button}, {} characters", text.chars().count());
                             system.answer_keyboard(&text, button);
@@ -632,9 +806,14 @@ pub fn run(mut args: Vec<String>) {
 
         if menu.open || tapped {
             let action = if !menu.open {
-                menu.show();
+                if download_play {
+                    menu.download_play();
+                } else {
+                    menu.show();
+                    menu.set_slots(saved_slots(&data));
+                }
                 Action::Redraw
-            } else if tapped {
+            } else if tapped && !download_play {
                 menu.open = false;
                 Action::Resume
             } else {
@@ -644,11 +823,54 @@ pub fn run(mut args: Vec<String>) {
             match action {
                 Action::None => {}
                 Action::Redraw => menu_drawn = false,
+                Action::Invite(mac) => {
+                    zakuro_core::services::uds::invite(&mut system, mac);
+                    menu_drawn = false;
+                }
+                Action::Kick(mac) => {
+                    zakuro_core::services::uds::kick(&mut system, mac);
+                    menu_drawn = false;
+                }
+                Action::Join(host) => {
+                    joined = zakuro_core::services::dlp::sessions(&system).into_iter().find(|session| session.host == host);
+                    zakuro_core::services::dlp::join(&mut system, host);
+                    menu_drawn = false;
+                }
+                Action::Download(host) => {
+                    let session = zakuro_core::services::dlp::sessions(&system).into_iter().find(|session| session.host == host);
+                    let address = zakuro_core::services::uds::found(&system).into_iter().find(|found| found.mac == host).map(|found| found.address);
+                    if let (Some(session), Some(address)) = (session, address) {
+                        let receiver = download_play::fetch(address, session.child, child_of(session.child), false);
+                        (fetching, fetch) = (Some((session, address, receiver)), menu::Fetch::Asking);
+                    } else {
+                        menu.say("Can't reach the host");
+                    }
+                    menu_drawn = false;
+                }
+                Action::Accept => {
+                    if let (Some((session, address, receiver)), menu::Fetch::Offer(size)) = (&mut fetching, fetch) {
+                        (*receiver, fetch) = (download_play::fetch(*address, session.child, child_of(session.child), true), menu::Fetch::Getting(0, size));
+                    }
+                    menu_drawn = false;
+                }
+                Action::Leave => {
+                    joined = None;
+                    (fetching, fetch) = (None, menu::Fetch::None);
+                    download_play::sweep(&folders, &recompiled);
+                    zakuro_core::services::dlp::search(&mut system);
+                    menu_drawn = false;
+                }
                 Action::Changed => {
                     filters::apply(&settings.screens.filter);
                     apply_options(&mut system, &game, &profile, &base_drops);
                     let advanced = Advanced::of(&game, &profile);
-                    (most_skipped, shown_only) = (fixed_skip.unwrap_or(advanced.frame_skip), advanced.shown_only);
+                    (most_skipped, shown_only, unlock) = (fixed_skip.unwrap_or(advanced.frame_skip), advanced.shown_only, advanced.unlock_frame_rate);
+                    if pacing::rate(game.frame_cap(&settings), settings.interpolation) != rate {
+                        rate = pacing::rate(game.frame_cap(&settings), settings.interpolation);
+                        if let Some(Ok(code)) = system.title.as_ref().map(|title| title.code()) {
+                            cheats::lock().found(&shipped, &[], &code, rate);
+                        }
+                    }
                     apply_power(game.power(&settings));
                     if let Some(coins) = settings.play_coins {
                         system.config.play_coins = coins;
@@ -659,11 +881,33 @@ pub fn run(mut args: Vec<String>) {
                     menu_drawn = false;
                 }
                 Action::Resume => {
+                    zakuro_core::services::uds::configure(&mut system, wireless(&mut settings, &settings_path, &title, title_id));
                     settings::save(&settings_path, &settings);
                     settings.keep_screens(&mut game);
                     settings::save(&game_path, &game);
                     (overlay, status, next) = (None, None, Instant::now());
                 }
+                Action::SaveState => {
+                    match save_state(&mut system, &state_path(&data, menu.slot())) {
+                        Ok(()) => {
+                            menu.say("State saved");
+                            menu.set_slots(saved_slots(&data));
+                        }
+                        Err(error) => menu.say(Box::leak(error.into_boxed_str())),
+                    }
+                    menu_drawn = false;
+                }
+                Action::LoadState => match load_state(&mut system, &state_path(&data, menu.slot())) {
+                    Ok(()) => {
+                        menu.open = false;
+                        (overlay, status, next, note) = (None, None, Instant::now(), Some(("State loaded", Instant::now())));
+                        (counted_transfers, counted_top, counted_bottom, counted_shown) = (system.transfers(), system.top_pictures(), system.bottom_pictures(), system.shown());
+                    }
+                    Err(error) => {
+                        menu.say(Box::leak(error.into_boxed_str()));
+                        menu_drawn = false;
+                    }
+                },
                 Action::Reset => {
                     exit_code = RESET;
                     break;
@@ -692,17 +936,109 @@ pub fn run(mut args: Vec<String>) {
                     (typing, typing_drawn, purpose) = (Some(keyboard::Keyboard::new(request, &keys, !fingers.is_empty())), false, Typing::Name);
                     continue;
                 }
+                Action::AddPlayer => {
+                    let request = zakuro_core::services::keyboard::Request {
+                        hint: "Player address".into(),
+                        max_length: 64,
+                        buttons: vec!["Cancel".into(), "OK".into()],
+                        valid: zakuro_core::services::keyboard::Valid::NotEmptyNotBlank,
+                        ..Default::default()
+                    };
+                    (typing, typing_drawn, purpose) = (Some(keyboard::Keyboard::new(request, &keys, !fingers.is_empty())), false, Typing::Player);
+                    continue;
+                }
+                Action::RoomAddress | Action::RoomPassword => {
+                    let address = matches!(action, Action::RoomAddress);
+                    let request = zakuro_core::services::keyboard::Request {
+                        hint: if address { "Room address" } else { "Room password" }.into(),
+                        text: if address { settings.room_address.clone() } else { settings.room_password.clone() },
+                        max_length: 64,
+                        buttons: vec!["Cancel".into(), "OK".into()],
+                        valid: if address { zakuro_core::services::keyboard::Valid::NotEmptyNotBlank } else { zakuro_core::services::keyboard::Valid::Anything },
+                        ..Default::default()
+                    };
+                    (typing, typing_drawn, purpose) = (Some(keyboard::Keyboard::new(request, &keys, !fingers.is_empty())), false, if address { Typing::RoomAddress } else { Typing::RoomPassword });
+                    continue;
+                }
                 Action::TypeCheats => {
                     (typing, typing_drawn, purpose) = (Some(cheats_keyboard(cheats::lock().draft(), &keys, !fingers.is_empty())), false, Typing::Cheats);
                     continue;
                 }
                 Action::Quit => break,
             }
-            if menu.open {
+            // Download Play's session goes on under its page, and once the host
+            // begins, the child it joined for starts
+            if download_play {
+                use zakuro_core::services::dlp::{self, Download};
+                system.run_frame();
+                let state = dlp::download(&system);
+                if let (Download::Begun(info), Some(session)) = (state, &joined) {
+                    let next = zakuro_core::folders::id(session.child);
+                    let data = folders.saves(&next);
+                    match std::fs::create_dir_all(&data).and_then(|()| std::fs::write(data.join("wireless-reboot"), info)).and_then(|()| std::fs::write(std::path::Path::new(&path).join("next"), next)) {
+                        Ok(()) => {
+                            log::info!("Download Play starts the child of {}", session.title);
+                            exit_code = NEXT;
+                            break;
+                        }
+                        Err(error) => log::warn!("Download Play can't start the child: {error}"),
+                    }
+                }
+                if state == Download::Lost {
+                    if let Some(session) = joined.take() {
+                        download_play::forget(&child_of(session.child));
+                    }
+                    dlp::search(&mut system);
+                }
+                let mut came = false;
+                for said in fetching.iter().flat_map(|(_, _, receiver)| receiver.try_iter()) {
+                    match said {
+                        download_play::Fetched::Size(size) => fetch = menu::Fetch::Offer(size),
+                        download_play::Fetched::Progress(done, size) => fetch = menu::Fetch::Getting(done, size),
+                        download_play::Fetched::Done => came = true,
+                        download_play::Fetched::Failed(why) => {
+                            menu.say(why);
+                            fetch = menu::Fetch::None;
+                        }
+                    }
+                }
+                if came || fetch == menu::Fetch::None {
+                    if let Some((session, _, _)) = fetching.take().filter(|_| came) {
+                        dlp::join(&mut system, session.host);
+                        joined = Some(session);
+                    }
+                    fetch = menu::Fetch::None;
+                }
+                let sessions = dlp::sessions(&system).into_iter().map(|session| {
+                    let built = child_of(session.child).built();
+                    (session, built)
+                });
+                let shown = joined.as_ref().or(fetching.as_ref().map(|(session, _, _)| session)).map_or("", |session| session.title.as_str());
+                menu_drawn &= !menu::set_download(state, sessions.collect(), shown, fetch);
+            }
+            if menu.open && wireless_checked.elapsed() >= Duration::from_secs(1) {
+                wireless_checked = Instant::now();
+                zakuro_core::services::uds::listen(&mut system);
+                menu_drawn &= !menu::set_wireless(zakuro_core::services::uds::activity(&system), zakuro_core::services::uds::found(&system), zakuro_core::services::uds::room(&system), zakuro_core::services::uds::room_status(&system), &settings);
+            }
+            // with others in its room the game goes on under the menu, as
+            // they would lose it paused
+            if menu.open && !download_play && !zakuro_core::services::uds::room(&system).is_empty() {
+                if !menu_drawn || menu_shown.is_none() {
+                    let mut canvas = Canvas::new(&font, PANEL);
+                    menu::set_wireless(zakuro_core::services::uds::activity(&system), zakuro_core::services::uds::found(&system), zakuro_core::services::uds::room(&system), zakuro_core::services::uds::room_status(&system), &settings);
+                    menu.draw(&mut canvas, &settings, &game, &profile, &title);
+                    (menu_shown, menu_drawn) = (Some(Arc::new(canvas.finish())), true);
+                }
+            } else if menu.open {
+                if menu_shown.take().is_some() {
+                    menu_drawn = false;
+                }
                 let drawn_controls = controls_overlay.as_ref().map(|overlay| Arc::as_ptr(overlay) as usize);
                 if !menu_drawn || drawn_controls != menu_controls {
                     if !menu_drawn {
                         let mut canvas = Canvas::new(&font, PANEL);
+                        menu::set_wireless(zakuro_core::services::uds::activity(&system), zakuro_core::services::uds::found(&system), zakuro_core::services::uds::room(&system), zakuro_core::services::uds::room_status(&system), &settings);
                         menu.draw(&mut canvas, &settings, &game, &profile, &title);
                         overlay = Some(Arc::new(canvas.finish()));
                     }
@@ -714,6 +1050,7 @@ pub fn run(mut args: Vec<String>) {
             }
         }
 
+        let shortcuts = if menu.open { Vec::new() } else { shortcuts };
         if shortcuts.contains(&Shortcut::Quit) {
             break;
         }
@@ -766,7 +1103,26 @@ pub fn run(mut args: Vec<String>) {
         held = keys.clone();
 
         // fast forward makes the frames that much shorter, or none at all
-        let speed = fast.as_ref().map(|_| pacing::fast_speed(settings.fast_forward));
+        // a patch on that follows the cap: the game as many vblanks as it
+        // shows pictures, its clock as it was
+        let follows = cheats::lock().follows_rate();
+        let wanted = (unlock || follows || to_cap_on.is_some()) && pacing::to_cap(game.frame_cap(&settings), settings.interpolation);
+        if wanted && frame_number.is_multiple_of(60) {
+            to_cap_speed.window(frame_number, system.top_pictures(), game.frame_cap(&settings));
+        }
+        let aim = if follows { game.frame_cap(&settings) as f64 / 60.0 } else { to_cap_speed.speed };
+        let to_cap = Some(aim).filter(|&aim| wanted && aim > 1.0);
+        if to_cap != pinned {
+            if to_cap.is_some() != pinned.is_some() {
+                fast = to_cap.map(|_| (Instant::now(), pacing::Skipping::default()));
+            }
+            pinned = to_cap;
+            if vblanks_only {
+                vblank_rate = to_cap.unwrap_or(1.0);
+                system.set_vblanks(60.0 * vblank_rate);
+            }
+        }
+        let speed = fast.as_ref().map(|_| to_cap.or(pacing::fast_speed(settings.fast_forward)));
         let pace = match speed {
             Some(Some(speed)) => frame.div_f64(speed),
             Some(None) => Duration::ZERO,
@@ -791,22 +1147,55 @@ pub fn run(mut args: Vec<String>) {
         }
         let skip = behind && (probe.is_some() || !async_gpu || gpu_share >= 0.15) && skipped < most_skipped;
         skipped = if skip { skipped + 1 } else { 0 };
+        if zakuro_gpu::compiling() > 0 || zakuro_gpu::preparing().1 > 0 {
+            counts_from = counts_from.max(frame_number + 120);
+        }
         if skip {
+            // two skips in two seconds waiting on the GPU: a quarter step smaller,
+            // for longer each time going back up brings it straight back
+            if smaller_at.is_none() && probe.is_none() && frame_number >= counts_from && last_skip >= counts_from && frame_number < last_skip + 120 && gpu_share >= 0.2 {
+                smaller_for = if frame_number < bigger_at + 600 { (smaller_for * 2).min(SMALLER_FRAMES * 8) } else { SMALLER_FRAMES };
+                zakuro_gpu::smaller(true);
+                (smaller_at, counts_from) = (Some(frame_number), frame_number + 180);
+            }
             last_skip = frame_number;
         }
-        let interpolating = settings.interpolation && frame_number > last_skip + 60 && fast.is_none();
+        if smaller_at.is_some_and(|at| frame_number >= at + smaller_for) {
+            zakuro_gpu::smaller(false);
+            (smaller_at, bigger_at, counts_from) = (None, frame_number, frame_number + 180);
+        }
         // the pictures a second shown, and every how many frames one goes
         // up: going fast, as many as go by in a present's time
         let shown = fixed_cap.unwrap_or_else(|| pacing::shown(game.frame_cap(&settings), zakuro_gpu::refresh_rate()));
+        // above 60 the frames between are filled in with interpolation off too,
+        // unless the game itself goes faster
+        let interpolating = (settings.interpolation || shown > 60.0) && frame_number > last_skip + 60 && fast.is_none();
         let every = match speed {
             None => pacing::every(shown),
             Some(speed) => pacing::fast_every(speed.map_or(1.0 / fast_frame, |speed| 60.0 * speed), shown),
         };
+        // below 60 interpolation fills the frames between the cap's pictures,
+        // the screens going up every frame
+        let filling = interpolating && shown < 60.0;
         // an app's display asked to refresh as fast as interpolation fills in
-        zakuro_gpu::ask_frame_rate(if settings.interpolation && shown > 60.0 { shown } else { 0.0 });
+        zakuro_gpu::ask_frame_rate(if shown > 60.0 { shown } else { 0.0 });
         // a frame the panel will not show, which a title making a picture
         // every frame need not draw
-        let unshown = shown_only && as_played && (!settings.interpolation || fast.is_some()) && frame_number + 1 < presented + every;
+        let unshown = shown_only && as_played && frame_number + 1 < presented + every;
+        if save_at == Some(frame_number) {
+            if let Err(error) = save_state(&mut system, &state_path(&data, 0)) {
+                log::warn!("state: {error}");
+            }
+        }
+        if load_at == Some(frame_number) {
+            match load_state(&mut system, &state_path(&data, 0)) {
+                Ok(()) => {
+                    next = Instant::now();
+                    (counted_transfers, counted_top, counted_bottom, counted_shown) = (system.transfers(), system.top_pictures(), system.bottom_pictures(), system.shown());
+                }
+                Err(error) => log::warn!("state: {error}"),
+            }
+        }
         system.skip_frames(skip, unshown, most_skipped);
         system.frame_due = if fast.is_some() { None } else if paced { Some(next) } else { Some(Instant::now()) };
         // FN or L3 held keeps every key from the game, as do the keys of a
@@ -843,14 +1232,17 @@ pub fn run(mut args: Vec<String>) {
                 }
             }
         }
-        let input = if probe.is_some() && script.is_empty() {
-            InputState { buttons: probe::Probe::buttons(frame_number), ..Default::default() }
+        let input = if menu.open {
+            InputState::default()
+        } else if probe.is_some() && script.is_empty() {
+            InputState { buttons: probe::Probe::buttons(console as u64), ..Default::default() }
         } else if script.is_empty() {
             InputState { buttons, circle_x, circle_y, c_stick_x, c_stick_y, touch: touching.then_some((cursor.0 as u16, cursor.1 as u16)), tilt, motion: motion.filter(|_| tilt == (0.0, 0.0)), blow: !hotkeys.holding() && input::blowing(&game_keys, &settings, &game.buttons) }
         } else {
-            scripted_input(&script, frame_number)
+            scripted_input(&script, console as u64)
         };
         let pad = input.buttons.bits();
+        console += 1.0 / vblank_rate;
         system.set_input(input);
         // a cheat that writes into the code switched in the menu
         let switched = cheats::lock().changed_code();
@@ -908,7 +1300,7 @@ pub fn run(mut args: Vec<String>) {
         let audio = system.take_audio();
         // going fast, runs of frames' sound go out and the frames between are
         // left out, the sound as long as the time that went
-        let kept = fast.as_mut().is_none_or(|(since, skipping)| skipping.keep(since.elapsed().as_secs_f64()));
+        let kept = pinned.is_some() && vblanks_only || fast.as_mut().is_none_or(|(since, skipping)| skipping.keep(since.elapsed().as_secs_f64()));
         if !audio.is_empty() && probe.is_none() && kept {
             let _ = sound.send(audio);
         }
@@ -951,8 +1343,11 @@ pub fn run(mut args: Vec<String>) {
         }
         // the time the thread slept between presents, which is no work
         let mut slept = Duration::ZERO;
-        if frame_number >= presented + every && (!skip || waiting) {
-            (presented, waiting) = (frame_number, false);
+        let due = frame_number >= presented + every && (!skip || waiting);
+        if due || (filling && !skip) {
+            if due {
+                (presented, waiting) = (frame_number, false);
+            }
             // above 60 a second the presents go up evenly through the
             // game's frames, sleeping between, one too late left out
             let per_frame = shown / 60.0;
@@ -970,7 +1365,7 @@ pub fn run(mut args: Vec<String>) {
                 fps += 1;
                 let second = fps_since.elapsed() >= Duration::from_secs(1);
                 if second {
-                    last_speed = (ran as f64 * 100.0 / 60.0 / fps_since.elapsed().as_secs_f64()).round() as u32;
+                    last_speed = (ran as f64 * 100.0 / 60.0 / vblank_rate / fps_since.elapsed().as_secs_f64()).round() as u32;
                     (last_fps, fps, fps_since, ran) = (fps, 0, Instant::now(), 0);
                     let crashed = (settings::crashed() == settings::Crashed::LastTime && settings.renderer.is_none()).then_some(settings::CRASHED_NOTE);
                     if zakuro_core::services::host_archive::storage_full() {
@@ -981,8 +1376,16 @@ pub fn run(mut args: Vec<String>) {
                         (note, mods_note) = (Some((said, Instant::now() + Duration::from_secs(4))), None);
                     }
                 }
-                let said = note.filter(|(_, at)| at.elapsed() < Duration::from_secs(2)).map(|(said, _)| said);
-                if second || said != status.as_ref().and_then(|status: &Status| status.note) || saving != status.as_ref().is_some_and(|status| status.saving) {
+                if second {
+                    hosting.update(&system, &folders);
+                    for invite in zakuro_core::services::uds::invites(&mut system) {
+                        let name = if invite.name.is_empty() { "A player" } else { &invite.name };
+                        invited = Some((format!("{name} has invited you to play {}", invite.game), Instant::now() + Duration::from_secs(6)));
+                    }
+                }
+                let said = invited.as_ref().filter(|(_, at)| at.elapsed() < Duration::from_secs(2)).map(|(said, _)| said.as_str());
+                let said = said.or(note.filter(|(_, at)| at.elapsed() < Duration::from_secs(2)).map(|(said, _)| said));
+                if second || said != status.as_ref().and_then(|status: &Status| status.note.as_deref()) || saving != status.as_ref().is_some_and(|status| status.saving) {
                     let building = zakuro_gpu::compiling();
                     building_since = if building > 0 { building_since.or(Some(Instant::now())) } else { None };
                     let building = building_since.filter(|since| since.elapsed() >= Duration::from_secs(1)).map(|_| (building, zakuro_gpu::compiling_stand_ins()));
@@ -1008,8 +1411,9 @@ pub fn run(mut args: Vec<String>) {
                     Cursor::Auto => !two_screens || cursor_moved.is_some_and(|moved| moved.elapsed() < Duration::from_secs(2)),
                 };
                 let pointer = areas[1].filter(|_| cursor_shown).map(|[x, y, width, height]| (x + (cursor.0 * width as f32 / 320.0) as i32, y + (cursor.1 * height as f32 / 240.0) as i32));
-                let timing = interpolating.then(|| zakuro_gpu::Timing { at: frame_number as f64 + at, step: if per_frame > 1.0 { 1.0 / per_frame } else { every as f64 } });
-                system.present_panel(areas, pointer, overlays(&overlay, &controls_overlay), settings.smooth, timing);
+                let timing = interpolating.then(|| zakuro_gpu::Timing { at: frame_number as f64 + at, step: if per_frame > 1.0 { 1.0 / per_frame } else if filling { 1.0 } else { every as f64 } });
+                let shown_over = if menu.open && menu_shown.is_some() { &menu_shown } else { &overlay };
+                system.present_panel(areas, pointer, overlays(shown_over, &controls_overlay), settings.smooth, timing);
                 filters::lasted();
                 if starting.is_some_and(|before| zakuro_gpu::shown() > before) {
                     settings::started_in(&config_dir);
@@ -1060,6 +1464,11 @@ pub fn run(mut args: Vec<String>) {
         }
     }
     read_ahead.save();
+    // leaves the network and the room at once, rather than going quiet,
+    // unless a Download Play child comes next and joins its host
+    if exit_code != NEXT {
+        zakuro_core::services::uds::configure(&mut system, None);
+    }
     // a run that ends inside the profiled frames still stops the timer,
     // which left going holds up the exit, and writes what it sampled
     if profiler::running() {
@@ -1068,21 +1477,39 @@ pub fn run(mut args: Vec<String>) {
     if starting.is_some() {
         settings::started_in(&config_dir);
     }
+    // a copy from a host goes once its child ends, as on a 3DS, the last
+    // thing done: saving the settings would make its folder again
+    let leave_copies = || {
+        if download_play && exit_code != NEXT {
+            download_play::sweep(&folders, &recompiled);
+        } else if !download_play && exit_code != RESET {
+            download_play::ended(&folders, title_id, &data, &recompiled);
+        }
+    };
     if let Some(probe) = probe {
         let code = probe.report(&mut system, &path, title_id, !profile.name.is_empty(), frame_number, stopped);
         system.stop_gpu();
-        std::process::exit(code);
+        leave_copies();
+        std::process::exit(if exit_code == NEXT { NEXT } else { code });
     }
     // what the game did with the play coins, for the next one
     if settings.play_coins.is_some() {
         settings.play_coins = zakuro_core::services::fs::play_coins(&data).or(settings.play_coins);
     }
     filters::ended();
+    // five minutes with nothing in perspective is a 2D game, till it draws
+    // so: some 3D games' intros run two
+    game.flat = match zakuro_gpu::drew_in_perspective() {
+        true => None,
+        false if frame_number >= 18000 => Some(true),
+        false => game.flat,
+    };
     settings::save(&settings_path, &settings);
     settings.keep_screens(&mut game);
     settings::save(&game_path, &game);
     system.stop_gpu();
     zakuro_core::services::host_archive::settle(&data);
+    leave_copies();
     if let Some(before) = BEFORE_EXIT.get() {
         before(exit_code);
     }
@@ -1144,6 +1571,44 @@ fn prepare_shaders(system: &mut System, font: &Font, settings: &Settings, pad: &
     log::info!("prepared {} shaders in {:.1} s", zakuro_gpu::preparing().0, started.elapsed().as_secs_f64());
 }
 
+/// a save state slot's file beside the game's saves, slots from 0.
+fn state_path(data: &std::path::Path, slot: usize) -> std::path::PathBuf {
+    data.join(format!("state-{}.bin", slot + 1))
+}
+
+/// when each save state slot was saved.
+fn saved_slots(data: &std::path::Path) -> [Option<std::time::SystemTime>; menu::STATE_SLOTS] {
+    std::array::from_fn(|slot| std::fs::metadata(state_path(data, slot)).and_then(|meta| meta.modified()).ok())
+}
+
+/// saves the game's state to path, the old one kept until the new one is
+/// written whole.
+fn save_state(system: &mut System, path: &std::path::Path) -> Result<(), String> {
+    use std::io::Write;
+    let began = Instant::now();
+    let state = system.save_state()?;
+    let made = began.elapsed();
+    let written = path.with_extension("bin.new");
+    let wrote = std::fs::File::create(&written).and_then(|mut file| file.write_all(&state).and_then(|()| file.sync_all())).and_then(|()| std::fs::rename(&written, path));
+    if let Err(error) = wrote {
+        log::warn!("state: {} could not be written, {error}", path.display());
+        let _ = std::fs::remove_file(&written);
+        return Err("The state could not be written".into());
+    }
+    log::info!("state: saved at frame {}, {} KiB, made in {} ms, {} ms in all", system.frames, state.len() / 1024, made.as_millis(), began.elapsed().as_millis());
+    Ok(())
+}
+
+/// loads the state saved to path.
+fn load_state(system: &mut System, path: &std::path::Path) -> Result<(), String> {
+    let began = Instant::now();
+    let state = std::fs::read(path).map_err(|_| "No saved state".to_owned())?;
+    let read = began.elapsed();
+    system.load_state(&state)?;
+    log::info!("state: loaded frame {}, {} KiB, read in {} ms, {} ms in all", system.frames, state.len() / 1024, read.as_millis(), began.elapsed().as_millis());
+    Ok(())
+}
+
 fn overlays(overlay: &Option<Arc<Overlay>>, controls: &Option<Arc<Overlay>>) -> Vec<Arc<Overlay>> {
     overlay.iter().chain(controls).cloned().collect()
 }
@@ -1169,6 +1634,10 @@ pub static CLIPBOARD: std::sync::OnceLock<fn() -> Option<String>> = std::sync::O
 /// frontend that has one, an Android activity, false where it could not ask;
 /// how it went comes back through driver_picked.
 pub static PICK_DRIVER: std::sync::OnceLock<fn() -> bool> = std::sync::OnceLock::new();
+
+/// local wireless going on or off, for a program around the frontend that
+/// must let broadcasts in for it, an Android activity.
+pub static WIRELESS: std::sync::OnceLock<fn(bool)> = std::sync::OnceLock::new();
 pub use menu::{driver_picked, Picked};
 
 /// what the software keyboard is up for: a title, the owner's name, cheat
@@ -1177,6 +1646,9 @@ pub use menu::{driver_picked, Picked};
 enum Typing {
     Game,
     Name,
+    Player,
+    RoomAddress,
+    RoomPassword,
     Cheats,
     CheatName,
 }

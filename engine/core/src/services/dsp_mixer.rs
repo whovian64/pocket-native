@@ -1,6 +1,8 @@
 //! the audio DSP's final mixer, which brings the voices' intermediate mixes
 //! together into what the speakers play.
 
+use serde::{Deserialize, Serialize};
+
 use zakuro_cpu::Bus;
 
 use super::dsp_voices::{mix, Frame, QuadFrame, VoiceMix, FRAME_SAMPLES, REGION_STRIDE};
@@ -39,13 +41,13 @@ pub struct Layout {
     pub intermediate_samples: u32,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 enum Output {
     Mono,
     Stereo,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Mixer {
     /// how loud each intermediate mix comes out, the first being the master
     /// volume and the others the aux returns.

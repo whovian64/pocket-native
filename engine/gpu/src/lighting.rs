@@ -4,6 +4,8 @@
 //! and secondary (specular) fragment colors. how each term comes out of the
 //! lookup tables follows what Citra worked out.
 
+use serde::{Deserialize, Serialize};
+
 pub const REG_ENABLE: usize = 0x08F;
 const REG_LIGHTS: usize = 0x140;
 const REG_GLOBAL_AMBIENT: usize = 0x1C0;
@@ -45,8 +47,11 @@ const TABLES: usize = 24;
 
 /// the lookup tables, each entry decoded as it arrives into its value and
 /// the step to the next entry, which interpolates between them.
+#[derive(Serialize, Deserialize)]
 pub struct Tables {
+    #[serde(with = "zakuro_common::serial::big")]
     entries: Box<[[[f32; 2]; 256]; TABLES]>,
+    #[serde(with = "zakuro_common::serial::big")]
     raw: Box<[[u32; 256]; TABLES]>,
     /// goes up with every write that changes an entry, so a copy elsewhere
     /// knows it is stale. titles send the same tables over and over.
@@ -94,6 +99,13 @@ impl Tables {
 
     pub(crate) fn generation(&self) -> u64 {
         self.generation
+    }
+
+    /// every table changed, counted on from after, for tables taking the
+    /// place of ones a copy elsewhere was made from.
+    pub(crate) fn renew(&mut self, after: u64) {
+        self.generation = self.generation.max(after) + 1;
+        self.changed = [self.generation; TABLES];
     }
 
     /// the generation each table last changed at.

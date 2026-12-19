@@ -74,6 +74,8 @@ pub(super) struct Shading<'a> {
     pub(super) viewport: (f32, f32, f32, f32),
     /// the face culling register.
     pub(super) cull: u32,
+    /// crate::widened's.
+    pub(super) wide: (f32, f32),
     pub(super) fetched: Option<&'a Fetched>,
     /// the indices as the bytes a GPU reads and the highest, kept with the
     /// mesh, for a list fetched whole.

@@ -245,22 +245,32 @@ static inline void (mem_write32)(Context *ctx, uint32_t address, uint32_t value)
    memory they are atomic, for a second core running at the same time;
    without one nothing else runs meanwhile. */
 #ifdef RECOMP_FASTMEM
+/* whether another core's code may run beside this one, which the host
+   clears when none can, a plain read and store doing then */
+RECOMP_EXPORT extern uint8_t recomp_shared;
 /* an address the console would fault on, not aligned, goes as it did
    before, as the host's atomics fault there too */
 #define RECOMP_ATOMIC(type, ctx, address) ((type *)(RECOMP_VIEW(ctx) + (uint32_t)(address)))
 static inline uint32_t swap32(Context *ctx, uint32_t address, uint32_t value) {
-    if (address & 3) {
+    if ((address & 3) || !recomp_shared) {
         uint32_t old = mem_read32(ctx, address);
         mem_write32(ctx, address, value);
         return old;
     }
     return __atomic_exchange_n(RECOMP_ATOMIC(uint32_t, ctx, address), value, __ATOMIC_SEQ_CST);
 }
-static inline uint8_t swap8(Context *ctx, uint32_t address, uint8_t value) { return __atomic_exchange_n(RECOMP_ATOMIC(uint8_t, ctx, address), value, __ATOMIC_SEQ_CST); }
+static inline uint8_t swap8(Context *ctx, uint32_t address, uint8_t value) {
+    if (!recomp_shared) {
+        uint8_t old = mem_read8(ctx, address);
+        mem_write8(ctx, address, value);
+        return old;
+    }
+    return __atomic_exchange_n(RECOMP_ATOMIC(uint8_t, ctx, address), value, __ATOMIC_SEQ_CST);
+}
 #define RECOMP_STREX(bits) \
     static inline int strex##bits(Context *ctx, uint32_t address, uint##bits##_t value) { \
         uint##bits##_t expected = (uint##bits##_t)ctx->exclusive_value, now; \
-        if (address & (bits / 8 - 1)) { \
+        if ((address & (bits / 8 - 1)) || !recomp_shared) { \
             __builtin_memcpy(&now, RECOMP_VIEW(ctx) + address, bits / 8); \
             if (now != expected) return 0; \
             __builtin_memcpy(RECOMP_VIEW(ctx) + address, &value, bits / 8); \
@@ -380,6 +390,18 @@ __attribute__((always_inline)) static inline uint32_t media_lane(uint32_t a, uin
    plain, saturating or halving, op2 the lanes. only the plain forms set
    ge. */
 __attribute__((always_inline)) static inline uint32_t media_parallel(Context *ctx, int op1, int op2, uint32_t a, uint32_t b) {
+    /* uadd8, usub8, uqadd8, uqsub8, ssub8 and uhadd8, the four bytes at once */
+    if (((op1 == 5 || op1 == 6) && (op2 == 4 || op2 == 7)) || (op1 == 1 && op2 == 7)) {
+        /* ssub8's ge compares signed, unsigned with the top bits flipped */
+        if (op1 == 1) a ^= 0x80808080u, b ^= 0x80808080u;
+        uint32_t y = op2 == 4 ? b : ~b;
+        uint32_t sum = ((a & 0x7F7F7F7Fu) + (y & 0x7F7F7F7Fu) + (op2 == 7 ? 0x01010101u : 0)) ^ ((a ^ y) & 0x80808080u);
+        uint32_t carry = ((a & y) | ((a | y) & ~sum)) & 0x80808080u;
+        if (op1 == 6) return op2 == 4 ? sum | (carry >> 7) * 0xFF : sum & (carry >> 7) * 0xFF;
+        ctx->ge = (carry >> 7 & 1) | (carry >> 14 & 2) | (carry >> 21 & 4) | (carry >> 28 & 8);
+        return sum;
+    }
+    if (op1 == 7 && op2 == 4) return (a & b) + ((a ^ b) >> 1 & 0x7F7F7F7Fu);
     int is_signed = !(op1 & 4), saturating = (op1 & 3) == 2, halving = (op1 & 3) == 3;
     uint32_t result = 0;
     int ge = 0, g;
@@ -403,9 +425,8 @@ __attribute__((always_inline)) static inline uint32_t media_parallel(Context *ct
 
 /* sel, each byte from a where its ge bit is set and from b where not. */
 static inline uint32_t media_select(Context *ctx, uint32_t a, uint32_t b) {
-    uint32_t out = 0;
-    for (int i = 0; i < 4; i++) out |= ((ctx->ge >> i) & 1 ? a : b) & (0xFFu << (8 * i));
-    return out;
+    uint32_t from_a = (((uint32_t)ctx->ge & 0xF) * 0x00204081u & 0x01010101u) * 0xFF;
+    return (a & from_a) | (b & ~from_a);
 }
 
 /* adds the halves of a and b apart, for the accumulating packed extends. */

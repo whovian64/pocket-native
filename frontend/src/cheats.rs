@@ -1,14 +1,16 @@
 //! the game's cheats as Citra and Azahar keep them: one file a title,
 //! cheats/<title id>.txt, Gateway codes with "*citra_enabled" on the ones
-//! that are on, in the game's folder. Import adds the ones it doesn't have
-//! from the same file in the cheats folder beside the games folder, where
-//! Citra's whole cheats folder can go, and from a cheats.txt in the game's
-//! folder, the file before, which a start takes in too.
+//! that are on, in the cheats folder, where Citra's whole cheats folder can
+//! go. Import adds the ones the game doesn't have from the file as it is
+//! now, and from a cheats.txt in the game's saves, the file before, which a
+//! start takes in too.
 
 use std::collections::BTreeMap;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard, PoisonError};
+
+use zakuro_core::folders::Folders;
 
 use zakuro_core::cheats::{self, Cheat, Space};
 use zakuro_core::found;
@@ -133,22 +135,18 @@ fn read(path: &Path) -> std::io::Result<(Vec<Cheat>, bool)> {
 impl Cheats {
     pub const NONE: Cheats = Cheats { file: None, imports: Vec::new(), latin1: false, code: 0..0, live: false, patches: Vec::new(), changed: false, list: Vec::new(), imported: None, adding: None, added: None };
 
-    /// the cheats of the game whose data folder this is. the cheats.txt
+    /// the title's cheats, the game's saves in data. the cheats.txt
     /// before is taken in, and the switches the menu kept in the game's
     /// settings, which go from there once the file has them: true when
     /// those changed.
-    pub fn load(data: &Path, title_id: u64, code: Range<u32>, switched: &mut BTreeMap<String, bool>) -> (Cheats, bool) {
-        let data = std::path::absolute(data).unwrap_or_else(|_| data.to_path_buf());
-        let folder = data.parent().unwrap_or(&data);
-        let name = format!("{title_id:016X}.txt");
-        let file = folder.join("cheats").join(&name);
-        let before = folder.join("cheats.txt");
-        let mut imports = Vec::new();
-        if let Some(dir) = folder.parent().and_then(Path::parent).map(|root| root.join("cheats")) {
-            imports.push(dir.join(&name));
-            if name.to_lowercase() != name {
-                imports.push(dir.join(name.to_lowercase()));
-            }
+    pub fn load(folders: &Folders, data: &Path, title_id: u64, code: Range<u32>, switched: &mut BTreeMap<String, bool>) -> (Cheats, bool) {
+        let folders = Folders::new(std::path::absolute(folders.root()).unwrap_or_else(|_| folders.root().to_path_buf()));
+        let file = folders.cheats(&zakuro_core::folders::id(title_id));
+        let before = data.join("cheats.txt");
+        let mut imports = vec![file.clone()];
+        let lower = file.with_file_name(format!("{title_id:016x}.txt"));
+        if lower != file {
+            imports.push(lower);
         }
         imports.push(before.clone());
         let mut cheats = Cheats { file: Some(file.clone()), imports, latin1: false, code, live: false, patches: Vec::new(), changed: false, list: Vec::new(), imported: None, adding: None, added: None };
@@ -218,8 +216,8 @@ impl Cheats {
         self.file.as_ref().or(self.imports.first()).and_then(|file| file.file_name()).map_or_else(String::new, |name| name.to_string_lossy().into_owned())
     }
 
-    /// the folder import takes the game's file from, from the folder games
-    /// are in.
+    /// the folder import takes the game's file from, from the folder it is
+    /// in.
     pub fn folder(&self) -> String {
         let dir = self.imports.first().and_then(|file| file.parent()).filter(|dir| dir.file_name().is_some_and(|name| name == "cheats"));
         let root = dir.and_then(Path::parent).and_then(Path::file_name);
@@ -242,24 +240,26 @@ impl Cheats {
         !self.live && self.list.get(index).is_some_and(|cheat| !mods::writes(cheat, &self.code).is_empty())
     }
 
-    /// the patches the title's patches.txt finds in the game's code, a cheat
-    /// each and off, and those found before as the code has them now, gone
-    /// where it has no place for them.
-    pub fn found(&mut self, shipped: &[(String, String)], code: &[u8]) {
+    /// the shipped patches found in the game's code, a cheat
+    /// each, off unless tested on the game, and those found before as the code has them now, gone
+    /// where it has no place for them. patches of one name are one cheat,
+    /// the first that fits the code.
+    pub fn found(&mut self, shipped: &[(String, String)], on: &[String], code: &[u8], rate: u32) {
         let before = self.list.clone();
         for cheat in self.list.iter_mut().filter(|cheat| found::patch_of(cheat).is_some()) {
-            if let Some((_, patch)) = shipped.iter().find(|(name, _)| *name == cheat.name) {
+            let named = shipped.iter().filter(|(name, _)| *name == cheat.name);
+            if let Some((_, patch)) = named.clone().find(|(_, patch)| found::find(patch, code, self.code.start, rate).is_some()).or(named.clone().next()) {
                 cheat.notes.retain(|note| !note.starts_with(found::NOTE));
                 cheat.notes.push(format!("{}{patch}", found::NOTE));
             }
         }
-        for name in found::refresh(&mut self.list, code, self.code.start) {
+        for name in found::refresh(&mut self.list, code, self.code.start, rate) {
             log::info!("the cheat {name} doesn't fit this version of the game, it is left out");
         }
         for (name, patch) in shipped {
             if !self.list.iter().any(|cheat| &cheat.name == name) {
-                if let Some(codes) = found::find(patch, code, self.code.start) {
-                    self.list.push(found::cheat(name, patch, &codes));
+                if let Some(codes) = found::find(patch, code, self.code.start, rate) {
+                    self.list.push(Cheat { enabled: on.contains(name), ..found::cheat(name, patch, &codes) });
                 }
             }
         }
@@ -270,16 +270,37 @@ impl Cheats {
         }
     }
 
-    /// the code mods and code cheats on in the game's folder, as it starts.
-    pub fn code_mods(&mut self, folder: &Path) -> Result<CodeMods, String> {
-        self.patches = mods::patches(folder)?;
-        Ok(CodeMods::new(self.patches.clone(), &self.list, &self.code).with_modules(mods::modules(folder)?))
+    /// the title's code mods and code cheats on, as it starts.
+    pub fn code_mods(&mut self, folders: &Folders, title_id: u64) -> Result<CodeMods, String> {
+        self.patches = mods::patches(folders, title_id)?;
+        Ok(CodeMods::new(self.patches.clone(), &self.list, &self.code).with_modules(mods::modules(folders, title_id)?))
     }
 
     /// the same with the cheats on now, the mods those it started with, if
     /// a cheat was switched since the last time.
     pub fn changed_code(&mut self) -> Option<CodeMods> {
         (std::mem::take(&mut self.changed) && self.live).then(|| CodeMods::new(self.patches.clone(), &self.list, &self.code))
+    }
+
+    /// the cheats that are on, run once. what they put in the code is left
+    /// to the build where the engine can't change it: the game started with
+    /// what its build has, and the rest would go in half, its words read as
+    /// data and not as code.
+    fn run(&self, space: &mut dyn Space, pad: u32) {
+        for cheat in self.list.iter().filter(|cheat| cheat.enabled) {
+            if self.live {
+                cheats::run(&cheat.lines, space, pad);
+                continue;
+            }
+            let built: Vec<usize> = cheats::fixed_writes(&cheat.lines).into_iter().filter(|(_, address, _)| self.code.contains(address)).map(|(line, ..)| line).collect();
+            let rest: Vec<(u32, u32)> = cheat.lines.iter().enumerate().filter(|(line, _)| !built.contains(line)).map(|(_, &line)| line).collect();
+            cheats::run(&rest, space, pad);
+        }
+    }
+
+    /// whether a cheat on lets the game make as many pictures as the cap.
+    pub fn follows_rate(&self) -> bool {
+        self.live && self.list.iter().any(|cheat| cheat.enabled && found::patch_of(cheat).is_some_and(found::follows_rate))
     }
 
     /// a cheat on or off, in its file at once.
@@ -425,9 +446,7 @@ pub fn set(cheats: Cheats) {
 
 /// the cheats that are on, run once, pad the buttons held as HID gives them.
 pub fn run(space: &mut dyn Space, pad: u32) {
-    for cheat in lock().list.iter().filter(|cheat| cheat.enabled) {
-        cheats::run(&cheat.lines, space, pad);
-    }
+    lock().run(space, pad);
 }
 
 #[cfg(test)]
@@ -436,21 +455,24 @@ mod tests {
 
     const TITLE: u64 = 0x0004_0000_0005_5D00;
 
-    /// a card's folders: pocket-native/games/<title id>/data, and the
-    /// cheats folder beside games.
+    /// a card's folders: saves/<title id>, and the cheats folder beside.
     fn card(name: &str) -> (PathBuf, PathBuf) {
         let root = std::env::temp_dir().join(format!("pn-cheats-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
-        let data = root.join("games").join(format!("{TITLE:016X}")).join("data");
+        let data = root.join("saves").join(format!("{TITLE:016X}"));
         std::fs::create_dir_all(&data).unwrap();
         (root, data)
     }
 
     fn file(data: &Path) -> PathBuf {
-        data.parent().unwrap().join("cheats").join(format!("{TITLE:016X}.txt"))
+        data.parent().unwrap().parent().unwrap().join("cheats").join(format!("{TITLE:016X}.txt"))
     }
 
-    /// the title's patches go in as cheats, off, where the code has them, a
+    fn load(data: &Path, title_id: u64, code: Range<u32>, switched: &mut BTreeMap<String, bool>) -> (Cheats, bool) {
+        Cheats::load(&Folders::new(data.parent().unwrap().parent().unwrap()), data, title_id, code, switched)
+    }
+
+    /// the title's patches go in as cheats, off unless tested on it, where the code has them, a
     /// found one takes the patch shipped now, and one the code has no place
     /// for goes.
     #[test]
@@ -462,17 +484,41 @@ mod tests {
         let patch = format!("3:{hash:x} -4:3F800000:00000000");
         std::fs::create_dir_all(file(&data).parent().unwrap()).unwrap();
         std::fs::write(file(&data), format!("[Old]\n*citra_enabled\n*{}{patch} -8:0:0\n00100000 00000000\n\n[Mine]\n00100000 00000001\n", found::NOTE)).unwrap();
-        let (mut cheats, _) = Cheats::load(&data, TITLE, base..base + 0x1000, &mut BTreeMap::new());
-        cheats.found(&[("No outlines".to_owned(), patch.clone()), ("Old".to_owned(), patch.clone()), ("Nowhere".to_owned(), "3:1 -4:0:0".to_owned())], &code);
-        assert_eq!(cheats.list.iter().map(|cheat| (cheat.name.as_str(), cheat.enabled, cheat.codes.join(","))).collect::<Vec<_>>(), [("Old", true, "00100000 00000000".to_owned()), ("Mine", false, "00100000 00000001".to_owned()), ("No outlines", false, "00100000 00000000".to_owned())]);
+        let (mut cheats, _) = load(&data, TITLE, base..base + 0x1000, &mut BTreeMap::new());
+        cheats.found(&[("No outlines".to_owned(), patch.clone()), ("Old".to_owned(), "3:1 -4:0:0".to_owned()), ("Old".to_owned(), patch.clone()), ("Nowhere".to_owned(), "3:1 -4:0:0".to_owned())], &["No outlines".to_owned()], &code, 60);
+        assert_eq!(cheats.list.iter().map(|cheat| (cheat.name.as_str(), cheat.enabled, cheat.codes.join(","))).collect::<Vec<_>>(), [("Old", true, "00100000 00000000".to_owned()), ("Mine", false, "00100000 00000001".to_owned()), ("No outlines", true, "00100000 00000000".to_owned())]);
         assert_eq!(found::patch_of(&cheats.list[0]), Some(patch.as_str()));
-        let (again, _) = Cheats::load(&data, TITLE, base..base + 0x1000, &mut BTreeMap::new());
+        let (again, _) = load(&data, TITLE, base..base + 0x1000, &mut BTreeMap::new());
         assert_eq!(again.list, cheats.list);
         // another version, which has no place for them
-        let mut other = Cheats { list: again.list.clone(), ..Cheats::load(&data, TITLE, base..base + 0x1000, &mut BTreeMap::new()).0 };
-        other.found(&[], &code[4..]);
+        let mut other = Cheats { list: again.list.clone(), ..load(&data, TITLE, base..base + 0x1000, &mut BTreeMap::new()).0 };
+        other.found(&[], &[], &code[4..], 60);
         assert_eq!(other.list.iter().map(|cheat| cheat.name.as_str()).collect::<Vec<_>>(), ["Mine"]);
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    /// a build the engine can't change the code of keeps what the build put
+    /// in it, the cheat's other writes still go in; one it can takes both.
+    #[test]
+    fn code_writes_are_left_to_the_build_unless_the_code_changes_live() {
+        struct Flat(Vec<u8>);
+        impl Space for Flat {
+            fn read(&mut self, addr: u32, out: &mut [u8]) {
+                let at = addr as usize - 0x0010_0000;
+                out.copy_from_slice(&self.0[at..at + out.len()]);
+            }
+            fn write(&mut self, addr: u32, data: &[u8]) {
+                let at = addr as usize - 0x0010_0000;
+                self.0[at..at + data.len()].copy_from_slice(data);
+            }
+        }
+        let cheat = Cheat { name: "both".into(), enabled: true, lines: vec![(0x0010_0000, 1), (0x0010_1000, 2)], ..Cheat::default() };
+        for live in [false, true] {
+            let cheats = Cheats { live, code: 0x0010_0000..0x0010_1000, list: vec![cheat.clone()], ..Cheats::NONE };
+            let mut space = Flat(vec![0; 0x2000]);
+            cheats.run(&mut space, 0);
+            assert_eq!((space.0[0], space.0[0x1000]), (live as u8, 2));
+        }
     }
 
     /// cheats.txt and the switches in the game's settings go into the
@@ -481,16 +527,16 @@ mod tests {
     #[test]
     fn cheats_txt_and_the_switches_move_into_the_titles_file() {
         let (root, data) = card("move");
-        let before = data.parent().unwrap().join("cheats.txt");
+        let before = data.join("cheats.txt");
         std::fs::write(&before, "[Max money]\r\n*citra_enabled\r\n*a note\r\n00123456 0098967F\r\n\r\n[Moon jump]\r\nDD000000 00000002\r\n10001000 0000FFFF\r\nD0000000 00000000\r\n").unwrap();
         let mut switched = BTreeMap::from([("Max money".to_owned(), false), ("Moon jump".to_owned(), true), ("Gone".to_owned(), true)]);
-        let (cheats, changed) = Cheats::load(&data, TITLE, 0..0, &mut switched);
+        let (cheats, changed) = load(&data, TITLE, 0..0, &mut switched);
         assert!(changed && switched.is_empty());
         assert_eq!(cheats.list.iter().map(|cheat| (cheat.name.as_str(), cheat.enabled)).collect::<Vec<_>>(), [("Max money", false), ("Moon jump", true)]);
         assert!(!before.exists());
         assert_eq!(std::fs::read_to_string(file(&data)).unwrap(), "[Max money]\n*a note\n00123456 0098967F\n\n[Moon jump]\n*citra_enabled\nDD000000 00000002\n10001000 0000FFFF\nD0000000 00000000\n\n");
         // and again, nothing left to take in
-        let (again, changed) = Cheats::load(&data, TITLE, 0..0, &mut switched);
+        let (again, changed) = load(&data, TITLE, 0..0, &mut switched);
         assert!(!changed && again.list == cheats.list);
         std::fs::remove_dir_all(root).unwrap();
     }
@@ -502,21 +548,21 @@ mod tests {
         let (root, data) = card("clash");
         std::fs::create_dir_all(file(&data).parent().unwrap()).unwrap();
         std::fs::write(file(&data), "[Max money]\n*citra_enabled\n00123456 0098967F\n").unwrap();
-        let before = data.parent().unwrap().join("cheats.txt");
+        let before = data.join("cheats.txt");
         std::fs::write(&before, "[Max money]\n00123456 00000001\n[All items]\n00200000 00000063\n").unwrap();
-        let (cheats, _) = Cheats::load(&data, TITLE, 0..0, &mut BTreeMap::new());
+        let (cheats, _) = load(&data, TITLE, 0..0, &mut BTreeMap::new());
         assert_eq!(cheats.list.iter().map(|cheat| (cheat.name.as_str(), cheat.enabled)).collect::<Vec<_>>(), [("Max money", true), ("All items", false)]);
         assert_eq!(cheats.list[0].lines, [(0x0012_3456, 0x0098_967F)]);
         assert!(before.exists());
         std::fs::remove_dir_all(root).unwrap();
     }
 
-    /// import takes the title's file from the cheats folder beside games,
+    /// import takes the title's file in the cheats folder as it is now,
     /// adding new names only, switches kept, and says when there is none.
     #[test]
     fn import_adds_new_names_from_the_cheats_folder() {
         let (root, data) = card("import");
-        let (mut cheats, _) = Cheats::load(&data, TITLE, 0x0010_0000..0x0020_0000, &mut BTreeMap::new());
+        let (mut cheats, _) = load(&data, TITLE, 0x0010_0000..0x0020_0000, &mut BTreeMap::new());
         assert!(cheats.list.is_empty());
         assert_eq!(cheats.import(), Imported::Nothing);
         std::fs::create_dir_all(root.join("cheats")).unwrap();
@@ -528,7 +574,7 @@ mod tests {
         assert_eq!(cheats.import(), Imported::Added(1));
         assert_eq!(cheats.import(), Imported::Added(0));
         assert!(collection.exists());
-        let (loaded, _) = Cheats::load(&data, TITLE, 0x0010_0000..0x0020_0000, &mut BTreeMap::new());
+        let (loaded, _) = load(&data, TITLE, 0x0010_0000..0x0020_0000, &mut BTreeMap::new());
         assert_eq!(loaded.list.iter().map(|cheat| (cheat.name.as_str(), cheat.enabled)).collect::<Vec<_>>(), [("Max money", true), ("Code patch", false), ("All items", true)]);
         assert_eq!(loaded.list[0].lines, [(0x0812_3456, 0x0098_967F)]);
         assert_eq!((0..3).map(|index| (loaded.writes_code(index), loaded.builds_code(index))).collect::<Vec<_>>(), [(false, false), (false, true), (false, false)]);
@@ -552,7 +598,7 @@ mod tests {
         std::fs::create_dir_all(file(&data).parent().unwrap()).unwrap();
         let shift_jis = b"[\x83\x82\x83\x93\x83X\x83^\x81[]\n00123456 0098967F\n\n".to_vec();
         std::fs::write(file(&data), &shift_jis).unwrap();
-        let (mut cheats, _) = Cheats::load(&data, TITLE, 0..0, &mut BTreeMap::new());
+        let (mut cheats, _) = load(&data, TITLE, 0..0, &mut BTreeMap::new());
         cheats.switch(0);
         cheats.switch(0);
         assert_eq!(std::fs::read(file(&data)).unwrap(), shift_jis);
@@ -560,10 +606,10 @@ mod tests {
         // a folder where the file goes: unreadable, so nothing is saved
         let (other, data) = card("unreadable");
         std::fs::create_dir_all(file(&data)).unwrap();
-        std::fs::write(data.parent().unwrap().join("cheats.txt"), "[Max money]\n00123456 0098967F\n").unwrap();
-        let (mut cheats, _) = Cheats::load(&data, TITLE, 0..0, &mut BTreeMap::new());
+        std::fs::write(data.join("cheats.txt"), "[Max money]\n00123456 0098967F\n").unwrap();
+        let (mut cheats, _) = load(&data, TITLE, 0..0, &mut BTreeMap::new());
         cheats.switch(0);
-        assert!(file(&data).is_dir() && data.parent().unwrap().join("cheats.txt").exists());
+        assert!(file(&data).is_dir() && data.join("cheats.txt").exists());
         std::fs::remove_dir_all(root).unwrap();
         std::fs::remove_dir_all(other).unwrap();
     }
@@ -592,7 +638,7 @@ mod tests {
     #[test]
     fn codes_typed_alone_get_the_name_given_or_the_next_cheat_n() {
         let (root, data) = card("name");
-        let (mut cheats, _) = Cheats::load(&data, TITLE, 0..0, &mut BTreeMap::new());
+        let (mut cheats, _) = load(&data, TITLE, 0..0, &mut BTreeMap::new());
         assert!(cheats.type_in("08123456 0098967F\n".into()));
         assert_eq!(cheats.free_name(), "Cheat 1");
         cheats.name("   ");
@@ -613,7 +659,7 @@ mod tests {
         let (root, data) = card("typed");
         std::fs::create_dir_all(file(&data).parent().unwrap()).unwrap();
         std::fs::write(file(&data), "[Max money]\n*citra_enabled\n00123456 0098967F\n").unwrap();
-        let (mut cheats, _) = Cheats::load(&data, TITLE, 0..0, &mut BTreeMap::new());
+        let (mut cheats, _) = load(&data, TITLE, 0..0, &mut BTreeMap::new());
         let text = "[Max money]\n00123456 00000001\n[Moon jump]\n*citra_enabled\nDD000000 00000002\n10001000 0000FFFF\nD0000000 00000000\n[All items]\n00200000 00000063\n00200004 00000063\nnot a code\n00200008 00000063\n00200010 00000063\n[Moon jump]\n00000000 00000000\n";
         assert!(!cheats.type_in(text.into()));
         assert_eq!(cheats.summary(), "2 cheats, 7 lines");
@@ -630,7 +676,7 @@ mod tests {
         assert_eq!(cheats.names(), ["Max money", "Moon jump", "All items", "All items"]);
         assert_eq!((cheats.add(), cheats.added), (None, Some(Imported::Added(0))));
         assert_eq!(cheats.summary(), "No new cheats");
-        let (loaded, _) = Cheats::load(&data, TITLE, 0..0, &mut BTreeMap::new());
+        let (loaded, _) = load(&data, TITLE, 0..0, &mut BTreeMap::new());
         assert_eq!(loaded.list.iter().map(|cheat| (cheat.name.as_str(), cheat.enabled)).collect::<Vec<_>>(), [("Max money", true), ("Moon jump", false), ("All items", false)]);
         std::fs::remove_dir_all(root).unwrap();
     }
@@ -644,7 +690,7 @@ mod tests {
         std::fs::write(file(&data), "[Max money]\n00123456 0098967F\n").unwrap();
         let temporary = file(&data).with_extension("new");
         std::fs::write(&temporary, "half a file from before").unwrap();
-        let (mut cheats, _) = Cheats::load(&data, TITLE, 0..0, &mut BTreeMap::new());
+        let (mut cheats, _) = load(&data, TITLE, 0..0, &mut BTreeMap::new());
         cheats.switch(0);
         assert_eq!(std::fs::read_to_string(file(&data)).unwrap(), "[Max money]\n*citra_enabled\n00123456 0098967F\n\n");
         assert!(!temporary.exists());

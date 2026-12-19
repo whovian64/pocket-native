@@ -1,8 +1,10 @@
 //! writable archives, kept as directories on the host.
 
+use serde::{Deserialize, Serialize};
+
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
 use zakuro_common::result::{errors, ResultCode};
 
@@ -37,7 +39,7 @@ impl FormatInfo {
 }
 
 /// one entry of a directory listing.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DirectoryEntry {
     pub name: String,
     pub is_directory: bool,
@@ -46,7 +48,7 @@ pub struct DirectoryEntry {
 
 /// a writable archive, a host directory standing in for one of the
 /// console's save filesystems.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HostArchive {
     root: PathBuf,
     missing_file: ResultCode,
@@ -371,7 +373,13 @@ pub fn set_size(path: &Path, size: u64) -> Result<(), ResultCode> {
 }
 
 fn io_error(error: std::io::Error) -> ResultCode {
-    log::error!("fs: host filesystem error: {error}");
+    // a game can retry a refused file every frame
+    static LOGGED: AtomicU32 = AtomicU32::new(0);
+    match LOGGED.fetch_add(1, Ordering::Relaxed) {
+        0..100 => log::error!("fs: host filesystem error: {error}"),
+        100 => log::error!("fs: host filesystem error: {error}, the rest left out of the log"),
+        _ => {}
+    }
     if error.kind() == std::io::ErrorKind::StorageFull {
         FULL.store(true, Ordering::Relaxed);
         return errors::FS_NO_SPACE;
