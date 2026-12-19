@@ -745,7 +745,7 @@ const TRANSLATOR: u64 = {
         }
         hash
     }
-    mix(mix(mix(0xcbf2_9ce4_8422_2325, env!("CARGO_PKG_VERSION").as_bytes()), include_bytes!("sources.rs")), include_bytes!("../vulkan.rs"))
+    mix(mix(mix(0xcbf2_9ce4_8422_2325, concat!("packed ", env!("CARGO_PKG_VERSION")).as_bytes()), include_bytes!("sources.rs")), include_bytes!("../vulkan.rs"))
 };
 
 /// the saved modules' folder, those of other translations let go of once
@@ -767,14 +767,8 @@ fn spirv_dir() -> Option<&'static std::path::Path> {
     .as_deref()
 }
 
-/// a module saved whole, its words then their hash
 fn saved_spirv(path: &std::path::Path) -> Option<Vec<u32>> {
-    let bytes = std::fs::read(path).ok()?;
-    if bytes.len() < 28 || bytes.len() % 4 != 0 {
-        return None;
-    }
-    let (words, hash) = bytes.split_at(bytes.len() - 8);
-    (fnv_bytes(words) == u64::from_le_bytes(hash.try_into().ok()?)).then(|| words.chunks_exact(4).map(|word| u32::from_le_bytes([word[0], word[1], word[2], word[3]])).collect())
+    Some(packed::read(path)?.chunks_exact(4).map(|word| u32::from_le_bytes([word[0], word[1], word[2], word[3]])).collect())
 }
 
 /// a stage's SPIR-V, saved by its key for the next time
@@ -785,7 +779,7 @@ fn spirv(key: u64, stage: naga::ShaderStage, source: &str) -> Result<Vec<u32>, S
     }
     let words = vulkan::spirv(stage, &vulkan_glsl(source))?;
     if let Some(path) = &path {
-        save_spirv(path, &words);
+        packed::write(path, &words.iter().flat_map(|word| word.to_le_bytes()).collect::<Vec<u8>>());
     }
     Ok(words)
 }
@@ -852,15 +846,6 @@ impl Drop for Maker {
     }
 }
 
-fn save_spirv(path: &std::path::Path, words: &[u32]) {
-    let mut bytes: Vec<u8> = words.iter().flat_map(|word| word.to_le_bytes()).collect();
-    bytes.extend(fnv_bytes(&bytes).to_le_bytes());
-    let part = path.with_extension(format!("{:?}.part", std::thread::current().id()).replace(['(', ')'], ""));
-    if std::fs::write(&part, &bytes).and_then(|()| std::fs::rename(&part, path)).is_err() {
-        let _ = std::fs::remove_file(&part);
-    }
-}
-
 fn keep_pipeline(path: &std::path::Path, line: &str) {
     let written = path.parent().map_or(Ok(()), std::fs::create_dir_all).and_then(|()| {
         use std::io::Write;
@@ -881,10 +866,6 @@ fn keep_pipeline(path: &std::path::Path, line: &str) {
 /// of more left over
 pub(super) fn warmers() -> usize {
     std::thread::available_parallelism().map_or(1, |cores| cores.get().saturating_sub(2).clamp(cores.get().min(4), 6))
-}
-
-fn fnv_bytes(bytes: &[u8]) -> u64 {
-    bytes.iter().fold(0xcbf2_9ce4_8422_2325, |hash, &byte| (hash ^ byte as u64).wrapping_mul(0x0100_0000_01b3))
 }
 
 /// everything but draws, after the draws held back.
@@ -2020,7 +2001,7 @@ impl VkExec {
             let blend = baked.blend.map_or("-".to_owned(), |blend| format!("{blend:x}"));
             let key: String = key.iter().map(|byte| format!("{byte:02x}")).collect();
             let line = format!("{blend} {:x} {} {} {} {key}\t{name:016x}", baked.color_mask, baked.depth_only as u8, format(color), format(depth));
-            if let Some(path) = self.kept_at.as_deref().filter(|_| self.kept.insert(fnv_bytes(line.as_bytes()))) {
+            if let Some(path) = self.kept_at.as_deref().filter(|_| self.kept.insert(packed::fnv_bytes(line.as_bytes()))) {
                 keep_pipeline(path, &line);
             }
         }
@@ -2104,7 +2085,7 @@ impl VkExec {
 
     /// the pipelines an earlier run kept, not to be kept again
     pub(super) fn kept_before<'a>(&mut self, lines: impl Iterator<Item = &'a str>) {
-        self.kept.extend(lines.map(|line| fnv_bytes(line.as_bytes())));
+        self.kept.extend(lines.map(|line| packed::fnv_bytes(line.as_bytes())));
     }
 
     /// what shaders prepared here are good for: this driver, and what

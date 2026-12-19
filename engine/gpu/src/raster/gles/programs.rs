@@ -39,15 +39,9 @@ pub(super) fn program_cache_path(renderer: &str, vertex: &str, fragment: &str) -
     Some(cache_dir()?.join("gles").join(format!("{:016x}.bin", fnv(&[renderer, vertex, fragment]))))
 }
 
-/// a program as the driver saved it. one not used for a week is marked as
-/// used now, for trim_cache to go by.
+/// a program as the driver saved it
 fn saved_program(path: &std::path::Path) -> Option<Vec<u8>> {
-    let bytes = std::fs::read(path).ok().filter(|bytes| bytes.len() > 4)?;
-    let used = std::fs::metadata(path).and_then(|about| about.modified()).ok();
-    if used.and_then(|used| used.elapsed().ok()).is_some_and(|ago| ago.as_secs() > 7 * 24 * 3600) {
-        let _ = std::fs::File::options().append(true).open(path).and_then(|file| file.set_modified(std::time::SystemTime::now()));
-    }
-    Some(bytes)
+    packed::read(path).filter(|bytes| bytes.len() > 4)
 }
 
 /// keeps the saved programs to 512 MB, and to half the room there is
@@ -63,34 +57,8 @@ pub(super) fn trim_cache() {
             if libc::statvfs(path.as_ptr(), &mut about) == 0 { about.f_bavail as u64 * about.f_frsize as u64 } else { u64::MAX }
         }
     });
-    trim(&dir, |total| (512 << 20).min(total.saturating_add(room) / 2));
-}
-
-fn trim(dir: &std::path::Path, most: impl Fn(u64) -> u64) {
-    let mut saved: Vec<_> = std::fs::read_dir(dir)
-        .into_iter()
-        .flatten()
-        .flatten()
-        .filter(|entry| entry.path().extension().is_some_and(|kind| kind == "bin"))
-        .filter_map(|entry| entry.metadata().ok().and_then(|about| Some((about.modified().ok()?, about.len(), entry.path()))))
-        .collect();
-    let mut total = saved.iter().map(|(_, size, _)| size).sum::<u64>();
-    let most = most(total);
-    if total <= most {
-        return;
-    }
-    let before = total;
-    saved.sort();
-    // some more than it has to, so it isn't at every start
-    for (_, size, path) in saved {
-        if total <= most / 4 * 3 {
-            break;
-        }
-        if std::fs::remove_file(path).is_ok() {
-            total -= size;
-        }
-    }
-    log::info!("saved programs took {} MB, the ones used longest ago let go to {} MB", before >> 20, total >> 20);
+    packed::gather(&dir, std::time::Duration::from_millis(50));
+    packed::trim(&dir, |total| (512 << 20).min(total.saturating_add(room) / 2));
 }
 
 /// what a draw gives back while the program it needs is still compiling, the
@@ -502,7 +470,7 @@ pub(super) fn stage_program(gl: &glow::Context, stage: u32, source: &str) -> Res
             if let (Some(path), Some(binary)) = (cached.as_deref(), gl.get_program_binary(program)) {
                 let mut bytes = binary.format.to_le_bytes().to_vec();
                 bytes.extend_from_slice(&binary.buffer);
-                let _ = path.parent().map_or(Ok(()), std::fs::create_dir_all).and_then(|()| std::fs::write(path, bytes));
+                packed::write(path, &bytes);
             }
         }
         if stage == glow::FRAGMENT_SHADER {
@@ -782,7 +750,7 @@ pub(super) fn build_program(gl: &glow::Context, vertex: &str, fragment: &str, ca
     // one the driver turned down before isn't built again, the driver's own
     // version in the saved copy's name
     let refused = cached.map(|path| path.with_extension("refused"));
-    if refused.as_deref().and_then(|path| std::fs::read_to_string(path).ok()).is_some_and(|why| !unexplained(&why)) {
+    if refused.as_deref().and_then(packed::read).is_some_and(|why| !unexplained(&String::from_utf8_lossy(&why))) {
         return Err(REFUSED.to_owned());
     }
     let _compiling = compiler_lock();
@@ -882,7 +850,7 @@ pub(super) fn build_program(gl: &glow::Context, vertex: &str, fragment: &str, ca
             if let (Some(path), Some(binary)) = (cached, gl.get_program_binary(program)) {
                 let mut bytes = binary.format.to_le_bytes().to_vec();
                 bytes.extend_from_slice(&binary.buffer);
-                let _ = path.parent().map_or(Ok(()), std::fs::create_dir_all).and_then(|()| std::fs::write(path, bytes));
+                packed::write(path, &bytes);
             }
         }
         gl.use_program(Some(program));
@@ -901,7 +869,7 @@ pub(super) fn build_program(gl: &glow::Context, vertex: &str, fragment: &str, ca
 /// gave no reason, as Mali r13p0 does when short of memory.
 fn refuse(path: Option<&std::path::Path>, error: &str) {
     if let Some(path) = path.filter(|_| !error.to_lowercase().contains("memory") && !unexplained(error)) {
-        let _ = path.parent().map_or(Ok(()), std::fs::create_dir_all).and_then(|()| std::fs::write(path, error));
+        packed::write(path, error.as_bytes());
     }
 }
 
@@ -1075,7 +1043,7 @@ impl Compiler {
                             unsafe { gl.finish() };
                             match result {
                                 // a list of thousands kept on the GPU fills a small one's driver
-                                Ok(program) if job.saved && job.cached.as_deref().is_some_and(std::path::Path::exists) => {
+                                Ok(program) if job.saved && job.cached.as_deref().is_some_and(packed::holds) => {
                                     delete_program(&gl, program);
                                     Err(SAVED.to_owned())
                                 }
@@ -1150,33 +1118,5 @@ impl Compiler {
         }
         let thread = (!threads.is_empty()).then(|| threads.remove(0))?;
         Some(Compiler { jobs, thread, done, pending: Default::default(), bumped: Default::default(), failed: Default::default() })
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    /// the saved programs used longest ago go first, and only over the limit
-    #[test]
-    fn trim_lets_go_of_the_oldest() {
-        let dir = std::env::temp_dir().join(format!("zakuro-trim-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        for age in 0..8u64 {
-            let path = dir.join(format!("{age}.bin"));
-            std::fs::write(&path, [0; 100]).unwrap();
-            let used = std::time::SystemTime::now() - std::time::Duration::from_secs(age * 30 * 24 * 3600);
-            std::fs::File::options().append(true).open(&path).unwrap().set_modified(used).unwrap();
-        }
-        std::fs::write(dir.join("programs.txt"), [0; 5000]).unwrap();
-        let left = || (0..8u64).filter(|age| dir.join(format!("{age}.bin")).exists()).collect::<Vec<_>>();
-        trim(&dir, |_| 800);
-        assert_eq!(left().len(), 8);
-        // one loaded counts as used now
-        assert_eq!(saved_program(&dir.join("7.bin")).unwrap().len(), 100);
-        trim(&dir, |_| 400);
-        assert_eq!(left(), [0, 1, 7]);
-        assert!(dir.join("programs.txt").exists());
-        let _ = std::fs::remove_dir_all(&dir);
     }
 }

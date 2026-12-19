@@ -29,6 +29,7 @@ use crate::{GpuMemory, Picture, ScreenRef};
 mod between;
 mod display;
 mod filter;
+mod packed;
 mod prepare;
 mod programs;
 mod sources;
@@ -4860,7 +4861,7 @@ impl Gles {
         if !wait && !self.spirv_ready.contains(&key) {
             if let Some(compiler) = self.compiler.as_mut() {
                 compiler.pending.insert(key.clone());
-                let load = !separable() && cached.as_deref().and_then(|path| std::fs::metadata(path).ok()).is_some_and(|meta| meta.len() > 4);
+                let load = !separable() && cached.as_deref().is_some_and(packed::holds);
                 if !load {
                     BUILDING.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 }
@@ -7556,9 +7557,9 @@ mod tests {
         let broken = "#version 310 es\nvoid main() { not a shader }\n";
         let build = || gles.worker.run(|| build_program(&gles.gl, broken, broken, Some(&cached)));
         assert!(build().is_err());
-        assert!(cached.with_extension("refused").exists());
+        assert!(packed::holds(&cached.with_extension("refused")));
         assert_eq!(build().unwrap_err(), REFUSED);
-        std::fs::write(cached.with_extension("refused"), "could not link a program, ").unwrap();
+        packed::write(&cached.with_extension("refused"), b"could not link a program, ");
         assert_ne!(build().unwrap_err(), REFUSED);
         let _ = std::fs::remove_dir_all(dir);
     }
