@@ -94,17 +94,28 @@ fn unpack() -> std::io::Result<PathBuf> {
     Ok(kit)
 }
 
+/// what was there goes in .old, as scripts/update.sh has it: a file a newer
+/// version no longer has, a game's override say, would stay in use
 fn unpack_into(mut pack: &[u8], kit: &Path) -> std::io::Result<()> {
     fn take<'a>(pack: &mut &'a [u8], n: usize) -> std::io::Result<&'a [u8]> {
         let (taken, rest) = pack.split_at_checked(n).ok_or_else(|| std::io::Error::other("the pack is cut short"))?;
         *pack = rest;
         Ok(taken)
     }
+    let old = kit.join(".old");
+    let _ = std::fs::remove_dir_all(&old);
+    std::fs::create_dir_all(&old)?;
+    let mut tops = std::collections::HashSet::new();
     while !pack.is_empty() {
         let len = u32::from_le_bytes(take(&mut pack, 4)?.try_into().unwrap()) as usize;
         let name = String::from_utf8_lossy(take(&mut pack, len)?).into_owned();
         let mode = u32::from_le_bytes(take(&mut pack, 4)?.try_into().unwrap());
         let size = u64::from_le_bytes(take(&mut pack, 8)?.try_into().unwrap()) as usize;
+        let top = name.split('/').next().unwrap_or_default().to_owned();
+        if !tops.contains(&top) {
+            let _ = std::fs::rename(kit.join(&top), old.join(&top));
+            tops.insert(top);
+        }
         let path = name.split('/').fold(kit.to_path_buf(), |path, part| path.join(part));
         std::fs::create_dir_all(path.parent().unwrap_or(kit))?;
         std::fs::write(&path, take(&mut pack, size)?)?;
@@ -485,7 +496,14 @@ mod tests {
             pack.extend(body);
         }
         let kit = std::env::temp_dir().join(format!("pn-kit-unpack-{}", std::process::id()));
+        std::fs::create_dir_all(kit.join("scripts")).unwrap();
+        std::fs::create_dir_all(kit.join("build")).unwrap();
+        for left in ["scripts/gone.sh", "kit.txt", "build/game"] {
+            std::fs::write(kit.join(left), "had").unwrap();
+        }
         unpack_into(&pack, &kit).unwrap();
+        assert!(!kit.join("scripts/gone.sh").exists() && kit.join(".old/scripts/gone.sh").exists());
+        assert!(kit.join("kit.txt").exists() && kit.join("build/game").exists());
         assert_eq!(std::fs::read(kit.join("scripts").join("build.sh")).unwrap(), b"#!/bin/bash\n");
         assert_eq!(std::fs::read(kit.join("README.md")).unwrap(), b"kit");
         #[cfg(unix)]
