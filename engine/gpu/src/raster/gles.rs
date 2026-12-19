@@ -2078,6 +2078,7 @@ fn late_done() -> Option<bool> {
 fn show_late(gl: GlRef) {
     while late_done() == Some(true) {
         let Some(mut late) = LATE.with_borrow_mut(|late| late.pop_front()) else { return };
+        #[cfg(not(target_os = "android"))]
         let mut planes = Vec::new();
         for (index, read, plane) in late.reads.drain(..) {
             let Some(Part::Surface { texture, top, .. }) = late.parts.get_mut(index) else { continue };
