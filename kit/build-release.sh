@@ -40,7 +40,7 @@ rm -rf "$work/handheld" && mkdir -p "$h"
 cp "$work/bin/linux/aarch64/pocket-native" "$work/bin/linux/aarch64/THIRD_PARTY_LICENSES.txt" "$repo/LICENSE" "$repo/CREDITS.md" "$repo/assets/fonts/OFL.txt" "$h/"
 cp -r "$repo/titles" "$h/titles"
 echo "$version" > "$h/VERSION"
-echo "Pocket Native $version (github.com/whovian64/pocket-native, MIT), commit $(git -C "$repo" rev-parse HEAD)" > "$h/SOURCE.txt"
+echo "Pocket Native $version (github.com/whovian64/pocket-native, MIT, its multiplayer code GPL-3.0-or-later, see LICENSE), commit $(git -C "$repo" rev-parse HEAD)" > "$h/SOURCE.txt"
 for script in run migrate power 3ds; do cp "$repo/scripts/device/$script.sh" "$h/$script"; done
 chmod 755 "$h/pocket-native" "$h/run" "$h/migrate" "$h/power" "$h/3ds"
 rm -f "$out/pocket-native-handheld-$version-aarch64.zip" && (cd "$work/handheld" && find engine | LC_ALL=C sort | zip -q -X -@ "$out/pocket-native-handheld-$version-aarch64.zip")
