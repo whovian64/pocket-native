@@ -4936,6 +4936,9 @@ impl Gles {
                 programs.push(program);
             }
         }
+        if programs.is_empty() {
+            return;
+        }
         self.fragment = None;
         self.stamped = None;
         log::info!("let go of {} programs, keeping {} at most for this driver", programs.len(), self.program_cap);
@@ -4943,8 +4946,11 @@ impl Gles {
         self.worker.post_keeping(move || {
             programs.into_iter().for_each(|program| delete_program(&gl, program));
             if programs::low_ram() {
-                // SAFETY: on the GL thread, the driver taking their memory back
-                unsafe { gl.finish() };
+                // Vulkan pipelines retire with the recorder serial.
+                if !vulkan() {
+                    // SAFETY: on the GL thread, the driver taking their memory back
+                    unsafe { gl.finish() };
+                }
                 programs::trim_heap();
             }
         });
@@ -8275,6 +8281,29 @@ mod tests {
             gles.flush(&mut memory).unwrap();
             assert!(memory.0[output as usize..output as usize + expected.len()] == expected[..], "flip {flip} tiled {output_tiled} from {first}");
         }
+    }
+
+    #[test]
+    fn program_cap_keeps_the_stamp_if_every_program_is_current() {
+        let mut gles = match Gles::new() {
+            Ok(gles) => gles,
+            Err(error) => return eprintln!("no OpenGL ES here, skipped: {error}"),
+        };
+        let kept = ([0; FRAGMENT_CONSTANTS], false, Vec::new(), 1);
+        let other = ([0; FRAGMENT_CONSTANTS], false, Vec::new(), 2);
+        let program = glow::NativeProgram(std::num::NonZeroU32::new(1).unwrap());
+        // No GL calls are needed for entries used in this flush.
+        let saved = std::mem::take(&mut gles.programs);
+        gles.programs.insert(kept.clone(), program);
+        gles.programs.insert(other, program);
+        gles.program_used.insert(program, gles.flushes);
+        gles.stamped = Some((program, 42));
+        gles.program_cap = 1;
+        gles.cap_programs(&kept);
+        let count = gles.programs.len();
+        gles.programs = saved;
+        assert_eq!(count, 2);
+        assert_eq!(gles.stamped, Some((program, 42)));
     }
 
     #[test]
