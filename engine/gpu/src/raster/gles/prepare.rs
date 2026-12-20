@@ -115,7 +115,6 @@ impl Gles {
                 Some("0") => 0,
                 Some(field) => {
                     let Some((field, switches)) = switched(field) else { continue };
-                    let switches = switches.filter(|_| !switches_kept());
                     let Ok(parts) = field.split(':').map(|part| u64::from_str_radix(part, 16)).collect::<Result<Vec<u64>, _>>() else { continue };
                     let Some((&[fingerprint, entry], rest)) = parts.split_first_chunk::<2>() else { continue };
                     // the key of the binary the title uploaded may follow, for the kit
@@ -133,7 +132,7 @@ impl Gles {
                     let Some(unit) = unit else { continue };
                     unit.entry_point = entry as u32;
                     let began = std::time::Instant::now();
-                    let stage = self.vertex_stage(unit, semantics, switches);
+                    let stage = self.listed_vertex_stage(unit, semantics, switches);
                     translating += began.elapsed();
                     let Ok(hash) = stage else { continue };
                     hash
@@ -420,11 +419,9 @@ impl Gles {
     /// line has, else whole.
     fn precache_stage(&mut self, precache: &mut Precache, at: &str) -> Option<u64> {
         let (at, switches) = switched(at)?;
-        let kept = switches_kept();
-        let switches = switches.filter(|_| !kept);
         // built whole, every draw of it would be too: a whole line of one the
         // list has with them, a model's or an older list's, is left out
-        if switches.is_none() && !kept && precache.folded.contains(at) {
+        if switches.is_none() && !switches_kept() && precache.folded.contains(at) {
             return None;
         }
         // a program the kit read from the game's words, with the output map
@@ -435,7 +432,7 @@ impl Gles {
             match (u32::from_str_radix(entry, 16), semantics.and_then(|semantics| <[u32; SEMANTICS]>::try_from(semantics).ok())) {
                 (Ok(entry), Some(semantics)) => Self::listed_unit(&precache.dir, &mut precache.units, file).and_then(|unit| {
                     unit.entry_point = entry;
-                    self.vertex_stage(unit, semantics, switches).ok()
+                    self.listed_vertex_stage(unit, semantics, switches).ok()
                 }),
                 _ => None,
             }
@@ -482,7 +479,7 @@ impl Gles {
         for (register, word) in map.iter().enumerate() {
             registers[crate::registers::REG_SHADER_OUTPUT_MAP + register] = hex(word).unwrap_or(0x1F1F_1F1F);
         }
-        let vertex = self.vertex_stage(unit, crate::raster::output_semantics(&registers), switches).ok()?;
+        let vertex = self.listed_vertex_stage(unit, crate::raster::output_semantics(&registers), switches).ok()?;
         let lit = map.iter().filter_map(|word| hex(word)).any(|word| word.to_le_bytes().iter().any(|&semantic| (4..=7).contains(&(semantic & 0x1F))));
         Some((vertex, lit))
     }

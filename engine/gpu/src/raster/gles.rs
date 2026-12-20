@@ -2922,6 +2922,9 @@ pub struct Gles {
     translated: rustc_hash::FxHashMap<(VertexProgram, Option<u16>), Option<u64>>,
     /// how many sets of on/off uniforms each vertex program was built for.
     switch_variants: rustc_hash::FxHashMap<VertexProgram, u8>,
+    /// the programs that whole would be a dispatch loop, which a phone takes
+    /// seconds to build and is slow to run: only built for a draw's switches.
+    never_whole: rustc_hash::FxHashSet<VertexProgram>,
     /// programs whose SPIR-V a translator saved, made at the next draw
     spirv_ready: rustc_hash::FxHashSet<ProgramKey>,
     vertex_sources: HashMap<u64, String>,
@@ -3144,6 +3147,7 @@ impl Gles {
                 shades,
                 translated: Default::default(),
                 switch_variants: Default::default(),
+                never_whole: Default::default(),
                 vertex_sources: HashMap::new(),
                 vertex_inputs: HashMap::new(),
                 inputs: HashMap::new(),
@@ -7255,16 +7259,18 @@ impl Gles {
     fn drawn_vertex_stage(&mut self, unit: &ShaderUnit, semantics: [u32; SEMANTICS]) -> Result<u64, String> {
         let read = unit.switches_read();
         // generic shaders: one program a vertex shader, as their list has it
-        let switches = (read != 0 && !switches_kept() && !self.generic).then_some(unit.bool_uniforms & read);
         let program = (unit.fingerprint(), unit.entry_point, semantics);
+        let whole = self.generic || switches_kept() && !self.never_whole.contains(&program);
+        let switches = (read != 0 && !whole).then_some(unit.bool_uniforms & read);
         if let Some(found) = self.translated.get(&(program, switches)) {
             return found.ok_or_else(|| "the vertex program stays on the CPU".to_owned());
         }
         if switches.is_some() && (self.switch_variants.get(&program).is_some_and(|&sets| sets >= SWITCH_SETS) || self.translated.contains_key(&(program, None))) {
             let found = self.vertex_stage(unit, semantics, None);
-            let whole = self.translated[&(program, None)];
-            self.translated.insert((program, switches), whole);
-            return found;
+            if let Some(&whole) = self.translated.get(&(program, None)) {
+                self.translated.insert((program, switches), whole);
+                return found;
+            }
         }
         // the precache list's, whole, from a program memory the title left
         // more in than the kit's file has
@@ -7275,6 +7281,21 @@ impl Gles {
                 return whole;
             }
             self.translated.remove(&(program, None));
+        }
+        let built = self.vertex_stage(unit, semantics, switches);
+        if switches.is_none() && self.never_whole.contains(&program) {
+            return self.vertex_stage(unit, semantics, Some(unit.bool_uniforms & read));
+        }
+        built
+    }
+
+    /// a list's, with the on/off uniforms it has set unless they are kept.
+    fn listed_vertex_stage(&mut self, unit: &ShaderUnit, semantics: [u32; SEMANTICS], switches: Option<u16>) -> Result<u64, String> {
+        if switches.is_some() && switches_kept() {
+            let whole = self.vertex_stage(unit, semantics, None);
+            if !self.never_whole.contains(&(unit.fingerprint(), unit.entry_point, semantics)) {
+                return whole;
+            }
         }
         self.vertex_stage(unit, semantics, switches)
     }
@@ -7287,6 +7308,10 @@ impl Gles {
         if let Some(found) = self.translated.get(&(program, switches)) {
             return found.ok_or_else(|| "the vertex program stays on the CPU".to_owned());
         }
+        const NEVER_WHOLE: &str = "a dispatch loop whole, built for each draw's switches instead";
+        if switches.is_none() && self.never_whole.contains(&program) {
+            return Err(NEVER_WHOLE.to_owned());
+        }
         if switches.is_some() {
             let sets = self.switch_variants.entry(program).or_default();
             *sets = sets.saturating_add(1);
@@ -7298,8 +7323,13 @@ impl Gles {
             .and_then(|decoded| {
                 std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| glsl::translate(&decoded, program.1, &program.2, switches)))
                     .unwrap_or_else(|_| Err("the translation panicked".to_owned()))
-            })
-            .and_then(|source| vertex_es(&source));
+            });
+        // Luigi's Mansion 2 went at 4 fps from the list an earlier version left
+        if switches.is_none() && read != 0 && !self.generic && translated.as_ref().is_ok_and(|source| glsl::loops(source)) {
+            self.never_whole.insert(program);
+            return Err(NEVER_WHOLE.to_owned());
+        }
+        let translated = translated.and_then(|source| vertex_es(&source));
         let result = match translated {
             Ok(source) => {
                 let hash = fnv(&[&source]);
@@ -8176,6 +8206,38 @@ mod tests {
         assert!(source.contains("\ninvariant gl_Position;\n"));
         keep_inputs(&mut source);
         assert!(source.contains("gl_Position += in_0 + in_1 + in_2 + in_3 + in_4 + in_5 + in_6 + in_7;\n    }\n}"), "{source}");
+    }
+
+    /// a program only a dispatch loop does whole is built for a draw's
+    /// switches though a list had it whole, and past eight sets of them.
+    #[test]
+    fn a_vertex_program_that_would_loop_is_never_built_whole() {
+        let mut gles = match Gles::new() {
+            Ok(gles) => gles,
+            Err(error) => {
+                eprintln!("no OpenGL ES here, skipped: {error}");
+                return;
+            }
+        };
+        // a jump on switch 4 into the else of an if on switch 0
+        let mut unit = ShaderUnit::new();
+        unit.program[0] = 0x2D << 26 | 4 << 22 | 3 << 10;
+        unit.program[1] = 0x27 << 26 | 3 << 10 | 1;
+        unit.program[2] = 0x13 << 26;
+        unit.program[3] = 0x13 << 26 | 1 << 12;
+        unit.program[4] = 0x22 << 26;
+        unit.descriptors[0] = 0xF | 0x1B << 5;
+        unit.prepare();
+        let semantics: [u32; SEMANTICS] = std::array::from_fn(|i| if i < 4 { i as u32 } else { u32::MAX });
+        assert!(gles.vertex_stage(&unit, semantics, None).is_err(), "the list's, whole");
+        let program = (unit.fingerprint(), 0, semantics);
+        gles.switch_variants.insert(program, SWITCH_SETS);
+        for bools in [0, 1, 0x10, 0x11] {
+            unit.bool_uniforms = bools;
+            let built = gles.drawn_vertex_stage(&unit, semantics).expect("translated");
+            assert!(!glsl::loops(&gles.vertex_sources[&built]), "{bools:b}");
+            assert_eq!(gles.drawn_vertex_stage(&unit, semantics), Ok(built));
+        }
     }
 
     #[test]

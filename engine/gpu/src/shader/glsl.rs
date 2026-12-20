@@ -75,6 +75,11 @@ pub(crate) fn translate(program: &Program, entry_point: u32, semantics: &[u32; S
     Ok(source)
 }
 
+/// whether a translated program is a dispatch loop.
+pub(crate) fn loops(source: &str) -> bool {
+    source.contains("switch (pc)")
+}
+
 /// a vertex shader in GLSL to SPIR-V, or why not, which tells the tests the
 /// translation is valid GLSL.
 #[cfg(test)]

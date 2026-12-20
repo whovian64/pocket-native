@@ -631,7 +631,7 @@ pub(super) fn count_build(vertex: &str, fragment: &str, waited: std::time::Durat
     // first few each run say what it is made of
     static SLOW_LOGGED: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
     if stages[1] + stages[2] >= std::time::Duration::from_millis(100) && SLOW_LOGGED.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 20 {
-        let form = if vertex.contains("switch (pc)") { "a dispatch loop" } else if vertex.contains("void run()") { "translated" } else { "the generic one" };
+        let form = if crate::shader::glsl::loops(vertex) { "a dispatch loop" } else if vertex.contains("void run()") { "translated" } else { "the generic one" };
         log::info!(
             "a slow program: {:.0} ms compiling, {:.0} ms linking; its vertex shader {} lines, {form}, its fragment shader {} lines{}",
             stages[1].as_secs_f64() * 1000.0,
