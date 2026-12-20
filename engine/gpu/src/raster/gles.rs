@@ -4174,8 +4174,9 @@ impl Gles {
         if size == 0 {
             return Ok(false);
         }
-        // above the console's resolution these stay with the CPU for now
-        if self.scaled() {
+        // At integer scales a tile boundary maps exactly to a boundary
+        // in the drawing. Keep fractional copies on the previous path.
+        if !self.quarters.is_multiple_of(4) {
             return self.texture_copy_depth_tiles(memory, input, output, size, input_lines, output_lines);
         }
         let Some((addr, width, column, copy, output_width, format)) = self.surfaces.iter().find_map(|s| {
@@ -4214,12 +4215,17 @@ impl Gles {
                 (bytes, skip) if bytes == line && skip.is_multiple_of(tile) => (bytes + skip) / bpp / 8,
                 _ => return None,
             };
+            // The scaled path needs the whole rectangle in this drawing.
+            // Include the input gaps when checking its last row.
+            if self.scaled() && (size / line > (s.height - row) / 8 || output_width != line / bpp / 8) {
+                return None;
+            }
             Some((s.addr + row / 8 * tile_row, s.width, column, (line / bpp / 8, size / line * 8), output_width, format))
         }) else {
             if self.texture_copy_depth_tiles(memory, input, output, size, input_lines, output_lines)? {
                 return Ok(true);
             }
-            return Ok(self.copy_into_drawing(memory, input, output, size, input_lines, output_lines));
+            return Ok(!self.scaled() && self.copy_into_drawing(memory, input, output, size, input_lines, output_lines));
         };
         let transfer = Transfer {
             input: addr,
@@ -8286,6 +8292,24 @@ mod tests {
                 return;
             }
         };
+        check_color_copy(&mut gles);
+    }
+
+    #[test]
+    fn scaled_color_copies_preserve_tile_columns() {
+        let mut gles = match Gles::new() {
+            Ok(gles) => gles,
+            Err(error) => {
+                eprintln!("no OpenGL ES here, skipped: {error}");
+                return;
+            }
+        };
+        gles.quarters = 8;
+        gles.set_quarters = 8;
+        check_color_copy(&mut gles);
+    }
+
+    fn check_color_copy(gles: &mut Gles) {
         let (source, target, width, height) = (0x1000u32, 0x8000u32, 32u32, 32u32);
         for format in [ColorFormat::Rgba8, ColorFormat::Rgb565] {
             let size = width * height * format.bytes_per_pixel() as u32;
@@ -8322,6 +8346,14 @@ mod tests {
                 assert!(gles.texture_copy(&mut memory, start, target, size, (line, skip), (line, 0)).unwrap(), "{format:?} {first_tile} {tiles}");
                 gles.flush(&mut memory).unwrap();
                 assert_eq!(&memory.0[target as usize..(target + size) as usize], &expected[..], "{format:?} {first_tile} {tiles}");
+            }
+            if gles.scaled() {
+                let index = gles.surfaces.iter().position(|s| s.addr == source && s.kind == Kind::Color(format)).unwrap();
+                gles.surfaces[index].drew((0, height));
+                let lines = (tile, tile_rows - tile);
+                assert!(!gles.texture_copy(&mut memory, source + 3 * tile_rows, target, tile * 2, lines, (0, 0)).unwrap());
+                assert!(!gles.texture_copy(&mut memory, source, target, tile * 2, lines, lines).unwrap());
+                continue;
             }
             // into the same layout, gaps and all, as its battles save the
             // picture: the columns between the lines keep what was there
