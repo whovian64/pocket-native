@@ -1732,11 +1732,20 @@ impl VkExec {
     }
 
     fn read_aspects(&mut self, texture: glow::Texture, aspects: &[(vk::ImageAspectFlags, u32)]) -> Result<Vec<Vec<u8>>, String> {
+        let extent = self.images.get(texture.0).ok_or("no such texture")?.extent;
+        self.read_aspects_rect(texture, (0, 0, extent.0, extent.1), aspects)
+    }
+
+    fn read_aspects_rect(&mut self, texture: glow::Texture, rect: (u32, u32, u32, u32), aspects: &[(vk::ImageAspectFlags, u32)]) -> Result<Vec<Vec<u8>>, String> {
         self.flush_clears(|pending| pending == texture.0);
         self.recorder.end_pass(&self.device);
         let image = self.images.get_mut(texture.0).ok_or("no such texture")?;
-        let extent = image.extent;
-        let total: u64 = aspects.iter().map(|&(_, bytes_per_pixel)| (extent.0 * extent.1 * bytes_per_pixel).next_multiple_of(4) as u64).sum();
+        let (x, y, width, height) = rect;
+        if width == 0 || height == 0 || x.checked_add(width).is_none_or(|end| end > image.extent.0)
+            || y.checked_add(height).is_none_or(|end| end > image.extent.1) {
+            return Err("read rectangle outside the image".into());
+        }
+        let total: u64 = aspects.iter().map(|&(_, bytes_per_pixel)| (width * height * bytes_per_pixel).next_multiple_of(4) as u64).sum();
         if self.readback.as_ref().is_none_or(|staging| staging.size < total) {
             let staging = self.device.readback(total.next_power_of_two())?;
             if let Some(old) = self.readback.replace(staging) {
@@ -1744,13 +1753,17 @@ impl VkExec {
             }
         }
         let staging = self.readback.as_ref().expect("made above");
-        let sizes = self.device.record_read(self.recorder.command, image, aspects, staging);
+        let sizes = self.device.record_read_rect(self.recorder.command, image, rect, aspects, staging);
         self.finish()?;
-        Ok(self.device.unpack(self.readback.as_ref().expect("made above"), extent, aspects, &sizes))
+        Ok(self.device.unpack(self.readback.as_ref().expect("made above"), (width, height), aspects, &sizes))
     }
 
     pub(super) fn read(&mut self, texture: glow::Texture, bytes_per_pixel: u32) -> Result<Vec<u8>, String> {
         Ok(self.read_aspects(texture, &[(vk::ImageAspectFlags::COLOR, bytes_per_pixel)])?.remove(0))
+    }
+
+    pub(super) fn read_rect(&mut self, texture: glow::Texture, rect: (u32, u32, u32, u32), bytes_per_pixel: u32) -> Result<Vec<u8>, String> {
+        Ok(self.read_aspects_rect(texture, rect, &[(vk::ImageAspectFlags::COLOR, bytes_per_pixel)])?.remove(0))
     }
 
     /// a colour texture's pixels and size.
@@ -1915,6 +1928,12 @@ impl VkExec {
 
     /// a depth texture as GL's read_depth gives it: d24 | stencil << 24, little-endian words.
     pub(super) fn read_depth(&mut self, texture: glow::Texture) -> Result<Vec<u8>, String> {
+        let extent = self.images.get(texture.0).ok_or("no such texture")?.extent;
+        self.read_depth_rect(texture, (0, 0, extent.0, extent.1))
+    }
+
+    /// a rectangle of a depth texture packed as d24 | stencil << 24, little-endian words.
+    pub(super) fn read_depth_rect(&mut self, texture: glow::Texture, rect: (u32, u32, u32, u32)) -> Result<Vec<u8>, String> {
         let image = self.images.get(texture.0).ok_or("no such texture")?;
         let (float, extent) = (image.format == vk::Format::D32_SFLOAT_S8_UINT, image.extent);
         // floats rounded to 24 bits a pixel at a time are slow on the CPU
@@ -1936,13 +1955,13 @@ impl VkExec {
                 }
             };
             self.dispatch(program, [texture, packed], &[("size", &[extent.0 as i32, extent.1 as i32])], (extent.0.div_ceil(8), extent.1.div_ceil(8)), [0, 0, extent.0 as i32, extent.1 as i32])?;
-            return self.read(packed, 4);
+            return self.read_rect(packed, rect, 4);
         }
-        let parts = self.read_aspects(texture, &[(vk::ImageAspectFlags::DEPTH, 4), (vk::ImageAspectFlags::STENCIL, 1)])?;
+        let parts = self.read_aspects_rect(texture, rect, &[(vk::ImageAspectFlags::DEPTH, 4), (vk::ImageAspectFlags::STENCIL, 1)])?;
         let mut out = vec![0u8; parts[0].len()];
         for (p, (word, stencil)) in parts[0].chunks_exact(4).zip(&parts[1]).enumerate() {
             let word = u32::from_le_bytes([word[0], word[1], word[2], word[3]]);
-            let depth = if float { (f32::from_bits(word).clamp(0.0, 1.0) * 16_777_215.0).round() as u32 } else { word & 0xFF_FFFF };
+            let depth = word & 0xFF_FFFF;
             out[p * 4..p * 4 + 4].copy_from_slice(&(depth | (*stencil as u32) << 24).to_le_bytes());
         }
         Ok(out)
@@ -2570,6 +2589,35 @@ impl Drop for VkExec {
 mod tests {
     use super::tests_support::{fragments, small_draw};
     use super::*;
+
+    #[test]
+    fn depth_strip_matches_full_scale_including_stencil() {
+        let mut exec = match VkExec::new() {
+            Ok(exec) => exec,
+            Err(error) => return eprintln!("no Vulkan here, skipped: {error}"),
+        };
+        for q in [7, 8] {
+            let format = exec.device.depth_format();
+            let n = q * 8;
+            let source = exec.texture(format, (n, n)).unwrap();
+            let full = exec.texture(format, (32, 32)).unwrap();
+            let strip = exec.texture(format, (32, 32)).unwrap();
+            let words: Vec<u8> = (0..n*n).flat_map(|i| i.wrapping_mul(0x1030709).to_ne_bytes()).collect();
+            exec.upload_depth(source, 0, (n, n), &words).unwrap();
+            let n = n as i32;
+            exec.blit(source, full, &[[0, 0, n, n, 0, 0, 32, 32]]).unwrap();
+            let reference = exec.read_depth(full).unwrap();
+            for y in [0, 8, 24] {
+                exec.blit(source, strip, &[[0, y*n/32, n, (y+8)*n/32, 0, y, 32, y+8]]).unwrap();
+                let actual = exec.read_depth_rect(strip, (8, y as u32, 16, 8)).unwrap();
+                for row in 0..8 {
+                    let pos = ((y as usize + row) * 32 + 8) * 4;
+                    assert_eq!(&actual[row*64..row*64+64], &reference[pos..pos+64]);
+                }
+            }
+            assert!(exec.read_depth_rect(strip, (31, 0, 2, 8)).is_err());
+        }
+    }
 
     const SIZE: i32 = 64;
 

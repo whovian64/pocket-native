@@ -4245,7 +4245,7 @@ impl Gles {
     /// not the whole buffer.
     fn texture_copy_depth_tiles<M: GpuMemory>(&mut self, memory: &mut M, input: u32, output: u32, size: u32, input_lines: (u32, u32), output_lines: (u32, u32)) -> Result<bool, String> {
         let contiguous = |lines: (u32, u32)| lines.0 == 0 || lines.1 == 0;
-        if vulkan() || size == 0 || size > 4096 || !contiguous(input_lines) || !contiguous(output_lines) || self.surfaces.iter().any(|s| s.dirty_overlaps(output, size)) {
+        if size == 0 || size > 4096 || !contiguous(input_lines) || !contiguous(output_lines) || self.surfaces.iter().any(|s| s.dirty_overlaps(output, size)) {
             return Ok(false);
         }
         let Some((index, sample, tile, tiles, col, row)) = self.surfaces.iter().enumerate().find_map(|(index, s)| {
@@ -4279,9 +4279,16 @@ impl Gles {
         self.current()?;
         let (width, gl_y) = (tiles * 8, self.surfaces[index].height - (row + 8));
         // SAFETY: on the GL thread
-        let native = if self.scaled() { Some(unsafe { self.through_native(index, false, &[(0, self.surfaces[index].height)])? }.0) } else { None };
-        let mut data = vec![0u8; (width * 8 * 4) as usize];
-        self.read_depth(index, native, (col as i32, gl_y as i32, width as i32, 8), &mut data)?;
+        let native = if self.scaled() { Some(unsafe { self.through_native(index, false, &[(gl_y, 8)])? }.0) } else { None };
+        let data = match () {
+            #[cfg(feature = "vulkan")]
+            () if vulkan() => vk(|vk| vk.read_depth_rect(native.unwrap_or(self.surfaces[index].texture), (col, gl_y, width, 8)))?,
+            () => {
+                let mut data = vec![0u8; (width * 8 * 4) as usize];
+                self.read_depth(index, native, (col as i32, gl_y as i32, width as i32, 8), &mut data)?;
+                data
+            }
+        };
         let mut bytes = vec![0u8; size as usize];
         for t in 0..tiles {
             for y in 0..8 {
@@ -8274,6 +8281,36 @@ mod tests {
             assert!(gles.surfaces.iter().any(|s| s.kind == Kind::Depth(4) && s.dirty.is_some()), "the depth buffer wasn't read back");
             gles.flush(&mut memory).unwrap();
             assert!(memory.0[output as usize..output as usize + expected.len()] == expected[..], "flip {flip} tiled {output_tiled} from {first}");
+        }
+    }
+
+    #[test]
+    fn a_scaled_depth_probe_preserves_the_tile_and_the_drawing() {
+        let mut gles = match Gles::new() {
+            Ok(gles) => gles,
+            Err(error) => return eprintln!("no OpenGL ES here, skipped: {error}"),
+        };
+        gles.quarters = 8;
+        gles.set_quarters = 8;
+        // Mario Kart 7, a 256-byte probe at offset 0x7d00 in a 256x416 drawing.
+        let mut memory = Flat(vec![0; 0x81000]);
+        let mut expected = [0u8; 256];
+        for (i, word) in expected.chunks_exact_mut(4).enumerate() {
+            word.copy_from_slice(&(i as u32).wrapping_mul(0x03050709).to_le_bytes());
+        }
+        memory.0[0x8d00..0x8e00].copy_from_slice(&expected);
+        let index = gles.surface_rows(&mut memory, 0x1000, (256, 416), Kind::Depth(4), true, None).unwrap();
+        gles.surfaces[index].drew((16, 416));
+        assert!(gles.texture_copy(&mut memory, 0x8d00, 0x80000, 256, (256, 0), (256, 0)).unwrap());
+        assert!(gles.surfaces[index].dirty.is_some());
+        // Compare with the renderer's full writeback of the same drawing.
+        // A depth upload and scale round-trip can change low depth bits.
+        memory.0[0x8d00..0x8e00].fill(0);
+        gles.surfaces[index].shadow.fill(0);
+        gles.write_back(&mut memory, vec![index]).unwrap();
+        assert_eq!(memory.0[0x80000..0x80100], memory.0[0x8d00..0x8e00]);
+        for i in (3..256).step_by(4) {
+            assert_eq!(memory.0[0x80000 + i], expected[i]);
         }
     }
 

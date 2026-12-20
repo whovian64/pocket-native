@@ -681,6 +681,11 @@ impl Device {
     /// the bytes each takes back.
     pub(crate) fn record_read(&self, command: vk::CommandBuffer, image: &mut Image, aspects: &[(vk::ImageAspectFlags, u32)], staging: &Buffer) -> Vec<u64> {
         let (width, height) = image.extent;
+        self.record_read_rect(command, image, (0, 0, width, height), aspects, staging)
+    }
+
+    /// copies of a rectangle of each aspect, one after another, recorded into command.
+    pub(crate) fn record_read_rect(&self, command: vk::CommandBuffer, image: &mut Image, (x, y, width, height): (u32, u32, u32, u32), aspects: &[(vk::ImageAspectFlags, u32)], staging: &Buffer) -> Vec<u64> {
         let sizes: Vec<u64> = aspects.iter().map(|&(_, bytes_per_pixel)| (width * height * bytes_per_pixel).next_multiple_of(4) as u64).collect();
         if image.layout == vk::ImageLayout::GENERAL {
             self.barrier(command);
@@ -695,6 +700,7 @@ impl Device {
                 let region = vk::BufferImageCopy::default()
                     .buffer_offset(offset)
                     .image_subresource(vk::ImageSubresourceLayers::default().aspect_mask(aspect).layer_count(1))
+                    .image_offset(vk::Offset3D { x: x as i32, y: y as i32, z: 0 })
                     .image_extent(vk::Extent3D { width, height, depth: 1 });
                 offset += size;
                 region
