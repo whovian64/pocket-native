@@ -476,7 +476,22 @@ fn rasterize<M: GpuMemory>(registers: &[u32], memory: &mut M, resources: &mut Re
     if flip.is_some() && first_time("a buffer drawn upside down") {
         log::info!("a buffer drawn upside down, its dimensions' bit 24 clear, at {:08X}", registers[REG_COLOR_BUFFER_ADDRESS] << 3);
     }
-    let (bottom, top) = ((viewport_y.round() as i32).max(0), viewport_top.min(buffer_height as i32));
+    let (mut left, mut right) = ((viewport_x.round() as i32).max(0), viewport_right.min(buffer_width as i32));
+    let (mut bottom, mut top) = ((viewport_y.round() as i32).max(0), viewport_top.min(buffer_height as i32));
+    // and inside the scissor box, both its corners in it, which scrolls the
+    // text of Fire Emblem Awakening's dialogue out of its window (#162)
+    match registers[REG_SCISSOR_MODE] & 3 {
+        3 => {
+            let corner = |register: usize| ((registers[register] & 0x3FF) as i32, (registers[register] >> 16 & 0x3FF) as i32);
+            let ((x1, y1), (x2, y2)) = (corner(REG_SCISSOR_START), corner(REG_SCISSOR_END));
+            (left, right, bottom, top) = (left.max(x1), right.min(x2 + 1), bottom.max(y1), top.min(y2 + 1));
+        }
+        1 if first_time("a scissor box to draw outside of") => log::warn!("a scissor box to draw outside of, not done yet"),
+        _ => {}
+    }
+    if registers[REG_CLIP_PLANE] & 1 != 0 && registers[REG_CLIP_PLANE + 1..=REG_CLIP_PLANE + 4].iter().any(|&c| c != 0) && first_time("a clip plane of the title's own") {
+        log::warn!("a clip plane of the title's own, not done yet");
+    }
     let (bottom, top) = match flip {
         Some(_) => (buffer_height as i32 - top, buffer_height as i32 - bottom),
         None => (bottom, top),
@@ -537,9 +552,9 @@ fn rasterize<M: GpuMemory>(registers: &[u32], memory: &mut M, resources: &mut Re
     let state = DrawState {
         target: ColorTarget {
             addr: target_addr,
-            left: (viewport_x.round() as i32).max(0),
+            left,
             bottom,
-            right: viewport_right.min(buffer_width as i32),
+            right,
             top,
             buffer_width,
             buffer_height,
@@ -1118,6 +1133,23 @@ mod tests {
     }
 
     /// window y counts up from the bottom of the buffer, whose rows are
+    /// both of its corners are drawn, its rows counted from the bottom as the
+    /// viewport's are.
+    #[test]
+    fn a_scissor_box_keeps_the_drawing_inside_it() {
+        let mut registers = target_registers();
+        registers[REG_SCISSOR_MODE] = 3;
+        registers[REG_SCISSOR_START] = 2 | 1 << 16;
+        registers[REG_SCISSOR_END] = 4 | 2 << 16;
+        let mut memory = ConsoleMemory::default();
+        rasterize_shaded(&registers, &mut memory, &mut Resources::default(), &cover(-0.5, RED));
+        let drawn = pixels(&mut memory);
+        for (row, x) in (0..8).flat_map(|row| (0..8).map(move |x| (row, x))) {
+            let red = drawn[crate::format::morton_offset(x, row, 8, 1) as usize] == [255, 0, 0, 255];
+            assert_eq!(red, (2..=4).contains(&x) && (5..=6).contains(&row), "row {row}, column {x}");
+        }
+    }
+
     /// stored top first, a viewport over the upper half of an 8x8 buffer
     /// fills its first four rows in memory and leaves the rest alone.
     #[test]
