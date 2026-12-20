@@ -456,6 +456,9 @@ pub struct Gpu {
     /// the bottom screen between two top ones had the kept bottom start
     /// the count over each time, and the top skipped for good
     pictures_skipped: [u32; 3],
+    /// whether this frame's are, as its first one was: one a title draws in
+    /// several parts is skipped or drawn whole.
+    frame_skipped: [Option<bool>; 3],
     /// the frame skips only because the panel will not show it, which
     /// leaves the bottom screen drawn: some titles draw it only in the
     /// frames between their top pictures.
@@ -484,6 +487,9 @@ pub struct Gpu {
     /// the color buffers draws of a skipped picture were left out of, which
     /// a transfer out of copies nothing worth showing.
     skipped_targets: Vec<(u32, u32)>,
+    /// the fills over a screen's buffer of a frame being skipped, start, end,
+    /// value and width, made once a picture after them is drawn.
+    held_fills: Vec<(u32, u32, u32, u32)>,
     /// a title drawing both screens between two transfers, whose bottom
     /// screen is never skipped, as that would take the top one with it.
     both_screens: bool,
@@ -597,6 +603,7 @@ impl Gpu {
             skip_draws: false,
             most_skipped: 3,
             pictures_skipped: [0; 3],
+            frame_skipped: [None; 3],
             keep_bottom: false,
             top_sent: false,
             top_sent_before: [false; 2],
@@ -610,6 +617,7 @@ impl Gpu {
             screens_drawn: 0,
             skipping_frame: false,
             skipped_targets: Vec::new(),
+            held_fills: Vec::new(),
             both_screens: false,
             bottom_held: false,
             misfired_at: 0,
@@ -768,11 +776,22 @@ impl Gpu {
             self.both_screens = true;
         }
         // a skipped frame leaves the screens as they are, where a fill over
-        // one would clear it for draws that never come
-        if self.skip_draws && self.on_screen(memory, start, end - start).is_some_and(|(screen, _)| screen == 0 || !self.keep_bottom) {
+        // one would clear it for draws that never come. the most skipped in a
+        // row, one is drawn all the same: Animal Crossing's depth is where the
+        // first buffer shown was, and missed models left of an older picture
+        self.held_fills.retain(|&(from, to, ..)| from < start || to > end);
+        if self.skip_draws && (self.skipping || !self.drawing) && self.on_screen(memory, start, end - start).is_some_and(|(screen, _)| screen == 0 || !self.keep_bottom) {
+            if !self.drawing {
+                self.held_fills.push((start, end, value, width));
+            }
             self.fills += 1;
             return;
         }
+        self.held_fills.retain(|&(from, to, ..)| to <= start || from >= end);
+        self.fill(memory, start, end, value, width);
+    }
+
+    fn fill<M: GpuMemory>(&mut self, memory: &mut M, start: u32, end: u32, value: u32, width: u32) {
         let length = (end - start) as usize;
         let address = memory.translate(start);
         self.twins_touch((address, length as u32), Some(value));
@@ -866,8 +885,15 @@ impl Gpu {
             1 => 3,
             _ => 2,
         };
-        let output_end = output_paddr as u64 + (output_dimensions & 0xFFFF) as u64 * (output_dimensions >> 16) as u64 * output_bytes;
-        let reached = self.on_screen(memory, output_paddr, (output_end - output_paddr as u64) as u32);
+        // in pixels before a downscale, which halves one side or both
+        let halved = match (flags >> 24) & 3 {
+            1 => 1,
+            2 => 2,
+            _ => 0,
+        };
+        let output_bytes = ((output_dimensions & 0xFFFF) * (output_dimensions >> 16)).wrapping_mul(output_bytes) >> halved;
+        let written = (output_paddr, output_paddr.wrapping_add(output_bytes));
+        let reached = self.on_screen(memory, output_paddr, output_bytes);
         // a picture copied to the right eye's own buffer, which the panels
         // never show, as Planet Robobot sends each one to both eyes
         let right_only = fast() && self.skip_right_eye && self.right_eye_known() && matches!(reached, Some((0, buffer)) if self.right_buffers.contains(&buffer));
@@ -958,10 +984,14 @@ impl Gpu {
                     mid.next();
                 }
             }
+            if from_skipped && !screen {
+                self.skipped_targets.push(written);
+            }
             self.transfers += 1;
             return;
         }
         self.pictures += 1;
+        self.written(written);
         let input_width = input_dimensions & 0xFFFF;
         let input_height = input_dimensions >> 16;
 
@@ -1141,6 +1171,13 @@ impl Gpu {
         })
     }
 
+    /// what a skipped picture left out there is something else now, over
+    /// what a fill held back would have put there.
+    fn written(&mut self, (start, end): (u32, u32)) {
+        self.skipped_targets.retain(|&(from, to)| from < start || to > end);
+        self.held_fills.retain(|&(from, to, ..)| to <= start || from >= end);
+    }
+
     /// a picture skipped as the bottom screen's went elsewhere, as Art of
     /// Balance's reflection, drawn where its bottom screen is and copied to a
     /// texture.
@@ -1178,12 +1215,33 @@ impl Gpu {
         let (input, output) = (memory.translate(input_paddr), memory.translate(output_paddr));
         let output_width = (output_gap & 0xFFFF) * 16;
         let output_skip = (output_gap >> 16) * 16;
-        // nothing new to copy, what is there would be read back for it
-        if self.skipping && self.from_skipped(memory, input, input as u64 + span(input_width, input_skip) as u64) {
-            self.bottom_missed("a texture");
+        // nothing new to copy, what is there would be read back for it. a
+        // title can copy its picture to the screen's buffer, Luigi's Mansion 2
+        // in strips it converts in one place, one after another
+        let output_end = output_paddr.wrapping_add(span(output_width, output_skip));
+        let from_skipped = self.skipping && self.from_skipped(memory, input, input as u64 + span(input_width, input_skip) as u64);
+        let reached = self.on_screen(memory, output_paddr, output_end.wrapping_sub(output_paddr));
+        if let Some((screen, buffer)) = reached.filter(|_| from_skipped || !self.skipping) {
+            self.stale[screen].retain(|&stale| stale != buffer);
+            if from_skipped {
+                self.stale[screen].push(buffer);
+            } else {
+                self.fresh[screen] = Some(buffer);
+            }
+        }
+        if from_skipped {
+            match reached {
+                Some((0, _)) => self.bottom_missed("the top screen"),
+                Some(_) => {}
+                None => {
+                    self.bottom_missed("a texture");
+                    self.skipped_targets.push((output_paddr, output_end));
+                }
+            }
             self.transfers += 1;
             return;
         }
+        self.written((output_paddr, output_end));
         // a copy of what the host GPU drew it does itself, without reading
         // the picture back
         #[cfg(feature = "gles")]
@@ -1508,6 +1566,7 @@ impl Gpu {
 
     pub fn before_overwrite<M: GpuMemory>(&mut self, memory: &mut M, addr: u32, len: u32) {
         self.twins_touch((addr, len), None);
+        self.held_fills.retain(|&(from, to, ..)| memory.translate(from) >= addr.saturating_add(len) || memory.translate(from).saturating_add(to - from) <= addr);
         #[cfg(feature = "gles")]
         if let Some(hardware) = self.resources.hardware.as_mut() {
             if let Err(error) = hardware.before_overwrite(memory, addr, len) {
@@ -1891,6 +1950,7 @@ impl Gpu {
         self.skip_draws = behind || (unshown && self.top_sent_before == [true, true]);
         self.keep_bottom = !behind;
         self.most_skipped = most;
+        self.frame_skipped = [None; 3];
     }
 
     /// whether the buffers taken for the right eye's own have held up. Naruto
@@ -1929,7 +1989,7 @@ impl Gpu {
     }
 
     /// whether the frame being drawn is skipped, decided at its first draw.
-    fn skips<M: GpuMemory>(&mut self, memory: &M) -> bool {
+    fn skips<M: GpuMemory>(&mut self, memory: &mut M) -> bool {
         let height = (raster::read_float24(&self.internal, registers::REG_VIEWPORT_HEIGHT) * 2.0).round();
         let screen = if height == 320.0 { 1 } else if height == 400.0 { 2 } else { 0 };
         if screen == 2 && self.bottom_held {
@@ -1942,8 +2002,12 @@ impl Gpu {
             // whichever of its frames it starts in: a title making one every
             // other frame started each in a skipped one, Pokémon Moon on an
             // H700 showing one picture from then on
-            let skip_draws = self.skip_draws && !(screen == 1 && self.keep_bottom) && self.pictures_skipped[screen as usize] < self.most_skipped.max(1);
-            self.pictures_skipped[screen as usize] = if skip_draws { self.pictures_skipped[screen as usize] + 1 } else { 0 };
+            let skip_draws = self.frame_skipped[screen as usize].unwrap_or_else(|| {
+                let skip = self.skip_draws && !(screen == 1 && self.keep_bottom) && self.pictures_skipped[screen as usize] < self.most_skipped.max(1);
+                self.pictures_skipped[screen as usize] = if skip { self.pictures_skipped[screen as usize] + 1 } else { 0 };
+                self.frame_skipped[screen as usize] = Some(skip);
+                skip
+            });
             if skip_draws {
                 self.skipped_at = self.transfers;
             }
@@ -1961,6 +2025,11 @@ impl Gpu {
             self.skipped_bottom = screen == 1 && self.bottom_from.is_some_and(|(start, end)| drawn.0 < end && start < drawn.1) && self.skips_bottom();
             self.skipping = skip_draws || right_eye || self.skipped_bottom;
             self.skipped_targets.clear();
+            for (start, end, value, width) in std::mem::take(&mut self.held_fills) {
+                if !self.skipping {
+                    self.fill(memory, start, end, value, width);
+                }
+            }
         } else if self.screens_drawn | screen != self.screens_drawn {
             if self.screens_drawn == 0 && screen == 2 {
                 self.period_target = self.internal[REG_COLOR_BUFFER_ADDRESS] << 3;
@@ -2622,6 +2691,61 @@ mod tests {
         assert_eq!(pixel(start), [0, 255, 0, 255], "the flipped output begins with the input's last line");
         assert_eq!(pixel(start + 2 * 3), [255, 0, 0, 255]);
         assert_eq!(&memory.0[0x200..start], &[0; 6], "nothing before where it starts");
+    }
+
+    /// a frame skipped leaves its fills over the screens' buffers out, but
+    /// for a picture drawn in it all the same.
+    #[test]
+    fn a_picture_drawn_in_a_skipped_frame_gets_its_fills() {
+        let mut memory = FlatMemory(vec![0; 0x100000]);
+        let mut gpu = Gpu::new();
+        gpu.set_framebuffer(0, 0, 0x10000, 0x10000, 720, 0);
+        for (frame, drawn) in [false, false, true, false].into_iter().enumerate() {
+            memory.0[0x10000..0x10100].fill(0);
+            gpu.next_frame(true, false, 2);
+            gpu.memory_fill(&mut memory, 0x10000, 0x10100, 0xFFFF_FFFF, 4);
+            assert_eq!(memory.0[0x10000], 0, "held back");
+            assert_eq!(gpu.skips(&mut memory), !drawn, "frame {frame}");
+            assert_eq!(memory.0[0x10000] != 0, drawn, "frame {frame}");
+            // a second part of the picture goes as its first did
+            gpu.drawing = false;
+            assert_eq!(gpu.skips(&mut memory), !drawn, "frame {frame}");
+            gpu.drawing = false;
+        }
+    }
+
+    /// Luigi's Mansion 2 converts its picture into a strip and copies that to
+    /// the screen's buffer, the strip's place used for another format before:
+    /// skipped, both are left out and the buffer isn't shown.
+    #[test]
+    fn a_skipped_picture_put_together_out_of_strips_is_not_shown() {
+        let (drawn, strip, shown, next) = (0x1000u32, 0x2000u32, 0x10000u32, 0x80000u32);
+        let mut memory = FlatMemory(vec![0; 0x100000]);
+        memory.0[strip as usize..0x2100].fill(0xAA);
+        let mut gpu = Gpu::new();
+        for (turn, buffer) in [shown, next].into_iter().enumerate() {
+            gpu.set_framebuffer(0, turn as u32, buffer, buffer, 720, 0);
+        }
+        // 8x8 RGBA8 to a linear strip of RGB8, then its lines to the buffer
+        let picture = |gpu: &mut Gpu, memory: &mut FlatMemory, buffer| {
+            gpu.display_transfer(memory, drawn, strip, 8 | 8 << 16, 8 | 8 << 16, 1 << 12);
+            gpu.texture_copy(memory, strip, buffer, 192, 0, 0);
+        };
+        picture(&mut gpu, &mut memory, next);
+        assert_eq!(gpu.fresh[0], Some(next));
+        memory.0[strip as usize..0x2100].fill(0xAA);
+        (gpu.skipping, gpu.skipped_targets) = (true, vec![(drawn, drawn + 256)]);
+        picture(&mut gpu, &mut memory, shown);
+        gpu.set_framebuffer(0, 0, shown, shown, 720, 0);
+        assert_eq!(memory.0[shown as usize..shown as usize + 192], [0; 192], "the strip's old bytes stay out of it");
+        assert_eq!(gpu.shown_address(0), next);
+        // a texture put where the strip was is copied on as ever
+        gpu.texture_copy(&mut memory, 0x3000, strip, 256, 0, 0);
+        gpu.texture_copy(&mut memory, strip, 0x4000, 64, 0, 0);
+        assert_eq!(gpu.skipped_targets.len(), 1);
+        (gpu.skipping, gpu.skipped_targets) = (false, Vec::new());
+        picture(&mut gpu, &mut memory, shown);
+        assert_eq!(gpu.shown_address(0), shown);
     }
 
     #[test]
