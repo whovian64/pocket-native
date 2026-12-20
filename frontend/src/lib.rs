@@ -200,6 +200,10 @@ fn apply_power(power: Power) {
 /// what the player is told when the code mods on aren't those the game
 /// was built with.
 const MODS_NOTE: &str = if cfg!(target_os = "android") { "Code mods changed, rebuild the game" } else { "Code mods changed, rebuild on the PC" };
+/// and when one on changes code the game was built without, which the
+/// interpreter runs: a single screen mod took Ocarina of Time 3D from 30
+/// fps to 16 on a Helio G88 (#163).
+const SLOW_MODS_NOTE: &str = "Mods run faster after a rebuild";
 const LEFT_OUT_NOTE: &str = "A code mod was left out, see log.txt";
 
 /// runs the frontend with the program's arguments, the ROM first, or
@@ -1677,7 +1681,7 @@ fn left_out(lines: Vec<String>) -> Option<&'static str> {
 fn change_code(system: &mut System, now: &mut zakuro_core::mods::CodeMods, text: &std::ops::Range<u32>, starting: bool) -> (Option<&'static str>, bool) {
     let mut lines = Vec::new();
     match system.change_code(starting, |code| lines = now.apply(code, text)) {
-        Ok(_) => (left_out(lines), true),
+        Ok(out) => (left_out(lines).or((starting && out > 0 && !now.patches.is_empty()).then_some(SLOW_MODS_NOTE)), true),
         Err(error) => {
             log::warn!("could not change the game's code, {error}");
             (left_out(lines), false)

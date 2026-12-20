@@ -365,6 +365,8 @@ const BIND_KEY: &str = "Press a button or move a stick. B to cancel.";
 const BIND_COMBO: &str = "Hold the combo, then release. B to cancel.";
 const CODE_HELP: &str = if cfg!(target_os = "android") { "Patches game code. Rebuild the game to apply." } else { "Patches game code. Rebuild on the PC to apply." };
 
+const LIVE_CODE_HELP: &str = "Applies when the game restarts. Runs faster after a rebuild.";
+
 /// whether a field does anything on this handheld: touch controls where a
 /// program around the frontend gives touches, an Android app's; filling the
 /// displays with a screen on each; turning a panel the frontend drives
@@ -1162,7 +1164,7 @@ fn help(field: Field, profile: &Profile) -> &str {
         Field::Cheat(_) => "Some cheats only work while a button is held.",
         Field::Import => "Adds new cheats from this file in the cheats folder.",
         Field::NoCheats => "Put Citra or Azahar cheat files here, named by title ID, then import.",
-        Field::Mod(index) if !crate::cheats::lock().live && crate::mods::lock().list.get(index).is_some_and(|found| found.code) => CODE_HELP,
+        Field::Mod(index) if crate::mods::lock().list.get(index).is_some_and(|found| found.code) => if crate::cheats::lock().live { LIVE_CODE_HELP } else { CODE_HELP },
         Field::Mod(_) => "Applies when the game restarts.",
         Field::NoMods => "Put each mod in its own folder here, with its romfs folder inside.",
         Field::Add => "Type or paste Gateway codes.",
