@@ -371,9 +371,8 @@ const LIVE_CODE_HELP: &str = "Applies when the game restarts. Runs faster after 
 /// program around the frontend gives touches, an Android app's; filling the
 /// displays with a screen on each; turning a panel the frontend drives
 /// itself, which an Android window does on its own; and power where the
-/// launcher gives a program for it; the renderer where the build has Vulkan
-/// and it did not fail to start, or is chosen, the driver with Vulkan
-/// chosen and one to pick, on Android on an Adreno, and adding one there.
+/// launcher gives a program for it; the driver with Vulkan chosen and one
+/// to pick, on Android on an Adreno, and adding one there.
 fn useful(field: Field, settings: &Settings) -> bool {
     match field {
         Field::TouchControls | Field::EditControls => crate::input::shared().is_some(),
@@ -382,18 +381,24 @@ fn useful(field: Field, settings: &Settings) -> bool {
         Field::EditLayout => settings.screens.layout == Layout::Custom,
         Field::Rotation => crate::input::shared().is_none(),
         Field::Power => std::env::var_os("POCKET_NATIVE_POWER").is_some(),
-        Field::Renderer => zakuro_gpu::vulkan_usable() || (zakuro_gpu::VULKAN_BUILT && settings.renderer(defaults()) == Renderer::Vulkan),
-        Field::GpuDriver => useful(Field::Renderer, settings) && settings.renderer(defaults()) == Renderer::Vulkan && drivers().len() > 1 && (!cfg!(target_os = "android") || zakuro_gpu::adreno()),
+        Field::GpuDriver => takes_vulkan(settings) && settings.renderer(defaults()) == Renderer::Vulkan && drivers().len() > 1 && (!cfg!(target_os = "android") || zakuro_gpu::adreno()),
         Field::ImportDriver => adds_drivers(cfg!(target_os = "android"), zakuro_gpu::adreno(), settings),
         Field::Identity => settings.wireless_mac.is_some(),
         _ => true,
     }
 }
 
+/// whether the renderer can be changed: where the build has Vulkan and it
+/// did not fail to start, or is chosen. The row shows either way, people
+/// looked all over for which one they had.
+fn takes_vulkan(settings: &Settings) -> bool {
+    zakuro_gpu::vulkan_usable() || (zakuro_gpu::VULKAN_BUILT && settings.renderer(defaults()) == Renderer::Vulkan)
+}
+
 /// where a driver can be added: in the Android app on an Adreno, with
 /// Vulkan to draw with, whether or not one was added yet.
 fn adds_drivers(android: bool, adreno: bool, settings: &Settings) -> bool {
-    android && adreno && useful(Field::Renderer, settings)
+    android && adreno && takes_vulkan(settings)
 }
 
 /// the Vulkan drivers to pick from, read again once one is added.
@@ -1025,6 +1030,7 @@ fn change(field: Field, by: isize, settings: &mut Settings, game: &mut GameSetti
             settings.play_coins = Some(coins.clamp(0, 300) as u16);
         }
         Field::Amiibo => crate::amiibo::step(by),
+        Field::Renderer if !takes_vulkan(settings) => {}
         Field::Renderer => settings.renderer = Some(step(&[Renderer::Gles, Renderer::Vulkan], settings.renderer(defaults()), by)),
         Field::GpuDriver => settings.gpu_driver = Some(step(&drivers().iter().map(|(name, _)| name.as_str()).collect::<Vec<_>>(), settings.gpu_driver(defaults()), by).to_owned()),
         Field::Compatible => game.advanced = Some(Advanced::compatible(Advanced::of(game, profile))),
@@ -1125,6 +1131,7 @@ fn help(field: Field, profile: &Profile) -> &str {
         Field::AddPeer => "An address broadcasts don't reach, like 192.168.1.20.",
         Field::Identity => "This device's address in local play. A makes a new one.",
         Field::Amiibo => "Puts an amiibo on the reader. Add .bin dumps to the amiibo folder.",
+        Field::Renderer if !zakuro_gpu::vulkan_usable() => "Vulkan doesn't run on this device.",
         Field::Renderer => "Vulkan may be faster on some devices. Needs a restart.",
         Field::GpuDriver => "Vulkan driver to use. Needs a restart.",
         Field::ImportDriver => "Pick a driver .zip or .so file.",
@@ -1135,8 +1142,7 @@ fn help(field: Field, profile: &Profile) -> &str {
         Field::Open(page) => match page {
             Page::Main => "",
             Page::Settings => "Display, overlay and speed.",
-            Page::Device if zakuro_gpu::VULKAN_BUILT => "Touch controls, touch cursor, Play Coins and graphics.",
-            Page::Device => "Touch controls, touch cursor and Play Coins.",
+            Page::Device => "Touch controls, touch cursor, Play Coins and graphics.",
             Page::Controls => "Buttons, sticks, shortcuts and tilt.",
             Page::Multiplayer => "Local wireless and players.",
             Page::Game => "Game options, amiibo, cheats and mods.",
@@ -2378,20 +2384,17 @@ mod tests {
         }
     }
 
-    /// the renderer row shows where the build has Vulkan, the driver row
-    /// only once Vulkan is chosen, and without Vulkan neither, nor their
-    /// section.
+    /// the renderer row shows everywhere and changes where the build has
+    /// Vulkan, the driver row shows only once Vulkan is chosen.
     #[test]
     fn the_graphics_rows_need_vulkan() {
         let profile = Profile::default();
         let (gles, vulkan) = (Settings::default(), Settings { renderer: Some(Renderer::Vulkan), ..Settings::default() });
-        assert_eq!((useful(Field::Renderer, &gles), useful(Field::Renderer, &vulkan)), (zakuro_gpu::VULKAN_BUILT, zakuro_gpu::VULKAN_BUILT));
+        assert_eq!((takes_vulkan(&gles), takes_vulkan(&vulkan)), (zakuro_gpu::VULKAN_BUILT, zakuro_gpu::VULKAN_BUILT));
         assert!(!useful(Field::GpuDriver, &gles));
         let graphics = sections(Page::Device, &profile, &gles).into_iter().find(|(section, _)| *section == "Graphics").map(|(_, fields)| fields);
-        if zakuro_gpu::VULKAN_BUILT {
-            assert_eq!(graphics, Some(vec![Field::Renderer]));
-        } else {
-            assert_eq!(graphics, None);
+        assert_eq!(graphics, Some(vec![Field::Renderer]));
+        if !zakuro_gpu::VULKAN_BUILT {
             assert!(!useful(Field::GpuDriver, &vulkan));
         }
     }
