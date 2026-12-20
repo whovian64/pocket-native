@@ -95,6 +95,7 @@ pub(crate) struct Book {
     screen_buffers: Vec<(usize, u32, u32)>,
     stale: [Vec<u32>; 2],
     fresh: [Option<u32>; 2],
+    spoiled: [bool; 2],
     top_pictures: u64,
     list_stats: Option<Box<crate::ListStats>>,
     command_lists: u64,
@@ -163,6 +164,7 @@ impl crate::Gpu {
             screen_buffers: self.screen_buffers.clone(),
             stale: self.stale.clone(),
             fresh: self.fresh.clone(),
+            spoiled: self.spoiled,
             top_pictures: self.top_pictures.clone(),
             list_stats: self.list_stats.clone(),
             command_lists: self.command_lists.clone(),
@@ -230,6 +232,7 @@ impl crate::Gpu {
         self.screen_buffers.clone_from(&book.screen_buffers);
         self.stale.clone_from(&book.stale);
         self.fresh.clone_from(&book.fresh);
+        self.spoiled = book.spoiled;
         self.top_pictures.clone_from(&book.top_pictures);
         self.list_stats.clone_from(&book.list_stats);
         self.command_lists.clone_from(&book.command_lists);

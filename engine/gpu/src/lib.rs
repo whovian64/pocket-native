@@ -417,6 +417,10 @@ pub struct Gpu {
     /// those instead.
     stale: [Vec<u32>; 2],
     fresh: [Option<u32>; 2],
+    /// the screens whose newest picture something else went over, as Paper
+    /// Mario blurs its top picture in the bottom screen's buffer: their next
+    /// is drawn whatever else is skipped.
+    spoiled: [bool; 2],
     /// display transfers into the top screen's buffers the frameskip let
     /// through, the pictures of the title's that are shown.
     pub top_pictures: u64,
@@ -591,6 +595,7 @@ impl Gpu {
             buffers_given: 0,
             stale: [Vec::new(), Vec::new()],
             fresh: [None, None],
+            spoiled: [false; 2],
             top_pictures: 0,
             list_stats: std::env::var_os("ZAKURO_LIST_STATS").map(|_| Box::default()),
             command_lists: 0,
@@ -683,7 +688,8 @@ impl Gpu {
     fn on_external_write(&mut self, byte_offset: usize, value: u32) {
         for (screen, base) in [(0usize, LCD_TOP_BASE), (1, LCD_BOTTOM_BASE)] {
             let relative = byte_offset.wrapping_sub(base);
-            if matches!(relative, LCD_FB_A_LEFT | LCD_FB_A_RIGHT | LCD_FB_B_LEFT | LCD_FB_B_RIGHT) && value != 0 && self.screen_buffers.last().is_none_or(|&(last, buffer, _)| (last, buffer) != (screen, value)) {
+            let the_bottoms = screen == 0 && matches!(relative, LCD_FB_A_RIGHT | LCD_FB_B_RIGHT) && self.screen_buffers.iter().any(|&(of, buffer, _)| of == 1 && buffer == value);
+            if matches!(relative, LCD_FB_A_LEFT | LCD_FB_A_RIGHT | LCD_FB_B_LEFT | LCD_FB_B_RIGHT) && value != 0 && !the_bottoms && self.screen_buffers.last().is_none_or(|&(last, buffer, _)| (last, buffer) != (screen, value)) {
                 self.buffers_given += 1;
                 let given = self.buffers_given;
                 // one not given for long is a screen's no more: titles put a
@@ -800,6 +806,7 @@ impl Gpu {
     }
 
     fn fill<M: GpuMemory>(&mut self, memory: &mut M, start: u32, end: u32, value: u32, width: u32) {
+        self.spoil((start, end), None);
         let length = (end - start) as usize;
         let address = memory.translate(start);
         self.twins_touch((address, length as u32), Some(value));
@@ -911,6 +918,8 @@ impl Gpu {
                 self.stale[screen].push(buffer);
             } else {
                 self.fresh[screen] = Some(buffer);
+                // one drawn at the other screen's size is only worked on there
+                self.spoiled[screen] = drew && self.screens_drawn == 2 >> (1 - screen);
             }
         }
         let shown_on = reached.map(|(screen, _)| screen);
@@ -1179,14 +1188,25 @@ impl Gpu {
         })
     }
 
+    /// something other than their own picture goes over screens' buffers.
+    fn spoil(&mut self, (start, end): (u32, u32), own: Option<usize>) {
+        for &(screen, buffer, _) in &self.screen_buffers {
+            let size = self.framebuffers[screen].stride * if screen == 0 { 400 } else { 320 };
+            if Some(screen) == own || start >= buffer.saturating_add(size) || buffer >= end {
+                continue;
+            }
+            if self.fresh[screen] == Some(buffer) {
+                self.spoiled[screen] = true;
+            } else if !self.stale[screen].contains(&buffer) {
+                self.stale[screen].push(buffer);
+            }
+        }
+    }
+
     /// what a skipped picture left out there is something else now, over
     /// what a fill held back would have put there.
     fn written(&mut self, (start, end): (u32, u32), screen: Option<usize>) {
-        // Paper Mario blurs its top picture in the bottom screen's buffer, the
-        // one shown while the pictures after it are skipped included
-        if screen != Some(1) && self.bottom_shown.is_some_and(|shown| start < shown.saturating_add(self.framebuffers[1].stride * 320) && shown < end) {
-            self.bottom_skipped = self.bottom_skipped.max(5);
-        }
+        self.spoil((start, end), screen);
         self.skipped_targets.retain(|&(from, to)| from < start || to > end);
         self.held_fills.retain(|&(from, to, ..)| to <= start || from >= end);
     }
@@ -1239,7 +1259,7 @@ impl Gpu {
             if from_skipped {
                 self.stale[screen].push(buffer);
             } else {
-                self.fresh[screen] = Some(buffer);
+                (self.fresh[screen], self.spoiled[screen]) = (Some(buffer), false);
             }
         }
         if from_skipped {
@@ -2015,6 +2035,10 @@ impl Gpu {
             // whichever of its frames it starts in: a title making one every
             // other frame started each in a skipped one, Pokémon Moon on an
             // H700 showing one picture from then on
+            let spoiled = screen != 0 && self.spoiled[screen as usize % 2];
+            if spoiled {
+                (self.frame_skipped[screen as usize], self.pictures_skipped[screen as usize]) = (Some(false), 0);
+            }
             let skip_draws = self.frame_skipped[screen as usize].unwrap_or_else(|| {
                 let skip = self.skip_draws && !(screen == 1 && self.keep_bottom) && self.pictures_skipped[screen as usize] < self.most_skipped.max(1);
                 self.pictures_skipped[screen as usize] = if skip { self.pictures_skipped[screen as usize] + 1 } else { 0 };
@@ -2035,11 +2059,12 @@ impl Gpu {
             let dimensions = self.internal[REG_FRAMEBUFFER_DIMENSIONS];
             let drawn = memory.translate(target);
             let drawn = (drawn, drawn.saturating_add((dimensions & 0x7FF) * (((dimensions >> 12) & 0x3FF) + 1) * 4));
-            self.skipped_bottom = screen == 1 && self.bottom_from.is_some_and(|(start, end)| drawn.0 < end && start < drawn.1) && self.skips_bottom();
+            self.skipped_bottom = screen == 1 && self.bottom_from.is_some_and(|(start, end)| drawn.0 < end && start < drawn.1) && self.skips_bottom() && !spoiled;
             self.skipping = skip_draws || right_eye || self.skipped_bottom;
             self.skipped_targets.clear();
             for (start, end, value, width) in std::mem::take(&mut self.held_fills) {
-                if !self.skipping {
+                // not over a picture shown since
+                if !self.skipping && !self.fresh.iter().flatten().any(|fresh| (start..end).contains(fresh)) {
                     self.fill(memory, start, end, value, width);
                 }
             }
@@ -2751,24 +2776,44 @@ mod tests {
         assert_eq!(gpu.on_screen(&memory, below, 0x100), Some((1, below)), "given once, shown all along");
     }
 
-    /// Paper Mario works on its top picture where the bottom one shown is,
-    /// which can't stand in for the next then.
+    /// Paper Mario works on its top picture in the bottom screen's buffers:
+    /// the one shown is drawn anew after it, the other is not shown.
     #[test]
-    fn a_bottom_picture_drawn_over_is_not_kept() {
+    fn a_picture_worked_on_over_is_drawn_again() {
         let mut memory = FlatMemory(vec![0; 0x100000]);
         let mut gpu = Gpu::new();
-        let (bottom, top, next) = (0x10000u32, 0x35800u32, 0xA0000u32);
+        let (shown, top, other) = (0x10000u32, 0x35800u32, 0xA0000u32);
         gpu.set_framebuffer(0, 0, top, top, 480, 2);
-        gpu.set_framebuffer(1, 0, bottom, 0, 480, 2);
-        gpu.set_framebuffer(1, 1, next, 0, 480, 2);
-        gpu.bottom_shown = Some(bottom);
-        let mut skipped_after = |output| {
-            gpu.bottom_skipped = 0;
-            gpu.display_transfer(&mut memory, 0x1000, output, 8 | 8 << 16, 8 | 8 << 16, 1 << 12);
-            gpu.bottom_skipped
-        };
-        assert_eq!([skipped_after(top), skipped_after(next), skipped_after(bottom)], [0; 3], "the screens' own pictures");
-        assert_eq!(skipped_after(top - 64), 5, "one begun in the bottom's buffer");
+        gpu.set_framebuffer(1, 1, other, 0, 480, 2);
+        gpu.set_framebuffer(1, 0, shown, 0, 480, 2);
+        let mut send = |gpu: &mut Gpu, output| gpu.display_transfer(&mut memory, 0x1000, output, 8 | 8 << 16, 8 | 8 << 16, 1 << 12);
+        for output in [top, other, shown] {
+            send(&mut gpu, output);
+        }
+        assert_eq!((gpu.spoiled, gpu.stale[1].len()), ([false; 2], 0), "the screens' own pictures");
+        gpu.written((other, other + 64), None);
+        assert_eq!((gpu.spoiled, &gpu.stale[1]), ([false; 2], &vec![other]));
+        // reaching the top's buffer too, the top's it is
+        send(&mut gpu, top - 64);
+        assert_eq!(gpu.spoiled, [false, true]);
+        gpu.next_frame(true, false, 3);
+        gpu.internal[registers::REG_VIEWPORT_HEIGHT] = float24(160.0);
+        assert!(!gpu.skips(&mut FlatMemory(vec![0; 64])), "behind, the bottom is drawn all the same");
+        send(&mut gpu, shown);
+        assert_eq!(gpu.spoiled, [false; 2]);
+        // one drawn at the top's size sent there as it is
+        (gpu.drawing, gpu.screens_drawn) = (true, 2);
+        send(&mut gpu, shown);
+        assert_eq!(gpu.spoiled, [false, true]);
+    }
+
+    /// a title can name the bottom screen's buffer as the top's right eye.
+    #[test]
+    fn a_right_eye_takes_no_buffer_from_the_bottom() {
+        let mut gpu = Gpu::new();
+        gpu.set_framebuffer(1, 0, 0x10000, 0, 480, 2);
+        gpu.set_framebuffer(0, 0, 0x60000, 0x10000, 480, 2);
+        assert_eq!(gpu.on_screen(&FlatMemory(Vec::new()), 0x10000, 64), Some((1, 0x10000)));
     }
 
     /// Luigi's Mansion 2 converts its picture into a strip and copies that to
