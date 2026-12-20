@@ -2476,6 +2476,27 @@ type VertexProgram = (u64, u32, [u32; SEMANTICS]);
 /// lists or drawn, before draws take it whole.
 const SWITCH_SETS: u8 = 8;
 
+/// what a driver draws a translated vertex program wrong without.
+///
+/// Mesa through OpenGL ES, 25.0.7: it numbers the inputs before it drops
+/// those the fragment program has no use for, and the arrays after, so each
+/// past a dropped one reads the next one's and the last nothing. Omega
+/// Ruby's opening had no sky and no outlines on an RG DS.
+///
+/// Mali's own: it rounds the same position differently in two programs.
+/// Omega Ruby draws its models twice, the second where its depths come to
+/// the first's, and black triangles were left on an RG34XX.
+fn suit_driver(source: &mut String) {
+    let renderer = programs::RENDERER.get().map_or("", String::as_str);
+    if renderer.contains("Mesa") {
+        if !vulkan() {
+            keep_inputs(source);
+        }
+    } else if renderer.contains("Mali") {
+        hold_position(source);
+    }
+}
+
 /// vertex programs built whole as before, on Panfrost too: Mesa 25.0.7 drew
 /// Mario Kart 7's track black from its program built with them set.
 /// ZAKURO_SWITCHES_KEPT=1 or 0 to choose.
@@ -4932,7 +4953,10 @@ impl Gles {
             0 => VERTEX_SOURCE.to_owned(),
             hash => self.vertex_sources.get(&hash).cloned().ok_or("a vertex program that was never translated")?,
         };
-        let compiled = if crate::fast_with(crate::speedup::PLAIN_MATH) { plain_multiplies(&vertex_source) } else { vertex_source };
+        let mut compiled = if crate::fast_with(crate::speedup::PLAIN_MATH) { plain_multiplies(&vertex_source) } else { vertex_source };
+        if vertex != 0 {
+            suit_driver(&mut compiled);
+        }
         let fingerprint = fnv(&[&compiled, &fragment]);
         if [fnv(&[&compiled]), fnv(&[&fragment]), fingerprint].iter().any(|fingerprint| self.crashed.contains(fingerprint)) {
             if super::first_time(&format!("crashed {fingerprint:x}")) {
@@ -8147,6 +8171,11 @@ mod tests {
         let whole = gles.vertex_stage(&unit, semantics, None).expect("translated");
         assert!(!variants.contains(&whole));
         assert!(rest.iter().all(|&built| built == whole));
+        let mut source = gles.vertex_sources[&whole].clone();
+        hold_position(&mut source);
+        assert!(source.contains("\ninvariant gl_Position;\n"));
+        keep_inputs(&mut source);
+        assert!(source.contains("gl_Position += in_0 + in_1 + in_2 + in_3 + in_4 + in_5 + in_6 + in_7;\n    }\n}"), "{source}");
     }
 
     #[test]

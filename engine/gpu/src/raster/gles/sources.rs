@@ -356,6 +356,23 @@ void main() {
 }
 "#;
 
+/// has a translated vertex program read every input it declares, for a
+/// condition never true that the compiler can't tell is, a word always zero.
+pub(super) fn keep_inputs(source: &mut String) {
+    let inputs: Vec<&str> = source.lines().filter_map(|line| line.split_once(" in vec4 ")?.1.strip_suffix(';')).collect();
+    let (sum, Some(end)) = (inputs.join(" + "), source.rfind('}')) else { return };
+    if !sum.is_empty() {
+        source.insert_str(end, &format!("    if (shading_misc.w != 0u) {{\n        gl_Position += {sum};\n    }}\n"));
+    }
+}
+
+/// has translated vertex programs that work a position out the same way
+/// come to the same one, whatever else each does.
+pub(super) fn hold_position(source: &mut String) {
+    const LAST: &str = "layout(location = 6) out float out_w;\n";
+    *source = source.replacen(LAST, &format!("{LAST}invariant gl_Position;\ninvariant out_depth_w;\ninvariant out_w;\n"), 1);
+}
+
 pub(super) const SHADING_BLOCK: &str = "layout(std140, binding = 6) uniform Shading {
     vec4 floats[96];
     ivec4 integers[4];
