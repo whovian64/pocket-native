@@ -617,6 +617,30 @@ impl MotionSensor {
     }
 }
 
+/// what a gyroscope reads lying still, over a degree a second on the RG DS,
+/// which would turn the aim on its own: the mean of a second of rotations
+/// that hardly change, taken off all that follow.
+#[derive(Default)]
+struct Rest {
+    rest: [f32; 3],
+    mean: [f32; 3],
+    count: u32,
+}
+
+impl Rest {
+    fn without(&mut self, rotation: [f32; 3]) -> [f32; 3] {
+        if (0..3).any(|i| (rotation[i] - self.mean[i]).abs() > 0.5 || rotation[i].abs() > 3.0) {
+            (self.mean, self.count) = (rotation, 0);
+        }
+        self.count += 1;
+        self.mean = std::array::from_fn(|i| self.mean[i] + (rotation[i] - self.mean[i]) / self.count as f32);
+        if self.count == 80 {
+            (self.rest, self.count) = (self.mean, 0);
+        }
+        std::array::from_fn(|i| rotation[i] - self.rest[i])
+    }
+}
+
 /// reads the handheld's accelerometer and gyroscope into the pad while the
 /// game has one on.
 pub fn read_motion(pad: Arc<Mutex<Pad>>) {
@@ -626,11 +650,12 @@ pub fn read_motion(pad: Arc<Mutex<Pad>>) {
         return;
     }
     log::info!("motion sensors: accelerometer {}, gyroscope {}", accelerometer.is_some(), gyroscope.is_some());
+    let mut still = Rest::default();
     std::thread::spawn(move || loop {
         if MOTION.load(std::sync::atomic::Ordering::Relaxed) {
             // m/s² to g, the reaction to gravity the other way round
             let acceleration = accelerometer.as_ref().and_then(MotionSensor::read).map_or([0.0, -1.0, 0.0], |axes| axes.map(|c| c / -9.80665));
-            let rotation = gyroscope.as_ref().and_then(MotionSensor::read).map_or([0.0; 3], |axes| axes.map(f32::to_degrees));
+            let rotation = gyroscope.as_ref().and_then(MotionSensor::read).map_or([0.0; 3], |axes| still.without(axes.map(f32::to_degrees)));
             pad.lock().unwrap().motion = Some((acceleration, rotation));
             std::thread::sleep(std::time::Duration::from_millis(12));
         } else {
@@ -1437,6 +1462,18 @@ mod tests {
         assert!(x == 0.0 && y == 0.0 && (z + 61.035).abs() < 0.01, "{x} {y} {z}");
         assert!(super::MotionSensor::find(&dir, "magn").is_none());
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_gyroscope_lying_still_reads_nothing() {
+        let mut still = super::Rest::default();
+        // the RG DS's on a table, a little noise around 1.3 degrees a second
+        let lying = |i: usize| [-1.3 + (i % 3) as f32 * 0.1, 0.05, -0.1];
+        (0..80).for_each(|i| { still.without(lying(i)); });
+        assert!(still.without(lying(0)).iter().all(|c| c.abs() < 0.15));
+        // turning it isn't taken for lying still, however even
+        (0..200).for_each(|_| { still.without([20.0, 0.0, 0.0]); });
+        assert!((still.without([20.0, 0.0, 0.0])[0] - 21.2).abs() < 0.15);
     }
 
     #[test]
