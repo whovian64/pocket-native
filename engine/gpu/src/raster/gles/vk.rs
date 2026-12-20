@@ -433,6 +433,7 @@ uniform int input_format;
 uniform int output_format;
 uniform int source_row;
 uniform int source_column;
+uniform int target_column;
 uniform int target_row;
 uniform int source_height;
 void main() {
@@ -443,7 +444,7 @@ void main() {
     int y = flip != 0 ? input_height - 1 - at.y : at.y;
     vec4 texel = imageLoad(source, ivec2(source_column + at.x, source_height - 1 - (source_row + y)));
     texel.a = input_format + output_format != 0 ? 1.0 : texel.a;
-    imageStore(target, ivec2(at.x, output_height - 1 - (target_row + at.y)), texel);
+    imageStore(target, ivec2(target_column + at.x, output_height - 1 - (target_row + at.y)), texel);
 }
 "#;
 
@@ -637,8 +638,9 @@ fn painted(gl: &str) -> Option<String> {
     let (place, value) = (out[commas[0]..*commas.get(1)?].to_owned(), out[commas[1] + 1..end - 1].to_owned());
     out.replace_range(start..end, &format!("painted ={value}"));
     // the target's rows upside down, its first at the bottom
-    let at = if place.contains(" - ") { "ivec2(int(gl_FragCoord.x), paint_first - int(gl_FragCoord.y))" } else { "ivec2(gl_FragCoord.xy)" };
-    out = out.replace("ivec2(gl_GlobalInvocationID.xy)", at);
+    let left = if place.contains("target_column") { " - target_column" } else { "" };
+    let at = if place.contains(" - ") { format!("ivec2(int(gl_FragCoord.x){left}, paint_first - int(gl_FragCoord.y))") } else { "ivec2(gl_FragCoord.xy)".to_owned() };
+    out = out.replace("ivec2(gl_GlobalInvocationID.xy)", &at);
     while let Some((start, commas, end)) = call(&out, "imageLoad(") {
         let place = out[commas[0] + 1..end - 1].to_owned();
         out.replace_range(start..end, &format!("texelFetch(sampler2D(source, nearest),{place}, 0)"));

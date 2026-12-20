@@ -472,12 +472,13 @@ pub(crate) fn sync_why(why: &'static str) {
 }
 
 /// a copy or transfer of a drawing left to the CPU, which reads it back,
-/// in the log the first few times, with the drawing it reads, for telling
-/// which a game needs done on the GPU.
+/// in the log once each, with the drawing it reads, for telling which a
+/// game needs done on the GPU.
 fn left_to_cpu(what: &str, input: u32, len: u32, details: String, surfaces: &[Surface]) {
-    static LOGGED: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    static LOGGED: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
     let Some(s) = surfaces.iter().find(|s| s.dirty_overlaps(input, len)) else { return };
-    if LOGGED.fetch_add(1, std::sync::atomic::Ordering::Relaxed) >= 200 {
+    let mut logged = LOGGED.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    if logged.len() >= 100 || logged.contains(&details) {
         return;
     }
     log::info!(
@@ -489,6 +490,7 @@ fn left_to_cpu(what: &str, input: u32, len: u32, details: String, surfaces: &[Su
         if s.tiled { "tiled" } else { "linear" },
         s.dirty
     );
+    logged.push(details);
 }
 
 fn wait_from(name: &'static str) {
@@ -4177,7 +4179,7 @@ impl Gles {
         }
         // above the console's resolution these stay with the CPU for now
         if self.scaled() {
-            return self.texture_copy_depth_tiles(memory, input, output, size, input_lines, output_lines);
+            return Ok(self.texture_copy_depth_tiles(memory, input, output, size, input_lines, output_lines)? || self.texture_copy_linear(memory, input, output, size, input_lines, output_lines)?);
         }
         let Some((addr, width, column, copy, output_width, format)) = self.surfaces.iter().find_map(|s| {
             let Kind::Color(format) = s.kind else { return None };
@@ -4217,7 +4219,7 @@ impl Gles {
             };
             Some((s.addr + row / 8 * tile_row, s.width, column, (line / bpp / 8, size / line * 8), output_width, format))
         }) else {
-            if self.texture_copy_depth_tiles(memory, input, output, size, input_lines, output_lines)? {
+            if self.texture_copy_depth_tiles(memory, input, output, size, input_lines, output_lines)? || self.texture_copy_linear(memory, input, output, size, input_lines, output_lines)? {
                 return Ok(true);
             }
             return Ok(self.copy_into_drawing(memory, input, output, size, input_lines, output_lines));
@@ -4237,8 +4239,91 @@ impl Gles {
             input_format: format,
             output_format: format,
             column,
+            target_column: 0,
         };
         self.display_transfer_on_gpu(memory, &transfer)
+    }
+
+    /// a texture copy of rows, or of part of each, of a picture an earlier
+    /// transfer left linear, into another: Luigi's Mansion 2 puts its
+    /// screens together out of strips 128 wide, some twenty copies a frame,
+    /// each of which read the picture back (#121).
+    fn texture_copy_linear<M: GpuMemory>(&mut self, memory: &mut M, input: u32, output: u32, size: u32, input_lines: (u32, u32), output_lines: (u32, u32)) -> Result<bool, String> {
+        if !self.quarters.is_multiple_of(4) {
+            return Ok(false);
+        }
+        // no width on either side is one run on both, as copy_lines has it
+        let (input_lines, output_lines) = if input_lines.0 == 0 || output_lines.0 == 0 { ((0, 0), (0, 0)) } else { (input_lines, output_lines) };
+        let Some((addr, (width, height), format, row, column, line)) = self.surfaces.iter().find_map(|s| {
+            let Kind::Color(format) = s.kind else { return None };
+            let (bpp, stride) = (s.kind.bytes(), s.row_bytes());
+            let line = match input_lines {
+                (0, _) | (_, 0) => stride,
+                (bytes, skip) if bytes + skip == stride => bytes,
+                _ => return None,
+            };
+            let offset = input.checked_sub(s.addr)?;
+            let (row, start) = (offset / stride, offset % stride);
+            let whole = start.is_multiple_of(bpp) && line.is_multiple_of(bpp) && size.is_multiple_of(line) && start + line <= stride;
+            (!s.tiled && whole && row + size / line <= s.height && drawn_over(s, row, size / line)).then_some((s.addr, (s.width, s.height), format, row, start / bpp, line))
+        }) else {
+            return Ok(false);
+        };
+        let (kind, lines) = (Kind::Color(format), size / line);
+        let bpp = kind.bytes();
+        let stride = match output_lines {
+            (0, _) | (_, 0) => line,
+            (bytes, skip) if bytes == line => bytes + skip,
+            _ => return Ok(false),
+        };
+        if !stride.is_multiple_of(bpp) {
+            return Ok(false);
+        }
+        // the picture it goes into, else one starting where its buffer should:
+        // in VRAM the 0x80 bytes drawings there start on
+        let known = self.surfaces.iter().find_map(|s| {
+            let offset = output.checked_sub(s.addr)?;
+            let fits = !s.tiled && s.kind == kind && s.row_bytes() == stride && (offset % stride).is_multiple_of(bpp) && offset % stride + line <= stride && offset / stride + lines <= s.height;
+            fits.then_some((s.addr, s.height))
+        });
+        let (base, target_height) = known.unwrap_or_else(|| {
+            let start = if (0x1F00_0000..0x1F60_0000).contains(&output) { output % 0x80 } else { 0 };
+            (if start.is_multiple_of(bpp) && start + line <= stride { output - start } else { output }, lines)
+        });
+        let offset = output - base;
+        let end = |addr: u32, size: u32| addr as u64 + size as u64;
+        if (addr as u64) < end(base, target_height * stride) && (base as u64) < end(addr, width * height * bpp) {
+            return Ok(false);
+        }
+        self.current()?;
+        let (source, target) = loop {
+            let source = self.surface_rows(memory, addr, (width, height), kind, false, None)?;
+            let target = self.surface_rows(memory, base, (stride / bpp, target_height), kind, false, None)?;
+            if self.surfaces[source].checked && self.surfaces[target].checked {
+                break (source, target);
+            }
+        };
+        self.pictures += 1;
+        let transfer = Transfer {
+            input: addr,
+            output: base,
+            input_width: width,
+            input_height: height,
+            output_width: stride / bpp,
+            output_height: target_height,
+            copy: (line / bpp, lines),
+            scale: (1, 1),
+            flip: false,
+            input_linear: true,
+            output_tiled: false,
+            input_format: format,
+            output_format: format,
+            column,
+            target_column: offset % stride / bpp,
+        };
+        let source = (self.surfaces[source].texture, height, row, offset / stride, lines);
+        self.run_transfer(&transfer, vec![source], target)?;
+        Ok(true)
     }
 
     /// a few tiles of a drawn depth buffer copied out, as MK7 looks at the
@@ -4534,13 +4619,14 @@ impl Gles {
                     ("output_format", format_index(t.output_format)),
                     ("source_row", up(source_row) as i32),
                     ("source_column", up(t.column) as i32),
+                    ("target_column", up(t.target_column) as i32),
                     ("target_row", up(target_row) as i32),
                     ("source_height", up(source_height) as i32),
                 ];
                 #[cfg(feature = "vulkan")]
                 if vulkan() {
                     let values: Vec<(&str, &[i32])> = pairs.iter().map(|(name, pair)| (*name, &pair[..])).chain(values.iter().map(|(name, value)| (*name, std::slice::from_ref(value)))).collect();
-                    let area = [0, (up(t.output_height) - up(target_row) - up(count)) as i32, up(t.copy.0) as i32, up(count) as i32];
+                    let area = [up(t.target_column) as i32, (up(t.output_height) - up(target_row) - up(count)) as i32, up(t.copy.0) as i32, up(count) as i32];
                     if let Err(error) = vk(|vk| vk.dispatch(program, [source, target_texture], &values, groups, area)) {
                         log::error!("Vulkan could not run a display transfer, {error}");
                     }
@@ -8162,6 +8248,7 @@ mod tests {
             input_format: format,
             output_format: format,
             column: 0,
+            target_column: 0,
         };
         let mut expected = vec![0u8; (out_width * out_height * 4) as usize];
         for y in 0..out_height {
@@ -8220,6 +8307,7 @@ mod tests {
                 input_format: format,
                 output_format: format,
                 column: 0,
+                target_column: 0,
             };
             let mut expected = vec![0u8; (width * height * 4) as usize];
             for y in 0..height {
@@ -8282,11 +8370,44 @@ mod tests {
                 input_format: ColorFormat::Rgba8,
                 output_format: ColorFormat::Rgba8,
                 column: 0,
+                target_column: 0,
             };
             assert!(gles.display_transfer(&mut memory, &transfer).unwrap(), "flip {flip}");
             assert!(gles.surfaces.iter().any(|s| s.kind == Kind::Depth(4) && s.dirty.is_some()), "the depth buffer wasn't read back");
             gles.flush(&mut memory).unwrap();
             assert!(memory.0[output as usize..output as usize + expected.len()] == expected[..], "flip {flip} tiled {output_tiled} from {first}");
+        }
+    }
+
+    #[test]
+    fn strips_of_a_linear_picture_are_put_together_on_the_gpu() {
+        // as Luigi's Mansion 2 does, its sizes but the height: the left 112 of
+        // a strip's columns, then all 128 of it, into a screen 256 wide, 16
+        // columns packed away, and the strip moved over by 8
+        let (source, height) = (0x1000u32, 16u32);
+        for (format, copies) in [
+            (ColorFormat::Rgb8, &[(0u32, 0x20010u32, 336u32, (336u32, 48u32), (336u32, 432u32)), (0, 0x20010 + 336, 384, (384, 0), (384, 384))][..]),
+            (ColorFormat::Rgba8, &[(448, 0x30000, 64, (64, 448), (64, 0)), (0, 0x38020, 480, (480, 32), (480, 32))][..]),
+        ] {
+            let mut gles = match Gles::new() {
+                Ok(gles) => gles,
+                Err(error) => {
+                    eprintln!("no OpenGL ES here, skipped: {error}");
+                    return;
+                }
+            };
+            let mut memory = Flat((0..0x40000u32).map(|i| (i * 37 + i / 5) as u8).collect());
+            let index = gles.surface_rows(&mut memory, source, (128, height), Kind::Color(format), false, None).unwrap();
+            let mut expected = Flat(memory.0.clone());
+            for &(from, to, line, input_lines, output_lines) in copies {
+                gles.surfaces[index].drew((0, height));
+                assert!(gles.texture_copy(&mut memory, source + from, to, line * height, input_lines, output_lines).unwrap(), "{format:?} to {to:X}");
+                crate::copy_lines(&mut expected, source + from, to, line * height, input_lines, output_lines);
+            }
+            assert!(gles.surfaces[index].dirty.is_some(), "the picture stayed on the GPU");
+            gles.flush(&mut memory).unwrap();
+            let wrong = (0..expected.0.len()).find(|&at| memory.0[at] != expected.0[at]);
+            assert_eq!(wrong, None, "{format:?}");
         }
     }
 

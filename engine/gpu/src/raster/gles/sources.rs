@@ -77,6 +77,7 @@ uniform int input_format;
 uniform int output_format;
 uniform int source_row;
 uniform int source_column;
+uniform int target_column;
 uniform int target_row;
 uniform int source_height;
 
@@ -119,7 +120,7 @@ void main() {
     }
     uint count = uint(scale.x * scale.y);
     uvec4 pixel = quantize((sum + count / 2u) / count, output_format);
-    imageStore(target, ivec2(at.x, output_height - 1 - (target_row + at.y)), vec4(pixel) / 255.0);
+    imageStore(target, ivec2(target_column + at.x, output_height - 1 - (target_row + at.y)), vec4(pixel) / 255.0);
 }
 "#;
 
@@ -141,6 +142,7 @@ uniform int input_format;
 uniform int output_format;
 uniform int source_row;
 uniform int source_column;
+uniform int target_column;
 uniform int target_row;
 uniform int source_height;
 
@@ -171,7 +173,7 @@ void main() {
     int y = flip != 0 ? input_height - 1 - at.y : at.y;
     vec4 texel = imageLoad(source, ivec2(source_column + at.x, source_height - 1 - (source_row + y)));
     uvec4 pixel = quantize(quantize(uvec4(round(texel * 255.0)), input_format), output_format);
-    imageStore(target, ivec2(at.x, output_height - 1 - (target_row + at.y)), vec4(pixel) / 255.0);
+    imageStore(target, ivec2(target_column + at.x, output_height - 1 - (target_row + at.y)), vec4(pixel) / 255.0);
 }
 "#;
 

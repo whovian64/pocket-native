@@ -122,4 +122,6 @@ pub(crate) struct Transfer {
     /// the input pixels skipped at the left of each row, a texture copy of
     /// part of a picture's width.
     pub(crate) column: u32,
+    /// and the output pixels left of what it writes of each row.
+    pub(crate) target_column: u32,
 }
