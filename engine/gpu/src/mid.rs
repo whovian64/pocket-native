@@ -92,7 +92,7 @@ pub(crate) struct Book {
     immediate: crate::Immediate,
     pending_jump: Option<(u32, u32)>,
     framebuffers: [crate::FramebufferConfig; 2],
-    screen_buffers: Vec<(usize, u32)>,
+    screen_buffers: Vec<(usize, u32, u32)>,
     stale: [Vec<u32>; 2],
     fresh: [Option<u32>; 2],
     top_pictures: u64,

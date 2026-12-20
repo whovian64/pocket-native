@@ -409,7 +409,9 @@ pub struct Gpu {
     /// title drawing into three in turn, for each eye, hands the next
     /// picture to before it is shown. a buffer belongs to the screen given
     /// it last, the boot's own buffers often becoming the other screen's.
-    screen_buffers: Vec<(usize, u32)>,
+    screen_buffers: Vec<(usize, u32, u32)>,
+    /// how many were given so far, the third of each above when it last was.
+    buffers_given: u32,
     /// each screen's buffers whose last picture was skipped, and the buffer
     /// its last drawn picture went to, shown while the screen is on one of
     /// those instead.
@@ -586,6 +588,7 @@ impl Gpu {
             list: Vec::new(),
             framebuffers: [FramebufferConfig::default(); 2],
             screen_buffers: Vec::new(),
+            buffers_given: 0,
             stale: [Vec::new(), Vec::new()],
             fresh: [None, None],
             top_pictures: 0,
@@ -680,13 +683,18 @@ impl Gpu {
     fn on_external_write(&mut self, byte_offset: usize, value: u32) {
         for (screen, base) in [(0usize, LCD_TOP_BASE), (1, LCD_BOTTOM_BASE)] {
             let relative = byte_offset.wrapping_sub(base);
-            if matches!(relative, LCD_FB_A_LEFT | LCD_FB_A_RIGHT | LCD_FB_B_LEFT | LCD_FB_B_RIGHT) && value != 0 && self.screen_buffers.last() != Some(&(screen, value)) {
+            if matches!(relative, LCD_FB_A_LEFT | LCD_FB_A_RIGHT | LCD_FB_B_LEFT | LCD_FB_B_RIGHT) && value != 0 && self.screen_buffers.last().is_none_or(|&(last, buffer, _)| (last, buffer) != (screen, value)) {
+                self.buffers_given += 1;
+                let given = self.buffers_given;
+                // one not given for long is a screen's no more: titles put a
+                // depth buffer where their first picture was
+                let kept = self.framebuffers.each_ref().map(|config| [config.address_a_left, config.address_a_right, config.address_b_left, config.address_b_right]);
                 let buffers = &mut self.screen_buffers;
-                buffers.retain(|&(_, buffer)| buffer != value);
+                buffers.retain(|&(_, buffer, last)| buffer != value && (given - last < 64 || kept.as_flattened().contains(&buffer)));
                 if buffers.len() == 16 {
                     buffers.remove(0);
                 }
-                buffers.push((screen, value));
+                buffers.push((screen, value, given));
                 log::debug!("screen {screen} given buffer 0x{value:08X}");
             }
             // one buffer given to both eyes, or to each in turn, is never the
@@ -1930,7 +1938,7 @@ impl Gpu {
     fn on_screen<M: GpuMemory>(&self, memory: &M, start: u32, length: u32) -> Option<(usize, u32)> {
         let start = memory.translate(start) as u64;
         let end = start + length as u64;
-        let overlaps = self.screen_buffers.iter().enumerate().filter_map(|(given, &(screen, buffer))| {
+        let overlaps = self.screen_buffers.iter().enumerate().filter_map(|(given, &(screen, buffer, _))| {
             let at = memory.translate(buffer) as u64;
             let size = self.framebuffers[screen].stride as u64 * if screen == 0 { 400 } else { 320 };
             let overlap = end.min(at + size).saturating_sub(start.max(at));
@@ -2712,6 +2720,30 @@ mod tests {
             assert_eq!(gpu.skips(&mut memory), !drawn, "frame {frame}");
             gpu.drawing = false;
         }
+    }
+
+    /// the buffer of the boot's picture is a screen's until the title has long
+    /// shown others: Federation Force copies its bloom there, which was shown.
+    #[test]
+    fn a_buffer_not_shown_for_long_is_no_screens() {
+        let memory = FlatMemory(Vec::new());
+        let mut gpu = Gpu::new();
+        let (boot, below) = (0x10000, 0x200000);
+        gpu.set_framebuffer(0, 0, boot, boot, 720, 0);
+        gpu.set_framebuffer(1, 0, below, 0, 720, 0);
+        gpu.set_framebuffer(1, 1, below, 0, 720, 0);
+        for turn in 0..40 {
+            let buffer = 0x80000 + turn % 3 * 0x50000;
+            gpu.set_framebuffer(0, turn % 2, buffer, buffer, 720, 0);
+            assert!(turn > 2 || gpu.on_screen(&memory, boot, 0x100) == Some((0, boot)), "turn {turn}");
+        }
+        for turn in 0..40 {
+            let buffer = 0x80000 + turn % 3 * 0x50000;
+            gpu.set_framebuffer(0, turn % 2, buffer, buffer, 720, 0);
+        }
+        assert_eq!(gpu.on_screen(&memory, boot, 0x100), None);
+        assert_eq!(gpu.on_screen(&memory, 0x80000, 0x100), Some((0, 0x80000)));
+        assert_eq!(gpu.on_screen(&memory, below, 0x100), Some((1, below)), "given once, shown all along");
     }
 
     /// Luigi's Mansion 2 converts its picture into a strip and copies that to
