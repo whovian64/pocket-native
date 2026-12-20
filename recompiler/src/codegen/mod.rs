@@ -216,6 +216,8 @@ pub fn generate_with(units: &[Unit], overrides: &[Override], a64: bool) -> Vec<(
         // generated ones through a function that enters them where they
         // replace them
         let replaced: Vec<&Override> = overrides.iter().filter(|o| o.module.as_deref() == unit.module).collect();
+        // whose C the replaced code is in, and is called in
+        let kept: BTreeSet<u32> = replaced.iter().map(|item| item.address & !1).map(|address| containers.get(&address).copied().unwrap_or(address)).collect();
         for &item in &replaced {
             let Some(original) = names.insert(item.address, item.name.clone()) else { continue };
             let address = item.address & !1;
@@ -329,7 +331,7 @@ pub fn generate_with(units: &[Unit], overrides: &[Override], a64: bool) -> Vec<(
                 let taken: BTreeSet<u32> = taken.into_iter().collect();
                 // every block taken, the C would only hand on what isn't
                 // its own: none of it, unless something calls it by name
-                if !needs_c && taken == resumable.labels && !names.values().any(|name| *name == c_name) && !replaced.iter().any(|item| item.address == entry) {
+                if !needs_c && taken == resumable.labels && !names.values().any(|name| *name == c_name) && !kept.contains(&entry) {
                     text = text.replace(&format!("\tb {c_name}\n"), "\tb recomp_out\n").replace(&format!("\t.long {c_name} - .\n"), "\t.long 0\n");
                     c = false;
                 }
@@ -605,6 +607,28 @@ mod tests {
         };
         assert!(recompiles(0x100000, &function(MOST_INSTRUCTIONS)));
         assert!(!recompiles(0x100000, &function(MOST_INSTRUCTIONS + 1)));
+    }
+
+    /// a function that ends in a call that never returns runs on into the
+    /// next one here. with that one replaced its C is named, though its
+    /// assembly takes every block: 6180 the moon was built without it.
+    #[test]
+    fn a_function_replaced_inside_another_keeps_its_c() {
+        // cmp r0, #0; bl +16; mov r1, #1; mov r2, #2; bx lr; bx lr
+        let words = [0xE350_0000u32, 0xEB00_0002, 0xE3A0_1001, 0xE3A0_2002, 0xE12F_FF1E, 0xE12F_FF1E];
+        let program = Program {
+            text: Segment { base: BASE, bytes: words.iter().flat_map(|w| w.to_le_bytes()).collect() },
+            seeds: vec![(BASE + 8, Source::Override), (BASE, Source::Entry)],
+            slots: None,
+        };
+        let analysis = discover::analyze(&program);
+        let units = [Unit { module: None, program: &program, analysis: &analysis }];
+        let replaced = Override { module: None, address: BASE + 8, name: "override_0x00100008".to_owned(), original: "original_0x00100008".to_owned() };
+        let files: BTreeMap<String, String> = generate_with(&units, &[replaced], true).into_iter().collect();
+        if let Some(d) = std::env::var_os("OUT") { for (n, t) in &files { std::fs::write(std::path::Path::new(&d).join(n), t).unwrap(); } }
+        assert!(files["a64_000.S"].contains("a_00100000:"));
+        assert!(files["entries.c"].contains("f_00100000}"));
+        assert!(files["code000.c"].contains("void f_00100000(Context *ctx) {"));
     }
 
     #[test]
