@@ -500,9 +500,9 @@ impl Settings {
         self.renderer.unwrap_or(defaults.renderer)
     }
 
-    /// the driver chosen, else the device's.
+    /// the driver chosen, else the device's, PanVK only where it's that.
     pub fn gpu_driver(&self, defaults: Defaults) -> &str {
-        self.gpu_driver.as_deref().unwrap_or(defaults.driver)
+        self.gpu_driver.as_deref().filter(|&driver| driver != PANVK || defaults.driver == PANVK).unwrap_or(defaults.driver)
     }
 
     /// what a game draws with: none for OpenGL ES, else Vulkan with a
@@ -1004,7 +1004,8 @@ pub fn drivers(dir: &Path, built_in: bool) -> Vec<(String, String)> {
         names.sort();
         names
     };
-    let carried = carried_dir();
+    // PanVK has nothing to draw with on another GPU than a Mali
+    let carried = carried_dir().filter(|_| defaults().driver == PANVK);
     let carried_names = carried.as_deref().map(listed).unwrap_or_default();
     let mut drivers = vec![("system".to_owned(), "System".to_owned())];
     if built_in {
@@ -1236,6 +1237,8 @@ mod tests {
         assert_eq!(system.vulkan(adreno), Some(None));
         let added = Settings { gpu_driver: Some("mesa-25".into()), ..Settings::default() };
         assert_eq!((added.vulkan(adreno), added.vulkan(Defaults::default())), (Some(Some(drivers_dir().join("mesa-25"))), None));
+        let panvk = Settings { gpu_driver: Some(PANVK.into()), ..Settings::default() };
+        assert_eq!((panvk.gpu_driver(Defaults::default()), panvk.gpu_driver(Defaults::with_vulkan(Some(PANVK), false))), ("system", PANVK));
     }
 
     /// vulkan.starting left by a crash before a picture went up is OpenGL ES

@@ -131,7 +131,7 @@ pub fn load(path: impl AsRef<std::path::Path>, mut config: Config) -> Result<Sys
         }
     } else if system.config.hardware_renderer {
         match system.gpu.enable_hardware_renderer(system.config.resolution) {
-            Ok(name) => log::info!("drawing on {name} through OpenGL ES"),
+            Ok(name) => log::info!("drawing on {name}"),
             Err(error) => log::warn!("{error}, drawing in software"),
         }
     }
