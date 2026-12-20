@@ -157,7 +157,7 @@ please add it to a report.
 | R2 | Touches the bottom screen under the cursor |
 | R3 | Switches the right stick to the C-stick, with L2 and R2 as ZL and ZR, and back |
 | Touch screen | Touches the bottom screen where it is shown (RG DS under ROCKNIX, Android) |
-| L2 held + right stick | Tilts the console, for games that use motion. Tilting the device does too, on Android and on Linux handhelds with a gyroscope |
+| L2 held + right stick | Tilts the console, for games that use motion. On Android, tilting the device does too |
 | A button of your choice | Blows into the microphone, for games that ask you to: **Controls > Buttons > Blow**. On Android the touch controls have one to **Add** |
 | Start / Select | Start / Select |
 
