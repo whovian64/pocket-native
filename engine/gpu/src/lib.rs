@@ -999,7 +999,7 @@ impl Gpu {
             return;
         }
         self.pictures += 1;
-        self.written(written);
+        self.written(written, shown_on);
         let input_width = input_dimensions & 0xFFFF;
         let input_height = input_dimensions >> 16;
 
@@ -1181,7 +1181,12 @@ impl Gpu {
 
     /// what a skipped picture left out there is something else now, over
     /// what a fill held back would have put there.
-    fn written(&mut self, (start, end): (u32, u32)) {
+    fn written(&mut self, (start, end): (u32, u32), screen: Option<usize>) {
+        // Paper Mario blurs its top picture in the bottom screen's buffer, the
+        // one shown while the pictures after it are skipped included
+        if screen != Some(1) && self.bottom_shown.is_some_and(|shown| start < shown.saturating_add(self.framebuffers[1].stride * 320) && shown < end) {
+            self.bottom_skipped = self.bottom_skipped.max(5);
+        }
         self.skipped_targets.retain(|&(from, to)| from < start || to > end);
         self.held_fills.retain(|&(from, to, ..)| to <= start || from >= end);
     }
@@ -1249,7 +1254,7 @@ impl Gpu {
             self.transfers += 1;
             return;
         }
-        self.written((output_paddr, output_end));
+        self.written((output_paddr, output_end), reached.map(|(screen, _)| screen));
         // a copy of what the host GPU drew it does itself, without reading
         // the picture back
         #[cfg(feature = "gles")]
@@ -2744,6 +2749,26 @@ mod tests {
         assert_eq!(gpu.on_screen(&memory, boot, 0x100), None);
         assert_eq!(gpu.on_screen(&memory, 0x80000, 0x100), Some((0, 0x80000)));
         assert_eq!(gpu.on_screen(&memory, below, 0x100), Some((1, below)), "given once, shown all along");
+    }
+
+    /// Paper Mario works on its top picture where the bottom one shown is,
+    /// which can't stand in for the next then.
+    #[test]
+    fn a_bottom_picture_drawn_over_is_not_kept() {
+        let mut memory = FlatMemory(vec![0; 0x100000]);
+        let mut gpu = Gpu::new();
+        let (bottom, top, next) = (0x10000u32, 0x35800u32, 0xA0000u32);
+        gpu.set_framebuffer(0, 0, top, top, 480, 2);
+        gpu.set_framebuffer(1, 0, bottom, 0, 480, 2);
+        gpu.set_framebuffer(1, 1, next, 0, 480, 2);
+        gpu.bottom_shown = Some(bottom);
+        let mut skipped_after = |output| {
+            gpu.bottom_skipped = 0;
+            gpu.display_transfer(&mut memory, 0x1000, output, 8 | 8 << 16, 8 | 8 << 16, 1 << 12);
+            gpu.bottom_skipped
+        };
+        assert_eq!([skipped_after(top), skipped_after(next), skipped_after(bottom)], [0; 3], "the screens' own pictures");
+        assert_eq!(skipped_after(top - 64), 5, "one begun in the bottom's buffer");
     }
 
     /// Luigi's Mansion 2 converts its picture into a strip and copies that to
