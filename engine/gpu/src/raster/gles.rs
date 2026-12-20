@@ -1077,7 +1077,7 @@ impl DrawJob {
             }
             // SAFETY: on the GL thread
             let query = match self.occlusion {
-                Some((key, picture)) => match unsafe { local.occlusion.check(&gl, key, picture) } {
+                Some((key, picture)) => match unsafe { local.occlusion.check(&gl, key, picture, if let Submit::Shaded { uniforms, .. } = &self.geometry { uniforms } else { &[] }) } {
                     (false, _) => return Ok(()),
                     (true, query) => query,
                 },
@@ -2191,6 +2191,27 @@ struct Hidden {
     hidden_at: Option<std::time::Instant>,
     /// found on screen, drawn without a query until then
     next: u64,
+    /// its uniforms when last tried, and when last found off screen
+    tried: Vec<u32>,
+    uniforms: Vec<u32>,
+    /// how often in a row it was found off screen, and the most its uniforms
+    /// moved from one time to the next
+    found: u32,
+    usual: f32,
+}
+
+/// how far a mesh's uniforms, its place and the camera's among them, are from
+/// what they were: the most any value moved, as a share of its register's
+/// largest.
+fn moved(before: &[u32], now: &[u32]) -> f32 {
+    if before.len() != now.len() {
+        return f32::INFINITY;
+    }
+    before.chunks(4).zip(now.chunks(4)).filter(|(a, b)| a != b).fold(0.0, |most, (a, b)| {
+        let (a, b) = (a.iter().map(|&bits| f32::from_bits(bits)), b.iter().map(|&bits| f32::from_bits(bits)));
+        let size = a.clone().chain(b.clone()).filter(|value| value.is_finite()).fold(1e-3, |size: f32, value| size.max(value.abs()));
+        a.zip(b).map(|(a, b)| (a - b).abs() / size).filter(|by| by.is_finite()).fold(most, f32::max)
+    })
 }
 
 /// heavy draws left out and heavy draws looked at, for ZAKURO_GLES_TIMES.
@@ -2208,12 +2229,21 @@ const BACK_PICTURES: u64 = 32;
 /// pictures one found on screen is drawn without a query: each query costs a
 /// tiled GPU's driver work, and what is on screen mostly stays there
 const SEEN_PICTURES: u64 = 4;
+/// how far a mesh's uniforms may move while it is left out: a cut to another
+/// camera or a quick turn brings it into view. or as far as they always do,
+/// where something in them never stands still, once found off screen this
+/// many times in a row
+const HIDDEN_MOVE: f32 = 0.05;
+const HIDDEN_OFTEN: u32 = 8;
+/// copies of a mesh before and after one that have to be off screen too: one
+/// more or less drawn before them and each is in another's place
+const HIDDEN_BESIDE: usize = 2;
 
 impl Occlusion {
     /// whether to draw the mesh, and the query to draw it inside when it is
     /// tried again.
     /// SAFETY: on the GL thread
-    unsafe fn check(&mut self, gl: &glow::Context, key: u64, picture: u64) -> (bool, Option<glow::Query>) {
+    unsafe fn check(&mut self, gl: &glow::Context, key: u64, picture: u64, uniforms: &[u32]) -> (bool, Option<glow::Query>) {
         let Occlusion { meshes, free } = self;
         if meshes.len() > 8192 {
             meshes.retain(|_, mesh| {
@@ -2235,6 +2265,8 @@ impl Occlusion {
             copies.copies.resize_with(index + 1, Hidden::default);
         }
         let stable = copies.counts[0] == copies.counts[1] && copies.drawn <= copies.counts[0];
+        let beside = index.saturating_sub(HIDDEN_BESIDE)..(index + HIDDEN_BESIDE + 1).min(copies.counts[0]).max(index);
+        let alone = beside.into_iter().any(|copy| copy != index && copies.copies.get(copy).is_none_or(|copy| picture >= copy.until));
         let mesh = &mut copies.copies[index];
         if !stable {
             mesh.until = 0;
@@ -2246,7 +2278,13 @@ impl Occlusion {
                 if picture > tried && gl.get_query_parameter_u32(query, glow::QUERY_RESULT_AVAILABLE) != 0 {
                     if gl.get_query_parameter_u32(query, glow::QUERY_RESULT) == 0 {
                         (mesh.until, mesh.hidden_at) = (tried + HIDDEN_PICTURES, Some(std::time::Instant::now()));
+                        if mesh.found > 0 {
+                            mesh.usual = (mesh.usual * 0.9).max(moved(&mesh.uniforms, &mesh.tried));
+                        }
+                        mesh.found += 1;
+                        std::mem::swap(&mut mesh.uniforms, &mut mesh.tried);
                     } else {
+                        (mesh.until, mesh.found, mesh.usual) = (0, 0, 0.0);
                         mesh.next = picture + if mesh.hidden_at.take().is_some() { BACK_PICTURES } else { SEEN_PICTURES };
                     }
                     free.push(query);
@@ -2254,7 +2292,11 @@ impl Occlusion {
                 }
             }
             CULLED[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            if picture < mesh.until && mesh.hidden_at.is_some_and(|at| at.elapsed() < HIDDEN_TIME) {
+            let still = |mesh: &Hidden| {
+                let by = moved(&mesh.uniforms, uniforms);
+                by <= HIDDEN_MOVE || mesh.found > HIDDEN_OFTEN && by <= mesh.usual
+            };
+            if picture < mesh.until && !alone && mesh.hidden_at.is_some_and(|at| at.elapsed() < HIDDEN_TIME) && still(mesh) {
                 CULLED[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 return (false, None);
             }
@@ -2263,6 +2305,8 @@ impl Occlusion {
             }
             let Some(query) = free.pop().or_else(|| gl.create_query().ok()) else { return (true, None) };
             mesh.query = Some((query, picture));
+            mesh.tried.clear();
+            mesh.tried.extend_from_slice(uniforms);
             (true, Some(query))
         }
     }
@@ -7406,6 +7450,17 @@ impl Gles {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn how_far_uniforms_moved() {
+        let bits = |values: [f32; 8]| values.map(f32::to_bits);
+        let before = bits([1.0, 0.0, 0.0, 100.0, 0.5, 0.0, 0.0, 0.0]);
+        assert_eq!(moved(&before, &before), 0.0);
+        // a step to the side against where it is, the most of the registers
+        assert!((moved(&before, &bits([1.0, 0.0, 0.0, 98.0, 0.5, 0.0, 0.0, 0.0])) - 0.02).abs() < 1e-6);
+        assert!((moved(&before, &bits([1.0, 0.0, 0.0, 98.0, -0.5, 0.0, 0.0, 0.0])) - 2.0).abs() < 1e-6);
+        assert_eq!(moved(&before, &before[..4]), f32::INFINITY);
+    }
 
     #[cfg(feature = "vulkan")]
     #[test]
