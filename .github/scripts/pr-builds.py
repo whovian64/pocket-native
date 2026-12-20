@@ -18,7 +18,7 @@ def affected_platforms(paths):
             selected |= PLATFORMS
         elif name in {".github/workflows/pr-builds.yml", ".github/scripts/pr-builds.py", ".github/scripts/test_pr_builds.py"}:
             selected |= PLATFORMS
-        elif name in {".github/scripts/build-test-apk.sh", ".github/scripts/android-compiler.py"}:
+        elif name in {".github/scripts/build-test-apk.sh", ".github/scripts/android-prebuilts.py"}:
             selected.add("android")
         elif name == ".github/scripts/package-appimage.sh":
             selected.add("linux")
@@ -31,13 +31,16 @@ def affected_platforms(paths):
             selected |= PLATFORMS
         elif name == "kit/Cargo.toml" or (name.startswith("kit/") and path.suffix == ".rs") or name in {"kit/build-release.sh", "assets/logo/colour.rgba"}:
             selected |= DESKTOP
+        elif name == "kit/build-panvk.sh" or (name.startswith("kit/panvk/") and path.suffix != ".md"):
+            # PanVK is built by build-release.sh and carried in both kits.
+            selected |= DESKTOP
         elif name == "kit/Containerfile.windows" or name == "assets/logo/pocket-native.ico":
             selected.add("windows")
-        elif name in {"assets/logo/pocket-native.png", "assets/logo/pocket-native-icon.png", "kit/build-appimage.sh"} or (name.startswith("kit/appimage/") and path.suffix != ".md"):
+        elif name == "assets/logo/pocket-native.png":
             selected.add("linux")
-        elif name.startswith("android/") and path.suffix in {".rs", ".toml"}:
+        elif name.startswith("android/") and path.suffix in {".rs", ".toml", ".java", ".xml", ".png"}:
             selected.add("android")
-        elif name.startswith("scripts/android/") and (path.suffix in {".sh", ".java", ".xml", ".png"} or path.name == "Containerfile"):
+        elif name.startswith("scripts/android/") and (path.suffix == ".sh" or path.name in {"Containerfile", "driver-licenses.txt"}):
             selected.add("android")
         elif name.startswith(("scripts/container/", "scripts/device/")) and (path.suffix == ".sh" or path.name == "Containerfile"):
             selected |= DESKTOP

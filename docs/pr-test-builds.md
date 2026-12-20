@@ -13,7 +13,7 @@ Only affected platforms are packaged:
 | --- | --- |
 | Shared Rust code, engine shaders, Cargo manifests/lockfile, compiler configuration, embedded frontend fonts/logo | All three |
 | Game profiles, overrides and shader lists bundled with the kit/APK | All three |
-| Desktop kit UI or embedded desktop logo | EXE and AppImage |
+| Desktop kit UI, embedded desktop logo or the PanVK build both kits carry | EXE and AppImage |
 | Windows scripts, resource icon or Windows build container | EXE |
 | Linux scripts, desktop metadata or AppImage PNG | AppImage |
 | Android Rust, Java, manifest, resources or APK packaging | APK |
@@ -37,10 +37,13 @@ installs beside the official app. Each run creates a temporary test key:
 updating a previous test APK may require uninstalling it, removing its app
 data. No release keys or other secrets are used.
 
-The APK reuses the LLVM compiler from the pinned official v0.6.6 APK,
-checking both that APK's digest and the embedded compiler's digest against
-`Builder.java`. It rebuilds the app, not LLVM. If the compiler changes,
-update the source release and digest in `.github/scripts/android-compiler.py`.
+The APK carries what the release APK does: besides the app, the LLVM
+compiler, Turnip and libadrenotools (its library and the hooks it loads).
+These are taken from the pinned official v0.7.1 APK rather than rebuilt,
+checking that APK's digest, the compiler's digest against `Builder.java`
+and Turnip's version against `Drivers.java`. It rebuilds the app, not LLVM
+or Mesa. Bump the release URL and digest in
+`.github/scripts/android-prebuilts.py` with each release.
 Java compilation and D8 use Java 17, matching the Android build container;
 the SDK's Build Tools 34 are not compatible with all newer javac metadata.
 

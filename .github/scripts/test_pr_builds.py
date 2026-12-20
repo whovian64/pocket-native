@@ -14,7 +14,7 @@ spec.loader.exec_module(builds)
 
 class BuildSelection(unittest.TestCase):
     def test_skip_non_inputs(self):
-        for path in ["README.md", "docs/settings.md", "engine/core/README.md", "kit/appimage/README.md", ".github/FUNDING.yml", ".github/settings.yml", ".github/workflows/ci.yml", "web/main.js", "assets/logo/source/pocket-native.svg", "tools/bake_logo.py", "kit/llvm/in-process.patch"]:
+        for path in ["README.md", "docs/settings.md", "engine/core/README.md", "kit/windows-icons.md", "kit/build-turnip.sh", "kit/build-llvm.sh", ".github/FUNDING.yml", ".github/settings.yml", ".github/workflows/ci.yml", "web/main.js", "assets/logo/source/pocket-native.svg", "tools/bake_logo.py", "kit/llvm/in-process.patch"]:
             with self.subTest(path=path):
                 self.assertEqual(builds.affected_platforms([path]), set())
 
@@ -37,16 +37,20 @@ class BuildSelection(unittest.TestCase):
             "assets/logo/pocket-native.ico": {"windows"},
             "kit/Containerfile.windows": {"windows"},
             "scripts/build.sh": {"linux"},
-            "kit/appimage/pocket-native-kit.desktop": {"linux"},
+            "kit/build-panvk.sh": {"windows", "linux"},
+            "kit/panvk/pocket-native.patch": {"windows", "linux"},
             "assets/logo/pocket-native.png": {"linux"},
             ".github/scripts/package-appimage.sh": {"linux"},
             "android/src/builder.rs": {"android"},
             "android/Cargo.toml": {"android"},
-            "scripts/android/java/io/github/pocketnative/Launcher.java": {"android"},
-            "scripts/android/AndroidManifest.xml": {"android"},
-            "scripts/android/res/mipmap-mdpi/ic_launcher.png": {"android"},
+            "android/app/java/io/github/pocketnative/Launcher.java": {"android"},
+            "android/app/java/io/github/pocketnative/Drivers.java": {"android"},
+            "android/app/AndroidManifest.xml": {"android"},
+            "android/app/res/mipmap-mdpi/ic_launcher.png": {"android"},
+            "scripts/android/inside.sh": {"android"},
+            "scripts/android/driver-licenses.txt": {"android"},
             ".github/scripts/build-test-apk.sh": {"android"},
-            ".github/scripts/android-compiler.py": {"android"},
+            ".github/scripts/android-prebuilts.py": {"android"},
         }
         for path, expected in cases.items():
             with self.subTest(path=path):
