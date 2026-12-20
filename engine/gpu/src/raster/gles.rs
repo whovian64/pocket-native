@@ -8296,6 +8296,27 @@ mod tests {
     }
 
     #[test]
+    fn scaled_rgb5a1_copy_matches_the_packed_tiles() {
+        let mut gles = match Gles::new() {
+            Ok(gles) => gles,
+            Err(error) => return eprintln!("no OpenGL ES here, skipped: {error}"),
+        };
+        gles.quarters = 8;
+        gles.set_quarters = 8;
+        // Mario Kart 7 copies a full 64x64 RGB5A1 drawing at 2x.
+        let mut memory = Flat(vec![0; 0x10000]);
+        for (i, word) in memory.0[0x1000..0x3000].chunks_exact_mut(2).enumerate() {
+            word.copy_from_slice(&(i as u16).wrapping_mul(7919).to_le_bytes());
+        }
+        let kind = Kind::Color(ColorFormat::Rgb5A1);
+        let source = gles.surface_rows(&mut memory, 0x1000, (64, 64), kind, true, None).unwrap();
+        gles.surfaces[source].drew((0, 64));
+        assert!(gles.texture_copy(&mut memory, 0x1000, 0x8000, 8192, (8192, 0), (8192, 0)).unwrap());
+        gles.flush(&mut memory).unwrap();
+        assert_eq!(memory.0[0x8000..0xa000], memory.0[0x1000..0x3000]);
+    }
+
+    #[test]
     fn scaled_color_copies_preserve_tile_columns() {
         let mut gles = match Gles::new() {
             Ok(gles) => gles,
