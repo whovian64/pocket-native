@@ -444,7 +444,11 @@ pub fn run(mut args: Vec<String>) {
     // the code mods and code cheats on put in the game's code, which a
     // library from before the engine could runs without, until it is built
     // again with them
-    let mut mods_note = pack_note;
+    // its library there and not one that loads: the interpreter alone runs a
+    // game at a few frames a second, which looked like a hang
+    let built = std::env::var_os("ZAKURO_RECOMPILED").is_some_and(|library| PathBuf::from(library).is_file());
+    let damaged = built && advanced.recompiled && !download_play && system.recompiled.is_none();
+    let mut mods_note = if damaged { Some("Build damaged. Rebuild this game.") } else { pack_note };
     match cheats.code_mods(&folders, title_id) {
         Ok(mut now) => {
             let built = system.recompiled.as_ref().and_then(|library| library.code_mods()).map_or(0, |(stamp, _)| stamp);
