@@ -2859,8 +2859,11 @@ public final class Launcher extends Activity {
             ZipEntry entry;
             while ((entry = zip.getNextEntry()) != null) {
                 String name = entry.getName().startsWith(prefix) ? entry.getName().substring(prefix.length()) : "";
+                // as the kit lays the folder out: the drivers in theirs, the scripts without .sh
                 String to = name.startsWith("titles/") ? name
-                        : name.startsWith("bin/aarch64/") || name.startsWith("scripts/device/") || name.equals("LICENSE") || name.equals("CREDITS.md") || name.equals("assets/fonts/OFL.txt") ? name.substring(name.lastIndexOf('/') + 1)
+                        : name.startsWith("bin/aarch64/") ? name.substring("bin/aarch64/".length())
+                        : name.matches("scripts/device/(run|migrate|power|3ds)\\.sh") ? name.substring("scripts/device/".length(), name.length() - ".sh".length())
+                        : name.equals("LICENSE") || name.equals("CREDITS.md") || name.equals("assets/fonts/OFL.txt") ? name.substring(name.lastIndexOf('/') + 1)
                         : "";
                 File file = new File(engine, to);
                 if (to.isEmpty() || entry.isDirectory() || !file.getCanonicalPath().startsWith(root)) {
