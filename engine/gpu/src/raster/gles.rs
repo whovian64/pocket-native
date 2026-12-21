@@ -572,6 +572,20 @@ fn store_rows<const BPP: usize>(data: &[u8], out: &mut [u8], width: u32, height:
     }
 }
 
+/// the rows of a depth surface as load_rows decodes colour, depth over
+/// stencil in one native word each.
+fn load_depth(sample: u32, load: (&[u8], &mut [u8], u32, u32, bool, (u32, u32))) {
+    let word = |depth: u32, stencil: u32| (depth << 8 | stencil).to_ne_bytes();
+    match sample {
+        2 => load_rows::<2>(load, |p| word(((u16::from_le_bytes(p) as u64 * 0xFF_FFFF + 0x7FFF) / 0xFFFF) as u32, 0)),
+        3 => load_rows::<3>(load, |p| word(u32::from_le_bytes([p[0], p[1], p[2], 0]), 0)),
+        _ => load_rows::<4>(load, |p| {
+            let packed = u32::from_le_bytes(p);
+            word(packed & 0xFF_FFFF, packed >> 24)
+        }),
+    }
+}
+
 /// store_rows the other way: the rows first..last of a surface's own
 /// layout decoded into a picture bottom up in RGBA8.
 fn load_rows<const BPP: usize>((bytes, staging, width, height, tiled, rows): (&[u8], &mut [u8], u32, u32, bool, (u32, u32)), decode: impl Fn([u8; BPP]) -> [u8; 4]) {
@@ -5846,7 +5860,6 @@ impl Gles {
             }
         }
         let pixels = (width * height) as usize;
-        let rows = || ranges.iter().flat_map(|&(from, to)| from..to);
         let part = |(from, to): (u32, u32)| ((height - to) as i32, (to - from) as i32, (height - to) as usize * width as usize * 4..(height - from) as usize * width as usize * 4);
         disturb();
         let gl = &self.gl;
@@ -5886,23 +5899,8 @@ impl Gles {
             }
             Kind::Depth(sample) => {
                 let mut staging = vec![0u8; pixels * 4];
-                for y in rows() {
-                    for x in 0..width {
-                        let at = morton_offset(x, y, width, sample) as usize;
-                        let (depth, stencil) = match sample {
-                            2 => {
-                                let d16 = u16::from_le_bytes([bytes[at], bytes[at + 1]]) as u64;
-                                (((d16 * 0xFF_FFFF + 0x7FFF) / 0xFFFF) as u32, 0)
-                            }
-                            3 => (u32::from_le_bytes([bytes[at], bytes[at + 1], bytes[at + 2], 0]), 0),
-                            _ => {
-                                let word = u32::from_le_bytes([bytes[at], bytes[at + 1], bytes[at + 2], bytes[at + 3]]);
-                                (word & 0xFF_FFFF, word >> 24)
-                            }
-                        };
-                        let out = (((height - 1 - y) * width + x) * 4) as usize;
-                        staging[out..out + 4].copy_from_slice(&(depth << 8 | stencil).to_ne_bytes());
-                    }
+                for &range in ranges {
+                    load_depth(sample, (bytes, &mut staging[..], width, height, true, range));
                 }
                 #[cfg(feature = "vulkan")]
                 if vulkan() {
@@ -7580,6 +7578,34 @@ mod tests {
                     _ => load_rows::<2>(load, |p| format.decode(&p)),
                 }
                 assert_eq!(got, want, "{width}x{height} tiled {tiled} {format:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn load_depth_decodes_as_pixel_by_pixel() {
+        for (width, height) in [(8, 8), (16, 24), (40, 16)] {
+            for sample in [2u32, 3, 4] {
+                let bytes: Vec<u8> = (0..width * height * sample).map(|i| (i.wrapping_mul(2_654_435_761) >> 9) as u8).collect();
+                let mut want = vec![0u8; (width * height * 4) as usize];
+                for y in 3..height {
+                    for x in 0..width {
+                        let at = morton_offset(x, y, width, sample) as usize;
+                        let (depth, stencil) = match sample {
+                            2 => (((u16::from_le_bytes([bytes[at], bytes[at + 1]]) as u64 * 0xFF_FFFF + 0x7FFF) / 0xFFFF) as u32, 0),
+                            3 => (u32::from_le_bytes([bytes[at], bytes[at + 1], bytes[at + 2], 0]), 0),
+                            _ => {
+                                let word = u32::from_le_bytes([bytes[at], bytes[at + 1], bytes[at + 2], bytes[at + 3]]);
+                                (word & 0xFF_FFFF, word >> 24)
+                            }
+                        };
+                        let out = (((height - 1 - y) * width + x) * 4) as usize;
+                        want[out..out + 4].copy_from_slice(&(depth << 8 | stencil).to_ne_bytes());
+                    }
+                }
+                let mut got = vec![0u8; want.len()];
+                load_depth(sample, (&bytes[..], &mut got[..], width, height, true, (3, height)));
+                assert_eq!(got, want, "{width}x{height} depth {sample}");
             }
         }
     }
