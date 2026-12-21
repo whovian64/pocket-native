@@ -62,8 +62,11 @@ pull requests:
   and the guides to restoring a Pokémon save and Emerald 3DS's map tiles ([#117](https://github.com/whovian64/pocket-native/pull/117), [#118](https://github.com/whovian64/pocket-native/pull/118))
 - **jacob-sl**: draws merged on Panfrost handhelds ([#151](https://github.com/whovian64/pocket-native/pull/151)),
   less memory used there ([#150](https://github.com/whovian64/pocket-native/pull/150)),
-  right eye skipping that lasts a whole session ([#153](https://github.com/whovian64/pocket-native/pull/153))
-  and Mario Kart 7's lens flare without reading back the whole depth buffer ([#154](https://github.com/whovian64/pocket-native/pull/154))
+  right eye skipping that lasts a whole session ([#153](https://github.com/whovian64/pocket-native/pull/153)),
+  Mario Kart 7's lens flare without reading back the whole depth buffer ([#154](https://github.com/whovian64/pocket-native/pull/154)),
+  copies and depth reads that stay small and on the GPU at 2x ([#165](https://github.com/whovian64/pocket-native/pull/165), [#166](https://github.com/whovian64/pocket-native/pull/166)),
+  screens found again after a cropped copy ([#167](https://github.com/whovian64/pocket-native/pull/167))
+  and no waiting on the GPU to drop shaders that aren't there ([#168](https://github.com/whovian64/pocket-native/pull/168))
 
 ## Menu font
 
