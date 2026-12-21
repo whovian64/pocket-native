@@ -4572,8 +4572,9 @@ impl Gles {
             column,
             target_column: offset % stride / bpp,
         };
+        let src_q = (self.surfaces[source].qx, self.surfaces[source].qy);
         let source = (self.surfaces[source].texture, height, row, offset / stride, lines);
-        self.run_transfer(&transfer, vec![source], target)?;
+        self.run_transfer(&transfer, vec![source], target, src_q)?;
         Ok(true)
     }
 
