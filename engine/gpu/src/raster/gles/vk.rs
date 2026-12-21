@@ -156,6 +156,101 @@ struct Recorder {
     recorded: u32,
 }
 
+const VK_SLAB_BYTES: usize = 2 << 20;
+const VK_RESIDENT_ARRAYS: usize = 64;
+
+struct VkResidentSlab {
+    buffer: Buffer,
+    filled: usize,
+}
+
+/// Resident slab cache for static vertex and index arrays in Vulkan,
+/// avoiding per-draw ring copies just as GLES's Resident does.
+struct VkResident {
+    buffers: rustc_hash::FxHashMap<(usize, usize), (vk::Buffer, usize, Arc<[u8]>, u64)>,
+    slabs: Vec<VkResidentSlab>,
+    bytes: usize,
+    draws: u64,
+    budget: usize,
+}
+
+impl VkResident {
+    fn new() -> Self {
+        Self {
+            buffers: Default::default(),
+            slabs: Vec::new(),
+            bytes: 0,
+            draws: 0,
+            budget: if programs::low_ram() { 32 << 20 } else { 64 << 20 },
+        }
+    }
+
+    fn get_or_upload(&mut self, device: &Device, recorder: &mut Recorder, array: &Arc<[u8]>) -> Result<(vk::Buffer, usize), String> {
+        let key = (Arc::as_ptr(array) as *const u8 as usize, array.len());
+        let draws = self.draws;
+        if let Some((buffer, at, _, used)) = self.buffers.get_mut(&key) {
+            *used = draws;
+            return Ok((*buffer, *at));
+        }
+        let len = array.len();
+        if len == 0 {
+            return Err("empty resident array".to_owned());
+        }
+        const ALIGN: usize = 64;
+        if let Some(slab) = self.slabs.last_mut() {
+            let at = slab.filled.next_multiple_of(ALIGN);
+            if at + len <= slab.buffer.size as usize {
+                unsafe { std::ptr::copy_nonoverlapping(array.as_ptr(), slab.buffer.mapped.add(at), len) };
+                slab.filled = at + len;
+                let handle = slab.buffer.buffer;
+                self.buffers.insert(key, (handle, at, array.clone(), draws));
+                return Ok((handle, at));
+            }
+        }
+        let size = len.max(VK_SLAB_BYTES).next_multiple_of(4096);
+        let mut newest = rustc_hash::FxHashMap::<vk::Buffer, u64>::default();
+        if self.bytes + size > self.budget || self.slabs.len() >= VK_RESIDENT_ARRAYS {
+            for &(buffer, _, _, used) in self.buffers.values() {
+                let entry = newest.entry(buffer).or_default();
+                *entry = (*entry).max(used);
+            }
+        }
+        while self.bytes + size > self.budget || self.slabs.len() >= VK_RESIDENT_ARRAYS {
+            let used = |slab: &VkResidentSlab| newest.get(&slab.buffer.buffer).copied().unwrap_or(0);
+            let Some(oldest) = (0..self.slabs.len()).filter(|&i| used(&self.slabs[i]) != draws).min_by_key(|&i| used(&self.slabs[i])) else { break };
+            let evicted = self.slabs.remove(oldest);
+            let handle = evicted.buffer.buffer;
+            self.buffers.retain(|_, (taken, ..)| *taken != handle);
+            self.bytes -= evicted.buffer.size as usize;
+            for binding in &mut recorder.cache.vertices {
+                if binding.is_some_and(|(buf, ..)| buf == handle) {
+                    *binding = None;
+                }
+            }
+            if recorder.cache.index.is_some_and(|(buf, _)| buf == handle) {
+                recorder.cache.index = None;
+            }
+            recorder.doomed.push_back((recorder.serial, Doomed::Buffer(evicted.buffer)));
+        }
+        let usage = vk::BufferUsageFlags::VERTEX_BUFFER | vk::BufferUsageFlags::INDEX_BUFFER;
+        let buffer = device.buffer(size as u64, usage)?;
+        unsafe { std::ptr::copy_nonoverlapping(array.as_ptr(), buffer.mapped, len) };
+        let handle = buffer.buffer;
+        self.slabs.push(VkResidentSlab { buffer, filled: len });
+        self.buffers.insert(key, (handle, 0, array.clone(), draws));
+        self.bytes += size;
+        Ok((handle, 0))
+    }
+
+    fn destroy(&mut self, device: &Device) {
+        self.buffers.clear();
+        self.bytes = 0;
+        for slab in self.slabs.drain(..) {
+            device.destroy_buffer(&slab.buffer);
+        }
+    }
+}
+
 #[derive(Default)]
 struct Cache {
     viewport: Option<[u32; 6]>,
@@ -338,6 +433,7 @@ pub(super) struct VkExec {
     modules: HashMap<u64, (vk::ShaderModule, u32)>,
     passes: HashMap<(Option<vk::Format>, Option<vk::Format>), vk::RenderPass>,
     /// the same passes starting with the colour or depth cleared
+    resident: VkResident,
     clearing: HashMap<(vk::RenderPass, [bool; 2], bool), vk::RenderPass>,
     /// draws into other targets than the open pass's, waiting for it to end,
     /// with the textures they draw into and those they sample by target
@@ -933,6 +1029,7 @@ impl VkExec {
             modules: HashMap::new(),
             passes: HashMap::new(),
             clearing: HashMap::new(),
+            resident: VkResident::new(),
             held: Vec::new(),
             held_targets: Vec::new(),
             held_sources: Vec::new(),
@@ -2286,6 +2383,7 @@ void main() {
         };
         let inputs = self.programs.get(job.program.0).ok_or("no such program")?.inputs;
         let inputs_buffer = self.inputs.buffer.buffer;
+        self.resident.draws += 1;
         let mut buffers = [inputs_buffer; 16];
         let mut offsets = [0u64; 16];
         let mut strides = [0u64; 16];
@@ -2343,12 +2441,28 @@ void main() {
                         };
                         slots.iter().enumerate().for_each(|(slot, attribute)| array(slot, base, attribute, &mut constants));
                     }
-                    Attributes::Resident { arrays: resident, slots, .. } => {
-                        let mut ats = Vec::with_capacity(resident.len());
-                        for bytes in resident {
-                            ats.push(self.inputs.push(device, &mut self.recorder, bytes, 16)?);
+                    Attributes::Resident { arrays: resident, slots, streamed } => {
+                        let cached = crate::fast_with(crate::speedup::MESHES);
+                        let mut sources = Vec::with_capacity(resident.len());
+                        for (index, bytes) in resident.iter().enumerate() {
+                            let is_streamed = index < 32 && (*streamed & (1u32 << index)) != 0;
+                            let source = if !is_streamed && (cached || bytes.len() > super::STREAMED_BYTES) {
+                                match self.resident.get_or_upload(device, &mut self.recorder, bytes) {
+                                    Ok(found) => found,
+                                    Err(_) => (self.inputs.buffer.buffer, self.inputs.push(device, &mut self.recorder, bytes, 16)?),
+                                }
+                            } else {
+                                (self.inputs.buffer.buffer, self.inputs.push(device, &mut self.recorder, bytes, 16)?)
+                            };
+                            sources.push(source);
                         }
-                        slots.iter().enumerate().for_each(|(slot, (index, attribute))| array(slot, ats[*index], attribute, &mut constants));
+                        slots.iter().enumerate().for_each(|(slot, (index, attribute))| {
+                            let (buf, at) = sources[*index];
+                            if slot < 16 && matches!(attribute, Attribute::Array { .. }) {
+                                buffers[slot] = buf;
+                            }
+                            array(slot, at, attribute, &mut constants);
+                        });
                     }
                     Attributes::Packed { bytes, stride } => {
                         let vertex_bytes = (*stride).max(1) * 16;
@@ -2388,10 +2502,27 @@ void main() {
                         }
                     }
                 }
-                let index_bytes: &[u8] = resident_indices.as_deref().unwrap_or(indices);
-                let wide = index_bytes.len() != *count as usize * 2;
-                let index_at = self.indices.push(device, &mut self.recorder, index_bytes, 4)?;
-                (Some(shading_at), Some((index_at, wide, *count as u32, *range)))
+                let use_resident_idx = crate::fast_with(crate::speedup::MESHES) || resident_indices.as_ref().is_some_and(|b| b.len() > super::STREAMED_BYTES);
+                let (index_buffer, index_at, wide) = match resident_indices {
+                    Some(bytes) if use_resident_idx => {
+                        let wide = bytes.len() != *count as usize * 2;
+                        let (buffer, at) = match self.resident.get_or_upload(device, &mut self.recorder, bytes) {
+                            Ok(found) => found,
+                            Err(_) => {
+                                let at = self.indices.push(device, &mut self.recorder, bytes, 4)?;
+                                (self.indices.buffer.buffer, at)
+                            }
+                        };
+                        (buffer, at, wide)
+                    }
+                    _ => {
+                        let index_bytes: &[u8] = resident_indices.as_deref().unwrap_or(indices);
+                        let wide = index_bytes.len() != *count as usize * 2;
+                        let index_at = self.indices.push(device, &mut self.recorder, index_bytes, 4)?;
+                        (self.indices.buffer.buffer, index_at, wide)
+                    }
+                };
+                (Some(shading_at), Some((index_buffer, index_at, wide, *count as u32, *range)))
             }
         };
         // a ring grown partway has this draw's arrays in two buffers: again, all in the new one
@@ -2630,10 +2761,10 @@ void main() {
                     };
                     device.device.cmd_draw(command, count, 1, vertex_offset as u32, 0);
                 }
-                Some((index_at, wide, count, range)) => {
-                    if cache.index != Some((self.indices.buffer.buffer, wide)) {
-                        device.device.cmd_bind_index_buffer(command, self.indices.buffer.buffer, 0, if wide { vk::IndexType::UINT32 } else { vk::IndexType::UINT16 });
-                        cache.index = Some((self.indices.buffer.buffer, wide));
+                Some((index_buffer, index_at, wide, count, range)) => {
+                    if cache.index != Some((index_buffer, wide)) {
+                        device.device.cmd_bind_index_buffer(command, index_buffer, 0, if wide { vk::IndexType::UINT32 } else { vk::IndexType::UINT16 });
+                        cache.index = Some((index_buffer, wide));
                     }
                     if let Some(set) = device.index_range {
                         unsafe { set(command, range.0, range.1) };
@@ -2681,6 +2812,7 @@ impl Drop for VkExec {
             for target in self.targets.drain() {
                 device.device.destroy_framebuffer(target.framebuffer, None);
             }
+            self.resident.destroy(&self.device);
             for (_, pass) in self.clearing.drain() {
                 device.device.destroy_render_pass(pass, None);
             }
@@ -2809,6 +2941,22 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn vk_resident_caches_and_evicts_slabs() {
+        let Ok(mut vk) = VkExec::new() else { return };
+        let a: Arc<[u8]> = Arc::from(vec![0x5Au8; 1024]);
+        let b: Arc<[u8]> = Arc::from(vec![0xA5u8; 2048]);
+        vk.resident.draws = 1;
+        let (buf1, at1) = vk.resident.get_or_upload(&vk.device, &mut vk.recorder, &a).unwrap();
+        let (buf2, at2) = vk.resident.get_or_upload(&vk.device, &mut vk.recorder, &b).unwrap();
+        assert_eq!(buf1, buf2, "small arrays pack into the same 2 MiB slab");
+        assert_eq!((at1, at2), (0, 1024));
+        vk.resident.draws = 2;
+        let (buf1_hit, at1_hit) = vk.resident.get_or_upload(&vk.device, &mut vk.recorder, &a).unwrap();
+        assert_eq!((buf1_hit, at1_hit), (buf1, at1));
+        assert_eq!(vk.resident.slabs.len(), 1);
     }
 
     const SIZE: i32 = 64;
