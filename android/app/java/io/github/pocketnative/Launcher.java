@@ -361,8 +361,19 @@ public final class Launcher extends Activity {
         }
         Collections.sort(found, (a, b) -> Long.compare(b.getUsableSpace(), a.getUsableSpace()));
         Collections.sort(own, (a, b) -> Long.compare(b.getUsableSpace(), a.getUsableSpace()));
+        // the storage picked for new games first in each, by default the roomiest
+        String chosen = prefs().getString("games_on", "");
+        java.util.Comparator<File> picked = (a, b) -> Boolean.compare(!chosen.equals(volumeOf(a)), !chosen.equals(volumeOf(b)));
+        found.sort(picked);
+        own.sort(picked);
         found.addAll(own);
         return found;
+    }
+
+    /** which storage a folder is on, as games_on names it. */
+    private String volumeOf(File dir) {
+        android.os.storage.StorageVolume volume = getSystemService(android.os.storage.StorageManager.class).getStorageVolume(dir);
+        return volume == null ? "" : volume.isPrimary() ? "primary" : String.valueOf(volume.getUuid());
     }
 
     /** a volume's PocketNative folder, made if it isn't there, or null where it can't be. */
@@ -3877,7 +3888,23 @@ public final class Launcher extends Activity {
 
     private void storage(LinearLayout page) {
         List<File> volumes = volumes();
-        page.addView(help(volumes.isEmpty() ? "There's no storage to put games on." : "New games go in " + volumes.get(0).getPath()));
+        List<String> keys = new ArrayList<>(), labels = new ArrayList<>();
+        for (android.os.storage.StorageVolume volume : getSystemService(android.os.storage.StorageManager.class).getStorageVolumes()) {
+            String key = volume.isPrimary() ? "primary" : String.valueOf(volume.getUuid());
+            for (File dir : volumes) {
+                if (key.equals(volumeOf(dir)) && !keys.contains(key)) {
+                    keys.add(key);
+                    labels.add(volume.isPrimary() ? "Internal storage" : volume.getDescription(this));
+                }
+            }
+        }
+        String copied = "Added games are copied there, so the files you added them from can be deleted.";
+        if (keys.size() > 1) {
+            page.addView(choice("Storage for new games", copied, labels.toArray(new String[0]), Math.max(0, keys.indexOf(volumeOf(volumes.get(0)))), true,
+                    which -> prefs().edit().putString("games_on", keys.get(which)).apply()));
+        } else {
+            page.addView(help(volumes.isEmpty() ? "There's no storage to put games on." : "New games go in " + volumes.get(0).getPath() + ". " + copied));
+        }
         page.addView(Environment.isExternalStorageManager()
                 ? button("Move games into the PocketNative folder", v -> {
                     if (gameProcess() != 0 || busyBuilding()) {
