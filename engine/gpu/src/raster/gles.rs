@@ -280,6 +280,8 @@ impl Surface {
             None => rows,
         });
         self.picture = None;
+        self.uniform_clear = None;
+        self.border_clear = None;
         self.version = next_version();
     }
 }
@@ -7351,28 +7353,20 @@ impl Gles {
                 && !depth_test && !depth_write && !stencil_test
                 && Self::covers_scissor_quad(draw, [left, bottom, right, top], flip);
             let sc_rect = [left, bottom, right, top];
+            let mut border_after = None;
             if opaque_overwrite {
                 overwrite_scissor = true;
                 let border = self.surfaces[color].border_clear.clone();
                 let already_uniform = self.surfaces[color].uniform_clear.is_some();
-                match border {
-                    Some((prev_sc, pixel)) if prev_sc.is_none_or(|p| p == sc_rect) => {
-                        if !already_uniform {
-                            self.clear(color, &pixel)?;
-                        }
-                        self.surfaces[color].uniform_clear = None;
-                        self.surfaces[color].border_clear = Some((Some(sc_rect), pixel));
+                if let Some((_, pixel)) = border.filter(|(prev_sc, _)| prev_sc.is_none_or(|p| p == sc_rect)) {
+                    if !already_uniform {
+                        self.clear(color, &pixel)?;
                     }
-                    _ => {
-                        self.surfaces[color].uniform_clear = None;
-                        self.surfaces[color].border_clear = None;
-                    }
+                    border_after = Some((Some(sc_rect), pixel));
                 }
-            } else {
-                self.surfaces[color].uniform_clear = None;
-                self.surfaces[color].border_clear = None;
             }
             self.surfaces[color].drew(rows);
+            self.surfaces[color].border_clear = border_after;
         }
         if let Some(depth) = depth {
             if depth_write || (stencil_test && writable) {
