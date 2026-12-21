@@ -6670,13 +6670,18 @@ impl Gles {
             return Ok(Some(texture));
         }
         // read in the background, asked for again by each draw until it is
-        if vulkan() {
-            return Ok(None);
-        }
         let Some(picture) = material.picture(4096) else { return Ok(None) };
         let texture = self.texture_name()?;
         let gl = self.gl;
         self.worker.post_keeping(move || {
+            #[cfg(feature = "vulkan")]
+            if vulkan() {
+                let parts: Vec<_> = picture.levels.iter().enumerate().map(|(index, level)| (index as u32, 0, level.width, level.height, level.offset)).collect();
+                if let Err(error) = vk(|vk| vk.storage(texture, glow::RGBA8, (picture.width, picture.height), parts.len() as u32, false, None).and_then(|_| vk.upload_levels(texture, &picture.texels, &parts))) {
+                    log::error!("Vulkan could not make a texture pack's picture, {error}");
+                }
+                return;
+            }
             disturb();
             // SAFETY: on the GL thread, the name is new and each level's
             // texels lie inside the picture's
