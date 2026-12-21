@@ -200,6 +200,9 @@ struct Surface {
     upright: Option<(glow::Texture, glow::Framebuffer)>,
     packed: Option<(glow::Texture, glow::Framebuffer)>,
     version: u64,
+    /// rows of its drawing went to another or under a fill, they go up from
+    /// memory before it is drawn again. shadow still says what memory held,
+    /// for a write back of the rest to see what the CPU wrote there since.
     stale: bool,
     /// the batch it was last drawn into or read in.
     used: u64,
@@ -4835,7 +4838,7 @@ impl Gles {
         let s = &self.surfaces[found];
         let first = (addr - s.addr) / row_bytes;
         let shown = s.shadow.get((first * row_bytes) as usize..((first + height) * row_bytes) as usize);
-        if s.dirty.is_none() && !shown.is_some_and(|shown| same(guest, shown, addr)) {
+        if s.dirty.is_none() && (s.stale || !shown.is_some_and(|shown| same(guest, shown, addr))) {
             return None;
         }
         Some(ScreenRef { addr: s.addr, size: (s.width, s.height), format, batch: s.screen_batch, rows: (first, height), columns: width })
@@ -5357,7 +5360,7 @@ impl Gles {
                         (surface.checked, surface.stale, surface.matched.0) = (true, false, now);
                         return Ok(index);
                     }
-                    let same = match memory.slice(addr, size as usize) {
+                    let same = !self.surfaces[index].stale && match memory.slice(addr, size as usize) {
                         Some(bytes) => same(bytes, &self.surfaces[index].shadow, addr),
                         None => {
                             let mut bytes = vec![0; size as usize];
@@ -5447,14 +5450,14 @@ impl Gles {
         if !others.is_empty() {
             self.write_back(memory, others)?;
         }
-        if memory.slice(addr, size as usize).is_some_and(|bytes| same(bytes, &self.surfaces[index].shadow, addr)) {
+        let stale = self.surfaces[index].stale;
+        if !stale && memory.slice(addr, size as usize).is_some_and(|bytes| same(bytes, &self.surfaces[index].shadow, addr)) {
             self.surfaces[index].checked = true;
-            self.surfaces[index].stale = false;
             return Ok(index);
         }
         let mut bytes = vec![0; size as usize];
         memory.read(addr, &mut bytes);
-        if bytes != self.surfaces[index].shadow {
+        if stale || bytes != self.surfaces[index].shadow {
             let ranges: Vec<(u32, u32)> = match self.surfaces[index].dirty {
                 Some((start, end)) => [(0, start), (end, self.surfaces[index].height)].into_iter().filter(|(from, to)| from < to).collect(),
                 None => vec![(0, self.surfaces[index].height)],
@@ -5634,17 +5637,7 @@ impl Gles {
             }
         });
         let o = &mut self.surfaces[other];
-        o.dirty = left;
-        o.checked = false;
-        o.stale = true;
-        // the rows that came over no longer match memory, the rest still say
-        // what it held, for a write back to see the CPU wrote there since,
-        // as Kid Icarus keeps its heap where a picture's last rows were drawn
-        let row = o.row_bytes() as usize;
-        if let Some(rows) = o.shadow.get_mut(gone_from as usize * row..gone_to as usize * row) {
-            rows.iter_mut().for_each(|byte| *byte = !*byte);
-        }
-        o.picture = None;
+        (o.dirty, o.checked, o.stale, o.picture) = (left, false, true, None);
         let s = &mut self.surfaces[index];
         s.dirty = Some(merged);
         s.picture = None;
@@ -5728,7 +5721,7 @@ impl Gles {
             }
         });
         let o = &mut self.surfaces[other];
-        (o.dirty, o.checked, o.stale, o.shadow, o.picture) = (left, false, true, Vec::new(), None);
+        (o.dirty, o.checked, o.stale, o.picture) = (left, false, true, None);
         let s = &mut self.surfaces[index];
         (s.dirty, s.picture, s.version) = (Some(merged), None, next_version());
         Ok(true)
@@ -5925,6 +5918,7 @@ impl Gles {
             surface.shadow.clear();
             surface.shadow.extend_from_slice(&bytes[offset..offset + size]);
             surface.dirty = None;
+            surface.stale = false;
             surface.checked = false;
             surface.picture = None;
         }
@@ -6001,7 +5995,7 @@ impl Gles {
             let took = self.fill_takes_rows(index, addr, end);
             if took && !gpu_only {
                 let s = &mut self.surfaces[index];
-                (s.stale, s.checked, s.shadow) = (true, false, Vec::new());
+                (s.stale, s.checked) = (true, false);
             }
             !took
         });
@@ -8752,6 +8746,52 @@ mod tests {
         gles.flush(&mut memory).unwrap();
         assert!(memory.0[target as usize..(target + half) as usize].iter().all(|&b| b == 0), "the fill");
         assert!(memory.0[(target + half) as usize..(target + 2 * half) as usize].chunks(4).all(|p| p == [1, 2, 3, 4]), "the drawing");
+    }
+
+    #[test]
+    fn a_drawing_s_rows_left_by_another_stay_out_of_what_the_cpu_loads_there() {
+        let mut gles = match Gles::new() {
+            Ok(gles) => gles,
+            Err(error) => {
+                eprintln!("no OpenGL ES here, skipped: {error}");
+                return;
+            }
+        };
+        // Dragon Quest VIII makes its 128x128 pictures where there is room,
+        // one where part of an old one was, and loads textures into the rest
+        let (old, side) = (0x10000u32, 128u32);
+        let (size, half) = (side * side * 4, side * side * 2);
+        let rgba8 = Kind::Color(ColorFormat::Rgba8);
+        for (kind, width, filled) in [(rgba8, side, true), (rgba8, side, false), (Kind::Color(ColorFormat::Rgba4), side * 2, false)] {
+            let mut memory = Flat(vec![0; 0x40000]);
+            let index = gles.surface_rows(&mut memory, old, (side, side), rgba8, true, None).unwrap();
+            gles.current().unwrap();
+            gles.clear(index, &[1, 2, 3, 4]).unwrap();
+            gles.surfaces[index].drew((0, side));
+            // the new one over the first half, cleared before or not
+            let new = old - half;
+            if filled {
+                gles.before_fill(&mut memory, new, size, 4).unwrap();
+                memory.0[new as usize..(new + size) as usize].fill(0);
+                crate::journal::note(new, size);
+            }
+            let other = gles.surface_rows(&mut memory, new, (width, side), kind, true, None).unwrap();
+            gles.surfaces[other].drew((0, side));
+            assert_eq!(gles.surfaces[index].dirty, Some((side / 2, side)), "{kind:?} filled {filled}");
+            let texture = (old + half) as usize..(old + size) as usize;
+            memory.0[texture.clone()].fill(0x55);
+            gles.sync(&mut memory, texture.start as u32, half).unwrap();
+            assert!(memory.0[texture].iter().all(|&byte| byte == 0x55), "{kind:?} filled {filled}, the old picture went over the texture");
+            // drawn again, the old one starts from memory
+            let again = gles.surface_rows(&mut memory, old, (side, side), rgba8, true, None).unwrap();
+            assert_eq!(again, index);
+            gles.surfaces[index].drew((0, side));
+            let expected = memory.0.clone();
+            gles.flush(&mut memory).unwrap();
+            assert!(memory.0[(old + half) as usize..] == expected[(old + half) as usize..], "{kind:?} filled {filled}, not what memory held");
+            let all: Vec<usize> = (0..gles.surfaces.len()).collect();
+            gles.let_go_of(&mut memory, &all).unwrap();
+        }
     }
 
     #[test]
