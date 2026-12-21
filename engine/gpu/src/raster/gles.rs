@@ -5847,10 +5847,7 @@ impl Gles {
         }
         let pixels = (width * height) as usize;
         let rows = || ranges.iter().flat_map(|&(from, to)| from..to);
-        let part = |staging: &[u8], (from, to): (u32, u32)| {
-            let (top, count) = ((height - to) as i32, (to - from) as i32);
-            (top, count, staging[(height - to) as usize * width as usize * 4..(height - from) as usize * width as usize * 4].to_vec())
-        };
+        let part = |(from, to): (u32, u32)| ((height - to) as i32, (to - from) as i32, (height - to) as usize * width as usize * 4..(height - from) as usize * width as usize * 4);
         disturb();
         let gl = &self.gl;
         match kind {
@@ -5869,8 +5866,9 @@ impl Gles {
                 #[cfg(feature = "vulkan")]
                 if vulkan() {
                     for &range in ranges {
-                        let (top, count, rows) = part(&staging, range);
-                        if let Err(error) = vk(|vk| vk.upload_to(texture, 0, 0, (0, top as u32, width, count as u32), &rows)) {
+                        let (top, count, rows) = part(range);
+                        let rows = &staging[rows];
+                        if let Err(error) = vk(|vk| vk.upload_to(texture, 0, 0, (0, top as u32, width, count as u32), rows)) {
                             log::error!("Vulkan could not upload a surface, {error}");
                         }
                     }
@@ -5880,8 +5878,9 @@ impl Gles {
                 unsafe {
                     gl.bind_texture(glow::TEXTURE_2D, Some(texture));
                     for &range in ranges {
-                        let (top, count, rows) = part(&staging, range);
-                        gl.tex_sub_image_2d(glow::TEXTURE_2D, 0, 0, top, width as i32, count, glow::RGBA, glow::UNSIGNED_BYTE, glow::PixelUnpackData::Slice(Some(&rows)));
+                        let (top, count, rows) = part(range);
+                        let rows = &staging[rows];
+                        gl.tex_sub_image_2d(glow::TEXTURE_2D, 0, 0, top, width as i32, count, glow::RGBA, glow::UNSIGNED_BYTE, glow::PixelUnpackData::Slice(Some(rows)));
                     }
                 }
             }
@@ -5908,8 +5907,9 @@ impl Gles {
                 #[cfg(feature = "vulkan")]
                 if vulkan() {
                     for &range in ranges {
-                        let (top, count, rows) = part(&staging, range);
-                        if let Err(error) = vk(|vk| vk.upload_depth(texture, top as u32, (width, count as u32), &rows)) {
+                        let (top, count, rows) = part(range);
+                        let rows = &staging[rows];
+                        if let Err(error) = vk(|vk| vk.upload_depth(texture, top as u32, (width, count as u32), rows)) {
                             log::error!("Vulkan could not upload a depth surface, {error}");
                         }
                     }
@@ -5928,7 +5928,8 @@ impl Gles {
                 unsafe {
                     gl.bind_texture(glow::TEXTURE_2D, Some(texture));
                     for range in ranges.iter().flat_map(apart) {
-                        let (top, count, rows) = part(&staging, range);
+                        let (top, count, rows) = part(range);
+                        let rows = &staging[rows];
                         gl.tex_sub_image_2d(
                             glow::TEXTURE_2D,
                             0,
@@ -5938,7 +5939,7 @@ impl Gles {
                             count,
                             glow::DEPTH_STENCIL,
                             glow::UNSIGNED_INT_24_8,
-                            glow::PixelUnpackData::Slice(Some(&rows)),
+                            glow::PixelUnpackData::Slice(Some(rows)),
                         );
                     }
                 }
