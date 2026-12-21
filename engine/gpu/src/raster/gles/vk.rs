@@ -1329,6 +1329,10 @@ impl VkExec {
     }
 
     pub(super) fn compute(&mut self, source: &str) -> Result<glow::Program, String> {
+        self.compute_with_fragment(source, painted(source))
+    }
+
+    fn compute_with_fragment(&mut self, source: &str, fragment: Option<String>) -> Result<glow::Program, String> {
         if self.compute_layout.is_none() {
             self.compute_layout = Some(self.device.compute_layout()?);
         }
@@ -1341,7 +1345,7 @@ impl VkExec {
                 return Err(error);
             }
         };
-        let paint = match painted(source).filter(|_| self.device.paints) {
+        let paint = match fragment.filter(|_| self.device.paints) {
             Some(fragment) => match self.paint(&fragment) {
                 Ok(paint) => Some(paint),
                 Err(error) => {
@@ -1373,12 +1377,40 @@ impl VkExec {
     /// the display transfer shader with what does not change within one
     /// filled in: working out formats and scales pixel by pixel took Mali
     /// four times as long as the copy.
-    fn made_for(&mut self, program: glow::Program, values: &[(&str, &[i32])]) -> Result<glow::Program, String> {
+    fn made_for(&mut self, area: [i32; 4], program: glow::Program, values: &[(&str, &[i32])]) -> Result<glow::Program, String> {
         let value = |name: &str| values.iter().find(|(known, _)| *known == name).map(|(_, value)| *value);
         if value("input_format").is_some() {
-            return self.transfer(values);
+            return self.transfer(area, values);
         }
         if value("levels_rg") != Some(&[255, 255]) || value("levels_ba") != Some(&[255, 255]) {
+            return Ok(program);
+        }
+        let [x, y, w, h] = area;
+        let opaque = value("opaque").and_then(|v| v.first().copied()).unwrap_or(0);
+        if self.device.paints && x == 0 && y == 0 && value("size") == Some(&[w, h][..]) {
+            let key = [0, 0, if opaque != 0 { -2 } else { -3 }, 0, 0];
+            if let Some(&program) = self.transfers.get(&key) {
+                return Ok(program);
+            }
+            let quantized = "    texel = floor(round(texel * 255.0) * (levels + 1.0) / 256.0) / levels;\n";
+            let source = COPY_COMPUTE_SOURCE.replace(quantized, "").replace("    vec4 levels = vec4(ivec4(levels_rg, levels_ba));\n", "");
+            let out_expr = if opaque != 0 { "vec4(texel.rgb, 1.0)" } else { "texel" };
+            let fragment = format!(r#"#version 310 es
+precision highp float;
+precision highp int;
+layout(location = 0) out vec4 painted;
+uniform int base;
+layout(binding = 2) uniform highp texture2D source;
+layout(binding = 4) uniform sampler nearest;
+void main() {{
+    ivec2 at = ivec2(gl_FragCoord.xy);
+    int max_y = textureSize(sampler2D(source, nearest), 0).y - 1;
+    vec4 texel = texelFetch(sampler2D(source, nearest), ivec2(at.x, clamp(base - at.y, 0, max_y)), 0);
+    painted = {out_expr};
+}}
+"#);
+            let program = self.compute_with_fragment(&source, Some(fragment))?;
+            self.transfers.insert(key, program);
             return Ok(program);
         }
         if let Some(&program) = self.transfers.get(&[0; 5]) {
@@ -1390,10 +1422,18 @@ impl VkExec {
         Ok(program)
     }
 
-    fn transfer(&mut self, values: &[(&str, &[i32])]) -> Result<glow::Program, String> {
+    fn transfer(&mut self, area: [i32; 4], values: &[(&str, &[i32])]) -> Result<glow::Program, String> {
         let value = |name: &str| values.iter().find(|(known, _)| *known == name).map_or(&[0, 0][..], |(_, value)| value);
         let (scale, [flip, input, output]) = (value("scale"), ["flip", "input_format", "output_format"].map(|name| value(name)[0]));
-        let key = [scale[0], scale[1], flip, input, output];
+        let [x, y, w, h] = area;
+        // Origin-aligned 1:1 transfer where the two row inversions cancel.
+        // Covers RGBA8/RGB8 inputs into RGBA8 (0), RGB8 (1), RGB565 (2), RGB5A1 (3), RGBA4 (4).
+        let direct = self.device.paints && x == 0 && y == 0
+            && scale == [1, 1] && matches!(input, 0 | 1) && (0..=4).contains(&output)
+            && matches!(flip, 0 | 1) && value("size") == [w, h]
+            && ["input_height", "source_height", "output_height"].iter().all(|k| value(k) == [h])
+            && ["source_row", "source_column", "target_row"].iter().all(|k| value(k) == [0]);
+        let key = [if direct { -1 } else { scale[0] }, scale[1], flip, input, output];
         if let Some(&program) = self.transfers.get(&key) {
             return Ok(program);
         }
@@ -1402,7 +1442,52 @@ impl VkExec {
         for (name, value) in [("flip", flip), ("input_format", input), ("output_format", output)] {
             source = source.replace(&format!("uniform int {name};"), &format!("const int {name} = {value};"));
         }
-        let program = self.compute(&source)?;
+        let program = if direct {
+            let mut fragment = String::from(r#"#version 310 es
+precision highp float;
+precision highp int;
+layout(location = 0) out vec4 painted;
+uniform int input_height;
+layout(binding = 2) uniform highp texture2D source;
+layout(binding = 4) uniform sampler nearest;
+void main() {
+    ivec2 pos = ivec2(gl_FragCoord.xy);
+"#);
+            if flip != 0 {
+                fragment.push_str("    pos.y = input_height - 1 - pos.y;\n");
+            }
+            fragment.push_str("    vec4 t = texelFetch(sampler2D(source, nearest), pos, 0);\n");
+            match output {
+                0 if input == 1 => fragment.push_str("    painted = vec4(t.rgb, 1.0);\n"),
+                0 => fragment.push_str("    painted = t;\n"),
+                1 => fragment.push_str("    painted = vec4(t.rgb, 1.0);\n"),
+                2 => fragment.push_str(
+                    "    uvec3 c = uvec3(round(t.rgb * 255.0));\n                     uvec3 q = uvec3(c.r >> 3u, c.g >> 2u, c.b >> 3u);\n                     uvec3 e = uvec3((q.r << 3u) | (q.r >> 2u), (q.g << 2u) | (q.g >> 4u), (q.b << 3u) | (q.b >> 2u));\n                     painted = vec4(vec3(e) / 255.0, 1.0);\n"
+                ),
+                3 if input == 1 => fragment.push_str(
+                    "    uvec3 c = uvec3(round(t.rgb * 255.0));\n                     uvec3 q = c >> 3u;\n                     uvec3 e = (q << 3u) | (q >> 2u);\n                     painted = vec4(vec3(e) / 255.0, 1.0);\n"
+                ),
+                3 => fragment.push_str(
+                    "    uvec4 c = uvec4(round(t * 255.0));\n                     uvec3 q = c.rgb >> 3u;\n                     uvec3 e = (q << 3u) | (q >> 2u);\n                     painted = vec4(vec3(e) / 255.0, c.a >= 128u ? 1.0 : 0.0);\n"
+                ),
+                _ if input == 1 => fragment.push_str(
+                    "    uvec3 c = uvec3(round(t.rgb * 255.0));\n                     painted = vec4(vec3((c >> 4u) * 17u) / 255.0, 1.0);\n"
+                ),
+                _ => fragment.push_str(
+                    "    uvec4 c = uvec4(round(t * 255.0));\n                     painted = vec4((c >> 4u) * 17u) / 255.0;\n"
+                ),
+            }
+            fragment.push_str("}\n");
+            let program = self.compute_with_fragment(&source, Some(fragment))?;
+            if self.computes.get(program.0).unwrap().paint.is_none() {
+                let fallback = self.transfer([-1, 0, w, h], values)?;
+                self.transfers.insert(key, fallback);
+                return Ok(fallback);
+            }
+            program
+        } else {
+            self.compute(&source)?
+        };
         self.transfers.insert(key, program);
         Ok(program)
     }
@@ -1415,7 +1500,7 @@ impl VkExec {
             self.flush_clears(|pending| pending == texture.0);
         }
         self.recorder.end_pass(&self.device);
-        let program = self.made_for(program, values)?;
+        let program = self.made_for(area, program, values)?;
         if self.computes.get(program.0).ok_or("no such compute shader")?.paint.is_some() {
             let compute = self.computes.get(program.0).unwrap();
             let layout = self.compute_layout.as_ref().ok_or("no compute layout")?;
@@ -2674,6 +2759,56 @@ mod tests {
         assert!(vk.images.get(tex.0).unwrap().has_storage, "ensure_storage must upgrade image");
         let (got, _) = vk.picture(tex).unwrap();
         assert_eq!(&got[..4], &[10, 20, 30, 255], "ensure_storage must preserve contents");
+    }
+
+    #[test]
+    fn direct_transfer_matches_general_all_formats_and_flips() {
+        let Ok(mut vk) = VkExec::new() else { return };
+        if !vk.device.paints { return; }
+        let (w, h) = (32u32, 24u32);
+        let src = vk.texture(vk::Format::R8G8B8A8_UNORM, (w, h)).unwrap();
+        let dst_dir = vk.texture(vk::Format::R8G8B8A8_UNORM, (w, h)).unwrap();
+        let dst_ref = vk.texture(vk::Format::R8G8B8A8_UNORM, (w, h)).unwrap();
+        let mut pixels = vec![0u8; (w * h * 4) as usize];
+        for y in 0..h {
+            for x in 0..w {
+                let i = ((y * w + x) * 4) as usize;
+                pixels[i] = ((x * 7 + y * 13) & 0xFF) as u8;
+                pixels[i + 1] = ((x * 11 + y * 5 + 37) & 0xFF) as u8;
+                pixels[i + 2] = ((x * 3 + y * 19 + 91) & 0xFF) as u8;
+                pixels[i + 3] = ((x * 17 + y * 23) & 0xFF) as u8;
+            }
+        }
+        vk.upload(src, &pixels).unwrap();
+        let dummy = vk.compute(super::sources::TRANSFER_SOURCE).unwrap();
+        for input in [0i32, 1] {
+            for output in 0i32..=4 {
+                for flip in [0i32, 1] {
+                    let vals: &[(&str, &[i32])] = &[
+                        ("size", &[w as i32, h as i32]),
+                        ("scale", &[1, 1]),
+                        ("flip", &[flip]),
+                        ("input_format", &[input]),
+                        ("output_format", &[output]),
+                        ("input_height", &[h as i32]),
+                        ("source_height", &[h as i32]),
+                        ("output_height", &[h as i32]),
+                        ("source_row", &[0]),
+                        ("source_column", &[0]),
+                        ("target_row", &[0]),
+                    ];
+                    vk.dispatch(dummy, [src, dst_dir], vals, (w.div_ceil(8), h.div_ceil(8)), [0, 0, w as i32, h as i32]).unwrap();
+                    let ref_prog = vk.transfer([-1, 0, w as i32, h as i32], vals).unwrap();
+                    let compute = vk.computes.get(ref_prog.0).unwrap();
+                    let layout = vk.compute_layout.as_ref().unwrap();
+                    let (paint, (_, pass)) = (compute.paint.as_ref().unwrap(), vk.painter.unwrap());
+                    VkExec::draw_copy(&vk.device, &mut vk.recorder, &mut vk.images, (paint, pass, layout.pipeline, vk.nearest), [src, dst_ref], vals, [0, 0, w as i32, h as i32]).unwrap();
+                    let (got, _) = vk.picture(dst_dir).unwrap();
+                    let (want, _) = vk.picture(dst_ref).unwrap();
+                    assert_eq!(got, want, "direct_fragment mismatch for input={input} output={output} flip={flip}");
+                }
+            }
+        }
     }
 
     const SIZE: i32 = 64;
