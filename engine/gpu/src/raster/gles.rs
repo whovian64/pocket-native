@@ -941,15 +941,29 @@ impl Resident {
 /// has sent them on rather than freed there: glibc frees a buffer made on
 /// another thread through its arena's lock, and the two threads spent about
 /// a fifth of their time making and freeing them.
-struct Pool<T>(std::sync::Mutex<Vec<Vec<T>>>);
+struct Pool<T: 'static>(std::sync::Mutex<Vec<Vec<T>>>, &'static std::thread::LocalKey<std::cell::RefCell<Vec<Vec<T>>>>);
+
+type Stash<T> = std::cell::RefCell<Vec<Vec<T>>>;
 
 impl<T> Pool<T> {
-    const fn new() -> Self {
-        Pool(std::sync::Mutex::new(Vec::new()))
+    const fn new(held: &'static std::thread::LocalKey<Stash<T>>) -> Self {
+        Pool(std::sync::Mutex::new(Vec::new()), held)
     }
 
+    /// a few at a time, each lock moving the pool between the two threads
     fn take(&self, capacity: usize) -> Vec<T> {
-        let mut buffer = self.0.lock().unwrap().pop().unwrap_or_default();
+        let mut buffer = self
+            .1
+            .with_borrow_mut(|held| {
+                held.pop().or_else(|| {
+                    let mut pool = self.0.lock().unwrap();
+                    let from = pool.len().saturating_sub(8);
+                    held.extend(pool.drain(from..));
+                    drop(pool);
+                    held.pop()
+                })
+            })
+            .unwrap_or_default();
         buffer.reserve(capacity);
         buffer
     }
@@ -960,16 +974,41 @@ impl<T> Pool<T> {
             return;
         }
         buffer.clear();
+        self.1.with_borrow_mut(|held| {
+            held.push(buffer);
+            if held.len() >= 16 {
+                self.put(held);
+            }
+        });
+    }
+
+    fn put(&self, held: &mut Vec<Vec<T>>) {
         let mut pool = self.0.lock().unwrap();
-        if pool.len() < 64 {
-            pool.push(buffer);
-        }
+        let room = 64usize.saturating_sub(pool.len());
+        pool.extend(held.drain(..).take(room));
+    }
+
+    fn put_held(&self) {
+        self.1.with_borrow_mut(|held| {
+            if !held.is_empty() {
+                self.put(held);
+            }
+        });
     }
 }
 
 /// word buffers both threads read, handed back as Pool's are by whichever
 /// lets go of one last.
 struct Shared(std::sync::Mutex<Vec<Arc<[u32]>>>);
+
+thread_local! {
+    static SHARED_HELD: std::cell::RefCell<Vec<Arc<[u32]>>> = const { std::cell::RefCell::new(Vec::new()) };
+    static WORDS_HELD: Stash<u32> = const { std::cell::RefCell::new(Vec::new()) };
+    static BYTES_HELD: Stash<u8> = const { std::cell::RefCell::new(Vec::new()) };
+    static ARRAYS_HELD: Stash<Arc<[u8]>> = const { std::cell::RefCell::new(Vec::new()) };
+    static SLOTS_HELD: Stash<(usize, Attribute)> = const { std::cell::RefCell::new(Vec::new()) };
+    static DRAWN_HELD: Stash<Held> = const { std::cell::RefCell::new(Vec::new()) };
+}
 
 impl Shared {
     fn copy(&self, words: &[u32]) -> Arc<[u32]> {
@@ -988,19 +1027,40 @@ impl Shared {
 
     fn give(&self, mut words: Arc<[u32]>) {
         if Arc::get_mut(&mut words).is_some() {
-            let mut pool = self.0.lock().unwrap();
-            if pool.len() < 64 {
-                pool.push(words);
-            }
+            SHARED_HELD.with_borrow_mut(|held| {
+                held.push(words);
+                if held.len() >= 16 {
+                    self.put(held);
+                }
+            });
         }
+    }
+
+    fn put(&self, held: &mut Vec<Arc<[u32]>>) {
+        let mut pool = self.0.lock().unwrap();
+        let room = 64usize.saturating_sub(pool.len());
+        pool.extend(held.drain(..).take(room));
     }
 }
 
+/// what this thread was handed back goes to the pools.
+fn put_held() {
+    SHARED_HELD.with_borrow_mut(|held| {
+        if !held.is_empty() {
+            SHARED.put(held);
+        }
+    });
+    WORDS.put_held();
+    BYTES.put_held();
+    ARRAYS.put_held();
+    SLOTS.put_held();
+}
+
 static SHARED: Shared = Shared(std::sync::Mutex::new(Vec::new()));
-static WORDS: Pool<u32> = Pool::new();
-static BYTES: Pool<u8> = Pool::new();
-static ARRAYS: Pool<Arc<[u8]>> = Pool::new();
-static SLOTS: Pool<(usize, Attribute)> = Pool::new();
+static WORDS: Pool<u32> = Pool::new(&WORDS_HELD);
+static BYTES: Pool<u8> = Pool::new(&BYTES_HELD);
+static ARRAYS: Pool<Arc<[u8]>> = Pool::new(&ARRAYS_HELD);
+static SLOTS: Pool<(usize, Attribute)> = Pool::new(&SLOTS_HELD);
 
 enum Submit {
     Triangles { viewport: [i32; 4], vertices: Vec<u8>, count: i32 },
@@ -2582,7 +2642,7 @@ enum Held {
 }
 
 /// the lists of draws sent over, handed back empty to be filled again.
-static DRAWN: Pool<Held> = Pool::new();
+static DRAWN: Pool<Held> = Pool::new(&DRAWN_HELD);
 
 /// whether a draw can go in with the one before as one: alike in all but
 /// their meshes, whose arrays are read the same way. Mario Kart 7 draws
@@ -2909,6 +2969,7 @@ impl Worker {
                         Held::Job(job) => job(),
                     });
                     DRAWN.give(draws);
+                    put_held();
                 }),
             ))
             .expect("the GL thread stopped");
