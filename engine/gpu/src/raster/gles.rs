@@ -4249,8 +4249,9 @@ impl Gles {
         if size == 0 {
             return Ok(false);
         }
-        // above the console's resolution these stay with the CPU for now
-        if self.scaled() {
+        // At integer scales a tile boundary maps exactly to a boundary
+        // in the drawing. Keep fractional copies on the previous path.
+        if !self.quarters.is_multiple_of(4) {
             return Ok(self.texture_copy_depth_tiles(memory, input, output, size, input_lines, output_lines)? || self.texture_copy_linear(memory, input, output, size, input_lines, output_lines)?);
         }
         let Some((addr, width, column, copy, output_width, format)) = self.surfaces.iter().find_map(|s| {
@@ -4289,12 +4290,17 @@ impl Gles {
                 (bytes, skip) if bytes == line && skip.is_multiple_of(tile) => (bytes + skip) / bpp / 8,
                 _ => return None,
             };
+            // The scaled path needs the whole rectangle in this drawing.
+            // Include the input gaps when checking its last row.
+            if self.scaled() && (size / line > (s.height - row) / 8 || output_width != line / bpp / 8) {
+                return None;
+            }
             Some((s.addr + row / 8 * tile_row, s.width, column, (line / bpp / 8, size / line * 8), output_width, format))
         }) else {
             if self.texture_copy_depth_tiles(memory, input, output, size, input_lines, output_lines)? || self.texture_copy_linear(memory, input, output, size, input_lines, output_lines)? {
                 return Ok(true);
             }
-            return Ok(self.copy_into_drawing(memory, input, output, size, input_lines, output_lines));
+            return Ok(!self.scaled() && self.copy_into_drawing(memory, input, output, size, input_lines, output_lines));
         };
         let transfer = Transfer {
             input: addr,
@@ -4403,7 +4409,7 @@ impl Gles {
     /// not the whole buffer.
     fn texture_copy_depth_tiles<M: GpuMemory>(&mut self, memory: &mut M, input: u32, output: u32, size: u32, input_lines: (u32, u32), output_lines: (u32, u32)) -> Result<bool, String> {
         let contiguous = |lines: (u32, u32)| lines.0 == 0 || lines.1 == 0;
-        if vulkan() || size == 0 || size > 4096 || !contiguous(input_lines) || !contiguous(output_lines) || self.surfaces.iter().any(|s| s.dirty_overlaps(output, size)) {
+        if size == 0 || size > 4096 || !contiguous(input_lines) || !contiguous(output_lines) || self.surfaces.iter().any(|s| s.dirty_overlaps(output, size)) {
             return Ok(false);
         }
         let Some((index, sample, tile, tiles, col, row)) = self.surfaces.iter().enumerate().find_map(|(index, s)| {
@@ -4437,9 +4443,16 @@ impl Gles {
         self.current()?;
         let (width, gl_y) = (tiles * 8, self.surfaces[index].height - (row + 8));
         // SAFETY: on the GL thread
-        let native = if self.scaled() { Some(unsafe { self.through_native(index, false, &[(0, self.surfaces[index].height)])? }.0) } else { None };
-        let mut data = vec![0u8; (width * 8 * 4) as usize];
-        self.read_depth(index, native, (col as i32, gl_y as i32, width as i32, 8), &mut data)?;
+        let native = if self.scaled() { Some(unsafe { self.through_native(index, false, &[(gl_y, 8)])? }.0) } else { None };
+        let data = match () {
+            #[cfg(feature = "vulkan")]
+            () if vulkan() => vk(|vk| vk.read_depth_rect(native.unwrap_or(self.surfaces[index].texture), (col, gl_y, width, 8)))?,
+            () => {
+                let mut data = vec![0u8; (width * 8 * 4) as usize];
+                self.read_depth(index, native, (col as i32, gl_y as i32, width as i32, 8), &mut data)?;
+                data
+            }
+        };
         let mut bytes = vec![0u8; size as usize];
         for t in 0..tiles {
             for y in 0..8 {
@@ -5098,6 +5111,9 @@ impl Gles {
                 programs.push(program);
             }
         }
+        if programs.is_empty() {
+            return;
+        }
         self.fragment = None;
         self.stamped = None;
         log::info!("let go of {} programs, keeping {} at most for this driver", programs.len(), self.program_cap);
@@ -5105,8 +5121,11 @@ impl Gles {
         self.worker.post_keeping(move || {
             programs.into_iter().for_each(|program| delete_program(&gl, program));
             if programs::low_ram() {
-                // SAFETY: on the GL thread, the driver taking their memory back
-                unsafe { gl.finish() };
+                // Vulkan pipelines retire with the recorder serial.
+                if !vulkan() {
+                    // SAFETY: on the GL thread, the driver taking their memory back
+                    unsafe { gl.finish() };
+                }
                 programs::trim_heap();
             }
         });
@@ -8557,6 +8576,59 @@ mod tests {
     }
 
     #[test]
+    fn program_cap_keeps_the_stamp_if_every_program_is_current() {
+        let mut gles = match Gles::new() {
+            Ok(gles) => gles,
+            Err(error) => return eprintln!("no OpenGL ES here, skipped: {error}"),
+        };
+        let kept = ([0; FRAGMENT_CONSTANTS], false, Vec::new(), 1);
+        let other = ([0; FRAGMENT_CONSTANTS], false, Vec::new(), 2);
+        let program = glow::NativeProgram(std::num::NonZeroU32::new(1).unwrap());
+        // No GL calls are needed for entries used in this flush.
+        let saved = std::mem::take(&mut gles.programs);
+        gles.programs.insert(kept.clone(), program);
+        gles.programs.insert(other, program);
+        gles.program_used.insert(program, gles.flushes);
+        gles.stamped = Some((program, 42));
+        gles.program_cap = 1;
+        gles.cap_programs(&kept);
+        let count = gles.programs.len();
+        gles.programs = saved;
+        assert_eq!(count, 2);
+        assert_eq!(gles.stamped, Some((program, 42)));
+    }
+
+    #[test]
+    fn a_scaled_depth_probe_preserves_the_tile_and_the_drawing() {
+        let mut gles = match Gles::new() {
+            Ok(gles) => gles,
+            Err(error) => return eprintln!("no OpenGL ES here, skipped: {error}"),
+        };
+        gles.quarters = 8;
+        gles.set_quarters = 8;
+        // Mario Kart 7, a 256-byte probe at offset 0x7d00 in a 256x416 drawing.
+        let mut memory = Flat(vec![0; 0x81000]);
+        let mut expected = [0u8; 256];
+        for (i, word) in expected.chunks_exact_mut(4).enumerate() {
+            word.copy_from_slice(&(i as u32).wrapping_mul(0x03050709).to_le_bytes());
+        }
+        memory.0[0x8d00..0x8e00].copy_from_slice(&expected);
+        let index = gles.surface_rows(&mut memory, 0x1000, (256, 416), Kind::Depth(4), true, None).unwrap();
+        gles.surfaces[index].drew((16, 416));
+        assert!(gles.texture_copy(&mut memory, 0x8d00, 0x80000, 256, (256, 0), (256, 0)).unwrap());
+        assert!(gles.surfaces[index].dirty.is_some());
+        // Compare with the renderer's full writeback of the same drawing.
+        // A depth upload and scale round-trip can change low depth bits.
+        memory.0[0x8d00..0x8e00].fill(0);
+        gles.surfaces[index].shadow.fill(0);
+        gles.write_back(&mut memory, vec![index]).unwrap();
+        assert_eq!(memory.0[0x80000..0x80100], memory.0[0x8d00..0x8e00]);
+        for i in (3..256).step_by(4) {
+            assert_eq!(memory.0[0x80000 + i], expected[i]);
+        }
+    }
+
+    #[test]
     fn a_texture_copy_of_a_drawing_stays_on_the_gpu_and_copies_it_exactly() {
         let mut gles = match Gles::new() {
             Ok(gles) => gles,
@@ -8565,6 +8637,45 @@ mod tests {
                 return;
             }
         };
+        check_color_copy(&mut gles);
+    }
+
+    #[test]
+    fn scaled_rgb5a1_copy_matches_the_packed_tiles() {
+        let mut gles = match Gles::new() {
+            Ok(gles) => gles,
+            Err(error) => return eprintln!("no OpenGL ES here, skipped: {error}"),
+        };
+        gles.quarters = 8;
+        gles.set_quarters = 8;
+        // Mario Kart 7 copies a full 64x64 RGB5A1 drawing at 2x.
+        let mut memory = Flat(vec![0; 0x10000]);
+        for (i, word) in memory.0[0x1000..0x3000].chunks_exact_mut(2).enumerate() {
+            word.copy_from_slice(&(i as u16).wrapping_mul(7919).to_le_bytes());
+        }
+        let kind = Kind::Color(ColorFormat::Rgb5A1);
+        let source = gles.surface_rows(&mut memory, 0x1000, (64, 64), kind, true, None).unwrap();
+        gles.surfaces[source].drew((0, 64));
+        assert!(gles.texture_copy(&mut memory, 0x1000, 0x8000, 8192, (8192, 0), (8192, 0)).unwrap());
+        gles.flush(&mut memory).unwrap();
+        assert_eq!(memory.0[0x8000..0xa000], memory.0[0x1000..0x3000]);
+    }
+
+    #[test]
+    fn scaled_color_copies_preserve_tile_columns() {
+        let mut gles = match Gles::new() {
+            Ok(gles) => gles,
+            Err(error) => {
+                eprintln!("no OpenGL ES here, skipped: {error}");
+                return;
+            }
+        };
+        gles.quarters = 8;
+        gles.set_quarters = 8;
+        check_color_copy(&mut gles);
+    }
+
+    fn check_color_copy(gles: &mut Gles) {
         let (source, target, width, height) = (0x1000u32, 0x8000u32, 32u32, 32u32);
         for format in [ColorFormat::Rgba8, ColorFormat::Rgb565] {
             let size = width * height * format.bytes_per_pixel() as u32;
@@ -8601,6 +8712,14 @@ mod tests {
                 assert!(gles.texture_copy(&mut memory, start, target, size, (line, skip), (line, 0)).unwrap(), "{format:?} {first_tile} {tiles}");
                 gles.flush(&mut memory).unwrap();
                 assert_eq!(&memory.0[target as usize..(target + size) as usize], &expected[..], "{format:?} {first_tile} {tiles}");
+            }
+            if gles.scaled() {
+                let index = gles.surfaces.iter().position(|s| s.addr == source && s.kind == Kind::Color(format)).unwrap();
+                gles.surfaces[index].drew((0, height));
+                let lines = (tile, tile_rows - tile);
+                assert!(!gles.texture_copy(&mut memory, source + 3 * tile_rows, target, tile * 2, lines, (0, 0)).unwrap());
+                assert!(!gles.texture_copy(&mut memory, source, target, tile * 2, lines, lines).unwrap());
+                continue;
             }
             // into the same layout, gaps and all, as its battles save the
             // picture: the columns between the lines keep what was there

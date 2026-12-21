@@ -895,20 +895,53 @@ impl Gpu {
         // else go on, the title may be waiting for what they bring. a
         // transfer reaches a screen when it overlaps a buffer the screen was
         // given, some titles starting it a few rows before the buffer
-        let output_bytes = match (flags >> 12) & 7 {
-            0 => 4,
-            1 => 3,
-            _ => 2,
+        let input_width = input_dimensions & 0xFFFF;
+        let input_height = input_dimensions >> 16;
+
+        // flag layout, from the transfer engine's register,
+        //   bit 0      flip the input vertically
+        //   bit 1      linear to tiled, tiled to linear without it
+        //   bit 2      crop the input's lines to the output's width
+        //   bit 3      raw copy, no format conversion
+        //   bit 5      keep the layout, tiled or linear on both sides
+        //   bits 8-10  input color format
+        //   bits 12-14 output color format
+        //   bits 24-25 downscale
+        let flip_vertically = flags & 1 != 0;
+        let input_linear = flags & (1 << 1) != 0;
+        let output_tiled = input_linear != (flags & (1 << 5) != 0);
+        let input_format = ColorFormat::from_raw((flags >> 8) & 7);
+        let output_format = ColorFormat::from_raw((flags >> 12) & 7);
+        let downscale = (flags >> 24) & 3;
+
+        let input_bpp = input_format.bytes_per_pixel();
+        let output_bpp = output_format.bytes_per_pixel();
+
+        let (scale_x, scale_y) = match downscale {
+            1 => (2u32, 1u32),
+            2 => (2, 2),
+            _ => (1, 1),
         };
-        // in pixels before a downscale, which halves one side or both
-        let halved = match (flags >> 24) & 3 {
-            1 => 1,
-            2 => 2,
-            _ => 0,
+        // the output's size counts input pixels, a downscale shrinks it
+        let output_width = (output_dimensions & 0xFFFF) / scale_x;
+        let output_height = (output_dimensions >> 16) / scale_y;
+
+        let copy_width = output_width.min(input_width / scale_x);
+        let copy_height = output_height.min(input_height / scale_y);
+
+        // flipped and cropped, the console starts the output as many bytes
+        // later as the lines cropped off take, all but the last one. titles
+        // count on it, Tales of the Abyss hands it its framebuffers that much
+        // earlier
+        let skew = if flip_vertically && flags & (1 << 2) != 0 {
+            input_width.saturating_sub(output_dimensions & 0xFFFF) * output_height.saturating_sub(1) * output_bpp as u32
+        } else {
+            0
         };
-        let output_bytes = ((output_dimensions & 0xFFFF) * (output_dimensions >> 16)).wrapping_mul(output_bytes) >> halved;
-        let written = (output_paddr, output_paddr.wrapping_add(output_bytes));
-        let reached = self.on_screen(memory, output_paddr, output_bytes);
+        let destination = output_paddr.wrapping_add(skew);
+        let output_bytes = output_width.saturating_mul(output_height).saturating_mul(output_bpp as u32);
+        let written = (destination, destination.wrapping_add(output_bytes));
+        let reached = self.on_screen(memory, destination, output_bytes);
         // a picture copied to the right eye's own buffer, which the panels
         // never show, as Planet Robobot sends each one to both eyes
         let right_only = fast() && self.skip_right_eye && self.right_eye_known() && matches!(reached, Some((0, buffer)) if self.right_buffers.contains(&buffer));
@@ -990,7 +1023,7 @@ impl Gpu {
                 self.bottom_skipped += 1;
             } else {
                 let input_end = input.saturating_add((input_dimensions & 0xFFFF) * (input_dimensions >> 16) * 4);
-                (self.bottom_skipped, self.bottom_shown, self.bottom_from) = (0, Some(output_paddr), Some((input, input_end)));
+                (self.bottom_skipped, self.bottom_shown, self.bottom_from) = (0, Some(destination), Some((input, input_end)));
                 self.bottom_pictures += 1;
             }
         }
@@ -1009,50 +1042,7 @@ impl Gpu {
         }
         self.pictures += 1;
         self.written(written, shown_on);
-        let input_width = input_dimensions & 0xFFFF;
-        let input_height = input_dimensions >> 16;
-
-        // flag layout, from the transfer engine's register,
-        //   bit 0      flip the input vertically
-        //   bit 1      linear to tiled, tiled to linear without it
-        //   bit 2      crop the input's lines to the output's width
-        //   bit 3      raw copy, no format conversion
-        //   bit 5      keep the layout, tiled or linear on both sides
-        //   bits 8-10  input color format
-        //   bits 12-14 output color format
-        //   bits 24-25 downscale
-        let flip_vertically = flags & 1 != 0;
-        let input_linear = flags & (1 << 1) != 0;
-        let output_tiled = input_linear != (flags & (1 << 5) != 0);
-        let input_format = ColorFormat::from_raw((flags >> 8) & 7);
-        let output_format = ColorFormat::from_raw((flags >> 12) & 7);
-        let downscale = (flags >> 24) & 3;
-
-        let input_bpp = input_format.bytes_per_pixel();
-        let output_bpp = output_format.bytes_per_pixel();
-
-        let (scale_x, scale_y) = match downscale {
-            1 => (2u32, 1u32),
-            2 => (2, 2),
-            _ => (1, 1),
-        };
-        // the output's size counts input pixels, a downscale shrinks it
-        let output_width = (output_dimensions & 0xFFFF) / scale_x;
-        let output_height = (output_dimensions >> 16) / scale_y;
-
-        let copy_width = output_width.min(input_width / scale_x);
-        let copy_height = output_height.min(input_height / scale_y);
-
-        // flipped and cropped, the console starts the output as many bytes
-        // later as the lines cropped off take, all but the last one. titles
-        // count on it, Tales of the Abyss hands it its framebuffers that much
-        // earlier
-        let skew = if flip_vertically && flags & (1 << 2) != 0 {
-            input_width.saturating_sub(output_dimensions & 0xFFFF) * output_height.saturating_sub(1) * output_bpp as u32
-        } else {
-            0
-        };
-        let output_paddr = output_paddr.wrapping_add(skew);
+        let output_paddr = destination;
         let (input_base, output_base) = (memory.translate(input_paddr), memory.translate(output_paddr));
 
         log::debug!(
@@ -2679,6 +2669,22 @@ mod tests {
     }
 
     #[test]
+    fn a_downscaled_picture_does_not_reach_the_next_buffer() {
+        for (scale, width, height) in [(0, 240, 400), (1, 480, 400), (2, 480, 800)] {
+            let mut gpu = Gpu::new();
+            let mut memory = FlatMemory(Vec::new());
+            let start = 0x1000;
+            let next = start + 240 * 400 * 3;
+            gpu.framebuffers[0].stride = 240 * 3;
+            gpu.screen_buffers = vec![(0, start, 0), (0, next, 0)];
+            gpu.skipping = true;
+            let dimensions = width | (height << 16);
+            gpu.display_transfer(&mut memory, 0, start, dimensions, dimensions, (scale << 24) | (1 << 12));
+            assert_eq!(gpu.stale[0], [start], "scale {scale}");
+        }
+    }
+
+    #[test]
     fn a_downscaling_transfer_averages_each_block() {
         let mut memory = FlatMemory(vec![0; 0x200]);
         let reds = [[0u8, 100, 200, 0], [100, 0, 0, 200]];
@@ -2722,7 +2728,10 @@ mod tests {
         let mut gpu = Gpu::new();
         // linear in and out, cropped to two pixels a line, flipped, RGB8 out
         let flags = 1 | (1 << 1) | (1 << 2) | (1 << 5) | (1 << 12);
+        gpu.framebuffers[0].stride = 6;
+        gpu.screen_buffers = vec![(0, 0x200, 0), (0, 0x206, 0)];
         gpu.display_transfer(&mut memory, 0x100, 0x200, 4 | (2 << 16), 2 | (2 << 16), flags);
+        assert_eq!(gpu.fresh[0], Some(0x206));
         // two pixels cropped off one line before the last, three bytes each
         let pixel = |at: usize| ColorFormat::Rgb8.decode(&memory.0[at..at + 3]);
         let start = 0x200 + 2 * 3;
