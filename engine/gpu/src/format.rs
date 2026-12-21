@@ -52,6 +52,7 @@ impl ColorFormat {
     }
 
     /// decodes one pixel to straight 8-bit RGBA.
+    #[inline]
     pub fn decode(self, bytes: &[u8]) -> [u8; 4] {
         match self {
             // the GPU stores color components in ABGR order in memory.

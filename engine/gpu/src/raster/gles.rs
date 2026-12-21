@@ -572,6 +572,31 @@ fn store_rows<const BPP: usize>(data: &[u8], out: &mut [u8], width: u32, height:
     }
 }
 
+/// store_rows the other way: the rows first..last of a surface's own
+/// layout decoded into a picture bottom up in RGBA8.
+fn load_rows<const BPP: usize>((bytes, staging, width, height, tiled, rows): (&[u8], &mut [u8], u32, u32, bool, (u32, u32)), decode: impl Fn([u8; BPP]) -> [u8; 4]) {
+    const SPREAD: [usize; 8] = [0, 1, 4, 5, 16, 17, 20, 21];
+    let width = width as usize;
+    for y in rows.0..rows.1 {
+        let out = &mut staging[(height - 1 - y) as usize * width * 4..][..width * 4];
+        if tiled && width.is_multiple_of(8) {
+            let row_base = y as usize / 8 * width * 8 + (SPREAD[y as usize & 7] << 1);
+            for (tile, pixels) in out.as_chunks_mut::<32>().0.iter_mut().enumerate() {
+                let tile_base = row_base + tile * 64;
+                for (i, pixel) in pixels.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+                    let at = (tile_base + SPREAD[i]) * BPP;
+                    *pixel = decode(bytes[at..at + BPP].try_into().unwrap());
+                }
+            }
+        } else {
+            for (x, pixel) in out.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+                let at = pixel_offset(tiled, x as u32, y, width as u32, BPP as u32);
+                *pixel = decode(bytes[at..at + BPP].try_into().unwrap());
+            }
+        }
+    }
+}
+
 const LIGHTING_BASE: usize = 68;
 
 #[derive(Default)]
@@ -5830,13 +5855,15 @@ impl Gles {
         let gl = &self.gl;
         match kind {
             Kind::Color(format) => {
-                let bpp = format.bytes_per_pixel();
                 let mut staging = vec![0u8; pixels * 4];
-                for y in rows() {
-                    for x in 0..width {
-                        let at = pixel_offset(tiled, x, y, width, bpp as u32);
-                        let out = (((height - 1 - y) * width + x) * 4) as usize;
-                        staging[out..out + 4].copy_from_slice(&format.decode(&bytes[at..at + bpp]));
+                for &range in ranges {
+                    let load = (bytes, &mut staging[..], width, height, tiled, range);
+                    match format {
+                        ColorFormat::Rgba8 => load_rows::<4>(load, |p| ColorFormat::Rgba8.decode(&p)),
+                        ColorFormat::Rgb8 => load_rows::<3>(load, |p| ColorFormat::Rgb8.decode(&p)),
+                        ColorFormat::Rgb565 => load_rows::<2>(load, |p| ColorFormat::Rgb565.decode(&p)),
+                        ColorFormat::Rgb5A1 => load_rows::<2>(load, |p| ColorFormat::Rgb5A1.decode(&p)),
+                        ColorFormat::Rgba4 => load_rows::<2>(load, |p| ColorFormat::Rgba4.decode(&p)),
                     }
                 }
                 #[cfg(feature = "vulkan")]
@@ -7529,6 +7556,32 @@ impl Gles {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn load_rows_decodes_as_pixel_by_pixel() {
+        for (width, height, tiled) in [(8, 8, true), (16, 24, true), (40, 16, true), (16, 24, false), (12, 10, false)] {
+            for format in [ColorFormat::Rgba8, ColorFormat::Rgb8, ColorFormat::Rgb565, ColorFormat::Rgb5A1, ColorFormat::Rgba4] {
+                let bpp = format.bytes_per_pixel();
+                let bytes: Vec<u8> = (0..width * height * bpp as u32).map(|i| (i.wrapping_mul(2_654_435_761) >> 7) as u8).collect();
+                let mut want = vec![0u8; (width * height * 4) as usize];
+                for y in 3..height {
+                    for x in 0..width {
+                        let at = pixel_offset(tiled, x, y, width, bpp as u32);
+                        let out = (((height - 1 - y) * width + x) * 4) as usize;
+                        want[out..out + 4].copy_from_slice(&format.decode(&bytes[at..at + bpp]));
+                    }
+                }
+                let mut got = vec![0u8; want.len()];
+                let load = (&bytes[..], &mut got[..], width, height, tiled, (3, height));
+                match bpp {
+                    4 => load_rows::<4>(load, |p| format.decode(&p)),
+                    3 => load_rows::<3>(load, |p| format.decode(&p)),
+                    _ => load_rows::<2>(load, |p| format.decode(&p)),
+                }
+                assert_eq!(got, want, "{width}x{height} tiled {tiled} {format:?}");
+            }
+        }
+    }
 
     #[test]
     fn how_far_uniforms_moved() {
