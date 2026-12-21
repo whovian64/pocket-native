@@ -624,9 +624,10 @@ pub fn crashed_in(dir: &Path) -> Crashed {
     }
 }
 
-/// vulkan.starting, as Vulkan starts.
+/// vulkan.starting, as Vulkan starts, on the disk before it does: one that
+/// freezes the device ends with the power cut.
 pub fn starting_in(dir: &Path) {
-    if let Err(error) = std::fs::create_dir_all(dir).and_then(|()| std::fs::write(dir.join("vulkan.starting"), b"")) {
+    if let Err(error) = std::fs::create_dir_all(dir).and_then(|()| std::fs::File::create(dir.join("vulkan.starting"))?.sync_all()) {
         log::warn!("could not mark Vulkan starting, {error}");
     }
 }
