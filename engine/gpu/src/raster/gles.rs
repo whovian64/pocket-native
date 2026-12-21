@@ -5791,7 +5791,7 @@ impl Gles {
         let o = &mut self.surfaces[other];
         (o.dirty, o.checked, o.stale, o.picture) = (left, false, true, None);
         let s = &mut self.surfaces[index];
-        (s.dirty, s.picture, s.version) = (Some(merged), None, next_version());
+        (s.dirty, s.picture, s.version, s.uniform_clear, s.border_clear) = (Some(merged), None, next_version(), None, None);
         Ok(true)
     }
 
