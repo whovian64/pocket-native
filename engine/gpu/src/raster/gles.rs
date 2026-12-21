@@ -5628,18 +5628,7 @@ impl Gles {
                     vk(|vk| vk.clear(target_tex, kind, &px_gpu));
                 });
                 let o = &mut self.surfaces[other];
-                o.dirty = left;
-                o.checked = false;
-                o.stale = true;
-                if left.is_none() {
-                    o.uniform_clear = None;
-                    o.border_clear = None;
-                }
-                let row = o.row_bytes() as usize;
-                if let Some(rows) = o.shadow.get_mut(gone_from as usize * row..gone_to as usize * row) {
-                    rows.iter_mut().for_each(|byte| *byte = !*byte);
-                }
-                o.picture = None;
+                (o.dirty, o.checked, o.stale, o.picture, o.uniform_clear, o.border_clear) = (left, false, true, None, None, None);
                 let s = &mut self.surfaces[index];
                 s.dirty = Some(merged);
                 s.picture = None;
