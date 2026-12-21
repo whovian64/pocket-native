@@ -2742,7 +2742,7 @@ impl Worker {
                     if let Some(output) = output {
                         let ((width, height), turn) = panel_shape(&output);
                         set_layout(if turn.is_some_and(|turn| turn != 2) { (height, width) } else { (width, height) });
-                        PANEL.with(|screen| *screen.borrow_mut() = Some(Panel { egl, output, program: None, textures: [None, None], empty: None, linear: None, overlay: None, overlay_textures: HashMap::new(), between: Between::default(), canvas: None, second: None, filter: None, pictures: Default::default() }));
+                        PANEL.with(|screen| *screen.borrow_mut() = Some(Panel { egl, output, program: None, fast_program: None, textures: [None, None], empty: None, linear: None, overlay: None, overlay_textures: HashMap::new(), between: Between::default(), canvas: None, second: None, filter: None, pictures: Default::default() }));
                     }
                     // SAFETY: on the GL thread, its context current
                     let _ = programs::RENDERER.set(unsafe { format!("{} ({})", gl.get_parameter_string(glow::RENDERER), gl.get_parameter_string(glow::VERSION)) });
@@ -6076,12 +6076,13 @@ impl Gles {
                     });
                     if let Some(s) = found {
                         let up = |length: u32| self.up(length) as i32;
+                        let full = s.width == screen.columns && screen.rows.0 == 0 && screen.rows.1 == s.height;
                         let screen = [up(screen.rows.1), up(screen.columns), up(s.height), up(screen.rows.0)];
                         let top = index == 0;
                         // the bottom screen too once it is drawn bigger, its pixels no longer the console's
                         let smooth = smooth && (top || self.scaled());
                         let mid = self.mids.iter().flatten().find(|mid| top && mid.addr == s.addr && mid.version == Some(s.version)).map(|mid| mid.texture);
-                        parts.push(Part::Surface { texture: s.texture, screen, area, smooth, top, picture: interpolate.filter(|_| top).map(|timing| (s.version, timing)), mid });
+                        parts.push(Part::Surface { texture: s.texture, screen, area, smooth, top, full, picture: interpolate.filter(|_| top).map(|timing| (s.version, timing)), mid });
                     }
                 }
                 crate::PanelImage::Pixels(pixels, width, height) => parts.push(Part::Pixels { index, pixels, width, height, area, smooth: smooth && index == 0 }),
