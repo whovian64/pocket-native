@@ -209,6 +209,8 @@ struct Surface {
     /// another surface has: a texture padded to a wider row whose last
     /// row's padding runs into the picture copied into it.
     tail_gap: u32,
+    uniform_clear: Option<Vec<u8>>,
+    border_clear: Option<(Option<[i32; 4]>, Vec<u8>)>,
 }
 
 static VERSIONS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -1029,6 +1031,8 @@ struct DrawJob {
     tables: Option<(u64, Arc<[u8]>)>,
     /// the color surface a shadow map is drawn into, as an image.
     shadow: Option<glow::Texture>,
+    /// true when this draw provably overwrites every pixel inside its scissor.
+    overwrite_scissor: bool,
 }
 
 impl DrawJob {
@@ -4568,7 +4572,14 @@ impl Gles {
         let target = &mut self.surfaces[target];
         target.drew((0, target.height));
         target.screen_batch += 1;
-        self.end_batch();
+        if vulkan() && !t.output_tiled {
+            for surface in &mut self.surfaces {
+                surface.checked = false;
+            }
+            self.flushes += 1;
+        } else {
+            self.end_batch();
+        }
         Ok(())
     }
 
@@ -5272,6 +5283,8 @@ impl Gles {
                     used: self.flushes,
                     matched: (0, 0),
                     tail_gap: 0,
+                    uniform_clear: None,
+                    border_clear: None,
                 });
                 self.surfaces.len() - 1
             }
@@ -5420,6 +5433,38 @@ impl Gles {
             flush_clears(Some(texture));
             self.upload(index, &bytes, &partial.iter().map(|&row| (row, row + 8)).collect::<Vec<_>>());
         }
+        // If the donor holds a uniform clear covering the whole target, forward
+        // a deferred GPU clear instead of running copy_rects + barriers.
+        if vulkan() && matches!(kind, Kind::Color(_)) && partial.is_empty() && from == 0 && to == height as u32 {
+            if let Some(pixel) = self.surfaces[other].uniform_clear.clone() {
+                let target_tex = self.surfaces[index].texture;
+                let px_gpu = pixel.clone();
+                self.worker.post_keeping(move || {
+                    #[cfg(feature = "vulkan")]
+                    vk(|vk| vk.clear(target_tex, kind, &px_gpu));
+                });
+                let o = &mut self.surfaces[other];
+                o.dirty = left;
+                o.checked = false;
+                o.stale = true;
+                if left.is_none() {
+                    o.uniform_clear = None;
+                    o.border_clear = None;
+                }
+                let row = o.row_bytes() as usize;
+                if let Some(rows) = o.shadow.get_mut(gone_from as usize * row..gone_to as usize * row) {
+                    rows.iter_mut().for_each(|byte| *byte = !*byte);
+                }
+                o.picture = None;
+                let s = &mut self.surfaces[index];
+                s.dirty = Some(merged);
+                s.picture = None;
+                s.version = next_version();
+                s.uniform_clear = Some(pixel.clone());
+                s.border_clear = Some((None, pixel));
+                return Ok(true);
+            }
+        }
         let framebuffers = match kind {
             _ if vulkan() => None,
             Kind::Color(_) => Some((self.framebuffer(Some(other), None)?, self.framebuffer(Some(index), None)?, glow::COLOR_BUFFER_BIT)),
@@ -5488,6 +5533,8 @@ impl Gles {
         let s = &mut self.surfaces[index];
         s.dirty = Some(merged);
         s.picture = None;
+        s.uniform_clear = None;
+        s.border_clear = None;
         s.version = next_version();
         Ok(true)
     }
@@ -5575,6 +5622,8 @@ impl Gles {
     }
 
     fn upload(&mut self, index: usize, bytes: &[u8], ranges: &[(u32, u32)]) {
+        self.surfaces[index].uniform_clear = None;
+        self.surfaces[index].border_clear = None;
         let _timed = timed(2);
         self.surfaces[index].version = next_version();
         let s = &self.surfaces[index];
@@ -5753,6 +5802,8 @@ impl Gles {
             let pixel = filled[..bpp].to_vec();
             self.clear(index, &pixel)?;
             let surface = &mut self.surfaces[index];
+            surface.uniform_clear = matches!(surface.kind, Kind::Color(_)).then(|| pixel.clone());
+            surface.border_clear = matches!(surface.kind, Kind::Color(_)).then(|| (None, pixel));
             surface.shadow.clear();
             surface.shadow.extend_from_slice(&bytes[offset..offset + size]);
             surface.dirty = None;
@@ -5777,6 +5828,8 @@ impl Gles {
         self.current()?;
         self.clear(index, &pixel)?;
         let surface = &mut self.surfaces[index];
+        surface.uniform_clear = matches!(surface.kind, Kind::Color(_)).then(|| pixel.clone());
+        surface.border_clear = matches!(surface.kind, Kind::Color(_)).then(|| (None, pixel));
         crate::mark_drawn(surface.addr, surface.size());
         surface.dirty = Some((0, surface.height));
         surface.checked = false;
@@ -6669,6 +6722,127 @@ impl Gles {
         bytes
     }
 
+    /// Verifies that a 6-vertex draw's clip-space triangles form an unclipped,
+    /// non-culled axis-aligned quad covering [-1, 1] x [-1, 1] matching the scissor.
+    fn covers_scissor_quad(draw: &Draw, [left, bottom, right, top]: [i32; 4], flip: bool) -> bool {
+        let (sc_x, sc_y, sc_w, sc_h) = (left as f32, bottom as f32, (right - left) as f32, (top - bottom) as f32);
+        match draw.geometry {
+            Geometry::Triangles(tris) => {
+                if tris.len() != 2 || left != 0 || bottom != 0 || right != draw.width as i32 || top != draw.height as i32 {
+                    return false;
+                }
+                let mut pts = [[0.0f32; 2]; 6];
+                for (ti, tri) in tris.iter().enumerate() {
+                    for (vi, v) in tri.iter().enumerate() {
+                        if !v.inv_w.is_finite() || v.inv_w <= 0.0 { return false; }
+                        pts[ti * 3 + vi] = [v.x / sc_w * 2.0 - 1.0, v.y / sc_h * 2.0 - 1.0];
+                    }
+                }
+                Self::two_tris_cover_ndc(&pts, 0)
+            }
+            Geometry::Shaded(shading) => {
+                if shading.indices.len() != 6 || shading.wide != (0.0, 0.0) {
+                    return false;
+                }
+                let (vx, vy, vw, vh) = shading.viewport;
+                let vy = if flip { draw.height as f32 - vy - vh } else { vy };
+                if (vx - sc_x).abs() > 0.01 || (vy - sc_y).abs() > 0.01 || (vw - sc_w).abs() > 0.01 || (vh - sc_h).abs() > 0.01 {
+                    return false;
+                }
+                let mut pts = [[0.0f32; 2]; 6];
+                let mut state = crate::shader::ShaderState::new();
+                for (k, &raw_idx) in shading.indices.iter().enumerate() {
+                    let input = if let Some(fetched) = shading.fetched {
+                        let rel = raw_idx;
+                        let mut regs = [[0.0f32; 4]; crate::shader::INPUT_REGISTERS];
+                        for (reg, spec) in fetched.inputs.iter().enumerate() {
+                            match *spec {
+                                Input::Constant(val) => regs[reg] = val,
+                                Input::Array { array, offset, ty, count } => {
+                                    let arr = &fetched.arrays[array];
+                                    let base = rel as usize * arr.stride as usize + offset as usize;
+                                    let csize = match ty { 0 | 1 => 1, 2 => 2, _ => 4 };
+                                    let mut v = [0.0, 0.0, 0.0, 1.0];
+                                    for c in 0..(count as usize).min(4) {
+                                        let p = base + c * csize;
+                                        if p + csize > arr.bytes.len() { return false; }
+                                        v[c] = match ty {
+                                            0 => arr.bytes[p] as i8 as f32,
+                                            1 => arr.bytes[p] as f32,
+                                            2 => i16::from_le_bytes([arr.bytes[p], arr.bytes[p + 1]]) as f32,
+                                            _ => f32::from_bits(u32::from_le_bytes([arr.bytes[p], arr.bytes[p + 1], arr.bytes[p + 2], arr.bytes[p + 3]])),
+                                        };
+                                    }
+                                    regs[reg] = v;
+                                }
+                            }
+                        }
+                        regs
+                    } else {
+                        let Some(&regs) = shading.inputs.get(raw_idx as usize) else { return false };
+                        regs
+                    };
+                    state.input = input;
+                    crate::shader::run(shading.unit, &mut state);
+                    let get_comp = |slot: u32| -> f32 {
+                        if slot == u32::MAX || slot >= 64 { 0.0 } else { state.output[(slot >> 2) as usize][(slot & 3) as usize] }
+                    };
+                    let (x, y, z, w) = (
+                        get_comp(shading.semantics[0]),
+                        get_comp(shading.semantics[1]),
+                        get_comp(shading.semantics[2]),
+                        get_comp(shading.semantics[3]),
+                    );
+                    if !w.is_finite() || w <= 0.0 || !x.is_finite() || !y.is_finite() || !z.is_finite() {
+                        return false;
+                    }
+                    if z < -w - 1e-4 || z > 1e-4 {
+                        return false;
+                    }
+                    pts[k] = [x / w, if flip { -y / w } else { y / w }];
+                }
+                let cull = shading.cull | ((flip as u32) << 2);
+                Self::two_tris_cover_ndc(&pts, cull)
+            }
+        }
+    }
+
+    fn two_tris_cover_ndc(pts: &[[f32; 2]; 6], cull: u32) -> bool {
+        let area = |a: [f32; 2], b: [f32; 2], c: [f32; 2]| (b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0]);
+        let a0 = area(pts[0], pts[1], pts[2]);
+        let a1 = area(pts[3], pts[4], pts[5]);
+        if a0.abs() < 1.0 || a1.abs() < 1.0 { return false; }
+        let cull_mode = cull & 3;
+        if cull_mode != 0 {
+            let ccw_front = (cull & 4) != 0;
+            for a in [a0, a1] {
+                let is_front = if ccw_front { a > 0.0 } else { a < 0.0 };
+                if (cull_mode == 1 && is_front) || (cull_mode == 2 && !is_front) { return false; }
+            }
+        }
+        let (mut min_x, mut max_x, mut min_y, mut max_y) = (f32::INFINITY, f32::NEG_INFINITY, f32::INFINITY, f32::NEG_INFINITY);
+        for &[x, y] in pts {
+            min_x = min_x.min(x); max_x = max_x.max(x);
+            min_y = min_y.min(y); max_y = max_y.max(y);
+        }
+        if min_x > -1.0 + 1e-3 || max_x < 1.0 - 1e-3 || min_y > -1.0 + 1e-3 || max_y < 1.0 - 1e-3 {
+            return false;
+        }
+        let eps = 1e-3;
+        for &[x, y] in pts {
+            if ((x - min_x).abs() > eps && (x - max_x).abs() > eps) || ((y - min_y).abs() > eps && (y - max_y).abs() > eps) {
+                return false;
+            }
+        }
+        let rect_area = (max_x - min_x) * (max_y - min_y);
+        if (a0.abs() - rect_area).abs() > eps * rect_area || (a1.abs() - rect_area).abs() > eps * rect_area {
+            return false;
+        }
+        let c0 = [(pts[0][0] + pts[1][0] + pts[2][0]) / 3.0, (pts[0][1] + pts[1][1] + pts[2][1]) / 3.0];
+        let c1 = [(pts[3][0] + pts[4][0] + pts[5][0]) / 3.0, (pts[3][1] + pts[4][1] + pts[5][1]) / 3.0];
+        (c0[0] - c1[0]).abs() + (c0[1] - c1[1]).abs() > 0.1
+    }
+
     pub(super) fn draw<M: GpuMemory>(&mut self, memory: &mut M, draw: &Draw) -> Result<(), String> {
         let _timed = timed(8);
         let empty = match draw.geometry {
@@ -6726,6 +6900,64 @@ impl Gles {
             _ => height,
         };
         let raise = (height - draw.height) as i32;
+
+        // Convert a full-surface solid-color clear quad into a deferred GPU clear.
+        let pre_color_mask = if r[REG_COLOR_BUFFER_WRITE] != 0 { (r[REG_DEPTH_COLOR_MASK] >> 8) & 0xF } else { 0 };
+        let pre_blend = (r[REG_COLOR_OPERATION] & 0x100 != 0).then_some(r[REG_BLEND_FUNC]);
+        let pre_opaque = pre_blend.is_none_or(|c| (c & 0xF0F0_0707) == 0);
+        if vulkan()
+            && draw_depth.is_none()
+            && !shadow_write
+            && pre_color_mask == 0xF
+            && pre_opaque
+            && matches!(LogicOp::read(r), None | Some(LogicOp::Copy))
+            && (r[REG_ALPHA_TEST] & 1) == 0
+            && (r[REG_UPDATE_BUFFER] & 7) != 5
+            && !draw.fog
+            && left == 0 && bottom == 0
+            && right == draw.width as i32 && top == draw.height as i32
+            && height == draw.height
+            && Self::covers_scissor_quad(draw, [left, bottom, right, top], flip)
+        {
+            if let Some(rgba) = crate::tev::TexEnv::read(r).constant_color() {
+                let kind = Kind::Color(draw.format);
+                let size = draw.width * height * kind.bytes();
+                let addr = draw.target;
+                let end = addr as u64 + size as u64;
+                let found = self.surfaces.iter().position(|s| s.addr == addr && s.width == draw.width && s.height == height && s.kind == kind && s.tiled);
+                let safe_overlap = self.surfaces.iter().enumerate().all(|(i, s)| {
+                    Some(i) == found
+                        || !s.dirty_overlaps(addr, size)
+                        || (s.addr >= addr && s.addr as u64 + s.size() as u64 <= end)
+                });
+                if let (Some(index), true) = (found, safe_overlap) {
+                    let mut pixel = vec![0u8; kind.bytes() as usize];
+                    draw.format.encode(rgba, &mut pixel);
+                    self.clear(index, &pixel)?;
+                    let s = &mut self.surfaces[index];
+                    crate::mark_drawn(s.addr, s.size());
+                    s.dirty = Some((0, height));
+                    s.checked = true;
+                    s.stale = false;
+                    s.picture = None;
+                    s.used = self.flushes;
+                    s.version = next_version();
+                    s.uniform_clear = Some(pixel.clone());
+                    s.border_clear = Some((None, pixel));
+                    for (other, o) in self.surfaces.iter_mut().enumerate() {
+                        if other != index && o.dirty.is_some() && o.addr >= addr && o.addr as u64 + o.size() as u64 <= end {
+                            o.dirty = None;
+                            o.checked = false;
+                            o.stale = true;
+                            o.picture = None;
+                            o.uniform_clear = None;
+                            o.border_clear = None;
+                        }
+                    }
+                    return Ok(());
+                }
+            }
+        }
         let (color, depth) = loop {
             let size = (draw.width, height);
             let color = self.surface_rows(memory, draw.target, size, Kind::Color(draw.format), true, Some(rows))?;
@@ -6918,7 +7150,39 @@ impl Gles {
         if shadow_write {
             color_mask = 0;
         }
+        let mut overwrite_scissor = false;
         if color_mask != 0 || shadow_write {
+            let opaque_overwrite = vulkan()
+                && depth.is_none()
+                && !shadow_write
+                && color_mask == 0xF
+                && blend.is_none_or(|c| (c & 0xF0F0_0707) == 0)
+                && matches!(LogicOp::read(r), None | Some(LogicOp::Copy))
+                && (r[REG_ALPHA_TEST] & 1) == 0
+                && !depth_test && !depth_write && !stencil_test
+                && Self::covers_scissor_quad(draw, [left, bottom, right, top], flip);
+            let sc_rect = [left, bottom, right, top];
+            if opaque_overwrite {
+                overwrite_scissor = true;
+                let border = self.surfaces[color].border_clear.clone();
+                let already_uniform = self.surfaces[color].uniform_clear.is_some();
+                match border {
+                    Some((prev_sc, pixel)) if prev_sc.is_none_or(|p| p == sc_rect) => {
+                        if !already_uniform {
+                            self.clear(color, &pixel)?;
+                        }
+                        self.surfaces[color].uniform_clear = None;
+                        self.surfaces[color].border_clear = Some((Some(sc_rect), pixel));
+                    }
+                    _ => {
+                        self.surfaces[color].uniform_clear = None;
+                        self.surfaces[color].border_clear = None;
+                    }
+                }
+            } else {
+                self.surfaces[color].uniform_clear = None;
+                self.surfaces[color].border_clear = None;
+            }
             self.surfaces[color].drew(rows);
         }
         if let Some(depth) = depth {
@@ -7028,6 +7292,7 @@ impl Gles {
             sources,
             tables: self.tables_due.take(),
             shadow: shadow_write.then_some(self.surfaces[color].texture),
+            overwrite_scissor,
         };
         self.worker.post_draw(job, self.gl);
         Ok(())
@@ -7484,7 +7749,7 @@ mod tests {
                     let job = DrawJob {
                         occlusion: None, framebuffer, program, fingerprint: 0, depth_range: (0.0, 1.0), scissor: [0, 0, 1, 1], color_mask: 0xF,
                         blend: None, depth: None, depth_mask: false, stencil: None, bound: [(blank, None); 6], cube: None,
-                        uniforms: Arc::from([0; 4]), uniforms_hash: words_hash(&[0; 4]), vertex_array, shaded_array, geometry, targets: [None, None], sources: [None; 3], tables: None, shadow: None,
+                        uniforms: Arc::from([0; 4]), uniforms_hash: words_hash(&[0; 4]), vertex_array, shaded_array, geometry, targets: [None, None], sources: [None; 3], tables: None, shadow: None, overwrite_scissor: false,
                     };
                     job.submit(GlRef(gl)).unwrap();
                     let current = local(|local| local.resident.buffers.get(&key).map(|(buffer, _, _, used)| (*buffer, *used == local.resident.draws)));
@@ -7915,6 +8180,7 @@ mod tests {
                     blend: None, depth: Some(glow::LESS), depth_mask: true, stencil: None, bound: [(glow::NativeTexture(name(3)), None); 6], cube: None,
                     uniforms: Arc::from([7; 4]), uniforms_hash: words_hash(&[7; 4]), vertex_array: glow::NativeVertexArray(name(4)), shaded_array: glow::NativeVertexArray(name(5)),
                     geometry, targets: [None, None], sources: [None; 3], tables: None, shadow: None,
+                    overwrite_scissor: false,
                 },
                 GlRef(std::ptr::null()),
             )

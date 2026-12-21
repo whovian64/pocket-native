@@ -189,6 +189,45 @@ impl TexEnv {
         }
     }
 
+    /// If every active combiner stage evaluates purely from registers/constants
+    /// (independent of primary color, textures, or lighting), returns the exact
+    /// 8-bit RGBA color produced, matching raster.frag's `floor(previous * 255.0)`.
+    pub fn constant_color(&self) -> Option<[u8; 4]> {
+        let mut prev_const = false;
+        let mut buf_const = true;
+        let mut next_buf_const = true;
+        for (i, stage) in self.stages.iter().enumerate() {
+            if !self.passthrough[i] {
+                let check = |src: Source| -> bool {
+                    match src {
+                        Source::Constant => true,
+                        Source::Previous => prev_const,
+                        Source::PreviousBuffer => buf_const,
+                        _ => false,
+                    }
+                };
+                if !stage.color_sources[..stage.color_op.inputs()].iter().copied().all(check) {
+                    return None;
+                }
+                if stage.color_op != Operation::Dot3Rgba
+                    && !stage.alpha_sources[..stage.alpha_op.inputs()].iter().copied().all(check)
+                {
+                    return None;
+                }
+                prev_const = true;
+            }
+            buf_const = next_buf_const;
+            if i < 4 && (self.update_color[i] || self.update_alpha[i]) {
+                next_buf_const = next_buf_const && prev_const;
+            }
+        }
+        if !prev_const {
+            return None;
+        }
+        let out = self.apply([0.0; 4], [[0.0; 4]; 4], None);
+        Some(out.map(|v| (v * 255.0).floor().clamp(0.0, 255.0) as u8))
+    }
+
     /// whether any stage reads the colors fragment lighting produces, when
     /// none does there is no point in working them out.
     pub fn reads_lighting(&self) -> bool {
@@ -479,5 +518,29 @@ mod tests {
         let out = TexEnv::read(&registers).apply([0.0; 4], [[0.0; 4]; 4], None);
         assert_eq!(&out[..3], &[1.0, 0.0, 0.0]);
         assert_eq!(out[3], 1.0, "alpha must still be the buffer color's");
+    }
+}
+
+#[cfg(test)]
+mod constant_color_tests {
+    use super::*;
+
+    #[test]
+    fn constant_color_detects_pure_constant_and_rejects_textured() {
+        let mut r = vec![0u32; 0x300];
+        r[0xC0] = 14u32 | (14u32 << 16);
+        r[0xC2] = 0;
+        r[0xC3] = 0xFF56_3412;
+        for &base in &STAGE_REGISTERS[1..] {
+            r[base] = 15u32 | (15u32 << 16);
+            r[base + 2] = 0;
+        }
+        assert_eq!(TexEnv::read(&r).constant_color(), Some([0x12, 0x34, 0x56, 0xFF]));
+
+        r[0xC0] = 3u32 | (14u32 << 16);
+        assert_eq!(TexEnv::read(&r).constant_color(), None);
+
+        r[0xC0] = 0u32 | (14u32 << 16);
+        assert_eq!(TexEnv::read(&r).constant_color(), None);
     }
 }
