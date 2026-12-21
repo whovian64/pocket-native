@@ -145,6 +145,34 @@ text editor opens it) next to the other `export` lines:
 The game's log is `log.txt` in its saves folder, `saves/<title id>/`:
 please add it to a report.
 
+## What goes where
+
+Everything is in one folder, `Pocket Native`. The kit makes it with your
+games in it, and the folders you fill yourself, like `mods`, you can add
+when you need them:
+
+```text
+Pocket Native/
+  <game>.sh               starts a game, there's one for each
+  engine/                 Pocket Native itself, an update replaces this folder
+  games/<title id>/       what the kit built for a game
+  roms/<title id>.3ds     the game's ROM
+  saves/<title id>/       its saves, settings and log.txt
+  mods/<title id>/<mod>/  mods, a folder for each
+  cheats/<title id>.txt   cheats
+  textures/<title id>/    a texture pack
+  amiibo/                 dumps of your amiibo
+  filters/                RetroArch shaders
+  config/                 settings all games share
+```
+
+A game needs its folder in `games` and its ROM in `roms`, one without the
+other won't start. If you copy things over by hand, leave `saves` alone,
+that's the one folder the kit can't make again.
+
+This is the layout since 0.7.0. Older folders are moved into it the first
+time you start a game.
+
 ## Controls
 
 | Handheld | 3DS |
