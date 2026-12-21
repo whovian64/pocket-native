@@ -3624,13 +3624,13 @@ impl Gles {
         self.texture_source(texture).is_some_and(|(index, row)| drawn_over(&self.surfaces[index], row, texture.height)) || self.texture_over_drawing(texture).is_some() || crate::exact_with(crate::speedup::TILES) && self.retiled_sources(texture).is_some()
     }
 
-    fn copy_objects(&mut self, texture: &DrawnTexture) -> Result<(([glow::Program; 3], glow::VertexArray), (glow::Texture, glow::Framebuffer)), String> {
+    fn copy_objects(&mut self, texture: &DrawnTexture, q: (u32, u32)) -> Result<(([glow::Program; 3], glow::VertexArray), (glow::Texture, glow::Framebuffer)), String> {
         let copiers = match self.copiers {
             Some(copiers) => copiers,
             None if !self.worker.here() => {
                 let worker = self.worker.clone();
                 wait_from("copy_objects");
-                return worker.run(|| self.copy_objects(texture));
+                return worker.run(|| self.copy_objects(texture, q));
             }
             None => {
                 disturb();
@@ -3656,7 +3656,7 @@ impl Gles {
             return Ok((copiers, copy));
         }
         let (copy, framebuffer) = (self.texture_name()?, self.framebuffer_name()?);
-        let (gl, width, height) = (self.gl, self.up(texture.width) as i32, self.up(texture.height) as i32);
+        let (gl, width, height) = (self.gl, (texture.width * q.0 / 4) as i32, (texture.height * q.1 / 4) as i32);
         self.worker.post_keeping(move || {
             #[cfg(feature = "vulkan")]
             if vulkan() {
@@ -4019,17 +4019,20 @@ impl Gles {
             }
         }
         let (source, row) = self.texture_source(texture).ok_or("the buffer a texture was drawn into is gone")?;
-        self.ensure_uniform_surface(source, true)?;
+        if matches!(self.surfaces[source].kind, Kind::Depth(_)) {
+            self.ensure_uniform_surface(source, true)?;
+        }
+        let src_q = (self.surfaces[source].qx, self.surfaces[source].qy);
         self.surfaces[source].used = self.flushes;
-        let (([color, depth, stencil], empty), (copy, framebuffer)) = self.copy_objects(texture)?;
+        let (([color, depth, stencil], empty), (copy, framebuffer)) = self.copy_objects(texture, src_q)?;
         let surface = &self.surfaces[source];
         let stamp = (surface.texture, surface.version, row);
         if self.copied.insert(*texture, stamp) == Some(stamp) {
             return Ok(copy);
         }
         let (kind, image) = (surface.kind, surface.texture);
-        let base = self.up(surface.height) as i32 - 1 - self.up(row) as i32;
-        let (width, height) = (self.up(texture.width) as i32, self.up(texture.height) as i32);
+        let base = (surface.height * src_q.1 / 4) as i32 - 1 - (row * src_q.1 / 4) as i32;
+        let (width, height) = ((texture.width * src_q.0 / 4) as i32, (texture.height * src_q.1 / 4) as i32);
         let opaque = matches!(texture.format, ColorFormat::Rgb8 | ColorFormat::Rgb565) as i32;
         let levels = match texture.format {
             ColorFormat::Rgba8 | ColorFormat::Rgb8 => [255.0; 4],
@@ -4112,7 +4115,7 @@ impl Gles {
     /// blitted over from each a run at a time as adopt does, and the rows no
     /// drawing holds uploaded from memory.
     fn copy_retiled<M: GpuMemory>(&mut self, memory: &mut M, texture: &DrawnTexture, pieces: Vec<(Option<usize>, i64, i64, i64)>) -> Result<glow::Texture, String> {
-        let (_, (copy, framebuffer)) = self.copy_objects(texture)?;
+        let (_, (copy, framebuffer)) = self.copy_objects(texture, (self.quarters, self.quarters))?;
         let (width, across) = (texture.width, (texture.width / 8) as i64);
         let row_bytes = (width * 4) as usize;
         let (mut runs, mut rows, mut bytes) = (Vec::with_capacity(pieces.len()), Vec::new(), Vec::new());
@@ -4218,7 +4221,7 @@ impl Gles {
     fn copy_over_drawing<M: GpuMemory>(&mut self, memory: &mut M, texture: &DrawnTexture, source: usize, lead: u32) -> Result<glow::Texture, String> {
         self.ensure_uniform_surface(source, true)?;
         self.surfaces[source].used = self.flushes;
-        let (([color, _, _], empty), (copy, framebuffer)) = self.copy_objects(texture)?;
+        let (([color, _, _], empty), (copy, framebuffer)) = self.copy_objects(texture, (self.quarters, self.quarters))?;
         let (width, height) = (texture.width, texture.height);
         let bpp = texture.format.bytes_per_pixel();
         let length = (lead * width) as usize * bpp;
@@ -4637,7 +4640,8 @@ impl Gles {
             && tiled
             && matches!(input_kind, Kind::Color(_))
             && t.column == 0
-            && t.copy.0 * t.scale.0 == input_size.0
+            && t.copy.0 * t.scale.0 <= input_size.0
+            && t.copy.0 * t.scale.0 * 2 >= input_size.0
             && input_size.0 % 8 == 0
             && input_size.1 % 8 == 0
         {
@@ -7156,14 +7160,16 @@ impl Gles {
                 if (self.surfaces[d].qx, self.surfaces[d].qy) != want {
                     self.resize_surface(d, want)?;
                 }
+                let (d_addr, d_w, d_h, d_tiled) = {
+                    let ds = &self.surfaces[d];
+                    (ds.addr, ds.width, ds.height, ds.tiled)
+                };
                 if let Some(&div) = self.aa_div.get(&(c_addr, c_w, c_h)) {
-                    let (d_addr, d_w, d_h, d_tiled) = {
-                        let ds = &self.surfaces[d];
-                        (ds.addr, ds.width, ds.height, ds.tiled)
-                    };
                     if d_tiled && d_w == c_w && d_h == c_h && !self.aa_forbidden.contains(&(d_addr, d_w, d_h)) {
                         self.aa_div.insert((d_addr, d_w, d_h), div);
                     }
+                } else {
+                    self.aa_div.remove(&(d_addr, d_w, d_h));
                 }
             }
             want
