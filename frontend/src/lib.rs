@@ -1530,6 +1530,9 @@ pub fn run(mut args: Vec<String>) {
     leave_copies();
     if let Some(before) = BEFORE_EXIT.get() {
         before(exit_code);
+        // android's window threads still run: exit's destructors would free
+        // their locks under them
+        unsafe { libc::_exit(exit_code) };
     }
     std::process::exit(exit_code);
 }
