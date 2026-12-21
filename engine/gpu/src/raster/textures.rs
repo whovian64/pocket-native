@@ -364,19 +364,21 @@ fn texture_stats(key: TextureKey, bytes: usize, hit: bool) {
     }
 }
 
-/// a quick hash of a texture's bytes, to notice when they change. four
+/// a quick hash of a texture's bytes, to notice when they change. eight
 /// running hashes side by side, which the CPU works on at once.
 fn fingerprint(bytes: &[u8]) -> u64 {
     const K: u64 = 0x517C_C1B7_2722_0A95;
     let step = |hash: u64, word: u64| (hash.rotate_left(5) ^ word).wrapping_mul(K);
-    let mut lanes = [bytes.len() as u64, 1, 2, 3];
-    let (blocks, rest) = bytes.as_chunks::<32>();
+    let mut lanes = [bytes.len() as u64, 1, 2, 3, 4, 5, 6, 7];
+    let (blocks, rest) = bytes.as_chunks::<64>();
     for block in blocks {
         for (lane, word) in lanes.iter_mut().zip(block.as_chunks::<8>().0) {
             *lane = step(*lane, u64::from_le_bytes(*word));
         }
     }
     let hash = lanes.into_iter().fold(0, step);
+    let (words, rest) = rest.as_chunks::<8>();
+    let hash = words.iter().fold(hash, |hash, word| step(hash, u64::from_le_bytes(*word)));
     rest.iter().fold(hash, |hash, &byte| step(hash, byte as u64))
 }
 
