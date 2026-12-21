@@ -3189,6 +3189,36 @@ mod tests {
         assert_eq!(vk.resident.slabs.len(), 1);
     }
 
+    #[test]
+    fn aa_cap_transfer_480x800_to_480x800_exact() {
+        let mut exec = match VkExec::new() {
+            Ok(exec) => exec,
+            Err(error) => return eprintln!("no Vulkan here, skipped: {error}"),
+        };
+        let src = exec.texture(vk::Format::R8G8B8A8_UNORM, (480, 800)).unwrap();
+        let dst = exec.texture(vk::Format::R8G8B8A8_UNORM, (480, 800)).unwrap();
+        let bytes: Vec<u8> = (0..480 * 800 * 4u32).map(|i| (i.wrapping_mul(7919) ^ (i >> 7)) as u8).collect();
+        exec.upload(src, &bytes).unwrap();
+        exec.upload(dst, &vec![0; 480 * 800 * 4]).unwrap();
+        let prog = exec.compute(super::sources::TRANSFER_SOURCE).unwrap();
+        let values: [(&str, &[i32]); 11] = [
+            ("scale", &[1, 1]),
+            ("size", &[480, 800]),
+            ("input_height", &[800]),
+            ("output_height", &[800]),
+            ("flip", &[0]),
+            ("input_format", &[0]),
+            ("output_format", &[0]),
+            ("source_row", &[0]),
+            ("source_column", &[0]),
+            ("target_row", &[0]),
+            ("source_height", &[800]),
+        ];
+        exec.dispatch(prog, [src, dst], &values, (60, 100), [0, 0, 480, 800]).unwrap();
+        let got = exec.read(dst, 4).unwrap();
+        assert_eq!(got, bytes);
+    }
+
     const SIZE: i32 = 64;
 
     #[derive(Clone, Copy)]
