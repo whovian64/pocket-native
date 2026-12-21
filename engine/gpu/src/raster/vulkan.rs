@@ -26,6 +26,8 @@ pub(crate) struct Caps {
     pub(crate) buffers: bool,
     /// how much memory the driver would give this process
     pub(crate) budget: bool,
+    /// VK_KHR_load_store_op_none or VK_EXT_load_store_op_none
+    pub(crate) store_op_none: bool,
 }
 
 pub(crate) struct Device {
@@ -94,6 +96,7 @@ pub(crate) struct Image {
     pub(crate) layout: vk::ImageLayout,
     pub(crate) levels: u32,
     pub(crate) layers: u32,
+    pub(crate) has_storage: bool,
 }
 
 impl Device {
@@ -175,6 +178,7 @@ impl Device {
                 sync.external_semaphore_features.contains(vk::ExternalSemaphoreFeatureFlags::EXPORTABLE | vk::ExternalSemaphoreFeatureFlags::IMPORTABLE)
             },
             budget: has(ash::ext::memory_budget::NAME),
+            store_op_none: has(ash::khr::load_store_op_none::NAME) || has(ash::ext::load_store_op_none::NAME),
         };
         let limits = properties.limits;
         let pushes = limits.max_push_constants_size >= PUSHED;
@@ -212,6 +216,8 @@ impl Device {
             (caps.buffers, ash::android::external_memory_android_hardware_buffer::NAME),
             (caps.buffers && has(ash::ext::queue_family_foreign::NAME), ash::ext::queue_family_foreign::NAME),
             (caps.budget, ash::ext::memory_budget::NAME),
+            (has(ash::khr::load_store_op_none::NAME), ash::khr::load_store_op_none::NAME),
+            (!has(ash::khr::load_store_op_none::NAME) && has(ash::ext::load_store_op_none::NAME), ash::ext::load_store_op_none::NAME),
         ] {
             if on {
                 extensions.push(name.as_ptr());
@@ -412,7 +418,7 @@ impl Device {
                     return Err(vk_error("create an image view")(error));
                 }
             };
-            Ok(Image { image, memory, view, sampled, stencil, atomic, framebuffer: vk::Framebuffer::null(), format, extent: (width, height), layout: vk::ImageLayout::UNDEFINED, levels, layers })
+            Ok(Image { image, memory, view, sampled, stencil, atomic, framebuffer: vk::Framebuffer::null(), format, extent: (width, height), layout: vk::ImageLayout::UNDEFINED, levels, layers, has_storage: usage.contains(vk::ImageUsageFlags::STORAGE) })
         }
     }
 
@@ -493,7 +499,7 @@ impl Device {
                 self.device.create_image_view(&info, None).map_err(vk_error("create a shared image's view"))
             });
             match view {
-                Ok(view) => Ok(Image { image, memory, view, sampled: view, stencil: view, atomic: vk::ImageView::null(), framebuffer: vk::Framebuffer::null(), format, extent: (width, height), layout: vk::ImageLayout::UNDEFINED, levels: 1, layers: 1 }),
+                Ok(view) => Ok(Image { image, memory, view, sampled: view, stencil: view, atomic: vk::ImageView::null(), framebuffer: vk::Framebuffer::null(), format, extent: (width, height), layout: vk::ImageLayout::UNDEFINED, levels: 1, layers: 1, has_storage: false }),
                 Err(error) => {
                     self.device.destroy_image(image, None);
                     self.device.free_memory(memory, None);
@@ -908,24 +914,28 @@ impl Device {
     }
 
     pub(crate) fn pass_loading(&self, color: Option<vk::Format>, depth: Option<vk::Format>, loads: [vk::AttachmentLoadOp; 2]) -> Result<vk::RenderPass, String> {
+        self.pass_with_ops(color, depth, loads, [vk::AttachmentStoreOp::STORE; 2])
+    }
+
+    pub(crate) fn pass_with_ops(&self, color: Option<vk::Format>, depth: Option<vk::Format>, loads: [vk::AttachmentLoadOp; 2], stores: [vk::AttachmentStoreOp; 2]) -> Result<vk::RenderPass, String> {
         let layout = vk::ImageLayout::GENERAL;
-        let attachment = |format, layout, load| {
+        let attachment = |format, layout, load, store| {
             vk::AttachmentDescription::default()
                 .format(format)
                 .samples(vk::SampleCountFlags::TYPE_1)
                 .load_op(load)
-                .store_op(vk::AttachmentStoreOp::STORE)
+                .store_op(store)
                 .stencil_load_op(load)
-                .stencil_store_op(vk::AttachmentStoreOp::STORE)
+                .stencil_store_op(store)
                 .initial_layout(layout)
                 .final_layout(layout)
         };
-        let mut attachments: Vec<_> = color.map(|color| attachment(color, layout, loads[0])).into_iter().collect();
+        let mut attachments: Vec<_> = color.map(|color| attachment(color, layout, loads[0], stores[0])).into_iter().collect();
         let colors = [vk::AttachmentReference::default().attachment(0).layout(layout)];
         let depth_reference = vk::AttachmentReference::default().attachment(attachments.len() as u32).layout(layout);
         let mut subpass = vk::SubpassDescription::default().pipeline_bind_point(vk::PipelineBindPoint::GRAPHICS).color_attachments(&colors[..attachments.len()]);
         if let Some(depth) = depth {
-            attachments.push(attachment(depth, layout, loads[1]));
+            attachments.push(attachment(depth, layout, loads[1], stores[1]));
             subpass = subpass.depth_stencil_attachment(&depth_reference);
         }
         let subpasses = [subpass];

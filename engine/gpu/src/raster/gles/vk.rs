@@ -149,6 +149,7 @@ struct Recorder {
     spare: Vec<vk::CommandBuffer>,
     doomed: VecDeque<(u64, Doomed)>,
     pass: Option<NonZeroU32>,
+    pass_depth_ro: bool,
     pipeline: vk::Pipeline,
     cache: Cache,
     /// draws and dispatches recorded since the last submit
@@ -177,7 +178,7 @@ impl Recorder {
     fn new(device: &Device) -> Result<Recorder, String> {
         let info = vk::CommandPoolCreateInfo::default().queue_family_index(device.family).flags(vk::CommandPoolCreateFlags::RESET_COMMAND_BUFFER);
         let pool = unsafe { device.device.create_command_pool(&info, None) }.map_err(vk_error("create a command pool"))?;
-        let mut recorder = Recorder { pool, command: vk::CommandBuffer::null(), serial: 1, done: 0, flying: VecDeque::new(), spare: Vec::new(), doomed: VecDeque::new(), pass: None, pipeline: vk::Pipeline::null(), cache: Cache::default(), recorded: 0 };
+        let mut recorder = Recorder { pool, command: vk::CommandBuffer::null(), serial: 1, done: 0, flying: VecDeque::new(), spare: Vec::new(), doomed: VecDeque::new(), pass: None, pass_depth_ro: false, pipeline: vk::Pipeline::null(), cache: Cache::default(), recorded: 0 };
         recorder.begin(device)?;
         Ok(recorder)
     }
@@ -200,6 +201,7 @@ impl Recorder {
 
     fn end_pass(&mut self, device: &Device) {
         if self.pass.take().is_some() {
+            self.pass_depth_ro = false;
             unsafe { device.device.cmd_end_render_pass(self.command) };
         }
     }
@@ -336,7 +338,7 @@ pub(super) struct VkExec {
     modules: HashMap<u64, (vk::ShaderModule, u32)>,
     passes: HashMap<(Option<vk::Format>, Option<vk::Format>), vk::RenderPass>,
     /// the same passes starting with the colour or depth cleared
-    clearing: HashMap<(vk::RenderPass, [bool; 2]), vk::RenderPass>,
+    clearing: HashMap<(vk::RenderPass, [bool; 2], bool), vk::RenderPass>,
     /// draws into other targets than the open pass's, waiting for it to end,
     /// with the textures they draw into and those they sample by target
     held: Vec<DrawJob>,
@@ -1004,7 +1006,9 @@ impl VkExec {
             | match (attachment, depth) {
                 (false, _) => vk::ImageUsageFlags::empty(),
                 (true, true) => vk::ImageUsageFlags::DEPTH_STENCIL_ATTACHMENT,
-                (true, false) if format == vk::Format::R8G8B8A8_UNORM => vk::ImageUsageFlags::COLOR_ATTACHMENT | vk::ImageUsageFlags::STORAGE,
+                // Drivers that paint copies with fragment shaders (e.g. PanVK) do not need
+                // STORAGE on colour attachments; omitting it lets the driver enable AFBC/UBWC.
+                (true, false) if format == vk::Format::R8G8B8A8_UNORM && !self.device.paints => vk::ImageUsageFlags::COLOR_ATTACHMENT | vk::ImageUsageFlags::STORAGE,
                 (true, false) => vk::ImageUsageFlags::COLOR_ATTACHMENT,
             };
         let mut image = match self.device.image_with(format, extent, usage, levels, cube, components, false) {
@@ -1020,6 +1024,59 @@ impl VkExec {
         self.recorder.end_pass(&self.device);
         self.device.transition(self.recorder.command, &mut image, vk::ImageLayout::GENERAL);
         if let Some(old) = self.images.fill(id.0, image) {
+            self.recorder.doomed.push_back((self.recorder.serial, Doomed::Image(old)));
+        }
+        Ok(())
+    }
+
+    /// upgrades a colour image created without STORAGE (for AFBC/UBWC) if a compute
+    /// fallback ever needs to bind it as a STORAGE_IMAGE.
+    fn ensure_storage(&mut self, texture: NonZeroU32) -> Result<(), String> {
+        self.flush_clears(|pending| pending == texture);
+        let old = self.images.get(texture).ok_or("no such image for storage")?;
+        if old.has_storage {
+            return Ok(());
+        }
+        let usage = vk::ImageUsageFlags::SAMPLED
+            | vk::ImageUsageFlags::TRANSFER_SRC
+            | vk::ImageUsageFlags::TRANSFER_DST
+            | vk::ImageUsageFlags::COLOR_ATTACHMENT
+            | vk::ImageUsageFlags::STORAGE;
+        let mut image = self.device.image_with(old.format, old.extent, usage, old.levels, old.layers == 6, vk::ComponentMapping::default(), old.atomic != vk::ImageView::null())?;
+        self.recorder.end_pass(&self.device);
+        let command = self.recorder.command;
+        self.device.transition(command, &mut image, vk::ImageLayout::GENERAL);
+        let regions: Vec<_> = (0..old.levels)
+            .map(|level| {
+                let layers = vk::ImageSubresourceLayers::default().aspect_mask(vk::ImageAspectFlags::COLOR).mip_level(level).layer_count(old.layers);
+                let extent = vk::Extent3D { width: (old.extent.0 >> level).max(1), height: (old.extent.1 >> level).max(1), depth: 1 };
+                vk::ImageCopy::default().src_subresource(layers).dst_subresource(layers).extent(extent)
+            })
+            .collect();
+        self.device.barrier(command);
+        unsafe { self.device.device.cmd_copy_image(command, old.image, vk::ImageLayout::GENERAL, image.image, vk::ImageLayout::GENERAL, &regions) };
+        self.device.copied(command);
+        let mut framebuffers = Vec::new();
+        for (at, target) in self.targets.items.iter().enumerate().filter_map(|(at, target)| Some((at, target.as_ref()?))).filter(|(_, target)| target.color == Some(texture)) {
+            let mut views = vec![image.view];
+            views.extend(target.depth.and_then(|depth| self.images.get(depth)).map(|depth| depth.view));
+            match self.device.framebuffer(target.pass, &views, target.extent) {
+                Ok(framebuffer) => framebuffers.push((at, framebuffer)),
+                Err(error) => {
+                    let serial = self.recorder.serial;
+                    self.recorder.doomed.extend(framebuffers.into_iter().map(|(_, framebuffer)| (serial, Doomed::Framebuffer(framebuffer))));
+                    self.recorder.doomed.push_back((serial, Doomed::Image(image)));
+                    return Err(error);
+                }
+            }
+        }
+        for (at, framebuffer) in framebuffers {
+            if let Some(target) = self.targets.items[at].as_mut() {
+                let old = std::mem::replace(&mut target.framebuffer, framebuffer);
+                self.recorder.doomed.push_back((self.recorder.serial, Doomed::Framebuffer(old)));
+            }
+        }
+        if let Some(old) = self.images.fill(texture, image) {
             self.recorder.doomed.push_back((self.recorder.serial, Doomed::Image(old)));
         }
         Ok(())
@@ -1359,12 +1416,22 @@ impl VkExec {
         }
         self.recorder.end_pass(&self.device);
         let program = self.made_for(program, values)?;
+        if self.computes.get(program.0).ok_or("no such compute shader")?.paint.is_some() {
+            let compute = self.computes.get(program.0).unwrap();
+            let layout = self.compute_layout.as_ref().ok_or("no compute layout")?;
+            if let (Some(paint), Some((_, pass))) = (&compute.paint, self.painter) {
+                return Self::draw_copy(&self.device, &mut self.recorder, &mut self.images, (paint, pass, layout.pipeline, self.nearest), images, values, area);
+            }
+        }
+        if self.images.get(images[0].0).is_some_and(|img| img.sampled == img.view && !img.has_storage) {
+            self.ensure_storage(images[0].0)?;
+        }
+        if self.images.get(images[1].0).is_some_and(|img| !img.has_storage) {
+            self.ensure_storage(images[1].0)?;
+        }
         let compute = self.computes.get(program.0).ok_or("no such compute shader")?;
         let layout = self.compute_layout.as_ref().ok_or("no compute layout")?;
         let push = self.device.push.as_ref().ok_or("no push descriptors")?;
-        if let (Some(paint), Some((_, pass))) = (&compute.paint, self.painter) {
-            return Self::draw_copy(&self.device, &mut self.recorder, &mut self.images, (paint, pass, layout.pipeline, self.nearest), images, values, area);
-        }
         let bytes = push_constants(&compute.constants, values)?;
         let [Some(source), Some(target)] = images.map(|texture| self.images.get(texture.0)) else { return Err("no such image".to_owned()) };
         let command = self.recorder.command;
@@ -1949,6 +2016,7 @@ impl VkExec {
     }
 
     fn pipeline(&mut self, program: NonZeroU32, baked: Baked, pass: vk::RenderPass, key: [u8; 16]) -> Result<vk::Pipeline, String> {
+        let baked = Baked { blend: pipeline_blend(baked.blend), ..baked };
         let program = self.programs.get_mut(program).ok_or("no such program")?;
         if let Some(&pipeline) = program.pipelines.get(&(baked, pass, key)) {
             return Ok(pipeline);
@@ -2250,8 +2318,10 @@ impl VkExec {
         let (pass, framebuffer, extent, color, depth) = (target.pass, target.framebuffer, target.extent, target.color, target.depth);
         let baked = Baked { blend: job.blend.map(|(config, _)| config), color_mask: job.color_mask, depth_only: color.is_none() };
         let pipeline = self.pipeline(job.program.0, baked, pass, key)?;
+        let writes_ds = job.depth_mask || job.stencil.is_some_and(|(_, _, writable)| writable);
         let sampled = || job.bound.iter().map(|(texture, _)| texture.0).chain(job.cube.map(|(texture, _)| texture.0));
-        if self.recorder.pass.is_some_and(|open| open != target_id) || sampled().any(|texture| Some(texture) == color || Some(texture) == depth) {
+        let depth_upgrade = self.recorder.pass == Some(target_id) && self.recorder.pass_depth_ro && writes_ds;
+        if self.recorder.pass.is_some_and(|open| open != target_id) || sampled().any(|texture| Some(texture) == color || Some(texture) == depth) || depth_upgrade {
             self.recorder.end_pass(&self.device);
         }
         if self.clears.iter().any(|(texture, ..)| sampled().any(|bound| bound == *texture)) {
@@ -2278,13 +2348,19 @@ impl VkExec {
                 (values[n], cleared[n]) = (clear_value(*kind, pixel).1, true);
                 false
             });
-            let pass = match (cleared, self.clearing.get(&(pass, cleared))) {
-                ([false, false], _) => pass,
+            let depth_ro = device.caps.store_op_none && depth.is_some() && !cleared[1] && !writes_ds;
+            let pass = match ((cleared, depth_ro), self.clearing.get(&(pass, cleared, depth_ro))) {
+                (([false, false], false), _) => pass,
                 (_, Some(&pass)) => pass,
                 _ => {
                     let formats = self.passes.iter().find(|(_, known)| **known == pass).map(|(formats, _)| *formats).ok_or("a pass of no formats")?;
-                    let made = device.pass_loading(formats.0, formats.1, cleared.map(|cleared| if cleared { vk::AttachmentLoadOp::CLEAR } else { vk::AttachmentLoadOp::LOAD }))?;
-                    self.clearing.insert((pass, cleared), made);
+                    let loads = cleared.map(|cleared| if cleared { vk::AttachmentLoadOp::CLEAR } else { vk::AttachmentLoadOp::LOAD });
+                    let stores = [
+                        vk::AttachmentStoreOp::STORE,
+                        if depth_ro { vk::AttachmentStoreOp::NONE } else { vk::AttachmentStoreOp::STORE },
+                    ];
+                    let made = device.pass_with_ops(formats.0, formats.1, loads, stores)?;
+                    self.clearing.insert((pass, cleared, depth_ro), made);
                     made
                 }
             };
@@ -2292,6 +2368,7 @@ impl VkExec {
             let info = vk::RenderPassBeginInfo::default().render_pass(pass).framebuffer(framebuffer).render_area(whole).clear_values(values);
             unsafe { device.device.cmd_begin_render_pass(command, &info, vk::SubpassContents::INLINE) };
             self.recorder.pass = Some(target_id);
+            self.recorder.pass_depth_ro = depth_ro;
         }
         let mut i = 0;
         while i < self.clears.len() {
@@ -2566,10 +2643,38 @@ impl Drop for VkExec {
     }
 }
 
+/// ADD with ONE and ZERO copies the source for both RGB and alpha.
+/// Fold it into None so opaque passes reuse the unblended pipeline.
+fn pipeline_blend(blend: Option<u32>) -> Option<u32> {
+    blend.filter(|&config| (config & 0xFFFF_0707) != 0x0101_0000)
+}
+
 #[cfg(test)]
 mod tests {
     use super::tests_support::{fragments, small_draw};
     use super::*;
+
+    #[test]
+    fn source_replace_shares_the_unblended_pipeline() {
+        assert_eq!(pipeline_blend(Some(0x0101_0000)), None);
+        for bit in [0, 1, 2, 8, 9, 10, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31] {
+            let other = Some(0x0101_0000 ^ (1 << bit));
+            assert_eq!(pipeline_blend(other), other);
+        }
+    }
+
+    #[test]
+    fn afbc_drops_storage_and_lazy_upgrades_cleanly() {
+        let Ok(mut vk) = VkExec::new() else { return };
+        if !vk.device.paints { return; }
+        let tex = vk.texture(vk::Format::R8G8B8A8_UNORM, (32, 32)).unwrap();
+        assert!(!vk.images.get(tex.0).unwrap().has_storage, "RGBA8 attachment must omit STORAGE when paints=true");
+        vk.clear(tex, Kind::Color(crate::format::ColorFormat::Rgba8), &[255, 30, 20, 10]);
+        vk.ensure_storage(tex.0).unwrap();
+        assert!(vk.images.get(tex.0).unwrap().has_storage, "ensure_storage must upgrade image");
+        let (got, _) = vk.picture(tex).unwrap();
+        assert_eq!(&got[..4], &[10, 20, 30, 255], "ensure_storage must preserve contents");
+    }
 
     const SIZE: i32 = 64;
 
