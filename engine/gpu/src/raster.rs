@@ -1430,6 +1430,43 @@ mod tests {
         assert_ne!(drawn, [0; 16]);
     }
 
+    /// an opaque quad over all of its target, inside an older and bigger
+    /// drawing, leaves that one's rows before and after it.
+    #[cfg(feature = "gles")]
+    #[test]
+    fn a_quad_over_its_whole_target_leaves_the_rest_of_a_drawing_there() {
+        let Ok(hardware) = HostRenderer::new() else { return };
+        let mut resources = Resources { hardware: Some(hardware), ..Default::default() };
+        let corner = |[x, y]: [f32; 2], color| Vertex { clip: [x, y, -0.5, 1.0], color, texcoords: [[0.0; 2]; 3], quaternion: [0.0, 0.0, 0.0, 1.0], view: [0.0, 0.0, 0.0, 1.0] };
+        let quad = |color| [[-1.0, -1.0], [1.0, -1.0], [-1.0, 1.0], [-1.0, 1.0], [1.0, -1.0], [1.0, 1.0]].map(|at| corner(at, color));
+        let target = |addr: u32, (width, height): (u32, u32)| {
+            let mut registers = target_registers();
+            registers[REG_VIEWPORT_WIDTH] = float24(width as f32 / 2.0);
+            registers[REG_VIEWPORT_HEIGHT] = float24(height as f32 / 2.0);
+            registers[REG_COLOR_BUFFER_ADDRESS] = addr >> 3;
+            registers[REG_FRAMEBUFFER_DIMENSIONS] = width | ((height - 1) << 12) | 1 << 24;
+            registers
+        };
+        // in the middle, at its start and at its end, in rows alike, of
+        // another width and ending within a row of tiles
+        for (at, size) in [(0x800, (32, 16)), (0, (32, 24)), (0x1800, (32, 16)), (0x800, (16, 24)), (0x400, (64, 8))] {
+            let (mut software, mut gpu) = (ConsoleMemory::default(), ConsoleMemory::default());
+            for (registers, color) in [(target(COLOR, (32, 64)), RED), (target(COLOR + at, size), BLUE), (target(COLOR + at, size), GREEN)] {
+                rasterize_shaded(&registers, &mut software, &mut Resources::default(), &quad(color));
+                rasterize_shaded(&registers, &mut gpu, &mut resources, &quad(color));
+            }
+            resources.hardware.as_mut().unwrap().flush(&mut gpu).unwrap();
+            let read = |memory: &mut ConsoleMemory| {
+                let mut bytes = vec![0; 0x2000];
+                memory.read(COLOR, &mut bytes);
+                bytes
+            };
+            let (drawn, expected) = (read(&mut gpu), read(&mut software));
+            assert!(expected.chunks(4).any(|p| p != expected.chunks(4).next().unwrap()), "both are there");
+            assert!(drawn == expected, "{size:?} at {at:x}");
+        }
+    }
+
     /// vertices the GPU shades come out as the CPU shades them, clipped and
     /// culled the same, through a program with a loop, a call, both kinds
     /// of if, indexed uniforms and an output past a gap in the mask.

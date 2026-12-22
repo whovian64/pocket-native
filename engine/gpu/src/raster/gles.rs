@@ -4976,7 +4976,7 @@ impl Gles {
         let (source, target) = loop {
             let source = self.surface_rows(memory, addr, input_size, input_kind, tiled, None)?;
             if tail.is_none() && t.target_column == 0 && crate::fast_with(crate::speedup::CLEARS) && t.copy == (t.output_width, t.output_height) {
-                self.takes_whole(t.output, (t.output_width, t.output_height), output_kind, t.output_tiled);
+                self.takes_whole(t.output, (t.output_width, t.output_height), output_kind, t.output_tiled, true);
             }
             let rows = tail.map(|_| (0, t.output_height - 8));
             let target = self.surface_rows(memory, t.output, (t.output_width, t.output_height), output_kind, t.output_tiled, rows)?;
@@ -5926,7 +5926,8 @@ impl Gles {
         // the oldest first, a row two share comes over from the newer last
         others.sort_by_key(|&i| self.surfaces[i].version);
         for &other in &others {
-            if let Some((addr, size)) = self.past_middle(index, other) {
+            let s = &self.surfaces[index];
+            if let Some((addr, size)) = self.past_middle((s.addr, s.size(), s.kind, s.tiled), other) {
                 let (kind, tiled) = (self.surfaces[other].kind, self.surfaces[other].tiled);
                 self.surface_rows(memory, addr, size, kind, tiled, None)?;
             }
@@ -5946,20 +5947,20 @@ impl Gles {
         }
     }
 
-    /// where a surface lies in the middle of another's drawn rows, the rows
+    /// where a target lies in the middle of another's drawn rows, the rows
     /// past it, their address and size: a surface of their own takes them, as
     /// the other can only keep the ones before. Paper Mario draws its bottom
     /// screen and its depth in the middle of its top screen's.
-    fn past_middle(&self, index: usize, other: usize) -> Option<(u32, (u32, u32))> {
-        let (s, o) = (&self.surfaces[index], &self.surfaces[other]);
+    fn past_middle(&self, (addr, size, kind, tiled): (u32, u32, Kind, bool), other: usize) -> Option<(u32, (u32, u32))> {
+        let o = &self.surfaces[other];
         let (first, last) = o.dirty?;
         let rows = if o.tiled { 8 } else { 1 };
         let unit = o.row_bytes() * rows;
-        let takes = match (s.kind, o.kind) {
-            (Kind::Color(_), Kind::Color(_)) => s.kind == o.kind && s.tiled == o.tiled || !self.scaled(),
-            _ => s.kind == o.kind,
+        let takes = match (kind, o.kind) {
+            (Kind::Color(_), Kind::Color(_)) => kind == o.kind && tiled == o.tiled || !self.scaled(),
+            _ => kind == o.kind,
         };
-        let (from, to) = (s.addr.checked_sub(o.addr)?, s.addr.checked_sub(o.addr)? + s.size());
+        let (from, to) = (addr.checked_sub(o.addr)?, addr.checked_sub(o.addr)? + size);
         if !takes || !crate::exact_with(crate::speedup::TILES) || from % unit != 0 || to % unit != 0 || o.height % rows != 0 {
             return None;
         }
@@ -6504,17 +6505,18 @@ impl Gles {
         Ok(())
     }
 
-    /// the surface a transfer is about to fill, every pixel of it: what is
+    /// the surface a transfer or a draw is about to fill, every pixel of it: what is
     /// there now needn't come over first, nor what other drawings have there
     /// go to memory. Paper Mario converts its top picture four times over
-    /// one another, each output starting inside the last.
-    fn takes_whole(&mut self, addr: u32, (width, height): (u32, u32), kind: Kind, tiled: bool) {
+    /// one another, each output starting inside the last. torn takes the
+    /// rows of others it covers in part too.
+    fn takes_whole(&mut self, addr: u32, (width, height): (u32, u32), kind: Kind, tiled: bool, torn: bool) {
         let end = addr as u64 + (width * height * kind.bytes()) as u64;
         for index in 0..self.surfaces.len() {
             let s = &self.surfaces[index];
             if s.addr == addr && s.width == width && s.height == height && s.kind == kind && s.tiled == tiled {
                 self.surfaces[index].dirty = Some((0, height));
-            } else if s.dirty_overlaps(addr, (end - addr as u64) as u32) && self.fill_takes_rows(index, addr, end, true) {
+            } else if s.dirty_overlaps(addr, (end - addr as u64) as u32) && self.fill_takes_rows(index, addr, end, torn) {
                 let s = &mut self.surfaces[index];
                 (s.checked, s.stale, s.picture, s.uniform_clear, s.border_clear) = (false, true, None, None, None);
             }
@@ -7468,6 +7470,10 @@ impl Gles {
                         return false;
                     }
                     pts[k] = [x / w, if flip { -y / w } else { y / w }];
+                    // no corner of the target's, as most sprites' first
+                    if pts[k].iter().any(|at| at.abs() < 1.0 - 1e-3) {
+                        return false;
+                    }
                 }
                 let cull = shading.cull | ((flip as u32) << 2);
                 Self::two_tris_cover_ndc(&pts, cull)
@@ -7573,20 +7579,17 @@ impl Gles {
         let pre_color_mask = if r[REG_COLOR_BUFFER_WRITE] != 0 { (r[REG_DEPTH_COLOR_MASK] >> 8) & 0xF } else { 0 };
         let pre_blend = (r[REG_COLOR_OPERATION] & 0x100 != 0).then_some(r[REG_BLEND_FUNC]);
         let pre_opaque = pre_blend.is_none_or(|c| (c & 0xFFFF_0707) == 0x0101_0000);
-        if vulkan()
-            && draw_depth.is_none()
+        // an opaque quad over all of the scissor, and over all of the target
+        let covers = draw_depth.is_none()
             && !shadow_write
             && pre_color_mask == 0xF
             && pre_opaque
             && matches!(LogicOp::read(r), None | Some(LogicOp::Copy))
             && (r[REG_ALPHA_TEST] & 1) == 0
             && (r[REG_UPDATE_BUFFER] & 7) != 5
-            && !draw.fog
-            && left == 0 && bottom == 0
-            && right == draw.width as i32 && top == draw.height as i32
-            && height == draw.height
-            && Self::covers_scissor_quad(draw, [left, bottom, right, top], flip)
-        {
+            && Self::covers_scissor_quad(draw, [left, bottom, right, top], flip);
+        let whole = covers && (left, bottom, right, top) == (0, 0, draw.width as i32, draw.height as i32) && height == draw.height;
+        if vulkan() && whole && !draw.fog {
             if let Some(rgba) = crate::tev::TexEnv::read(r).constant_color() {
                 let kind = Kind::Color(draw.format);
                 let size = draw.width * height * kind.bytes();
@@ -7623,6 +7626,22 @@ impl Gles {
                     }
                     return Ok(());
                 }
+            }
+        }
+        // nothing older of the target is needed then, unless the draw reads it
+        if whole && crate::fast_with(crate::speedup::CLEARS) {
+            let kind = Kind::Color(draw.format);
+            let size = draw.width * height * kind.bytes();
+            let end = draw.target as u64 + size as u64;
+            let reads = |drawn: &DrawnTexture| (drawn.addr as u64) < end && drawn.addr as u64 + (drawn.width * drawn.height * Kind::Color(drawn.format).bytes()) as u64 > draw.target as u64;
+            if !draw.textures.iter().flatten().filter_map(|texture| texture.drawn.as_ref()).any(reads) {
+                for other in 0..self.surfaces.len() {
+                    if let Some((addr, size)) = self.past_middle((draw.target, size, kind, true), other) {
+                        let (kind, tiled) = (self.surfaces[other].kind, self.surfaces[other].tiled);
+                        self.surface_rows(memory, addr, size, kind, tiled, None)?;
+                    }
+                }
+                self.takes_whole(draw.target, (draw.width, height), kind, true, false);
             }
         }
         let (color, depth) = loop {
@@ -7849,15 +7868,7 @@ impl Gles {
         }
         let mut overwrite_scissor = false;
         if color_mask != 0 || shadow_write {
-            let opaque_overwrite = vulkan()
-                && depth.is_none()
-                && !shadow_write
-                && color_mask == 0xF
-                && blend.is_none_or(|c| (c & 0xFFFF_0707) == 0x0101_0000)
-                && matches!(LogicOp::read(r), None | Some(LogicOp::Copy))
-                && (r[REG_ALPHA_TEST] & 1) == 0
-                && !depth_test && !depth_write && !stencil_test
-                && Self::covers_scissor_quad(draw, [left, bottom, right, top], flip);
+            let opaque_overwrite = vulkan() && covers && !depth_test && !depth_write && !stencil_test;
             let sc_rect = [left, bottom, right, top];
             let mut border_after = None;
             if opaque_overwrite {
@@ -8883,10 +8894,10 @@ mod tests {
         let first = gles.surface_rows(&mut memory, base, wide, Kind::Color(ColorFormat::Rgba8), false, None).unwrap();
         let second = gles.surface_rows(&mut memory, base + 150 * 1024, narrow, Kind::Color(ColorFormat::Rgb8), false, None).unwrap();
         gles.surfaces[first].drew((0, 400));
-        gles.takes_whole(base + 150 * 1024, narrow, Kind::Color(ColorFormat::Rgb8), false);
+        gles.takes_whole(base + 150 * 1024, narrow, Kind::Color(ColorFormat::Rgb8), false, true);
         assert_eq!((gles.surfaces[first].dirty, gles.surfaces[second].dirty), (Some((0, 150)), Some((0, 400))));
         // the row it ends in goes too
-        gles.takes_whole(base, wide, Kind::Color(ColorFormat::Rgba8), false);
+        gles.takes_whole(base, wide, Kind::Color(ColorFormat::Rgba8), false, true);
         assert_eq!((gles.surfaces[first].dirty, gles.surfaces[second].dirty), (Some((0, 400)), Some((356, 400))));
     }
 
