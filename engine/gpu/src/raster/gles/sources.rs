@@ -826,6 +826,29 @@ pub(super) fn fragment_source(constants: &[u32; FRAGMENT_CONSTANTS], writes_dept
 }
 
 
+/// Vertex shader for direct hardware-bilinear upscaling of a full screen texture.
+pub(super) const FAST_PRESENT_VERTEX_SOURCE: &str = r#"#version 310 es
+uniform int upright;
+out highp vec2 v_uv;
+void main() {
+    vec2 corner = vec2(float((gl_VertexID & 1) * 4 - 1), float((gl_VertexID & 2) * 2 - 1));
+    vec2 p = corner * 0.5 + 0.5;
+    v_uv = upright != 0 ? vec2(p.x, 1.0 - p.y) : vec2(p.y, 1.0 - p.x);
+    gl_Position = vec4(corner, 0.0, 1.0);
+}
+"#;
+
+/// Single-tap mediump bilinear present shader for upscaled full-screen panels.
+pub(super) const FAST_PRESENT_FRAGMENT_SOURCE: &str = r#"#version 310 es
+precision mediump float;
+uniform mediump sampler2D source;
+in highp vec2 v_uv;
+layout(location = 0) out vec4 color;
+void main() {
+    color = vec4(texture(source, v_uv).rgb, 1.0);
+}
+"#;
+
 pub(super) const PRESENT_SOURCE: &str = r#"#version 310 es
 precision highp float;
 precision highp int;
