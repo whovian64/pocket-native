@@ -241,6 +241,7 @@ pub fn run(mut args: Vec<String>) {
     };
     // Download Play's folder in place of a game, the children it can start in it
     let download_play = std::path::Path::new(&path).is_dir();
+    let no_rom = !probing && !std::path::Path::new(&path).exists();
     let folders = Folders::from_env().unwrap_or_else(|| Folders::new("."));
     // the game's id as its folders go by it
     let id = if download_play { zakuro_core::folders::DOWNLOAD_PLAY.to_owned() } else { zakuro_core::folders::id(title_id_of(&path)) };
@@ -351,7 +352,7 @@ pub fn run(mut args: Vec<String>) {
         Some(coins) => zakuro_core::services::fs::set_play_coins(&data, coins),
         None => menu::set_play_coins(zakuro_core::services::fs::play_coins(&data)),
     }
-    let mut system = if download_play {
+    let mut system = if download_play || no_rom {
         loader::empty(config)
     } else {
         match loader::load(&path, config) {
@@ -449,7 +450,7 @@ pub fn run(mut args: Vec<String>) {
     // its library there and not one that loads: the interpreter alone runs a
     // game at a few frames a second, which looked like a hang
     let built = std::env::var_os("ZAKURO_RECOMPILED").is_some_and(|library| PathBuf::from(library).is_file());
-    let damaged = built && advanced.recompiled && !download_play && system.recompiled.is_none();
+    let damaged = built && advanced.recompiled && !download_play && !no_rom && system.recompiled.is_none();
     let mut mods_note = if damaged { Some("Build damaged. Rebuild this game.") } else { pack_note };
     match cheats.code_mods(&folders, title_id) {
         Ok(mut now) => {
@@ -486,6 +487,11 @@ pub fn run(mut args: Vec<String>) {
         download_play::sweep(&folders, &recompiled);
         zakuro_core::services::dlp::search(&mut system);
         menu.download_play();
+    }
+    if no_rom {
+        log::error!("no ROM at {path}");
+        // from the Pocket Native folder on, as the player sees it
+        menu.no_rom(std::path::Path::new(&path).strip_prefix(folders.root()).map_or(path.clone(), |rom| rom.display().to_string()));
     }
     let mut overlay: Option<Arc<Overlay>> = None;
     // the menu over a game that runs on under it
@@ -827,14 +833,14 @@ pub fn run(mut args: Vec<String>) {
 
         if menu.open || tapped {
             let action = if !menu.open {
-                if download_play {
-                    menu.download_play();
+                if download_play || no_rom {
+                    menu.open = true;
                 } else {
                     menu.show();
                     menu.set_slots(saved_slots(&data));
                 }
                 Action::Redraw
-            } else if tapped && !download_play {
+            } else if tapped && !download_play && !no_rom {
                 menu.open = false;
                 Action::Resume
             } else {
@@ -1504,7 +1510,7 @@ pub fn run(mut args: Vec<String>) {
     let leave_copies = || {
         if download_play && exit_code != NEXT {
             download_play::sweep(&folders, &recompiled);
-        } else if !download_play && exit_code != RESET {
+        } else if !download_play && !no_rom && exit_code != RESET {
             download_play::ended(&folders, title_id, &data, &recompiled);
         }
     };

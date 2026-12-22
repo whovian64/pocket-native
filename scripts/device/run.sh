@@ -23,7 +23,7 @@ folder() {
 game="$(folder "$1")"
 rom="${2:-$root/roms/$1.3ds}"
 # Download Play's folder has no game of its own, its children are in it
-[ -e "$rom" ] || rom="$game"
+[ "$1" != download-play ] || rom="$game"
 data="$root/saves/$1"
 mkdir -p "$data" "$root/config"
 

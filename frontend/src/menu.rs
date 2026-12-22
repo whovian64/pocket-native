@@ -69,6 +69,8 @@ enum Field {
     Block,
     Session(usize),
     NoSessions,
+    /// the ROM that isn't there
+    NoRom,
     Joining,
     Leave,
     Accept,
@@ -218,9 +220,15 @@ enum Page {
     Filters,
     Player,
     DownloadPlay,
+    NoRom,
 }
 
 impl Page {
+    /// shown with no game under it, the only page there is.
+    fn alone(self) -> bool {
+        matches!(self, Page::DownloadPlay | Page::NoRom)
+    }
+
     /// the page B goes back to.
     fn parent(self) -> Page {
         match self {
@@ -230,7 +238,7 @@ impl Page {
             Page::Adding => Page::Cheats,
             Page::Filters => Page::Settings,
             Page::Player => Page::Multiplayer,
-            Page::DownloadPlay => Page::DownloadPlay,
+            Page::DownloadPlay | Page::NoRom => self,
             _ => Page::Main,
         }
     }
@@ -259,6 +267,7 @@ impl Page {
             Page::Filters => ("Filter", "Settings"),
             Page::Player => ("Player", "Multiplayer"),
             Page::DownloadPlay => ("Download Play", ""),
+            Page::NoRom => ("ROM not found", ""),
         }
     }
 }
@@ -266,7 +275,7 @@ impl Page {
 impl Field {
     /// picked with A rather than changed with left and right.
     fn action(self) -> bool {
-        matches!(self, Field::Resume | Field::SaveState | Field::LoadState | Field::Reset | Field::Quit | Field::Restart | Field::Compatible | Field::Defaults | Field::Back | Field::EditControls | Field::EditLayout | Field::BuiltIn(_) | Field::Filter(_) | Field::AboveFilters | Field::NoFilters | Field::SetDefault | Field::Name | Field::Open(_) | Field::Unmap | Field::Import | Field::NoCheats | Field::Shortcut(_) | Field::Unbind | Field::Add | Field::Adding(_) | Field::NotCode(_) | Field::Save | Field::Edit | Field::ImportDriver | Field::WirelessStatus | Field::Peer(_) | Field::AddPeer | Field::Identity | Field::Found(_) | Field::NoPlayers | Field::Favorite(_) | Field::Blocked(_) | Field::Player | Field::Invite | Field::Favorited | Field::Kick | Field::Block | Field::Session(_) | Field::NoSessions | Field::Joining | Field::Leave | Field::RoomAddress | Field::RoomPassword | Field::RoomStatus)
+        matches!(self, Field::Resume | Field::SaveState | Field::LoadState | Field::Reset | Field::Quit | Field::Restart | Field::Compatible | Field::Defaults | Field::Back | Field::EditControls | Field::EditLayout | Field::BuiltIn(_) | Field::Filter(_) | Field::AboveFilters | Field::NoFilters | Field::SetDefault | Field::Name | Field::Open(_) | Field::Unmap | Field::Import | Field::NoCheats | Field::Shortcut(_) | Field::Unbind | Field::Add | Field::Adding(_) | Field::NotCode(_) | Field::Save | Field::Edit | Field::ImportDriver | Field::WirelessStatus | Field::Peer(_) | Field::AddPeer | Field::Identity | Field::Found(_) | Field::NoPlayers | Field::Favorite(_) | Field::Blocked(_) | Field::Player | Field::Invite | Field::Favorited | Field::Kick | Field::Block | Field::Session(_) | Field::NoSessions | Field::NoRom | Field::Joining | Field::Leave | Field::RoomAddress | Field::RoomPassword | Field::RoomStatus)
     }
 }
 
@@ -522,6 +531,7 @@ fn every(page: Page, profile: &Profile, settings: &Settings) -> Vec<(&'static st
                 _ => vec![("", vec![Field::Joining, Field::Leave]), ("", vec![Field::Quit])],
             }
         }
+        Page::NoRom => vec![("", vec![Field::NoRom, Field::Quit])],
         Page::Controls => vec![
             ("", vec![Field::Open(Page::Buttons), Field::Open(Page::Sticks), Field::Open(Page::Shortcuts), Field::Buttons]),
             ("Tilt", vec![Field::ReverseTiltX, Field::ReverseTiltY]),
@@ -800,6 +810,7 @@ fn label(field: Field, settings: &Settings, game: &GameSettings, profile: &Profi
             };
         }
         Field::NoSessions => ("Nobody is hosting", String::new()),
+        Field::NoRom => return (ROM.get().cloned().unwrap_or_default(), String::new()),
         Field::Joining => {
             let download = DOWNLOAD.lock().unwrap_or_else(PoisonError::into_inner);
             let state = match (download.fetch, download.state) {
@@ -1045,7 +1056,7 @@ fn change(field: Field, by: isize, settings: &mut Settings, game: &mut GameSetti
             crate::cheats::lock().import();
         }
         Field::NoCheats | Field::NoMods | Field::Add | Field::Adding(_) | Field::NotCode(_) | Field::Save | Field::Edit | Field::ImportDriver | Field::WirelessStatus | Field::Peer(_) | Field::AddPeer | Field::RoomAddress | Field::RoomPassword | Field::RoomStatus => {}
-        Field::Found(_) | Field::NoPlayers | Field::Favorite(_) | Field::Blocked(_) | Field::Player | Field::Invite | Field::Kick | Field::Session(_) | Field::NoSessions | Field::Joining | Field::Leave | Field::Accept => {}
+        Field::Found(_) | Field::NoPlayers | Field::Favorite(_) | Field::Blocked(_) | Field::Player | Field::Invite | Field::Kick | Field::Session(_) | Field::NoSessions | Field::NoRom | Field::Joining | Field::Leave | Field::Accept => {}
         Field::Resume | Field::StateSlot | Field::SaveState | Field::LoadState | Field::Reset | Field::Quit | Field::Restart | Field::Back | Field::EditControls | Field::EditLayout | Field::AboveFilters | Field::NoFilters | Field::Name | Field::Open(_) | Field::Layer | Field::Shortcut(_) => {}
     }
     settings.keep_screens(game);
@@ -1125,6 +1136,7 @@ fn help(field: Field, profile: &Profile) -> &str {
         Field::Kick => "Sends them out of your game.",
         Field::Session(_) => "Hosting Download Play. A to join.",
         Field::NoSessions => "Games hosting Download Play show up here.",
+        Field::NoRom => "Put the game's ROM there and start it again.",
         Field::Joining => "The game starts when the host starts it.",
         Field::Leave => "Back to the list.",
         Field::Accept => "Deleted once you stop playing.",
@@ -1157,7 +1169,7 @@ fn help(field: Field, profile: &Profile) -> &str {
             Page::Sticks => "Stick assignment, invert and dead zone.",
             Page::Shortcuts => "Shortcuts for the menu, quitting, screens, sticks and fast forward.",
             Page::Cheats => "Turn cheats on or off, or import more.",
-            Page::Adding | Page::Player | Page::DownloadPlay => "",
+            Page::Adding | Page::Player | Page::DownloadPlay | Page::NoRom => "",
             Page::Mods => "Turn mods on or off.",
             Page::Filters => "A look for the screens, or one of your own.",
         },
@@ -1303,6 +1315,9 @@ pub fn set_wireless(activity: zakuro_core::services::uds::Activity, mut found: V
     changed
 }
 
+/// the ROM a game was started with that isn't there.
+static ROM: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+
 static DOWNLOAD: Mutex<DownloadPlay> = Mutex::new(DownloadPlay { state: Download::Searching, sessions: Vec::new(), joined: String::new(), fetch: Fetch::None });
 
 #[derive(PartialEq)]
@@ -1390,17 +1405,23 @@ fn play_coins(settings: &Settings) -> u16 {
 }
 
 impl Menu {
-    /// opens on the paused page, on Resume unless it was closed there.
-    /// Download Play's own page, the app's only one.
     /// a line said under the menu, as one of its own.
     pub fn say(&mut self, said: &'static str) {
         self.said = Some(said);
     }
 
+    /// Download Play's own page, the app's only one.
     pub fn download_play(&mut self) {
         (self.open, self.page, self.cursor, self.confirm, self.said) = (true, Page::DownloadPlay, 0, None, None);
     }
 
+    /// in place of a game whose ROM isn't there.
+    pub fn no_rom(&mut self, rom: String) {
+        let _ = ROM.set(rom);
+        (self.open, self.page, self.cursor, self.confirm, self.said) = (true, Page::NoRom, 0, None, None);
+    }
+
+    /// opens on the paused page, on Resume unless it was closed there.
     pub fn show(&mut self) {
         if self.page != Page::Main {
             self.cursor = 0;
@@ -1542,7 +1563,7 @@ impl Menu {
                 self.open = false;
                 Action::EditLayout
             }
-            Field::Reset | Field::Quit | Field::Restart | Field::Peer(_) | Field::Identity if self.confirm != Some(self.cursor) && self.page != Page::DownloadPlay => {
+            Field::Reset | Field::Quit | Field::Restart | Field::Peer(_) | Field::Identity if self.confirm != Some(self.cursor) && !self.page.alone() => {
                 self.confirm = Some(self.cursor);
                 Action::Redraw
             }
@@ -1771,14 +1792,14 @@ impl Menu {
         let state = if self.page == Page::Buttons && self.all_games { "All games" } else { state };
         canvas.text(BIG, heading, x0 + 14.0, y0 + 7.0, rgba(TEXT, 255), false);
         let mut left = x0 + 14.0 + canvas.measure(BIG, heading) + 16.0;
-        if matches!(self.page, Page::Main | Page::DownloadPlay) {
+        if self.page == Page::Main || self.page.alone() {
             let version = concat!("v", env!("CARGO_PKG_VERSION"));
             canvas.text(SMALL, version, left - 8.0, y0 + 9.0, rgba(DIM, 255), false);
             left += canvas.measure(SMALL, version);
         }
         let state = format!(" · {state}");
         let title = shortened(canvas, SMALL, title, x1 - 14.0 - left - canvas.measure(SMALL, &state));
-        if self.page != Page::DownloadPlay {
+        if !self.page.alone() {
             canvas.text(SMALL, &format!("{title}{state}"), x1 - 14.0, y0 + 9.0, rgba(DIM, 255), true);
         }
 
@@ -2182,6 +2203,21 @@ mod tests {
         press(&mut menu, A, &mut settings, &mut game, &profile);
         assert!(settings.blocked.is_empty());
         set_wireless(zakuro_core::services::uds::Activity::Off, Vec::new(), Vec::new(), None, &settings);
+    }
+
+    /// a game whose ROM is gone names it, there is nothing to resume, and Quit
+    /// quits at once.
+    #[test]
+    fn a_missing_rom_is_named_with_only_quit_to_pick() {
+        let (mut settings, mut game, profile) = (Settings::default(), GameSettings::default(), Profile::default());
+        let mut menu = Menu::default();
+        menu.no_rom("roms/0004000000030800.3ds".into());
+        assert_eq!(fields(menu.page, &profile, &settings), [Field::NoRom, Field::Quit]);
+        assert_eq!(label(Field::NoRom, &settings, &game, &profile).0, "roms/0004000000030800.3ds");
+        press(&mut menu, B, &mut settings, &mut game, &profile);
+        assert!(menu.open && menu.page == Page::NoRom);
+        menu.cursor = 1;
+        assert!(matches!(press(&mut menu, A, &mut settings, &mut game, &profile), Action::Quit));
     }
 
     /// Download Play's page: a session whose game is built joined, one not
