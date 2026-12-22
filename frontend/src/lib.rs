@@ -409,6 +409,7 @@ pub fn run(mut args: Vec<String>) {
                 for (device, bottom) in input::touchscreens() {
                     input::read_touch(device, bottom, pad.clone());
                 }
+                input::read_motion(pad.clone());
             }
             pad
         }
@@ -1260,6 +1261,7 @@ pub fn run(mut args: Vec<String>) {
         let pad = input.buttons.bits();
         console += 1.0 / vblank_rate;
         system.set_input(input);
+        input::MOTION.store(system.services.hid.accelerometer_users + system.services.hid.gyroscope_users > 0, std::sync::atomic::Ordering::Relaxed);
         // a cheat that writes into the code switched in the menu
         let switched = cheats::lock().changed_code();
         if let Some(mut now) = switched {
