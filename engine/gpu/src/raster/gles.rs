@@ -4947,6 +4947,9 @@ impl Gles {
         self.current()?;
         let (source, target) = loop {
             let source = self.surface_rows(memory, addr, input_size, input_kind, tiled, None)?;
+            if tail.is_none() && t.target_column == 0 && crate::fast_with(crate::speedup::CLEARS) && t.copy == (t.output_width, t.output_height) {
+                self.takes_whole(t.output, (t.output_width, t.output_height), output_kind, t.output_tiled);
+            }
             let rows = tail.map(|_| (0, t.output_height - 8));
             let target = self.surface_rows(memory, t.output, (t.output_width, t.output_height), output_kind, t.output_tiled, rows)?;
             if let Some(gap) = tail {
@@ -5896,6 +5899,12 @@ impl Gles {
         let mut others: Vec<usize> = (0..self.surfaces.len()).filter(|&i| i != index && self.surfaces[i].dirty_overlaps(addr, len)).collect();
         // the oldest first, a row two share comes over from the newer last
         others.sort_by_key(|&i| self.surfaces[i].version);
+        for &other in &others {
+            if let Some((addr, size)) = self.past_middle(index, other) {
+                let (kind, tiled) = (self.surfaces[other].kind, self.surfaces[other].tiled);
+                self.surface_rows(memory, addr, size, kind, tiled, None)?;
+            }
+        }
         loop {
             let before = others.len();
             let mut left = Vec::new();
@@ -5909,6 +5918,27 @@ impl Gles {
                 return Ok(others);
             }
         }
+    }
+
+    /// where a surface lies in the middle of another's drawn rows, the rows
+    /// past it, their address and size: a surface of their own takes them, as
+    /// the other can only keep the ones before. Paper Mario draws its bottom
+    /// screen and its depth in the middle of its top screen's.
+    fn past_middle(&self, index: usize, other: usize) -> Option<(u32, (u32, u32))> {
+        let (s, o) = (&self.surfaces[index], &self.surfaces[other]);
+        let (first, last) = o.dirty?;
+        let rows = if o.tiled { 8 } else { 1 };
+        let unit = o.row_bytes() * rows;
+        let takes = match (s.kind, o.kind) {
+            (Kind::Color(_), Kind::Color(_)) => s.kind == o.kind && s.tiled == o.tiled || !self.scaled(),
+            _ => s.kind == o.kind,
+        };
+        let (from, to) = (s.addr.checked_sub(o.addr)?, s.addr.checked_sub(o.addr)? + s.size());
+        if !takes || !crate::exact_with(crate::speedup::TILES) || from % unit != 0 || to % unit != 0 || o.height % rows != 0 {
+            return None;
+        }
+        let (from, to) = (from / unit * rows, to / unit * rows);
+        (first < from && to < last).then(|| (o.addr + to * o.row_bytes(), (o.width, o.height - to)))
     }
 
     /// tiles another surface drew over this one's memory come over on the
@@ -6420,7 +6450,7 @@ impl Gles {
         // Force clears its bottom screen over its top picture
         let gpu_only = crate::fast_with(crate::speedup::CLEARS) && self.surfaces.iter().find(|s| s.addr == addr && s.size() == len).is_some_and(|s| s.kind.bytes().is_multiple_of(width));
         partial.retain(|&index| {
-            let took = self.fill_takes_rows(index, addr, end);
+            let took = self.fill_takes_rows(index, addr, end, false);
             if took && !gpu_only {
                 let s = &mut self.surfaces[index];
                 (s.stale, s.checked) = (true, false);
@@ -6433,14 +6463,35 @@ impl Gles {
         Ok(())
     }
 
+    /// the surface a transfer is about to fill, every pixel of it: what is
+    /// there now needn't come over first, nor what other drawings have there
+    /// go to memory. Paper Mario converts its top picture four times over
+    /// one another, each output starting inside the last.
+    fn takes_whole(&mut self, addr: u32, (width, height): (u32, u32), kind: Kind, tiled: bool) {
+        let end = addr as u64 + (width * height * kind.bytes()) as u64;
+        for index in 0..self.surfaces.len() {
+            let s = &self.surfaces[index];
+            if s.addr == addr && s.width == width && s.height == height && s.kind == kind && s.tiled == tiled {
+                self.surfaces[index].dirty = Some((0, height));
+            } else if s.dirty_overlaps(addr, (end - addr as u64) as u32) && self.fill_takes_rows(index, addr, end, true) {
+                let s = &mut self.surfaces[index];
+                (s.checked, s.stale, s.picture, s.uniform_clear, s.border_clear) = (false, true, None, None, None);
+            }
+        }
+    }
+
     /// a drawing's dirty rows without those a fill from addr to end covers,
-    /// when they are whole rows (of tiles) at the start or end of them.
-    fn fill_takes_rows(&mut self, index: usize, addr: u32, end: u64) -> bool {
+    /// when they are whole rows (of tiles) at the start or end of them. torn
+    /// takes the rows it covers in part too.
+    fn fill_takes_rows(&mut self, index: usize, addr: u32, end: u64, torn: bool) -> bool {
         let s = &mut self.surfaces[index];
         let Some((first, last)) = s.dirty else { return false };
         let (rows, size) = (if s.tiled { 8 } else { 1 }, s.size() as i64);
         let unit = (s.row_bytes() * rows) as i64;
-        let (from, to) = (addr as i64 - s.addr as i64, end as i64 - s.addr as i64);
+        let (mut from, mut to) = (addr as i64 - s.addr as i64, end as i64 - s.addr as i64);
+        if torn {
+            (from, to) = (from.div_euclid(unit) * unit, (to + unit - 1).div_euclid(unit) * unit);
+        }
         if !matches!(s.kind, Kind::Color(_)) || (from > 0 && from % unit != 0) || (to < size && to % unit != 0) {
             return false;
         }
@@ -8689,13 +8740,65 @@ mod tests {
         // a 256x320 fill at its start runs over its first 160 rows
         for (from, len, dirty) in [(0, 256 * 320 * 4, Some((160, 400))), (512 * 4 * 8 * 30, 512 * 4 * 8 * 20, Some((0, 240))), (512 * 4 * 8 * 30, 512 * 4 * 8, None), (4, 256 * 320 * 4, None)] {
             gles.surfaces[picture].dirty = Some((0, 400));
-            let took = gles.fill_takes_rows(picture, base + from, (base + from + len) as u64);
+            let took = gles.fill_takes_rows(picture, base + from, (base + from + len) as u64, false);
             assert_eq!(took, dirty.is_some());
             assert_eq!(gles.surfaces[picture].dirty, dirty.or(Some((0, 400))));
         }
         gles.surfaces[picture].dirty = Some((160, 240));
-        assert!(gles.fill_takes_rows(picture, base, base as u64 + 512 * 4 * 304));
+        assert!(gles.fill_takes_rows(picture, base, base as u64 + 512 * 4 * 304, false));
         assert_eq!(gles.surfaces[picture].dirty, None);
+    }
+
+    /// Paper Mario draws its bottom screen, 256x320, in the middle of its top
+    /// one's 512x400, colours in another format and depth alike.
+    #[test]
+    fn a_drawing_in_the_middle_of_another_leaves_both_its_ends_on_the_gpu() {
+        let mut gles = match Gles::new() {
+            Ok(gles) => gles,
+            Err(error) => {
+                eprintln!("no OpenGL ES here, skipped: {error}");
+                return;
+            }
+        };
+        let (base, len) = (0x1000u32, 512 * 400 * 4usize);
+        for (over, kind) in [(Kind::Color(ColorFormat::Rgba8), Kind::Color(ColorFormat::Rgb5A1)), (Kind::Depth(4), Kind::Depth(4))] {
+            let mut memory = Flat(vec![0; len + 0x2000]);
+            memory.0[base as usize..base as usize + len].iter_mut().enumerate().for_each(|(i, byte)| *byte = (i * 29 + i / 7) as u8);
+            let drawn = memory.0.clone();
+            let top = gles.surface_rows(&mut memory, base, (512, 400), over, true, None).unwrap();
+            gles.surfaces[top].drew((0, 400));
+            let bottom = gles.surface_rows(&mut memory, base + 0x64000, (256, 320), kind, true, None).unwrap();
+            let end = 200 + 256 * 320 * kind.bytes() / 2048;
+            let rest = gles.surfaces.iter().find(|s| s.addr == base + end * 2048 && s.height == 400 - end).expect("the rows past it");
+            assert_eq!((gles.surfaces[top].dirty, gles.surfaces[bottom].dirty, rest.dirty), (Some((0, 200)), Some((0, 320)), Some((0, 400 - end))));
+            // the drawings, all of them, wherever each part is now
+            gles.surfaces.iter_mut().for_each(|s| s.shadow = Vec::new());
+            memory.0.fill(0);
+            gles.flush(&mut memory).unwrap();
+            assert!(memory.0[base as usize..base as usize + len] == drawn[base as usize..base as usize + len], "{kind:?}");
+            gles.forget(&mut memory).unwrap();
+        }
+    }
+
+    #[test]
+    fn a_transfer_over_its_whole_output_takes_only_what_it_covers_from_others() {
+        let mut gles = match Gles::new() {
+            Ok(gles) => gles,
+            Err(error) => {
+                eprintln!("no OpenGL ES here, skipped: {error}");
+                return;
+            }
+        };
+        let (base, wide, narrow) = (0x1000u32, (256, 400), (240, 400));
+        let mut memory = Flat(vec![0; 0x90000]);
+        let first = gles.surface_rows(&mut memory, base, wide, Kind::Color(ColorFormat::Rgba8), false, None).unwrap();
+        let second = gles.surface_rows(&mut memory, base + 150 * 1024, narrow, Kind::Color(ColorFormat::Rgb8), false, None).unwrap();
+        gles.surfaces[first].drew((0, 400));
+        gles.takes_whole(base + 150 * 1024, narrow, Kind::Color(ColorFormat::Rgb8), false);
+        assert_eq!((gles.surfaces[first].dirty, gles.surfaces[second].dirty), (Some((0, 150)), Some((0, 400))));
+        // the row it ends in goes too
+        gles.takes_whole(base, wide, Kind::Color(ColorFormat::Rgba8), false);
+        assert_eq!((gles.surfaces[first].dirty, gles.surfaces[second].dirty), (Some((0, 400)), Some((356, 400))));
     }
 
     #[test]
