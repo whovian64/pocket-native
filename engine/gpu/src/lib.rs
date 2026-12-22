@@ -825,7 +825,7 @@ impl Gpu {
         };
         #[cfg(feature = "gles")]
         if let Some(hardware) = self.resources.hardware.as_mut() {
-            match hardware.fill_only(address, length as u32, &pattern) {
+            match hardware.fill_only(memory, address, length as u32, &pattern) {
                 Ok(true) => {
                     self.fills += 1;
                     return;

@@ -6407,9 +6407,23 @@ impl Gles {
         Ok(())
     }
 
+    /// memory under a surface as it is now, once the surface is drawn whole:
+    /// what the CPU wrote there before is older than the drawing, a write back
+    /// took it for newer and let the drawing go.
+    fn remember<M: GpuMemory>(&mut self, memory: &mut M, index: usize) {
+        let (now, flushes) = (crate::journal::now(), self.flushes);
+        let s = &mut self.surfaces[index];
+        if !s.checked {
+            s.shadow.resize(s.size() as usize, 0);
+            memory.read(s.addr, &mut s.shadow);
+            s.matched = (now, flushes);
+        }
+        (s.checked, s.stale) = (true, false);
+    }
+
     /// a fill of exactly a surface with one value, in fast mode, clears it
     /// on the GPU alone and leaves the memory to its next write back.
-    pub(crate) fn fill_only(&mut self, addr: u32, len: u32, pattern: &[u8]) -> Result<bool, String> {
+    pub(crate) fn fill_only<M: GpuMemory>(&mut self, memory: &mut M, addr: u32, len: u32, pattern: &[u8]) -> Result<bool, String> {
         if !crate::fast_with(crate::speedup::CLEARS) {
             return Ok(false);
         }
@@ -6425,9 +6439,8 @@ impl Gles {
         surface.uniform_clear = matches!(surface.kind, Kind::Color(_)).then(|| pixel.clone());
         surface.border_clear = matches!(surface.kind, Kind::Color(_)).then(|| (None, pixel));
         crate::mark_drawn(surface.addr, surface.size());
-        surface.dirty = Some((0, surface.height));
-        surface.checked = false;
-        surface.picture = None;
+        (surface.dirty, surface.checked, surface.picture) = (Some((0, surface.height)), false, None);
+        self.remember(memory, index);
         // what the surfaces inside the fill drew before it is gone
         let end = addr as u64 + len as u64;
         for (other, s) in self.surfaces.iter_mut().enumerate() {
@@ -7580,11 +7593,10 @@ impl Gles {
                     let mut pixel = vec![0u8; kind.bytes() as usize];
                     draw.format.encode(rgba, &mut pixel);
                     self.clear(index, &pixel)?;
+                    self.remember(memory, index);
                     let s = &mut self.surfaces[index];
                     crate::mark_drawn(s.addr, s.size());
                     s.dirty = Some((0, height));
-                    s.checked = true;
-                    s.stale = false;
                     s.picture = None;
                     s.used = self.flushes;
                     s.version = next_version();
@@ -9944,6 +9956,25 @@ mod tests {
         assert!(!gles.holds(&texture), "read from memory");
     }
 
+    /// with ZAKURO_FAST set, a clear is on the GPU alone otherwise never
+    #[test]
+    fn a_clear_on_the_gpu_alone_is_newer_than_what_the_cpu_wrote_before_it() {
+        let mut gles = match Gles::new() {
+            Ok(gles) => gles,
+            Err(_) => return,
+        };
+        let mut memory = Flat(vec![0; 0x4_0000]);
+        let (addr, size) = (0x1_0000u32, 64 * 64 * 4u32);
+        let kind = Kind::Color(ColorFormat::Rgba8);
+        gles.surface_rows(&mut memory, addr, (64, 64), kind, true, None).unwrap();
+        let range = addr as usize..(addr + size) as usize;
+        memory.0[range.clone()].fill(0x77);
+        crate::journal::note(addr, size);
+        if gles.fill_only(&mut memory, addr, size, &[4, 3, 2, 1]).unwrap() {
+            gles.sync(&mut memory, addr, size).unwrap();
+            assert!(memory.0[range].chunks(4).all(|p| p == [4, 3, 2, 1]), "the clear was lost");
+        }
+    }
 
     #[test]
     fn fill_only_invalidates_shadow_of_contained_dirty_surface() {
@@ -9959,7 +9990,7 @@ mod tests {
         gles.surfaces[inner].dirty = Some((0, 32));
         gles.surfaces[inner].shadow = vec![0xAA; gles.surfaces[inner].size() as usize];
         let outer_len = gles.surfaces[outer].size();
-        let _ = gles.fill_only(outer_addr, outer_len, &[0, 0, 0, 255]).unwrap();
+        let _ = gles.fill_only(&mut memory, outer_addr, outer_len, &[0, 0, 0, 255]).unwrap();
         if crate::fast_with(crate::speedup::CLEARS) {
             assert!(gles.surfaces[inner].dirty.is_none());
             assert!(gles.surfaces[inner].shadow.is_empty());
