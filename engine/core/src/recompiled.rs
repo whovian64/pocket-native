@@ -462,9 +462,11 @@ impl Library {
         self.taken.read().unwrap_or_else(PoisonError::into_inner).codes.contains(&(code as usize))
     }
 
-    /// every slot of found empty, an address no code starts at in each.
+    /// every slot of found empty, no code at address 0 in each. zeroes, so
+    /// that a core's slots take no memory until it runs.
     fn nothing_found() -> Box<[Found]> {
-        (0..FOUND).map(|_| Cell::new((u32::MAX, None))).collect()
+        // SAFETY: all zeroes is an address and no code
+        unsafe { Box::new_zeroed_slice(FOUND).assume_init() }
     }
 
     /// how many instructions the code has handed to the interpreter.

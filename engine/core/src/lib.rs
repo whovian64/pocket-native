@@ -499,6 +499,14 @@ impl System {
         self.execute(deadline)
     }
 
+    /// writes down where code the library lacks ran, which a program that
+    /// ends without dropping the system does itself.
+    pub fn save_hints(&mut self) {
+        if let Some(hints) = &mut self.hints {
+            hints.save();
+        }
+    }
+
     /// runs the current thread on from where it is, a step's worth.
     fn execute(&mut self, deadline: Option<u64>) -> StepOutcome {
         // a thread whose entry point returned branches to this address.
@@ -565,7 +573,7 @@ impl System {
                 let (pc, thumb) = (self.cpu.regs[15], self.cpu.cpsr.thumb);
                 interpreted_at(pc | thumb as u32);
                 if let (Some(hints), Some(library)) = (&mut self.hints, &self.recompiled) {
-                    let missing = !library.has_code(pc | thumb as u32) && !library.taken_out(pc | thumb as u32);
+                    let missing = || !library.has_code(pc | thumb as u32) && !library.taken_out(pc | thumb as u32);
                     if hints.interpreted(pc, thumb, missing) && self.hints_logged < 300 {
                         self.hints_logged += 1;
                         let before = self.history[(self.history_index + HISTORY_LENGTH - 2) % HISTORY_LENGTH];
@@ -961,9 +969,7 @@ impl System {
             }
         }
         if self.frames.is_multiple_of(hints::SAVE_EVERY) {
-            if let Some(hints) = &mut self.hints {
-                hints.save();
-            }
+            self.save_hints();
         }
 
         // refresh the kernel's shared page so the guest's clock advances.
@@ -1590,9 +1596,7 @@ impl Drop for System {
             }
         }
         self.wait_gpu();
-        if let Some(hints) = &mut self.hints {
-            hints.save();
-        }
+        self.save_hints();
     }
 }
 

@@ -667,9 +667,9 @@ impl CroManager {
 
     /// resolves imports in modules already loaded that this module satisfies.
     fn apply_exports_to_loaded(&mut self, memory: &mut Memory, new_index: usize) {
-        let new_module = self.modules[new_index].clone();
+        let new_module = &self.modules[new_index];
 
-        for (index, module) in self.modules.clone().iter().enumerate() {
+        for (index, module) in self.modules.iter().enumerate() {
             if index == new_index {
                 continue;
             }
@@ -847,7 +847,7 @@ impl CroManager {
         // handler, or it would keep calling into memory the guest is about to
         // reuse. named imports go by the name, the ones by index and the
         // anonymous ones by the module they name.
-        for other in self.modules.clone().iter().filter(|other| other.auto_link) {
+        for other in self.modules.iter().filter(|other| other.auto_link) {
             let other_base = other.base;
             let unresolved = unresolved_symbol(memory, other_base);
             let reset = |memory: &mut Memory, batch: VAddr| {

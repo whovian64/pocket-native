@@ -620,7 +620,12 @@ fn release_semaphore(system: &mut System) {
     };
     if let Some(KObject::Semaphore(semaphore)) = system.kernel.objects.get_mut(object) {
         let previous = semaphore.count;
-        semaphore.count = (semaphore.count + count).min(semaphore.max_count);
+        if count > semaphore.max_count - previous {
+            // out of range, past the most it counts
+            system.cpu.regs[0] = 0xD8E0_07FD;
+            return;
+        }
+        semaphore.count += count;
         system.kernel.reschedule_pending = true;
         system.cpu.regs[0] = 0;
         system.cpu.regs[1] = previous as u32;

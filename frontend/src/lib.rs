@@ -1529,6 +1529,7 @@ pub fn run(mut args: Vec<String>) {
     settings::save(&settings_path, &settings);
     settings.keep_screens(&mut game);
     settings::save(&game_path, &game);
+    system.save_hints();
     system.stop_gpu();
     zakuro_core::services::host_archive::settle(&data);
     leave_copies();
