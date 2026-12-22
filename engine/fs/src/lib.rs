@@ -78,7 +78,7 @@ pub enum FsError {
 /// a memory-mapped ROM file. Games are up to 4 GiB, so nothing is read eagerly.
 pub struct RomImage {
     path: PathBuf,
-    map: Mmap,
+    map: std::sync::Arc<Mmap>,
 }
 
 impl RomImage {
@@ -87,7 +87,7 @@ impl RomImage {
         let file = std::fs::File::open(&path)?;
         // SAFETY: the ROM is a regular file we only ever read.
         let map = unsafe { Mmap::map(&file)? };
-        Ok(RomImage { path, map })
+        Ok(RomImage { path, map: std::sync::Arc::new(map) })
     }
 
     pub fn path(&self) -> &Path {
@@ -96,6 +96,11 @@ impl RomImage {
 
     pub fn data(&self) -> &[u8] {
         &self.map
+    }
+
+    /// the mapping itself, for another thread to read.
+    pub fn share(&self) -> std::sync::Arc<Mmap> {
+        self.map.clone()
     }
 
     pub fn len(&self) -> usize {

@@ -394,6 +394,8 @@ pub fn run(mut args: Vec<String>) {
         apply_power(game.power(&settings));
     }
 
+    // a probe's frames are to compare, unless it is timed as a player plays
+    zakuro_core::services::fs::READS_IN_PLACE.store(probing && std::env::var_os("ZAKURO_PROBE_PACED").is_none(), std::sync::atomic::Ordering::Relaxed);
     let mut read_ahead = readahead::ReadAhead::start(&path, &data, advanced.read_ahead);
     // the buttons from a program around the frontend, an Android activity's
     // events, or else from evdev

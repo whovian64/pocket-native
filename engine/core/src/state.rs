@@ -151,6 +151,7 @@ impl System {
         if let Some(refused) = self.state_refused() {
             return Err(refused.into());
         }
+        services::fs::finish(self);
         self.wait_gpu();
         services::dsp::collect(self);
         self.gpu_work(&[], |gpu, _, guest| gpu.write_back_all(guest));

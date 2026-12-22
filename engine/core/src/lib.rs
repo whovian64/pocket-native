@@ -1007,6 +1007,7 @@ impl System {
         services::ir::tick(self);
         services::uds::tick(self);
         services::soc::tick(self);
+        services::fs::tick(self);
         services::frd::tick(self);
         services::dlp::tick(self);
     }
