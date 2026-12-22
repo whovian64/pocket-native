@@ -1233,8 +1233,7 @@ impl Gpu {
         self.twins_settle();
         let input_width = (input_gap & 0xFFFF) * 16;
         let input_skip = (input_gap >> 16) * 16;
-        // every line and the gaps between them
-        let span = |width: u32, skip: u32| if width == 0 { size } else { size + size.div_ceil(width) * skip };
+        let span = |width: u32, skip: u32| copy_span(size, (width, skip));
         let (input, output) = (memory.translate(input_paddr), memory.translate(output_paddr));
         let output_width = (output_gap & 0xFFFF) * 16;
         let output_skip = (output_gap >> 16) * 16;
@@ -2943,6 +2942,12 @@ mod tests {
         }
         assert!(!gpu.right_eye_wrong, "short misses separated by a long run only pause skipping");
     }
+}
+
+/// the memory one side of a TextureCopy reaches over, its lines (bytes,
+/// skip) and the gaps between them, not the one after the last.
+pub(crate) fn copy_span(size: u32, (width, skip): (u32, u32)) -> u32 {
+    size + size.saturating_sub(1).checked_div(width).unwrap_or(0) * skip
 }
 
 /// TextureCopy's bytes, each side's lines (bytes, skip) ending where its own

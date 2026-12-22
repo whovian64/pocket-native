@@ -4832,7 +4832,7 @@ impl Gles {
     /// Force's strip beside its 240 wide picture: done in memory, and the
     /// tiles it wrote go up into the drawing instead of reading it back.
     fn copy_into_drawing<M: GpuMemory>(&mut self, memory: &mut M, input: u32, output: u32, size: u32, input_lines: (u32, u32), output_lines: (u32, u32)) -> bool {
-        let span = |(bytes, skip): (u32, u32)| if bytes == 0 { size } else { size + size.div_ceil(bytes) * skip };
+        let span = |lines| crate::copy_span(size, lines);
         if self.surfaces.iter().any(|s| s.dirty_overlaps(input, span(input_lines))) {
             return false;
         }
@@ -9762,8 +9762,11 @@ mod tests {
         gles.current().unwrap();
         gles.clear(index, &[1, 2, 3, 4]).unwrap();
         gles.surfaces[index].drew((0, height));
+        // another drawing right after it, which the copy's last gap would be
+        let after = gles.surface_rows(&mut memory, target + height / 8 * tile_row, (width, 16), Kind::Color(ColorFormat::Rgba8), true, None).unwrap();
+        gles.surfaces[after].drew((0, 16));
         assert!(gles.texture_copy(&mut memory, source, target + tile_row - line, size, (line, 0), (line, skip)).unwrap());
-        assert!(gles.surfaces[index].dirty.is_some(), "the drawing was not read back");
+        assert!(gles.surfaces[index].dirty.is_some() && gles.surfaces[after].dirty.is_some(), "a drawing was read back");
         gles.flush(&mut memory).unwrap();
         for row in 0..height / 8 {
             let at = (target + row * tile_row) as usize;
