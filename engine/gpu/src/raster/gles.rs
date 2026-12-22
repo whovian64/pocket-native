@@ -108,6 +108,21 @@ const FRAGMENT_CONSTANTS: usize = 30;
 const WRITES_DEPTH: u32 = 4;
 /// bit 28 of the texture configuration constant, unit 0 projected.
 const PROJECTED: u32 = 1 << 28;
+/// the pixels generic stand-ins fill before the work goes to the GPU: they
+/// cost ten times a draw's own program, and the kernel ends a job half a
+/// second long. MK7's bottom screen at 2x hung the RG DS's G52 that way.
+const STAND_IN_PIXELS: u32 = 1 << 19;
+
+/// what a draw adds to those, its triangles inside the scissor box of so
+/// many pixels, lit ones costing more.
+fn stand_in_pixels(geometry: &Geometry, scissor: [i32; 4], scale: f32, lit: bool) -> u32 {
+    let whole = scissor[2].max(0) as f32 * scissor[3].max(0) as f32;
+    let filled = match geometry {
+        Geometry::Triangles(triangles) => triangles.iter().map(|[p, q, r]| (((q.x - p.x) * (r.y - p.y) - (q.y - p.y) * (r.x - p.x)).abs() / 2.0 * scale).min(whole)).sum(),
+        Geometry::Shaded(_) => whole,
+    };
+    (filled * if lit { 4.0 } else { 1.0 }).min(STAND_IN_PIXELS as f32 * 2.0) as u32
+}
 const CUBE: u32 = 1 << 29;
 /// unit 0 a shadow map, its texels compared with set 0's depth.
 const SHADOW: u32 = 1 << 30;
@@ -1164,6 +1179,8 @@ struct DrawJob {
     shadow: Option<glow::Texture>,
     /// true when this draw provably overwrites every pixel inside its scissor.
     overwrite_scissor: bool,
+    /// the pixels it fills with a generic stand-in, see STAND_IN_PIXELS.
+    stand_in: u32,
 }
 
 impl DrawJob {
@@ -1528,6 +1545,11 @@ impl DrawJob {
                 }
                 if self.shadow.is_some() {
                     gl.memory_barrier(glow::ALL_BARRIER_BITS);
+                }
+                local.stand_in += self.stand_in;
+                if local.stand_in > STAND_IN_PIXELS {
+                    local.stand_in = 0;
+                    gl.flush();
                 }
             }
             Ok(())
@@ -2447,6 +2469,7 @@ impl Occlusion {
 struct Local {
     cache: Cached,
     disturbed: bool,
+    stand_in: u32,
     uniforms: Ring,
     shading: Ring,
     inputs: Ring,
@@ -3310,7 +3333,7 @@ impl Gles {
                 log::info!("ETC1 textures stay compressed");
             }
             LOCAL.with(|local| {
-                *local.borrow_mut() = Some(Local { cache: Cached::default(), disturbed: true, uniforms, shading, inputs, indices, vertices, resident: Resident::default(), tables, tables_at: None, table_sets: Default::default(), clears: Vec::new(), occlusion: Occlusion::default() });
+                *local.borrow_mut() = Some(Local { cache: Cached::default(), disturbed: true, stand_in: 0, uniforms, shading, inputs, indices, vertices, resident: Resident::default(), tables, tables_at: None, table_sets: Default::default(), clears: Vec::new(), occlusion: Occlusion::default() });
             });
             let program_cap = std::env::var("ZAKURO_PROGRAM_CAP").ok().and_then(|cap| cap.parse().ok()).unwrap_or(if name.contains("r13p0") || programs::low_ram() { 200 } else { 0 });
             let mut gles = Gles {
@@ -7522,9 +7545,9 @@ impl Gles {
         let check = *CHECK.get_or_init(|| crate::switch("ZAKURO_CHECK_REUSE", "reused colour words checked"));
         let key = (draw.fragment_state, enabled | split << 4, sources.map(|source| source.is_some()), shaded, writes_depth, vertex);
         let same = self.fragment.as_ref().is_some_and(|(last, ..)| *last == key);
-        let (words, program, hash) = if same && !check {
+        let (words, program, hash, exact) = if same && !check {
             let (_, last, program, hash) = self.fragment.as_ref().expect("the last draw's");
-            (last.clone(), *program, *hash)
+            (last.clone(), *program, *hash, true)
         } else {
             let mut words = WORDS.take(UNIFORM_WORDS);
             for base in STAGE_REGISTERS {
@@ -7612,7 +7635,7 @@ impl Gles {
                     SHARED.give(old);
                 }
             }
-            (shared, program, hash)
+            (shared, program, hash, exact)
         };
         if self.stamped != Some((program, self.flushes)) {
             self.stamped = Some((program, self.flushes));
@@ -7785,6 +7808,8 @@ impl Gles {
         };
         static CULL: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         let culled = crate::fast() && !*CULL.get_or_init(|| crate::switch("ZAKURO_NO_CULL", "culling off")) && count >= 300 && color_mask != 0 && !stencil_test;
+        let scissor = [up_x(left), up_y(bottom), up_x(right) - up_x(left), up_y(top) - up_y(bottom)];
+        let stand_in = if exact && !self.generic { 0 } else { stand_in_pixels(&draw.geometry, scissor, kx * ky, draw.lighting.is_some()) };
         let job = DrawJob {
             // the area too: a mesh drawn for both screens into one buffer, as Pokemon-Amie does, is two
             occlusion: culled.then(|| (mesh as u64 ^ vertex.rotate_left(17) ^ (draw.target as u64) << 32 ^ (left as u64 | (bottom as u64) << 12 | (right as u64) << 24 | (top as u64) << 36).rotate_left(20), self.pictures)),
@@ -7792,7 +7817,7 @@ impl Gles {
             program,
             fingerprint: self.fingerprints.1.get(&program).copied().unwrap_or(0),
             depth_range,
-            scissor: [up_x(left), up_y(bottom), up_x(right) - up_x(left), up_y(top) - up_y(bottom)],
+            scissor,
             color_mask,
             blend: blend.map(|config| (config, r[REG_BLEND_COLOR])),
             depth: if depth.is_some() && (depth_test || depth_write) {
@@ -7814,6 +7839,7 @@ impl Gles {
             tables: self.tables_due.take(),
             shadow: shadow_write.then_some(self.surfaces[color].texture),
             overwrite_scissor,
+            stand_in,
         };
         self.worker.post_draw(job, self.gl);
         Ok(())
@@ -8379,7 +8405,7 @@ mod tests {
                     let job = DrawJob {
                         occlusion: None, framebuffer, program, fingerprint: 0, depth_range: (0.0, 1.0), scissor: [0, 0, 1, 1], color_mask: 0xF,
                         blend: None, depth: None, depth_mask: false, stencil: None, bound: [(blank, None); 6], cube: None,
-                        uniforms: Arc::from([0; 4]), uniforms_hash: words_hash(&[0; 4]), vertex_array, shaded_array, geometry, targets: [None, None], sources: [None; 3], tables: None, shadow: None, overwrite_scissor: false,
+                        uniforms: Arc::from([0; 4]), uniforms_hash: words_hash(&[0; 4]), vertex_array, shaded_array, geometry, targets: [None, None], sources: [None; 3], tables: None, shadow: None, overwrite_scissor: false, stand_in: 0,
                     };
                     job.submit(GlRef(gl)).unwrap();
                     let current = local(|local| local.resident.buffers.get(&key).map(|(buffer, _, _, used)| (*buffer, *used == local.resident.draws)));
@@ -8697,6 +8723,16 @@ mod tests {
     }
 
     #[test]
+    fn stand_ins_count_the_pixels_they_fill() {
+        let at = |x: f32, y: f32| Screen { x, y, z: 0.0, inv_w: 1.0, color_over_w: [0.0; 4], texcoords_over_w: [[0.0; 2]; 3], quaternion_over_w: [0.0; 4], view_over_w: [0.0; 4] };
+        let half = [[at(0.0, 0.0), at(240.0, 0.0), at(0.0, 320.0)]];
+        assert_eq!(stand_in_pixels(&Geometry::Triangles(&half), [0, 0, 480, 640], 4.0, false), 153_600);
+        assert_eq!(stand_in_pixels(&Geometry::Triangles(&half), [0, 0, 480, 100], 4.0, true), 192_000);
+        let far = [[at(-9e6, -9e6), at(9e6, 0.0), at(0.0, 9e6)]];
+        assert_eq!(stand_in_pixels(&Geometry::Triangles(&far), [0, 0, 480, 640], 4.0, false), 307_200);
+    }
+
+    #[test]
     fn every_generic_stand_in_builds() {
         let gles = match Gles::new() {
             Ok(gles) => gles,
@@ -8811,6 +8847,7 @@ mod tests {
                     uniforms: Arc::from([7; 4]), uniforms_hash: words_hash(&[7; 4]), vertex_array: glow::NativeVertexArray(name(4)), shaded_array: glow::NativeVertexArray(name(5)),
                     geometry, targets: [None, None], sources: [None; 3], tables: None, shadow: None,
                     overwrite_scissor: false,
+                    stand_in: 0,
                 },
                 GlRef(std::ptr::null()),
             )

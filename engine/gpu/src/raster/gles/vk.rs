@@ -155,6 +155,8 @@ struct Recorder {
     cache: Cache,
     /// draws and dispatches recorded since the last submit
     recorded: u32,
+    /// the pixels stand-ins filled since the last submit.
+    stand_in: u32,
 }
 
 const VK_SLAB_BYTES: usize = 2 << 20;
@@ -274,7 +276,7 @@ impl Recorder {
     fn new(device: &Device) -> Result<Recorder, String> {
         let info = vk::CommandPoolCreateInfo::default().queue_family_index(device.family).flags(vk::CommandPoolCreateFlags::RESET_COMMAND_BUFFER);
         let pool = unsafe { device.device.create_command_pool(&info, None) }.map_err(vk_error("create a command pool"))?;
-        let mut recorder = Recorder { pool, command: vk::CommandBuffer::null(), serial: 1, done: 0, flying: VecDeque::new(), spare: Vec::new(), doomed: VecDeque::new(), pass: None, pass_area: vk::Rect2D::default(), pass_depth_ro: false, pipeline: vk::Pipeline::null(), cache: Cache::default(), recorded: 0 };
+        let mut recorder = Recorder { pool, command: vk::CommandBuffer::null(), serial: 1, done: 0, flying: VecDeque::new(), spare: Vec::new(), doomed: VecDeque::new(), pass: None, pass_area: vk::Rect2D::default(), pass_depth_ro: false, pipeline: vk::Pipeline::null(), cache: Cache::default(), recorded: 0, stand_in: 0 };
         recorder.begin(device)?;
         Ok(recorder)
     }
@@ -322,7 +324,7 @@ impl Recorder {
             self.flying.push_back((self.serial, fence, self.command));
         }
         self.serial += 1;
-        self.recorded = 0;
+        (self.recorded, self.stand_in) = (0, 0);
         self.retire(device, 0)?;
         self.begin(device)
     }
@@ -2977,6 +2979,10 @@ void main() {
         if job.shadow.is_some() {
             self.recorder.end_pass(&self.device);
         }
+        self.recorder.stand_in += job.stand_in;
+        if self.recorder.stand_in > super::STAND_IN_PIXELS {
+            self.recorder.submit(&self.device)?;
+        }
         SHARED.give(job.uniforms);
         match job.geometry {
             Submit::Triangles { vertices, .. } => BYTES.give(vertices),
@@ -3288,6 +3294,7 @@ mod tests {
             tables: None,
             shadow: None,
             overwrite_scissor: false,
+            stand_in: 0,
         };
         let full = [0, 0, SIZE, SIZE];
         let none = (h.blank, None);
@@ -3653,6 +3660,7 @@ mod tests_support {
             tables: None,
             shadow: None,
             overwrite_scissor: false,
+            stand_in: 0,
         }
     }
 }
