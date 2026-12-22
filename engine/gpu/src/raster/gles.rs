@@ -2964,7 +2964,7 @@ pub struct Gles {
     upright: Option<glow::Program>,
     packers: Option<(glow::Program, glow::Program, glow::VertexArray)>,
     copiers: Option<([glow::Program; 3], glow::VertexArray)>,
-    copies: rustc_hash::FxHashMap<DrawnTexture, (glow::Texture, glow::Framebuffer)>,
+    copies: rustc_hash::FxHashMap<DrawnTexture, (glow::Texture, glow::Framebuffer, (u32, u32))>,
     copied: rustc_hash::FxHashMap<DrawnTexture, (glow::Texture, u64, u32)>,
     /// the memory rows a texture over a drawing last had, to upload them
     /// again only when they change.
@@ -3652,8 +3652,21 @@ impl Gles {
                 (programs, empty)
             }
         };
-        if let Some(&copy) = self.copies.get(texture) {
-            return Ok((copiers, copy));
+        if let Some(&(tex, fb, cq)) = self.copies.get(texture) {
+            if cq == q {
+                return Ok((copiers, (tex, fb)));
+            }
+            self.copies.remove(texture);
+            self.copied.remove(texture);
+            self.over_drawing.remove(texture);
+            let gl = self.gl;
+            self.worker.post_keeping(move || {
+                disturb();
+                unsafe {
+                    delete_framebuffer(&gl, fb);
+                    delete_texture(&gl, tex);
+                }
+            });
         }
         let (copy, framebuffer) = (self.texture_name()?, self.framebuffer_name()?);
         let (gl, width, height) = (self.gl, (texture.width * q.0 / 4) as i32, (texture.height * q.1 / 4) as i32);
@@ -3675,7 +3688,7 @@ impl Gles {
                 gl.framebuffer_texture_2d(glow::FRAMEBUFFER, glow::COLOR_ATTACHMENT0, glow::TEXTURE_2D, Some(copy), 0);
             }
         });
-        self.copies.insert(*texture, (copy, framebuffer));
+        self.copies.insert(*texture, (copy, framebuffer, q));
         Ok((copiers, (copy, framebuffer)))
     }
 
@@ -3788,7 +3801,7 @@ impl Gles {
                 }
             })?,
         };
-        let (mut textures, mut framebuffers): (Vec<_>, Vec<_>) = self.copies.drain().map(|(_, made)| made).unzip();
+        let (mut textures, mut framebuffers): (Vec<_>, Vec<_>) = self.copies.drain().map(|(_, (t, f, _))| (t, f)).unzip();
         let drop_keys: Vec<_> = self.framebuffers.keys().copied().filter(|&(c, d)| c == Some(index) || d == Some(index)).collect();
         for key in drop_keys {
             if let Some(fb) = self.framebuffers.remove(&key) {
@@ -3833,7 +3846,7 @@ impl Gles {
 
     /// every surface copied on the GPU to its size at quarters, nothing read back.
     fn resize_surfaces(&mut self, quarters: u32) -> Result<(), String> {
-        let (mut textures, mut framebuffers): (Vec<_>, Vec<_>) = self.copies.drain().map(|(_, made)| made).unzip();
+        let (mut textures, mut framebuffers): (Vec<_>, Vec<_>) = self.copies.drain().map(|(_, (t, f, _))| (t, f)).unzip();
         framebuffers.extend(self.framebuffers.drain().map(|(_, framebuffer)| framebuffer));
         self.copied.clear();
         self.over_drawing.clear();
@@ -3920,6 +3933,8 @@ impl Gles {
     fn rescale<M: GpuMemory>(&mut self, memory: &mut M, quarters: u32) -> Result<(), String> {
         let all: Vec<usize> = (0..self.surfaces.len()).collect();
         self.let_go_of(memory, &all)?;
+        self.aa_div.clear();
+        self.aa_forbidden.clear();
         self.quarters = quarters;
         Ok(())
     }
@@ -3966,7 +3981,7 @@ impl Gles {
             let size = t.width * t.height * t.format.bytes_per_pixel() as u32;
             ranges.iter().any(|&(addr, len)| t.addr < addr + len && addr < t.addr + size)
         };
-        self.copies.retain(|t, &mut (texture, framebuffer)| {
+        self.copies.retain(|t, &mut (texture, framebuffer, _)| {
             let keep = !made_from(t);
             if !keep {
                 textures.push(texture);
@@ -3985,11 +4000,21 @@ impl Gles {
                 }
             }
         }
+        let retired_keys: Vec<(u32, u32, u32)> = old.iter().map(|&i| {
+            let s = &self.surfaces[i];
+            (s.addr, s.width, s.height)
+        }).collect();
         let mut i = 0;
         self.surfaces.retain(|_| {
             i += 1;
             remap[i - 1].is_some()
         });
+        for key in retired_keys {
+            if !self.surfaces.iter().any(|s| (s.addr, s.width, s.height) == key) {
+                self.aa_div.remove(&key);
+                self.aa_forbidden.remove(&key);
+            }
+        }
         let gl = self.gl;
         self.worker.post_keeping(move || {
             disturb();
@@ -4655,6 +4680,7 @@ impl Gles {
                         src_q = (self.quarters, self.quarters);
                     }
                     None => {
+                        if self.aa_div.len() >= 256 { self.aa_div.clear(); }
                         self.aa_div.insert(key, t.scale);
                     }
                     _ => {}
