@@ -864,7 +864,7 @@ fn gl_swizzle(swizzle: Option<[u32; 4]>, swapped: bool) -> vk::ComponentMapping 
     }
 }
 
-static VULKAN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+pub(super) static VULKAN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 thread_local! {
     static VK: std::cell::RefCell<Option<VkExec>> = const { std::cell::RefCell::new(None) };

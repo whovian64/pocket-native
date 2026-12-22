@@ -3268,6 +3268,9 @@ pub struct Gles {
 
 impl Gles {
     pub fn new() -> Result<Gles, String> {
+        // the tests start more than one, each on its own thread
+        #[cfg(all(test, feature = "vulkan"))]
+        vk::VULKAN.store(false, std::sync::atomic::Ordering::Relaxed);
         let (worker, gl, compiler) = Worker::start()?;
         let worker = Arc::new(worker);
         let on = worker.clone();
@@ -5130,14 +5133,11 @@ impl Gles {
         let target = &mut self.surfaces[target];
         target.drew((0, target.height));
         target.screen_batch += 1;
-        if vulkan() && !t.output_tiled {
-            for surface in &mut self.surfaces {
-                surface.checked = false;
-            }
-            self.flushes += 1;
-        } else {
-            self.end_batch();
+        // a screen's goes to the GPU with the panel's picture
+        if !vulkan() || t.output_tiled {
+            self.send_batch();
         }
+        self.batch_over();
         Ok(())
     }
 
@@ -6602,11 +6602,13 @@ impl Gles {
     }
 
     fn end_batch(&mut self) {
-        for surface in &mut self.surfaces {
-            surface.checked = false;
-        }
-        // the batch to the GPU now, as GL's driver sends it, rather than when
-        // something waits for it: a GPU left idle meanwhile clocks down
+        self.send_batch();
+        self.batch_over();
+    }
+
+    /// the batch to the GPU now, as GL's driver sends it, rather than when
+    /// something waits for it: a GPU left idle meanwhile clocks down.
+    fn send_batch(&mut self) {
         #[cfg(feature = "vulkan")]
         if vulkan() {
             self.worker.post_keeping(|| {
@@ -6614,6 +6616,13 @@ impl Gles {
                     log::error!("Vulkan could not send a batch, {error}");
                 }
             });
+        }
+    }
+
+    /// what nothing uses any more goes, and more than that with memory short.
+    fn batch_over(&mut self) {
+        for surface in &mut self.surfaces {
+            surface.checked = false;
         }
         self.flushes += 1;
         let flushes = self.flushes;
@@ -8584,9 +8593,18 @@ mod tests {
     /// the copy of a drawn texture as the GPU holds it, RGBA rows from the
     /// texture's first.
     fn read_copy(gles: &mut Gles, texture: &DrawnTexture) -> Vec<u8> {
-        let (_, framebuffer, _) = gles.copies[texture];
-        let (gl, width, height) = (gles.gl, texture.width, texture.height);
+        let (copy, framebuffer, _) = gles.copies[texture];
+        read_drawn(gles, copy, framebuffer, (texture.width, texture.height))
+    }
+
+    fn read_drawn(gles: &Gles, texture: glow::Texture, framebuffer: glow::Framebuffer, (width, height): (u32, u32)) -> Vec<u8> {
+        let gl = gles.gl;
         let worker = gles.worker.clone();
+        #[cfg(feature = "vulkan")]
+        if vulkan() {
+            return worker.run(move || vk(|vk| vk.read(texture, 4))).unwrap();
+        }
+        let _ = texture;
         worker.run(move || unsafe {
             let mut data = vec![0u8; (width * height * 4) as usize];
             gl.bind_framebuffer(glow::READ_FRAMEBUFFER, Some(framebuffer));
@@ -8693,6 +8711,17 @@ mod tests {
             gles.end_batch();
         }
         assert_eq!(gles.textures.len(), 1, "the kept texture alone");
+        // and with a game that only shows a screen, frame after frame
+        let format = ColorFormat::Rgba8;
+        let mut memory = Flat(vec![0; 0x2_0000]);
+        let shown = Transfer { input: 0x1000, output: 0x1_0000, input_width: 32, input_height: 48, output_width: 32, output_height: 48, copy: (32, 48), scale: (1, 1), flip: false, input_linear: false, output_tiled: false, input_format: format, output_format: format, column: 0, target_column: 0 };
+        for picture in 0..50u8 {
+            gles.texture(&bound(vec![[picture; 4]; 64].into(), Arc::new(()))).unwrap();
+            let drawing = gles.surface_rows(&mut memory, 0x1000, (32, 48), Kind::Color(format), true, None).unwrap();
+            gles.surfaces[drawing].drew((0, 48));
+            assert!(gles.display_transfer(&mut memory, &shown).unwrap());
+        }
+        assert_eq!(gles.textures.len(), 1, "the kept texture alone, after the screens");
         assert!(gles.textures.values().any(|texture| Arc::ptr_eq(&texture.token, &kept)));
     }
 
@@ -9871,14 +9900,7 @@ mod tests {
         assert!(gles.reinterpret(rgba4, rgba8).unwrap());
         assert_eq!((gles.surfaces[rgba4].dirty, gles.surfaces[rgba8].dirty), (Some((0, 256)), None));
         let framebuffer = gles.framebuffer(Some(rgba4), None).unwrap();
-        let (gl, worker) = (gles.gl, gles.worker.clone());
-        let read = worker.run(move || unsafe {
-            let mut data = vec![0u8; 256 * 256 * 4];
-            gl.bind_framebuffer(glow::READ_FRAMEBUFFER, Some(framebuffer));
-            gl.read_pixels(0, 0, 256, 256, glow::RGBA, glow::UNSIGNED_BYTE, glow::PixelPackData::Slice(Some(&mut data)));
-            gl.bind_framebuffer(glow::READ_FRAMEBUFFER, None);
-            data
-        });
+        let read = read_drawn(&gles, gles.surfaces[rgba4].texture, framebuffer, (256, 256));
         for y in 0..256u32 {
             for x in 0..256u32 {
                 let at = (addr + pixel_offset(true, x, y, 256, 2) as u32) as usize;
@@ -9889,13 +9911,7 @@ mod tests {
         // and back, the bytes the RGBA8 drawing had
         assert!(gles.reinterpret(rgba8, rgba4).unwrap());
         let framebuffer = gles.framebuffer(Some(rgba8), None).unwrap();
-        let read = worker.run(move || unsafe {
-            let mut data = vec![0u8; 128 * 256 * 4];
-            gl.bind_framebuffer(glow::READ_FRAMEBUFFER, Some(framebuffer));
-            gl.read_pixels(0, 0, 128, 256, glow::RGBA, glow::UNSIGNED_BYTE, glow::PixelPackData::Slice(Some(&mut data)));
-            gl.bind_framebuffer(glow::READ_FRAMEBUFFER, None);
-            data
-        });
+        let read = read_drawn(&gles, gles.surfaces[rgba8].texture, framebuffer, (128, 256));
         for y in 0..256u32 {
             for x in 0..128u32 {
                 let at = (addr + pixel_offset(true, x, y, 128, 4) as u32) as usize;
