@@ -28,6 +28,14 @@ const PAGE: u32 = 1 << 14;
 /// unchanged since their last.
 static NOW: AtomicU64 = AtomicU64::new(0);
 
+/// the last stamp anything was checked at.
+static TAKEN: AtomicU64 = AtomicU64::new(0);
+
+fn taken(stamp: u64) -> u64 {
+    TAKEN.fetch_max(stamp, Ordering::AcqRel);
+    stamp
+}
+
 /// writes kept before the oldest go, what was read before them is read
 /// again.
 const KEPT: usize = 1 << 14;
@@ -42,7 +50,9 @@ pub fn note(addr: u32, len: u32) {
         return;
     }
     let mut log = LOG.lock().unwrap();
-    if log.writes.last() == Some(&(addr, len)) {
+    // the last write over again tells nothing new, unless what it wrote was
+    // looked at since
+    if log.writes.last() == Some(&(addr, len)) && TAKEN.load(Ordering::Acquire) < log.start + log.writes.len() as u64 {
         return;
     }
     if log.writes.len() == KEPT {
@@ -76,7 +86,7 @@ pub fn forget() {
 
 /// the stamp of now, to take before reading what it is to cover.
 pub fn now() -> u64 {
-    NOW.load(Ordering::Acquire)
+    taken(NOW.load(Ordering::Acquire))
 }
 
 /// what wrote over len bytes at addr since stamp, and the stamp of now.
@@ -85,7 +95,7 @@ pub fn written_since(stamp: u64, addr: u32, len: u32) -> (Written, u64) {
         return (Written::Nothing, stamp);
     }
     let log = LOG.lock().unwrap();
-    let now = log.start + log.writes.len() as u64;
+    let now = taken(log.start + log.writes.len() as u64);
     if stamp < log.start {
         return (Written::Something, now);
     }
@@ -138,6 +148,13 @@ mod tests {
         assert_eq!(written_since(later, 0x7100_0100, 0x100).0, Written::Nothing, "the same page, not the range");
         assert_eq!(written_since(later, 0x7100_4000, 0x100).0, Written::Nothing, "another page");
         note(0x7100_4080, 0x10);
+        // the same write once more, before and after a look
+        let last = LOG.lock().unwrap().writes.len();
+        note(0x7100_4080, 0x10);
+        assert_eq!(LOG.lock().unwrap().writes.len(), last);
+        let looked = now();
+        note(0x7100_4080, 0x10);
+        assert_eq!(written_since(looked, 0x7100_4080, 0x10).0, Written::Something, "written again since");
         assert_eq!(written_since(later, 0x70FF_F000, 0x8000).0, Written::Something, "over two pages");
     }
 }

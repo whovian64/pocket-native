@@ -225,6 +225,10 @@ struct Surface {
     tiled: bool,
     shadow: Vec<u8>,
     checked: bool,
+    /// the rows it was checked for, and whether no other surface was since
+    /// it last had those over them look again.
+    settled: (u32, u32),
+    alone: bool,
     dirty: Option<(u32, u32)>,
     screen_batch: u64,
     picture: Option<(u64, Arc<Vec<u8>>)>,
@@ -235,6 +239,9 @@ struct Surface {
     /// memory before it is drawn again. shadow still says what memory held,
     /// for a write back of the rest to see what the CPU wrote there since.
     stale: bool,
+    /// since they did, its rows it has not drawn may not hold memory's,
+    /// which only matters once those are needed.
+    lost: bool,
     /// the batch it was last drawn into or read in.
     used: u64,
     /// the journal's stamp when memory was last found to hold the shadow,
@@ -304,11 +311,25 @@ impl Surface {
         self.width * self.kind.bytes()
     }
 
+    /// the rows it was checked for are its own drawing or as memory was.
+    fn holds(&self) -> bool {
+        !self.lost || self.dirty.is_some_and(|(first, last)| first <= self.settled.0 && self.settled.1 <= last)
+    }
+
+    /// the memory its drawn rows are in.
+    fn drawn(&self) -> Option<(u32, u32)> {
+        self.dirty.map(|(start, end)| (self.addr + start * self.row_bytes(), (self.addr + end * self.row_bytes()).min(self.addr + self.size() - self.tail_gap))).filter(|(from, to)| from < to)
+    }
+
+    /// drawn since another was, over all that one has drawn between from and
+    /// to: nothing there is the other's any more.
+    fn over(&self, other: &Surface, (from, to): (u32, u32)) -> bool {
+        let (Some(mine), Some(its)) = (self.drawn(), other.drawn()) else { return false };
+        self.version > other.version && mine.0 <= its.0.max(from) && its.1.min(to) <= mine.1
+    }
+
     fn dirty_overlaps(&self, addr: u32, len: u32) -> bool {
-        self.dirty.is_some_and(|(start, end)| {
-            let (from, to) = (self.addr + start * self.row_bytes(), (self.addr + end * self.row_bytes()).min(self.addr + self.size() - self.tail_gap));
-            addr < to && from < addr + len
-        })
+        self.drawn().is_some_and(|(from, to)| addr < to && from < addr + len)
     }
 
     fn drew(&mut self, (start, end): (u32, u32)) {
@@ -3761,9 +3782,10 @@ impl Gles {
             fits.then_some((index, lead))
         })?;
         // the rows before it as memory has them, which another drawing there
-        // would not be
-        let lead_bytes = lead / 8 * tile_rows;
-        (!self.surfaces.iter().any(|s| s.dirty_overlaps(texture.addr, lead_bytes))).then_some((index, lead))
+        // would not be, nor its own rows where another drew
+        let (s, whole) = (&self.surfaces[index], texture.height / 8 * tile_rows);
+        let other = |(i, o): (usize, &Surface)| i != index && o.dirty_overlaps(texture.addr, whole) && !s.over(o, (texture.addr, texture.addr + whole));
+        (!self.surfaces.iter().enumerate().any(other)).then_some((index, lead))
     }
 
     /// a texture inside rows drawings of other widths drew, as Moon's bloom
@@ -3784,7 +3806,8 @@ impl Gles {
         let (tile, len) = ((64 * kind.bytes()) as i64, texture.width * texture.height * kind.bytes());
         let (across, tiles) = ((texture.width / 8) as i64, (texture.width / 8 * texture.height / 8) as i64);
         let (mut pieces, mut apart) = (Vec::new(), Vec::new());
-        for (index, s) in self.surfaces.iter().enumerate().filter(|(_, s)| s.dirty_overlaps(texture.addr, len)) {
+        let shown = |s: &Surface| s.dirty_overlaps(texture.addr, len) && !self.surfaces.iter().any(|o| o.over(s, (texture.addr, texture.addr + len)));
+        for (index, s) in self.surfaces.iter().enumerate().filter(|(_, s)| shown(s)) {
             // its dirty rows are what it drew, though others took rows of it
             let (first, last) = s.dirty?;
             let offset = s.addr as i64 - texture.addr as i64;
@@ -4264,7 +4287,32 @@ impl Gles {
         Ok(())
     }
 
+    /// the drawing a texture is read from takes the tiles others have
+    /// there, where they are its own kind. in fast mode only those over what
+    /// it drew itself: Resident Evil keeps smaller pictures in the rows its
+    /// 256x512 one has nothing in, never read as part of it.
+    fn take_others<M: GpuMemory>(&mut self, memory: &mut M, texture: &DrawnTexture) -> Result<(), String> {
+        let Some((index, row)) = self.texture_source(texture) else { return Ok(()) };
+        let s = &self.surfaces[index];
+        let Some((first, last)) = s.dirty else { return Ok(()) };
+        let (mut from, mut to) = (row, (row + texture.height).min(s.height));
+        if crate::fast_with(crate::speedup::CLEARS) {
+            (from, to) = (from.max(first), to.min(last));
+        }
+        if from >= to {
+            return Ok(());
+        }
+        let range = (s.addr + from * s.row_bytes(), s.addr + to * s.row_bytes());
+        let mut others = (0..self.surfaces.len()).filter(|&i| i != index && self.surfaces[i].dirty_overlaps(range.0, range.1 - range.0) && !s.over(&self.surfaces[i], range)).peekable();
+        if others.peek().is_some() && others.all(|i| self.same_tiles(index, i)) {
+            let (addr, size, kind, tiled) = (s.addr, (s.width, s.height), s.kind, s.tiled);
+            self.surface_rows(memory, addr, size, kind, tiled, Some((from, to)))?;
+        }
+        Ok(())
+    }
+
     fn copy_texture<M: GpuMemory>(&mut self, memory: &mut M, texture: &DrawnTexture) -> Result<glow::Texture, String> {
+        self.take_others(memory, texture)?;
         if !self.texture_source(texture).is_some_and(|(index, row)| drawn_over(&self.surfaces[index], row, texture.height)) {
             if let Some((pieces, apart)) = self.retiled_sources(texture) {
                 self.write_back(memory, apart)?;
@@ -4725,7 +4773,7 @@ impl Gles {
         }
         self.current()?;
         let (source, target) = loop {
-            let source = self.surface_rows(memory, addr, (width, height), kind, false, None)?;
+            let source = self.surface_rows(memory, addr, (width, height), kind, false, Some((row, row + lines)))?;
             let target = self.surface_rows(memory, base, (stride / bpp, target_height), kind, false, None)?;
             if self.surfaces[source].checked && self.surfaces[target].checked {
                 break (source, target);
@@ -4974,7 +5022,7 @@ impl Gles {
         let tail = (!beside && (addr as u64) < output_end && (t.output as u64) < input_end).then_some(gap as u32);
         self.current()?;
         let (source, target) = loop {
-            let source = self.surface_rows(memory, addr, input_size, input_kind, tiled, None)?;
+            let source = self.surface_rows(memory, addr, input_size, input_kind, tiled, Some((row, row + rows)))?;
             if tail.is_none() && t.target_column == 0 && crate::fast_with(crate::speedup::CLEARS) && t.copy == (t.output_width, t.output_height) {
                 self.takes_whole(t.output, (t.output_width, t.output_height), output_kind, t.output_tiled, true);
             }
@@ -5761,25 +5809,31 @@ impl Gles {
         if let Some(index) = found {
             self.surfaces[index].used = self.flushes;
         }
-        if found.is_none_or(|index| !self.surfaces[index].checked) && !self.worker.here() {
+        let ready = |s: &Surface| s.checked && s.settled.0 <= rows.map_or(0, |rows| rows.0) && rows.map_or(height, |rows| rows.1) <= s.settled.1;
+        if found.is_none_or(|index| !ready(&self.surfaces[index])) && !self.worker.here() {
             if let Some(index) = found {
+                self.surfaces[index].checked = false;
                 let size = self.surfaces[index].size();
-                let row = self.surfaces[index].row_bytes();
-                let (from, to) = rows.map_or((addr, size), |(start, end)| (addr + start * row, (end - start) * row));
                 // what others drew there comes over without waiting on the GL thread
-                let others = self.adopt_all(memory, index, from, to)?;
+                let others = self.adopt_all(memory, index, rows)?;
                 if self.drop_gone(memory, index, others).is_empty() {
+                    self.settle(index, rows);
+                    let (from, to) = self.surfaces[index].settled;
+                    let row = self.surfaces[index].row_bytes();
                     // memory nothing wrote over since it held the shadow
                     // still does, it is compared again now and then all the
                     // same in case a write went past the journal
                     let (stamp, batch) = self.surfaces[index].matched;
-                    let (written, now) = crate::journal::written_since(stamp, from, to);
-                    if written == crate::journal::Written::Nothing && self.flushes - batch < SURFACE_TRUSTED_FLUSHES {
+                    let (written, now) = crate::journal::written_since(stamp, addr + from * row, (to - from) * row);
+                    if self.surfaces[index].holds() && written == crate::journal::Written::Nothing && self.flushes - batch < SURFACE_TRUSTED_FLUSHES {
                         let surface = &mut self.surfaces[index];
-                        (surface.checked, surface.stale, surface.matched.0) = (true, false, now);
+                        (surface.checked, surface.stale) = (true, false);
+                        if (from, to) == (0, height) {
+                            surface.matched.0 = now;
+                        }
                         return Ok(index);
                     }
-                    let same = !self.surfaces[index].stale && match memory.slice(addr, size as usize) {
+                    let same = self.surfaces[index].holds() && match memory.slice(addr, size as usize) {
                         Some(bytes) => same(bytes, &self.surfaces[index].shadow, addr),
                         None => {
                             let mut bytes = vec![0; size as usize];
@@ -5847,6 +5901,8 @@ impl Gles {
                     tiled,
                     shadow: Vec::new(),
                     checked: false,
+                    settled: (0, 0),
+                    alone: false,
                     dirty: None,
                     screen_batch: 0,
                     picture: None,
@@ -5854,6 +5910,7 @@ impl Gles {
                     packed: None,
                     version: next_version(),
                     stale: false,
+                    lost: false,
                     used: self.flushes,
                     matched: (0, 0),
                     tail_gap: 0,
@@ -5863,25 +5920,24 @@ impl Gles {
                 self.surfaces.len() - 1
             }
         };
-        if self.surfaces[index].checked {
+        if ready(&self.surfaces[index]) {
             return Ok(index);
         }
         let size = self.surfaces[index].size();
-        let row = self.surfaces[index].row_bytes();
-        let (from, to) = rows.map_or((addr, size), |(start, end)| (addr + start * row, (end - start) * row));
-        let others = self.adopt_all(memory, index, from, to)?;
+        let others = self.adopt_all(memory, index, rows)?;
         let others = self.drop_gone(memory, index, others);
         if !others.is_empty() {
             self.write_back(memory, others)?;
         }
-        let stale = self.surfaces[index].stale;
-        if !stale && memory.slice(addr, size as usize).is_some_and(|bytes| same(bytes, &self.surfaces[index].shadow, addr)) {
-            self.surfaces[index].checked = true;
+        self.settle(index, rows);
+        let holds = self.surfaces[index].holds();
+        if holds && memory.slice(addr, size as usize).is_some_and(|bytes| same(bytes, &self.surfaces[index].shadow, addr)) {
+            (self.surfaces[index].checked, self.surfaces[index].stale) = (true, false);
             return Ok(index);
         }
         let mut bytes = vec![0; size as usize];
         memory.read(addr, &mut bytes);
-        if stale || bytes != self.surfaces[index].shadow {
+        if !holds || bytes != self.surfaces[index].shadow {
             let ranges: Vec<(u32, u32)> = match self.surfaces[index].dirty {
                 Some((start, end)) => [(0, start), (end, self.surfaces[index].height)].into_iter().filter(|(from, to)| from < to).collect(),
                 None => vec![(0, self.surfaces[index].height)],
@@ -5889,6 +5945,7 @@ impl Gles {
             self.upload(index, &bytes, &ranges);
             self.surfaces[index].shadow = bytes;
             self.surfaces[index].picture = None;
+            self.surfaces[index].lost = false;
         }
         self.surfaces[index].checked = true;
         self.surfaces[index].stale = false;
@@ -5918,11 +5975,59 @@ impl Gles {
         kept
     }
 
-    /// the surfaces drawn over a surface's memory from addr for len bytes
-    /// whose tiles could not come over, tried again while any does, the
-    /// rows one brings may join those of one that could not come before it.
-    fn adopt_all<M: GpuMemory>(&mut self, memory: &mut M, index: usize, addr: u32, len: u32) -> Result<Vec<usize>, String> {
-        let mut others: Vec<usize> = (0..self.surfaces.len()).filter(|&i| i != index && self.surfaces[i].dirty_overlaps(addr, len)).collect();
+    /// the rows of a surface a draw into some of them needs right, all of
+    /// them without: those between them and what is drawn already count as
+    /// drawn once it did.
+    fn rows_needed(&self, index: usize, rows: Option<(u32, u32)>) -> (u32, u32) {
+        let s = &self.surfaces[index];
+        let Some((from, to)) = rows else { return (0, s.height) };
+        let (from, to) = s.dirty.map_or((from, to), |(first, last)| (from.min(first), to.max(last)));
+        (from / 8 * 8, to.next_multiple_of(8).min(s.height))
+    }
+
+    /// a surface has what others drew in the rows it needs.
+    fn settle(&mut self, index: usize, rows: Option<(u32, u32)>) {
+        let settled = self.rows_needed(index, rows);
+        let s = &mut self.surfaces[index];
+        s.settled = settled;
+        let (addr, len) = (s.addr + settled.0 * s.row_bytes(), (settled.1 - settled.0) * s.row_bytes());
+        for (_, o) in self.surfaces.iter_mut().enumerate().filter(|(i, o)| *i == index || o.overlaps(addr, len)) {
+            o.alone = false;
+        }
+    }
+
+    /// rows of a surface were drawn: others over them look again before
+    /// they are drawn or read, but for the one drawn along with it.
+    fn drew(&mut self, index: usize, rows: (u32, u32), along: Option<usize>) {
+        let s = &mut self.surfaces[index];
+        s.drew(rows);
+        if !std::mem::replace(&mut s.alone, true) {
+            let (addr, len) = (s.addr + s.settled.0 * s.row_bytes(), (s.settled.1 - s.settled.0) * s.row_bytes());
+            for (_, o) in self.surfaces.iter_mut().enumerate().filter(|(i, o)| *i != index && Some(*i) != along && o.overlaps(addr, len)) {
+                o.checked = false;
+            }
+        }
+    }
+
+    /// the surfaces drawn over the rows a surface needs whose tiles could
+    /// not come over, for memory to take them, with itself where one drew
+    /// over a row of its drawing since.
+    fn adopt_all<M: GpuMemory>(&mut self, memory: &mut M, index: usize, rows: Option<(u32, u32)>) -> Result<Vec<usize>, String> {
+        let needed = self.rows_needed(index, rows);
+        let s = &self.surfaces[index];
+        let range = (s.addr + needed.0 * s.row_bytes(), s.addr + needed.1 * s.row_bytes());
+        let mut others: Vec<usize> = (0..self.surfaces.len()).filter(|&i| i != index && self.surfaces[i].dirty_overlaps(range.0, range.1 - range.0) && !s.over(&self.surfaces[i], range)).collect();
+        // one the CPU wrote over since has nothing to give, as when it is
+        // written back
+        others.retain(|&other| {
+            let (addr, end) = self.surfaces[other].drawn().unwrap_or_default();
+            let written = crate::journal::written_since(self.surfaces[other].matched.0, addr, end - addr).0 == crate::journal::Written::Something && self.written_over(memory, other);
+            if written {
+                let o = &mut self.surfaces[other];
+                (o.dirty, o.checked, o.picture) = (None, false, None);
+            }
+            !written
+        });
         // the oldest first, a row two share comes over from the newer last
         others.sort_by_key(|&i| self.surfaces[i].version);
         for &other in &others {
@@ -5932,136 +6037,159 @@ impl Gles {
                 self.surface_rows(memory, addr, size, kind, tiled, None)?;
             }
         }
+        // memory may have some by now, the rows past those as well
+        others.retain(|&i| self.surfaces[i].dirty_overlaps(range.0, range.1 - range.0));
         loop {
-            let before = others.len();
-            let mut left = Vec::new();
-            for other in others {
-                if !self.adopt(memory, index, other)? {
-                    left.push(other);
+            let (before, s) = (others.len(), &self.surfaces[index]);
+            // over rows of its drawing since, which only go to memory together
+            let shares = |i: &usize| self.surfaces[*i].version > s.version && s.drawn().is_some_and(|(from, to)| self.surfaces[*i].dirty_overlaps(from, to - from));
+            let (alike, left): (Vec<usize>, Vec<usize>) = others.into_iter().partition(|&i| self.same_tiles(index, i));
+            let (stuck, shared) = (left.iter().any(shares), alike.iter().any(shares));
+            let adopted = !stuck && self.adopt_tiles(memory, index, &alike, rows)?;
+            if stuck || shared && !adopted {
+                return Ok(alike.into_iter().chain(left).chain([index]).collect());
+            }
+            others = if adopted { Vec::new() } else { alike };
+            for other in left {
+                if !self.reinterpret(index, other)? {
+                    others.push(other);
                 }
             }
-            others = left;
             if others.is_empty() || others.len() == before {
                 return Ok(others);
             }
         }
     }
 
-    /// where a target lies in the middle of another's drawn rows, the rows
-    /// past it, their address and size: a surface of their own takes them, as
-    /// the other can only keep the ones before. Paper Mario draws its bottom
-    /// screen and its depth in the middle of its top screen's.
-    fn past_middle(&self, (addr, size, kind, tiled): (u32, u32, Kind, bool), other: usize) -> Option<(u32, (u32, u32))> {
-        let o = &self.surfaces[other];
-        let (first, last) = o.dirty?;
-        let rows = if o.tiled { 8 } else { 1 };
-        let unit = o.row_bytes() * rows;
-        let takes = match (kind, o.kind) {
-            (Kind::Color(_), Kind::Color(_)) => kind == o.kind && tiled == o.tiled || !self.scaled(),
-            _ => kind == o.kind,
-        };
-        let (from, to) = (addr.checked_sub(o.addr)?, addr.checked_sub(o.addr)? + size);
-        if !takes || !crate::exact_with(crate::speedup::TILES) || from % unit != 0 || to % unit != 0 || o.height % rows != 0 {
-            return None;
-        }
-        let (from, to) = (from / unit * rows, to / unit * rows);
-        (first < from && to < last).then(|| (o.addr + to * o.row_bytes(), (o.width, o.height - to)))
+    /// two surfaces whose tiles are the same bytes in both, starting at the
+    /// same places of memory.
+    fn same_tiles(&self, index: usize, other: usize) -> bool {
+        let (s, o) = (&self.surfaces[index], &self.surfaces[other]);
+        let whole = |s: &Surface| s.tiled && s.tail_gap == 0 && s.width % 8 == 0 && s.height % 8 == 0 && s.dirty.is_none_or(|(first, last)| first % 8 == 0 && last % 8 == 0);
+        s.kind == o.kind && (s.qx, s.qy) == (o.qx, o.qy) && whole(s) && whole(o) && s.addr.abs_diff(o.addr) % (64 * s.kind.bytes()) == 0 && crate::exact_with(crate::speedup::TILES)
     }
 
-    /// tiles another surface drew over this one's memory come over on the
-    /// GPU, with the drawing, rather than through memory, as runs of tiles
-    /// within a row of both: Kid Icarus draws its bottom screen at 240 wide
-    /// where it draws a 256 wide picture. a row of this one the tiles fill
-    /// in part keeps the rest from its own drawing, or from memory first. a
-    /// row of the other they take in part stays drawn in both, when whole
-    /// rows of it go.
-    fn adopt<M: GpuMemory>(&mut self, memory: &mut M, index: usize, other: usize) -> Result<bool, String> {
-        let (s, o) = (&self.surfaces[index], &self.surfaces[other]);
-        if (s.qx, s.qy) != (o.qx, o.qy) {
-            return Ok(false);
+    /// the tiles others of a surface's kind drew over its memory come over
+    /// on the GPU, all of theirs at once, each from the newest drawing of
+    /// it: Kid Icarus draws its bottom screen at 240 wide where it draws a
+    /// 256 wide picture, Resident Evil halves of its picture over one
+    /// another. a row they fill in part, or none of between two a draw goes
+    /// over, has the rest from memory first. a row of another they take in
+    /// part stays drawn in both, this one's the newer.
+    fn adopt_tiles<M: GpuMemory>(&mut self, memory: &mut M, index: usize, others: &[usize], rows: Option<(u32, u32)>) -> Result<bool, String> {
+        if others.is_empty() {
+            return Ok(true);
         }
-        if matches!((s.kind, o.kind), (Kind::Color(_), Kind::Color(_))) && (s.kind != o.kind || s.tiled != o.tiled) && crate::exact_with(crate::speedup::TILES) {
-            if s.qx != self.quarters || s.qy != self.quarters {
-                return Ok(false);
+        let s = &self.surfaces[index];
+        let (kind, addr, size, texture, height) = (s.kind, s.addr, s.size(), s.texture, s.height as i64);
+        let (across, tile) = ((s.width / 8) as i64, 64 * s.kind.bytes() as i64);
+        // another's first tile in this one's, and its drawn ones that are
+        let place = |o: &Surface| (o.addr as i64 - addr as i64) / tile;
+        let span = |o: &Surface| {
+            let (first, last) = o.dirty.unwrap_or_default();
+            let row = (o.width / 8) as i64;
+            ((place(o) + first as i64 / 8 * row).max(0), (place(o) + last as i64 / 8 * row).min(height / 8 * across))
+        };
+        let mut layers = others.to_vec();
+        let (first, last) = loop {
+            let (first, last) = layers.iter().map(|&i| span(&self.surfaces[i])).chain(s.dirty.map(|_| span(s))).fold((i64::MAX, 0), |(first, last), (from, to)| (first.min(from / across), last.max((to + across - 1) / across)));
+            let range = (addr + (first * across * tile) as u32, addr + (last * across * tile) as u32);
+            let more = (0..self.surfaces.len()).find(|i| *i != index && !layers.contains(i) && self.surfaces[*i].dirty_overlaps(range.0, range.1 - range.0) && !s.over(&self.surfaces[*i], range));
+            match more {
+                None => break (first, last),
+                Some(other) if self.same_tiles(index, other) => layers.push(other),
+                Some(_) => return Ok(false),
             }
-            return self.reinterpret(index, other);
-        }
-        if s.kind != o.kind || !s.tiled || !o.tiled || !crate::exact_with(crate::speedup::TILES) || s.width % 8 != 0 || o.width % 8 != 0 || s.height % 8 != 0 || o.height % 8 != 0 {
-            return Ok(false);
-        }
-        let (across, other_across) = ((s.width / 8) as i64, (o.width / 8) as i64);
-        let Some((first, last)) = o.dirty else { return Ok(false) };
-        let tile = 64 * s.kind.bytes() as i64;
-        let offset = s.addr as i64 - o.addr as i64;
-        if offset % tile != 0 || first % 8 != 0 || last % 8 != 0 {
-            return Ok(false);
-        }
-        let offset = offset / tile;
-        let (start, end) = ((first / 8) as i64 * other_across, (last / 8) as i64 * other_across);
-        let (start, end) = (start.max(offset), end.min(offset + (s.height / 8) as i64 * across));
-        let (tile_bytes, row_bytes) = (tile as u32, s.row_bytes() * 8);
-        // tiles a third drew there too: what came over last stays to compare
-        let drawn_by_others = |from: u32, len: u32| self.surfaces.iter().enumerate().any(|(i, x)| i != index && i != other && x.dirty_overlaps(from, len));
-        if start >= end || drawn_by_others(o.addr + start as u32 * tile_bytes, (end - start) as u32 * tile_bytes) {
-            return Ok(false);
-        }
-        let (gone_from, gone_to) = (((start + other_across - 1) / other_across * 8) as u32, (end / other_across * 8) as u32);
-        let left = match (first < gone_from, gone_to < last) {
-            _ if gone_from >= gone_to => return Ok(false),
-            (true, true) => return Ok(false),
-            (true, false) => Some((first, gone_from)),
-            (false, true) => Some((gone_to, last)),
-            (false, false) => None,
         };
-        let (from, to) = (((start - offset) / across * 8) as u32, ((end - offset + across - 1) / across * 8) as u32);
-        let merged = match s.dirty {
-            None => (from, to),
-            Some((a, b)) if b >= from && to >= a => (a.min(from), b.max(to)),
-            Some(_) => return Ok(false),
-        };
-        let mut partial = Vec::new();
-        for (row, filled) in [(from, (start - offset) % across == 0), (to - 8, (end - offset) % across == 0)] {
-            if filled || partial.contains(&row) {
+        layers.push(index);
+        layers.sort_by_key(|&i| self.surfaces[i].version);
+        let mut from = vec![None; ((last - first) * across) as usize];
+        for &layer in &layers {
+            let (start, end) = span(&self.surfaces[layer]);
+            from[(start - first * across).max(0) as usize..(end - first * across).max(0) as usize].fill(Some(layer));
+        }
+        let mut bare: Vec<(u32, u32)> = Vec::new();
+        for (row, tiles) in from.chunks(across as usize).enumerate() {
+            let row = (first as u32 + row as u32) * 8;
+            if tiles.iter().all(|tile| tile.is_some()) {
                 continue;
             }
-            if drawn_by_others(s.addr + row / 8 * row_bytes, row_bytes) {
+            if tiles.iter().all(|tile| tile.is_none()) && !rows.is_some_and(|(from, to)| from <= row && row + 8 <= to) {
                 return Ok(false);
             }
-            if !s.dirty.is_some_and(|(a, b)| a <= row && row + 8 <= b) {
-                partial.push(row);
+            match bare.last_mut() {
+                Some(last) if last.1 == row => last.1 += 8,
+                _ => bare.push((row, row + 8)),
             }
         }
-        let (kind, other_height, height, addr, size, texture) = (s.kind, o.height as i64, s.height as i64, s.addr, s.size(), s.texture);
-        if !partial.is_empty() {
+        if !bare.is_empty() {
             if !self.worker.here() {
                 return Ok(false);
             }
             let mut bytes = vec![0; size as usize];
             memory.read(addr, &mut bytes);
             flush_clears(Some(texture));
-            self.upload(index, &bytes, &partial.iter().map(|&row| (row, row + 8)).collect::<Vec<_>>());
+            self.upload(index, &bytes, &bare);
         }
-        // If the donor holds a uniform clear covering the whole target, forward
-        // a deferred GPU clear instead of running copy_rects + barriers.
-        if vulkan() && matches!(kind, Kind::Color(_)) && partial.is_empty() && from == 0 && to == height as u32 {
-            if let Some(pixel) = self.surfaces[other].uniform_clear.clone() {
-                let target_tex = self.surfaces[index].texture;
-                let px_gpu = pixel.clone();
-                self.worker.post_keeping(move || {
-                    #[cfg(feature = "vulkan")]
-                    vk(|vk| vk.clear(target_tex, kind, &px_gpu));
-                });
-                let o = &mut self.surfaces[other];
-                (o.dirty, o.checked, o.stale, o.picture, o.uniform_clear, o.border_clear) = (left, false, true, None, None, None);
-                let s = &mut self.surfaces[index];
-                s.dirty = Some(merged);
-                s.picture = None;
-                s.version = next_version();
-                s.uniform_clear = Some(pixel.clone());
-                s.border_clear = Some((None, pixel));
-                return Ok(true);
+        // a clear of all of it is one here too, rather than a copy
+        let only = from[0].filter(|only| *only != index && vulkan() && matches!(kind, Kind::Color(_)) && from.len() as i64 == height / 8 * across && from.iter().all(|&tile| tile == Some(*only)));
+        let cleared = only.and_then(|only| self.surfaces[only].uniform_clear.clone());
+        if let Some(pixel) = cleared.clone() {
+            self.worker.post_keeping(move || {
+                #[cfg(feature = "vulkan")]
+                vk(|vk| vk.clear(texture, kind, &pixel));
+                let _ = &pixel;
+            });
+        }
+        for &other in layers.iter().filter(|&&layer| layer != index) {
+            let o = &self.surfaces[other];
+            let (offset, other_across, other_height) = (place(o), (o.width / 8) as i64, o.height as i64);
+            // from a column and row of tiles, to a column and row, as many
+            // across and down
+            let mut runs: Vec<[i64; 6]> = Vec::new();
+            for (at, _) in from.iter().enumerate().filter(|(_, tile)| **tile == Some(other)) {
+                let at = first * across + at as i64;
+                let (x, y, to_x, to_y) = ((at - offset) % other_across, (at - offset) / other_across, at % across, at / across);
+                match runs.last_mut() {
+                    Some(run) if run[5] == 1 && [run[0] + run[4], run[1], run[2] + run[4], run[3]] == [x, y, to_x, to_y] => run[4] += 1,
+                    _ => runs.push([x, y, to_x, to_y, 1, 1]),
+                }
             }
+            runs.dedup_by(|run, before| {
+                let below = [before[0], before[1] + before[5], before[2], before[3] + before[5], before[4], 1] == *run;
+                before[5] += below as i64;
+                below
+            });
+            if cleared.is_none() && !runs.is_empty() {
+                self.blit_tiles(other, index, (other_height, height), &runs)?;
+            }
+            // the rows of its own this one has now, all of them
+            let o = &mut self.surfaces[other];
+            let (Some((a, b)), start, end) = (o.dirty, -offset, height / 8 * across - offset) else { continue };
+            let (gone, kept) = ((((start + other_across - 1).div_euclid(other_across) * 8).max(a as i64) as u32), ((end.div_euclid(other_across) * 8).min(b as i64)).max(0) as u32);
+            let left = match (a < gone, kept < b) {
+                // no whole row, or rows in its middle: its own to keep, the
+                // older of the two
+                _ if gone >= kept => continue,
+                (true, true) => continue,
+                (true, false) => Some((a, gone)),
+                (false, true) => Some((kept, b)),
+                (false, false) => None,
+            };
+            (o.dirty, o.stale, o.lost, o.picture) = (left, true, true, None);
         }
+        for &layer in &layers {
+            self.surfaces[layer].checked = false;
+        }
+        let s = &mut self.surfaces[index];
+        (s.dirty, s.picture, s.version) = (Some((first as u32 * 8, last as u32 * 8)), None, next_version());
+        (s.border_clear, s.uniform_clear) = (cleared.clone().map(|pixel| (None, pixel)), cleared);
+        Ok(true)
+    }
+
+    /// runs of tiles of one surface into another of its kind and scale.
+    fn blit_tiles(&mut self, other: usize, index: usize, (other_height, height): (i64, i64), runs: &[[i64; 6]]) -> Result<(), String> {
+        let kind = self.surfaces[index].kind;
         let framebuffers = match kind {
             _ if vulkan() => None,
             Kind::Color(_) => Some((self.framebuffer(Some(other), None)?, self.framebuffer(Some(index), None)?, glow::COLOR_BUFFER_BIT)),
@@ -6072,20 +6200,11 @@ impl Gles {
         let (qx, qy) = (self.surfaces[index].qx as i64, self.surfaces[index].qy as i64);
         let up_x = |length: i64| (length * qx / 4) as i32;
         let up_y = |length: i64| (length * qy / 4) as i32;
-        let rect = |(x, y): (i64, i64), (to_x, to_y): (i64, i64), (wide, high): (i64, i64)| [up_x(x), up_y(other_height - y - high), up_x(to_x), up_y(height - to_y - high), up_x(wide), up_y(high)];
-        let rects: Vec<[i32; 6]> = if across == other_across && [start, end, offset].iter().all(|at| at % across == 0) {
-            vec![rect((0, start / across * 8), (0, (start - offset) / across * 8), (across * 8, (end - start) / across * 8))]
-        } else {
-            let mut rects = Vec::new();
-            let mut at = start;
-            while at < end {
-                let target = at - offset;
-                let next = end.min((at / other_across + 1) * other_across).min((target / across + 1) * across + offset);
-                rects.push(rect((at % other_across * 8, at / other_across * 8), (target % across * 8, target / across * 8), ((next - at) * 8, 8)));
-                at = next;
-            }
-            rects
-        };
+        let rects: Vec<[i32; 6]> = runs
+            .iter()
+            .map(|run| run.map(|tiles| tiles * 8))
+            .map(|[x, y, to_x, to_y, wide, high]| [up_x(x), up_y(other_height - y - high), up_x(to_x), up_y(height - to_y - high), up_x(wide), up_y(high)])
+            .collect();
         let gl = self.gl;
         let textures = (self.surfaces[other].texture, self.surfaces[index].texture);
         // from the GPU thread as well, the draws before it go first
@@ -6116,35 +6235,65 @@ impl Gles {
                 gl.bind_framebuffer(glow::FRAMEBUFFER, None);
             }
         });
-        let o = &mut self.surfaces[other];
-        (o.dirty, o.checked, o.stale, o.picture) = (left, false, true, None);
-        let s = &mut self.surfaces[index];
-        s.dirty = Some(merged);
-        s.picture = None;
-        s.uniform_clear = None;
-        s.border_clear = None;
-        s.version = next_version();
-        Ok(true)
+        Ok(())
+    }
+
+    /// where a target lies in the middle of another's drawn rows, the rows
+    /// past it, their address and size: a surface of their own takes them, as
+    /// the other can only keep the ones before. Paper Mario draws its bottom
+    /// screen and its depth in the middle of its top screen's.
+    fn past_middle(&self, (addr, size, kind, tiled): (u32, u32, Kind, bool), other: usize) -> Option<(u32, (u32, u32))> {
+        let o = &self.surfaces[other];
+        let (first, last) = o.dirty?;
+        let rows = if o.tiled { 8 } else { 1 };
+        let unit = o.row_bytes() * rows;
+        let takes = match (kind, o.kind) {
+            (Kind::Color(_), Kind::Color(_)) => kind == o.kind && tiled == o.tiled || !self.scaled(),
+            _ => kind == o.kind,
+        };
+        let (from, to) = (addr.checked_sub(o.addr)?, addr.checked_sub(o.addr)? + size);
+        if !takes || !crate::exact_with(crate::speedup::TILES) || from % unit != 0 || to % unit != 0 || o.height % rows != 0 {
+            return None;
+        }
+        let (from, to) = (from / unit * rows, to / unit * rows);
+        (first < from && to < last).then(|| (o.addr + to * o.row_bytes(), (o.width, o.height - to)))
     }
 
     /// the rows another colour surface drew over this one's memory in
     /// another format or layout, as Kingdom Hearts 3D draws the same 128 KiB
     /// as RGBA4 and as RGBA8 in turn: its pixels go through memory's bytes
-    /// into this one's on the GPU rather than being read back. whole rows of
-    /// both, at the console's size.
+    /// into this one's on the GPU rather than being read back, at the
+    /// console's size as they would be there. whole rows of this one, a row
+    /// of the other taken in part stays drawn in both, this one's the newer.
     fn reinterpret(&mut self, index: usize, other: usize) -> Result<bool, String> {
         let (s, o) = (&self.surfaces[index], &self.surfaces[other]);
-        let Some((first, last)) = o.dirty else { return Ok(false) };
+        if !matches!((s.kind, o.kind), (Kind::Color(_), Kind::Color(_))) || s.kind == o.kind && s.tiled == o.tiled || !crate::exact_with(crate::speedup::TILES) {
+            return Ok(false);
+        }
+        // drawn bigger, both go through their console-size twins, which only
+        // the GL thread has and those of one size share
+        let bigger = [s.qx, s.qy, o.qx, o.qy] != [4; 4];
+        if bigger && (!self.worker.here() || (s.width, s.height) == (o.width, o.height)) {
+            return Ok(false);
+        }
+        let (Some((first, last)), Some((lo, hi))) = (o.dirty, o.drawn()) else { return Ok(false) };
         let unit = |x: &Surface| x.row_bytes() * if x.tiled { 8 } else { 1 };
-        let lo = (o.addr + first * o.row_bytes()).max(s.addr);
-        let hi = (o.addr + last * o.row_bytes()).min(s.addr + s.size());
-        if self.scaled() || lo >= hi || (lo - s.addr) % unit(s) != 0 || (hi - s.addr) % unit(s) != 0 || (lo - o.addr) % unit(o) != 0 || (hi - o.addr) % unit(o) != 0 {
+        let (lo, hi) = (lo.max(s.addr), hi.min(s.addr + s.size()));
+        // what a third drew there since, or this one, is not the other's to give
+        let newer = |(i, x): (usize, &Surface)| i != other && x.version > o.version && x.drawn().is_some_and(|(from, to)| from < hi && lo < to);
+        if self.surfaces.iter().enumerate().any(newer) {
+            return Ok(false);
+        }
+        if lo >= hi || (lo - s.addr) % unit(s) != 0 || (hi - s.addr) % unit(s) != 0 {
             return Ok(false);
         }
         let (from, to) = ((lo - s.addr) / s.row_bytes(), (hi - s.addr) / s.row_bytes());
-        let (gone_from, gone_to) = ((lo - o.addr) / o.row_bytes(), (hi - o.addr) / o.row_bytes());
+        let of_its = unit(o) / o.row_bytes();
+        let (read_from, read_to) = ((lo - o.addr) / unit(o) * of_its, (hi - o.addr).div_ceil(unit(o)) * of_its);
+        let (gone_from, gone_to) = ((lo - o.addr).div_ceil(unit(o)) * of_its, (hi - o.addr) / unit(o) * of_its);
         let left = match (first < gone_from, gone_to < last) {
-            (true, true) => return Ok(false),
+            _ if gone_from >= gone_to => o.dirty,
+            (true, true) => o.dirty,
             (true, false) => Some((first, gone_from)),
             (false, true) => Some((gone_to, last)),
             (false, false) => None,
@@ -6158,7 +6307,7 @@ impl Gles {
             let Kind::Color(format) = x.kind else { unreachable!() };
             ([x.width as i32, x.height as i32, x.kind.bytes() as i32, format_index(format)], x.tiled as i32, x.texture)
         };
-        let ((target_shape, target_tiled, target), (source_shape, source_tiled, source)) = (shape(s), shape(o));
+        let ((target_shape, target_tiled, mut target), (source_shape, source_tiled, mut source)) = (shape(s), shape(o));
         let delta = (lo - o.addr) as i32 - (from * s.row_bytes()) as i32;
         let program = match self.reinterpreter {
             Some(program) => program,
@@ -6173,6 +6322,16 @@ impl Gles {
                 program
             }
         };
+        if bigger {
+            flush_clears(Some(source));
+            flush_clears(Some(target));
+            let high = source_shape[1] as u32;
+            // SAFETY: on the GL thread
+            unsafe {
+                source = self.through_native(other, false, &[(high - read_to, read_to - read_from)])?.0;
+                target = self.native(false, target_shape[0] as u32, target_shape[1] as u32)?.0;
+            }
+        }
         let gl = self.gl;
         self.worker.post_keeping(move || {
             #[cfg(feature = "vulkan")]
@@ -6202,8 +6361,11 @@ impl Gles {
                 gl.memory_barrier(glow::ALL_BARRIER_BITS);
             }
         });
+        if bigger {
+            self.up_from_native(index, &[(from, to)]);
+        }
         let o = &mut self.surfaces[other];
-        (o.dirty, o.checked, o.stale, o.picture, o.uniform_clear, o.border_clear) = (left, false, true, None, None, None);
+        (o.dirty, o.checked, o.stale, o.lost, o.picture, o.uniform_clear, o.border_clear) = (left, false, true, true, None, None, None);
         let s = &mut self.surfaces[index];
         (s.dirty, s.picture, s.version, s.uniform_clear, s.border_clear) = (Some(merged), None, next_version(), None, None);
         Ok(true)
@@ -6401,7 +6563,7 @@ impl Gles {
             surface.shadow.clear();
             surface.shadow.extend_from_slice(&bytes[offset..offset + size]);
             surface.dirty = None;
-            surface.stale = false;
+            (surface.stale, surface.lost) = (false, false);
             surface.checked = false;
             surface.picture = None;
         }
@@ -6419,7 +6581,7 @@ impl Gles {
             memory.read(s.addr, &mut s.shadow);
             s.matched = (now, flushes);
         }
-        (s.checked, s.stale) = (true, false);
+        (s.checked, s.stale, s.settled, s.alone) = (true, false, (0, s.height), false);
     }
 
     /// a fill of exactly a surface with one value, in fast mode, clears it
@@ -6446,7 +6608,7 @@ impl Gles {
         let end = addr as u64 + len as u64;
         for (other, s) in self.surfaces.iter_mut().enumerate() {
             if other != index && s.dirty.is_some() && s.addr >= addr && s.addr as u64 + s.size() as u64 <= end {
-                (s.dirty, s.checked, s.stale, s.shadow, s.picture, s.uniform_clear, s.border_clear) = (None, false, true, Vec::new(), None, None, None);
+                (s.dirty, s.checked, s.stale, s.lost, s.shadow, s.picture, s.uniform_clear, s.border_clear) = (None, false, true, true, Vec::new(), None, None, None);
             }
         }
         Ok(true)
@@ -6493,8 +6655,9 @@ impl Gles {
         let gpu_only = crate::fast_with(crate::speedup::CLEARS) && self.surfaces.iter().find(|s| s.addr == addr && s.size() == len).is_some_and(|s| s.kind.bytes().is_multiple_of(width));
         partial.retain(|&index| {
             let took = self.fill_takes_rows(index, addr, end, crate::fast_with(crate::speedup::CLEARS));
+            let s = &mut self.surfaces[index];
+            s.lost |= took;
             if took && !gpu_only {
-                let s = &mut self.surfaces[index];
                 (s.stale, s.checked) = (true, false);
             }
             !took
@@ -6510,15 +6673,38 @@ impl Gles {
     /// go to memory. Paper Mario converts its top picture four times over
     /// one another, each output starting inside the last. torn takes the
     /// rows of others it covers in part too.
-    fn takes_whole(&mut self, addr: u32, (width, height): (u32, u32), kind: Kind, tiled: bool, torn: bool) {
-        let end = addr as u64 + (width * height * kind.bytes()) as u64;
+    fn takes_whole(&mut self, addr: u32, size: (u32, u32), kind: Kind, tiled: bool, torn: bool) {
+        self.takes_rows(addr, size, kind, tiled, (0, size.1), torn);
+    }
+
+    /// some of its rows, which with its drawing so far must be one run.
+    fn takes_rows(&mut self, start: u32, (width, height): (u32, u32), kind: Kind, tiled: bool, rows: (u32, u32), torn: bool) {
+        let own = |s: &Surface| s.addr == start && s.width == width && s.height == height && s.kind == kind && s.tiled == tiled;
+        let merged = match self.surfaces.iter().find(|s| own(s)).map(|s| s.dirty) {
+            Some(Some((first, last))) if rows.0 <= last && first <= rows.1 => (rows.0.min(first), rows.1.max(last)),
+            Some(None) => rows,
+            _ if rows == (0, height) => rows,
+            _ => return,
+        };
+        let row = width * kind.bytes();
+        let (addr, end) = (start + rows.0 * row, (start + rows.1 * row) as u64);
+        // one drawn since over other rows of its drawing stays the newer there
+        let newer = |s: &Surface, (from, to): (u32, u32)| self.surfaces.iter().any(|o| o.version > s.version && from < to && o.dirty_overlaps(from, to - from));
+        if self.surfaces.iter().find(|s| own(s)).is_some_and(|s| s.drawn().is_some_and(|(from, to)| newer(s, (from, addr.min(to))) || newer(s, (from.max(end as u32), to)))) {
+            return;
+        }
         for index in 0..self.surfaces.len() {
             let s = &self.surfaces[index];
-            if s.addr == addr && s.width == width && s.height == height && s.kind == kind && s.tiled == tiled {
-                self.surfaces[index].dirty = Some((0, height));
-            } else if s.dirty_overlaps(addr, (end - addr as u64) as u32) && self.fill_takes_rows(index, addr, end, torn) {
+            if own(s) {
+                // newer than what others keep of rows it covers in part
+                (self.surfaces[index].dirty, self.surfaces[index].version) = (Some(merged), next_version());
+            } else if s.dirty_overlaps(addr, (end - addr as u64) as u32) {
+                let taken = self.fill_takes_rows(index, addr, end, torn);
                 let s = &mut self.surfaces[index];
-                (s.checked, s.stale, s.picture, s.uniform_clear, s.border_clear) = (false, true, None, None, None);
+                s.checked = false;
+                if taken {
+                    (s.stale, s.lost, s.picture, s.uniform_clear, s.border_clear) = (true, true, None, None, None);
+                }
             }
         }
     }
@@ -6950,7 +7136,26 @@ impl Gles {
         Ok(())
     }
 
+    /// whether memory the CPU wrote since the GPU last looked is newer than
+    /// the drawing, as when a draw finds it changed, a title that freed the
+    /// buffer may keep its heap there: the rows that would go out are the
+    /// ones compared.
+    fn written_over<M: GpuMemory>(&self, memory: &mut M, index: usize) -> bool {
+        let s = &self.surfaces[index];
+        let Some((from, to)) = s.drawn().filter(|_| s.shadow.len() == s.size() as usize) else { return false };
+        let shadow = &s.shadow[(from - s.addr) as usize..(to - s.addr) as usize];
+        match memory.slice(from, shadow.len()) {
+            Some(now) => now != shadow,
+            None => {
+                let mut now = vec![0u8; shadow.len()];
+                memory.read(from, &mut now);
+                now != shadow
+            }
+        }
+    }
+
     fn write_back<M: GpuMemory>(&mut self, memory: &mut M, mut dirty: Vec<usize>) -> Result<(), String> {
+        dirty.retain(|&i| self.surfaces[i].dirty.is_some());
         // nothing to write, the GL thread's work needn't be waited on
         if dirty.is_empty() {
             return Ok(());
@@ -6963,27 +7168,21 @@ impl Gles {
         let _timed = timed(5);
         sim_wait(&self.gl);
         self.current()?;
+        // an older drawing of a row one shares goes too, or it would be all
+        // that is left of the row
+        while let Some(older) = (0..self.surfaces.len()).find(|older| {
+            let o = &self.surfaces[*older];
+            !dirty.contains(older) && dirty.iter().any(|&i| self.surfaces[i].version > o.version && self.surfaces[i].drawn().is_some_and(|(from, to)| o.dirty_overlaps(from, to - from)))
+        }) {
+            dirty.push(older);
+        }
         // a row two drawings share goes out from the newer last
         dirty.sort_by_key(|&i| self.surfaces[i].version);
         for index in dirty {
             let s = &self.surfaces[index];
             let (width, height, tiled, kind, texture) = (s.width, s.height, s.tiled, s.kind, s.texture);
-            let (first, last) = s.dirty.unwrap_or((0, height));
-            // memory the CPU wrote since the GPU last looked is newer than the
-            // drawing, as when a draw finds it changed, a title that freed the
-            // buffer may keep its heap there: the rows that would go out are
-            // the ones compared
-            let (addr, size) = (s.addr, s.size() as usize);
-            let (from, to) = (first as usize * s.row_bytes() as usize, (last as usize * s.row_bytes() as usize).min(size - s.tail_gap as usize));
-            let written = s.shadow.len() == size
-                && match memory.slice(addr + from as u32, to - from) {
-                    Some(now) => now != &s.shadow[from..to],
-                    None => {
-                        let mut now = vec![0u8; to - from];
-                        memory.read(addr + from as u32, &mut now);
-                        now != s.shadow[from..to]
-                    }
-                };
+            let (addr, (first, last)) = (s.addr, s.dirty.unwrap_or((0, height)));
+            let written = self.written_over(memory, index);
             if written {
                 log::debug!("the CPU wrote over 0x{addr:08X} since it was drawn, the drawing stays out of memory");
                 let surface = &mut self.surfaces[index];
@@ -7049,7 +7248,9 @@ impl Gles {
             }
             let row = s.row_bytes() as usize;
             let end = (last as usize * row).min(bytes.len() - s.tail_gap as usize);
-            memory.write(addr + (first as usize * row) as u32, &bytes[first as usize * row..end]);
+            let out = first as usize * row..end;
+            memory.write(addr + out.start as u32, &bytes[out.clone()]);
+            crate::journal::note(addr + out.start as u32, out.len() as u32);
             // and what another drawing there keeps of memory has it, it is no write of the CPU's
             let (written, to) = (addr as usize + first as usize * row, addr as usize + end);
             for (i, x) in self.surfaces.iter_mut().enumerate() {
@@ -7060,12 +7261,17 @@ impl Gles {
                     x.shadow[from - at..until - at].copy_from_slice(&bytes[from - addr as usize..until - addr as usize]);
                 }
             }
-            // memory holds what was just written, and around it what was there
-            if (first, last) != (0, height) {
-                memory.read(addr, &mut bytes);
-            }
+            // memory holds what was just written. around it the texture has
+            // what the shadow says, which others may have written over since
+            let (now, flushes) = (crate::journal::now(), self.flushes);
             let surface = &mut self.surfaces[index];
-            surface.shadow = bytes;
+            if (first, last) == (0, height) {
+                (surface.shadow, surface.matched) = (bytes, (now, flushes));
+            } else if surface.shadow.len() == bytes.len() {
+                surface.shadow[first as usize * row..end].copy_from_slice(&bytes[first as usize * row..end]);
+            } else {
+                surface.lost = true;
+            }
             surface.dirty = None;
         }
         self.end_batch();
@@ -7618,7 +7824,7 @@ impl Gles {
                         if other != index && o.dirty.is_some() && o.addr >= addr && o.addr as u64 + o.size() as u64 <= end {
                             o.dirty = None;
                             o.checked = false;
-                            o.stale = true;
+                            (o.stale, o.lost) = (true, true);
                             o.picture = None;
                             o.uniform_clear = None;
                             o.border_clear = None;
@@ -7628,20 +7834,28 @@ impl Gles {
                 }
             }
         }
-        // nothing older of the target is needed then, unless the draw reads it
-        if whole && crate::fast_with(crate::speedup::CLEARS) {
-            let kind = Kind::Color(draw.format);
-            let size = draw.width * height * kind.bytes();
-            let end = draw.target as u64 + size as u64;
-            let reads = |drawn: &DrawnTexture| (drawn.addr as u64) < end && drawn.addr as u64 + (drawn.width * drawn.height * Kind::Color(drawn.format).bytes()) as u64 > draw.target as u64;
-            if !draw.textures.iter().flatten().filter_map(|texture| texture.drawn.as_ref()).any(reads) {
+        // nothing older of the target is needed then, unless the draw reads
+        // it. nor of the rows of one it covers from their left past half, as
+        // a 240 wide picture in 256: what drawings of another shape left
+        // right of it was never part of this one
+        let kind = Kind::Color(draw.format);
+        let covered = match covers && left == 0 && right as u32 * 2 > draw.width {
+            _ if whole => (0, height),
+            true => (rows.0.next_multiple_of(8), rows.1 / 8 * 8),
+            false => (0, 0),
+        };
+        if covered.0 < covered.1 && crate::fast_with(crate::speedup::CLEARS) {
+            let (addr, size) = (draw.target + covered.0 * draw.width * kind.bytes(), (covered.1 - covered.0) * draw.width * kind.bytes());
+            let reads = |drawn: &DrawnTexture| drawn.addr < addr + size && drawn.addr + drawn.width * drawn.height * Kind::Color(drawn.format).bytes() > addr;
+            let of_its_shape = |s: &Surface| s.width == draw.width && s.kind == kind && (s.addr != draw.target || s.height != height) && s.dirty_overlaps(addr, size);
+            if !draw.textures.iter().flatten().filter_map(|texture| texture.drawn.as_ref()).any(reads) && (whole || !self.surfaces.iter().any(of_its_shape)) {
                 for other in 0..self.surfaces.len() {
-                    if let Some((addr, size)) = self.past_middle((draw.target, size, kind, true), other) {
+                    if let Some((addr, size)) = self.past_middle((addr, size, kind, true), other).filter(|_| (self.surfaces[other].addr, self.surfaces[other].width) != (draw.target, draw.width)) {
                         let (kind, tiled) = (self.surfaces[other].kind, self.surfaces[other].tiled);
                         self.surface_rows(memory, addr, size, kind, tiled, None)?;
                     }
                 }
-                self.takes_whole(draw.target, (draw.width, height), kind, true, false);
+                self.takes_rows(draw.target, (draw.width, height), kind, true, covered, false);
             }
         }
         let (color, depth) = loop {
@@ -7667,6 +7881,7 @@ impl Gles {
                 let image = match &texture.drawn {
                     Some(drawn) => match self.whole_surface(drawn).filter(|&index| index != color && self.surfaces[index].dirty.is_some()) {
                         Some(index) => {
+                            self.take_others(memory, drawn)?;
                             self.surfaces[index].used = self.flushes;
                             sources[unit] = Some(self.surfaces[index].texture);
                             self.surfaces[index].texture
@@ -7882,12 +8097,12 @@ impl Gles {
                     border_after = Some((Some(sc_rect), pixel));
                 }
             }
-            self.surfaces[color].drew(rows);
+            self.drew(color, rows, depth);
             self.surfaces[color].border_clear = border_after;
         }
         if let Some(depth) = depth {
             if depth_write || (stencil_test && writable) {
-                self.surfaces[depth].drew(rows);
+                self.drew(depth, rows, Some(color));
             }
         }
         let framebuffer = if shadow_write { self.bare_framebuffer(color)? } else { self.framebuffer(Some(color), depth)? };
@@ -8605,7 +8820,7 @@ mod tests {
     /// texture's first.
     fn read_copy(gles: &mut Gles, texture: &DrawnTexture) -> Vec<u8> {
         let (copy, framebuffer, _) = gles.copies[texture];
-        read_drawn(gles, copy, framebuffer, (texture.width, texture.height))
+        read_drawn(gles, copy, framebuffer, (texture.width * gles.quarters / 4, texture.height * gles.quarters / 4))
     }
 
     fn read_drawn(gles: &Gles, texture: glow::Texture, framebuffer: glow::Framebuffer, (width, height): (u32, u32)) -> Vec<u8> {
@@ -8775,6 +8990,7 @@ mod tests {
         for (i, byte) in memory.0[top as usize..(top + 0x20000) as usize].iter_mut().enumerate() {
             *byte = (i * 13 + i / 5) as u8;
         }
+        crate::journal::note(top, 0x20000);
         for (addr, w, h) in [(top, 256, 64), (below, 128, 64)] {
             let index = gles.surface_rows(&mut memory, addr, (w, h), Kind::Color(format), true, None).unwrap();
             gles.surfaces[index].drew((0, h));
@@ -8878,6 +9094,178 @@ mod tests {
             assert!(memory.0[base as usize..base as usize + len] == drawn[base as usize..base as usize + len], "{kind:?}");
             gles.forget(&mut memory).unwrap();
         }
+    }
+
+    /// a drawing's tiles, from and to across and down, painted on the GPU as
+    /// a draw would leave them, and into the bytes memory should come to.
+    fn paint(gles: &mut Gles, memory: &mut Flat, model: &mut [u8], (addr, size, kind): (u32, (u32, u32), Kind), [x0, x1, y0, y1]: [u32; 4], seed: u32) {
+        let Kind::Color(format) = kind else { unreachable!() };
+        let (rows, bpp) = ((y0 * 8, y1 * 8), kind.bytes());
+        let index = gles.surface_rows(memory, addr, size, kind, true, Some(rows)).unwrap();
+        gles.drew(index, rows, None);
+        let (across, count, big) = ((x1 - x0) * 8, (y1 - y0) * 8, gles.surfaces[index].qx / 4);
+        let mut staging = vec![0u8; (across * count * big * big * 4) as usize];
+        for (y, x) in (0..count).flat_map(|y| (0..across).map(move |x| (y, x))) {
+            let bytes = seed.wrapping_mul(0x9E37_79B9).wrapping_add((y * across + x).wrapping_mul(0x0101_4001)).to_le_bytes();
+            let bytes = &bytes[..bpp as usize];
+            let at = addr as usize + pixel_offset(true, x0 * 8 + x, y0 * 8 + y, size.0, bpp);
+            model[at..at + bytes.len()].copy_from_slice(bytes);
+            for (down, right) in (0..big).flat_map(|down| (0..big).map(move |right| (down, right))) {
+                let out = ((((count - 1 - y) * big + down) * across * big + x * big + right) * 4) as usize;
+                staging[out..out + 4].copy_from_slice(&format.decode(bytes));
+            }
+        }
+        let (gl, texture, left, top) = (gles.gl, gles.surfaces[index].texture, x0 * 8 * big, (size.1 - rows.1) * big);
+        let (across, count) = (across * big, count * big);
+        gles.worker.post_keeping(move || {
+            flush_clears(Some(texture));
+            #[cfg(feature = "vulkan")]
+            if vulkan() {
+                return vk(|vk| vk.upload_to(texture, 0, 0, (left, top, across, count), &staging)).unwrap();
+            }
+            disturb();
+            unsafe {
+                gl.bind_texture(glow::TEXTURE_2D, Some(texture));
+                gl.tex_sub_image_2d(glow::TEXTURE_2D, 0, left as i32, top as i32, across as i32, count as i32, glow::RGBA, glow::UNSIGNED_BYTE, glow::PixelUnpackData::Slice(Some(&staging)));
+            }
+        });
+    }
+
+    /// drawings of many shapes over one another, in any order, leave in
+    /// memory what a console's would.
+    #[test]
+    fn drawings_over_one_another_in_any_order_leave_what_the_console_would() {
+        let mut gles = match Gles::new() {
+            Ok(gles) => gles,
+            Err(error) => {
+                eprintln!("no OpenGL ES here, skipped: {error}");
+                return;
+            }
+        };
+        let (base, len) = (0x1000u32, 0x6000u32);
+        let color = Kind::Color(ColorFormat::Rgba8);
+        // a picture and its halves, as games keep blooms, and others across them
+        let mut shapes = vec![(0, (64, 64), color), (0, (32, 64), color), (0x2000, (32, 64), color), (0x1400, (32, 32), color)];
+        shapes.extend([(0x800, (16, 32), color), (0x1800, (16, 32), color), (0x1000, (8, 16), color), (0x1200, (8, 16), color), (0x2100, (8, 16), color), (0x900, (48, 48), color)]);
+        shapes.extend([(0, (64, 64), Kind::Color(ColorFormat::Rgb565)), (0x1000, (32, 32), Kind::Color(ColorFormat::Rgb565))]);
+        let runs = std::env::var("ZAKURO_MODEL_RUNS").ok().and_then(|runs| runs.parse().ok()).unwrap_or(300u32);
+        let mut wrong = Vec::new();
+        for run in 0..runs {
+            let mut random = run.wrapping_mul(0x9E37_79B9) | 1;
+            let mut next = |below: u32| {
+                random ^= random << 13;
+                random ^= random >> 17;
+                random ^= random << 5;
+                random % below
+            };
+            let mut memory = Flat((0..base + len).map(|i| (i * 37 + i / 5) as u8).collect());
+            let mut model = memory.0.clone();
+            crate::journal::forget();
+            // at the console's size and twice that
+            gles.quarters = if run % 4 < 2 { 4 } else { 8 };
+            gles.set_quarters = gles.quarters;
+            let big = gles.quarters / 4;
+            // half of them all of one format, whose textures come from the
+            // newest drawing
+            let shapes = &shapes[..if run % 2 == 0 { 10 } else { shapes.len() }];
+            let mut steps = Vec::new();
+            for step in 0..2 + run % 12 {
+                match next(15) {
+                    0 => gles.end_batch(),
+                    1 => {
+                        // the CPU reads some of it
+                        let (from, size) = (next(len / 64) * 64, 64 << next(7));
+                        let size = size.min(len - from);
+                        steps.push(format!("sync {from:X} +{size:X}"));
+                        gles.sync(&mut memory, base + from, size).unwrap();
+                        let at = (base + from) as usize..(base + from + size) as usize;
+                        if memory.0[at.clone()] != model[at] {
+                            steps.push("read wrong".to_owned());
+                            break;
+                        }
+                    }
+                    2 => {
+                        // a texture of one of them whole
+                        let (at, size, kind) = shapes[next(shapes.len() as u32) as usize];
+                        steps.push(format!("sample {at:X} {size:?} {kind:?}"));
+                        gles.surface_rows(&mut memory, base + at, size, kind, true, None).unwrap();
+                    }
+                    5 if !crate::fast_with(crate::speedup::CLEARS) => {
+                        // a fill of one's memory, or of some rows of it
+                        let (at, size, kind) = shapes[next(shapes.len() as u32) as usize];
+                        let row = 8 * size.0 * kind.bytes();
+                        let (from, value) = (next(size.1 / 8), run * 64 + step);
+                        let (from, rows) = if next(2) == 0 { (0, size.1 / 8) } else { (from, 1 + next(size.1 / 8 - from)) };
+                        let (addr, len) = (base + at + from * row, rows * row);
+                        steps.push(format!("fill {:X} +{len:X}", addr - base));
+                        gles.before_fill(&mut memory, addr, len, 4).unwrap();
+                        crate::journal::note(addr, len);
+                        let bytes: Vec<u8> = (0..len as usize).map(|i| value.wrapping_mul(0x9E37_79B9).to_le_bytes()[i % 4]).collect();
+                        memory.write(addr, &bytes);
+                        model[addr as usize..(addr + len) as usize].copy_from_slice(&bytes);
+                        gles.filled(addr, &bytes).unwrap();
+                    }
+                    3 | 4 if shapes.len() == 10 => {
+                        // a texture of any of it
+                        let ((width, height), format) = ([(8, 8), (16, 16), (32, 32), (64, 32), (32, 64), (64, 64)][next(6) as usize], ColorFormat::Rgba8);
+                        let size = width * height * 4;
+                        let texture = DrawnTexture { addr: base + next((len - size) / 0x100 + 1) * 0x100, width, height, format };
+                        steps.push(format!("texture {:X} {width}x{height} {format:?}", texture.addr - base));
+                        // one past a shorter drawing repeats its last row
+                        let past = |s: &Surface| s.width == width && s.addr <= texture.addr && (texture.addr - s.addr) % (32 * width) == 0 && (s.addr..s.addr + s.size()).contains(&texture.addr) && s.addr + s.size() < texture.addr + size;
+                        if gles.surfaces.iter().any(past) {
+                            continue;
+                        }
+                        // in fast mode only what the drawing has itself counts
+                        let own = gles.texture_source(&texture).and_then(|(index, row)| gles.surfaces[index].dirty.map(|(first, last)| (first.max(row) - row, last.max(row) - row)));
+                        let own = own.filter(|_| crate::fast_with(crate::speedup::CLEARS)).unwrap_or((0, height));
+                        let read = if gles.holds(&texture) {
+                            gles.copy_texture(&mut memory, &texture).unwrap();
+                            Some(read_copy(&mut gles, &texture))
+                        } else {
+                            gles.prepare_read(&mut memory, texture.addr, size, Some(&texture)).unwrap();
+                            None
+                        };
+                        let right = |x: u32, y: u32| {
+                            let at = texture.addr as usize + pixel_offset(true, x, y, width, 4);
+                            match &read {
+                                Some(_) if !(own.0..own.1).contains(&y) => true,
+                                Some(read) => read[((y * width * big + x) * big * 4) as usize..][..4] == format.decode(&model[at..at + 4]),
+                                None => memory.0[at..at + 4] == model[at..at + 4],
+                            }
+                        };
+                        if !(0..height).all(|y| (0..width).all(|x| right(x, y))) {
+                            steps.push("texture wrong".to_owned());
+                            wrong.push((steps.len(), run, format!("run {run}: {steps:#?}")));
+                            break;
+                        }
+                    }
+                    _ => {
+                        let (at, size, kind) = shapes[next(shapes.len() as u32) as usize];
+                        let (across, down) = (size.0 / 8, size.1 / 8);
+                        let (x0, y0) = (next(across), next(down));
+                        let tiles = match next(3) {
+                            0 => [0, across, 0, down],
+                            1 => [0, across, y0, y0 + 1 + next(down - y0)],
+                            _ => [x0, x0 + 1 + next(across - x0), y0, y0 + 1 + next(down - y0)],
+                        };
+                        steps.push(format!("paint {at:X} {size:?} {kind:?} tiles {tiles:?}"));
+                        if tiles[..2] == [0, across] {
+                            gles.takes_rows(base + at, size, kind, true, (tiles[2] * 8, tiles[3] * 8), false);
+                        }
+                        paint(&mut gles, &mut memory, &mut model, (base + at, size, kind), tiles, run * 64 + step);
+                    }
+                }
+            }
+            gles.flush(&mut memory).unwrap();
+            if memory.0 != model {
+                let tiles: Vec<u32> = (0..len / 256).filter(|t| { let at = (base + t * 256) as usize; memory.0[at..at + 256] != model[at..at + 256] }).collect();
+                wrong.push((steps.len(), run, format!("run {run}: {steps:#?}, tiles wrong {tiles:?}")));
+            }
+            gles.forget(&mut memory).unwrap();
+        }
+        wrong.sort();
+        assert!(wrong.is_empty(), "{} of {runs} wrong, the shortest {}", wrong.len(), wrong[0].2);
     }
 
     #[test]

@@ -810,7 +810,6 @@ impl Gpu {
         let length = (end - start) as usize;
         let address = memory.translate(start);
         self.twins_touch((address, length as u32), Some(value));
-        journal::note(address, length as u32);
         #[cfg(feature = "gles")]
         if let Some(hardware) = self.resources.hardware.as_mut() {
             if let Err(error) = hardware.before_fill(memory, address, length as u32, if matches!(width, 2 | 3) { width } else { 4 }) {
@@ -818,6 +817,8 @@ impl Gpu {
             }
         }
 
+        // after what the drawings there wrote back, which the fill is over
+        journal::note(address, length as u32);
         let pattern: Vec<u8> = match width {
             2 => value.to_le_bytes()[..2].to_vec(),
             3 => value.to_le_bytes()[..3].to_vec(),
