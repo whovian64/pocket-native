@@ -426,15 +426,10 @@ pub fn run(mut args: Vec<String>) {
         settings::save(&game_path, &game);
     }
     let mut rate = pacing::rate(game.frame_cap(&settings), settings.interpolation);
-    let titles = profile::titles_dir();
-    let shipped: Vec<(String, String)> = [titles.join("patches.txt"), titles.join(format!("{title_id:016X}")).join("patches.txt")]
-        .iter()
-        .filter_map(|file| std::fs::read_to_string(file).ok())
-        .flat_map(|text| zakuro_core::found::parse(&text))
-        .collect();
+    let shipped = zakuro_core::found::shipped(&profile::titles_dir());
     if !shipped.is_empty() || cheats.list.iter().any(|cheat| zakuro_core::found::patch_of(cheat).is_some()) {
         if let Some(Ok(code)) = system.title.as_ref().map(|title| title.code()) {
-            cheats.found(&shipped, &profile.cheats_on, &code, rate);
+            cheats.found(&shipped, &code, rate);
         }
     }
     cheats.live = system.code_changes();
@@ -895,7 +890,7 @@ pub fn run(mut args: Vec<String>) {
                     if pacing::rate(game.frame_cap(&settings), settings.interpolation) != rate {
                         rate = pacing::rate(game.frame_cap(&settings), settings.interpolation);
                         if let Some(Ok(code)) = system.title.as_ref().map(|title| title.code()) {
-                            cheats::lock().found(&shipped, &[], &code, rate);
+                            cheats::lock().found(&shipped, &code, rate);
                         }
                     }
                     apply_power(game.power(&settings));

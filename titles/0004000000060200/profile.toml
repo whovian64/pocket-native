@@ -1,5 +1,4 @@
 name = "RESIDENT EVIL REVELATIONS"
-cheats_on = ["60 fps"]
 
 [advanced]
 realtime_gpu = true

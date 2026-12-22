@@ -172,7 +172,8 @@ pub fn code_mods(title: &mut Title, folders: &abi::folders::Folders, titles: Opt
     let text = title.exheader.text;
     let text = text.address..text.address + text.num_pages * 0x1000;
     let original = title.code().map_err(|error| format!("could not read the code, {error}"))?;
-    let tested = titles.map_or_else(Vec::new, |titles| abi::found::tested(titles, &abi::folders::id(title.program_id())));
+    let mut tested = titles.map_or_else(Vec::new, abi::found::shipped);
+    tested.retain(|(_, patch)| abi::found::tested(patch, &original));
     let mut mods = abi::mods::CodeMods::find(folders, title.program_id(), &text, &original, &tested)?;
     for name in &mods.lost {
         events(Event::Note(format!("{name} doesn't fit this version of the game, it is built without it")));
@@ -412,13 +413,12 @@ mod tests {
         let text = 0x0010_0000..0x0010_1000;
         let stamp = abi::mods::CodeMods::find(&folder, 0x0004_0000_0005_5D00, &text, &[], &[]).unwrap().stamp();
         assert!(mods.contains(&format!("0x{stamp:016X}ull")));
-        // a patch the game's profile has on goes in too, until the player's
+        // a patch tested on the game goes in too, until the player's
         // file has a word on it
         let titles = dir.join("titles");
-        std::fs::create_dir_all(titles.join("0004000000055D00")).unwrap();
+        std::fs::create_dir_all(&titles).unwrap();
         let anchor = 0xE3A0_0000u64;
-        std::fs::write(titles.join("patches.txt"), format!("Tested = 1:{anchor:x} +0:E3A00000:E3A00005\nOther = 1:{anchor:x} +0:E3A00000:E3A00006\n")).unwrap();
-        std::fs::write(titles.join("0004000000055D00").join("profile.toml"), "name = \"X\"\ncheats_on = [\"Tested\"]\n").unwrap();
+        std::fs::write(titles.join("patches.txt"), format!("Tested = 1:{anchor:x} +0:E3A00000:E3A00005 on:1:{anchor:x}\nOther = 1:{anchor:x} +0:E3A00000:E3A00006\n")).unwrap();
         std::fs::write(folder.mods("0004000000055D00").join("one").join("off"), b"").unwrap();
         let first = |titles: Option<&Path>| generate(&rom, |_| dir.join("c"), None, Some(&folder), titles, None, &events).unwrap().title.code().unwrap()[0];
         assert_eq!((first(Some(&titles)), first(None)), (5, 0));
