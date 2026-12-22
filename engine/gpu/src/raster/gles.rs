@@ -9589,6 +9589,197 @@ mod tests {
         assert_eq!(order, ["3", "5", "6", "2", "4", "1"]);
     }
 
+    /// plain vertex maths never makes an infinity or a NaN of 0 times one,
+    /// over programs of every arithmetic and flow instruction dividing by
+    /// zeros and normalising nothing, run here on the GPU both ways.
+    #[test]
+    fn plain_vertex_maths_stays_finite_and_gives_what_the_exact_gives() {
+        let gles = match Gles::new() {
+            Ok(gles) => gles,
+            Err(error) => {
+                eprintln!("no OpenGL ES here, skipped: {error}");
+                return;
+            }
+        };
+        const IDENTITY: u32 = 0xF | 0x1B << 5 | 0x1B << 14;
+        const VERTICES: usize = 256;
+        const NUMBERS: usize = 17;
+        struct Writer(u64, Vec<u32>);
+        impl Writer {
+            fn below(&mut self, n: u32) -> u32 {
+                self.0 = self.0.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                ((self.0 >> 33) as u32) % n
+            }
+            fn narrow(&mut self) -> u32 {
+                if self.below(4) == 0 { self.below(4) } else { 0x10 + self.below(4) }
+            }
+            fn two(&mut self, op: u32, to: u32, a: u32, b: u32, descriptor: u32) {
+                self.1.push(op << 26 | to << 21 | a << 12 | b << 7 | descriptor);
+            }
+            fn compared(&mut self) -> u32 {
+                let word = 0x2E << 26 | self.below(6) << 24 | self.below(6) << 21 | self.narrow() << 12 | self.narrow() << 7 | self.below(127);
+                self.1.push(word);
+                self.below(16) << 22
+            }
+            fn block(&mut self, length: u32, depth: u32) {
+                for _ in 0..length {
+                    let at = self.1.len();
+                    match self.below(if depth < 2 { 16 } else { 12 }) {
+                        0..=8 => {
+                            let op = [0x00, 0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x08, 0x08, 0x09, 0x0A, 0x0B, 0x0C, 0x0D, 0x0E, 0x0E, 0x0F, 0x0F, 0x13][self.below(22) as usize];
+                            let wide = if self.below(4) == 0 { 0x20 + self.below(8) } else { self.narrow() };
+                            let (to, b, descriptor) = (0x10 + self.below(4), self.narrow(), self.below(127));
+                            self.two(op, to, wide, b, descriptor);
+                        }
+                        9 | 10 => {
+                            let (to, a, c, descriptor) = (0x10 + self.below(4), self.narrow(), self.narrow(), self.below(32));
+                            let wide = if self.below(3) == 0 { 0x20 + self.below(8) } else { self.narrow() };
+                            self.1.push(0b111 << 29 | to << 24 | a << 17 | wide << 10 | c << 5 | descriptor);
+                        }
+                        // a vector by one over its length
+                        11 => {
+                            let vector = 0x10 + self.below(3);
+                            self.two(0x01, 0x13, vector, vector, 127);
+                            self.two(0x0F, 0x13, 0x13, 0x13, 127);
+                            self.two(0x08, vector, vector, 0x13, 127);
+                        }
+                        12 | 13 => {
+                            let condition = self.compared();
+                            self.1.push(0);
+                            let (then, other) = (1 + self.below(4), self.below(4));
+                            self.block(then, depth + 1);
+                            let middle = self.1.len() as u32;
+                            self.block(other, depth + 1);
+                            self.1[at + 1] = 0x28 << 26 | condition | middle << 10 | (self.1.len() as u32 - middle);
+                        }
+                        14 => {
+                            let condition = self.compared();
+                            self.1.push(0);
+                            let over = 1 + self.below(4);
+                            self.block(over, depth + 1);
+                            self.1[at + 1] = 0x2C << 26 | condition | (self.1.len() as u32) << 10;
+                        }
+                        _ => {
+                            self.1.push(0);
+                            let body = 1 + self.below(4);
+                            self.block(body, depth + 1);
+                            if self.below(2) == 0 {
+                                let condition = self.compared();
+                                self.1.push(0x23 << 26 | condition);
+                            }
+                            self.two(0x13, 0x10 + self.0 as u32 % 4, 0x11, 0x11, 127);
+                            self.1[at] = 0x29 << 26 | (self.1.len() as u32 - 1) << 10;
+                        }
+                    }
+                }
+            }
+        }
+        let mut random = Writer(7, Vec::new());
+        let mut programs = Vec::new();
+        for _ in 0..200 {
+            random.1.clear();
+            let length = 4 + random.below(14);
+            random.block(length, 0);
+            (0..4).for_each(|i| random.two(0x13, i, 0x10 + i, 0, 127));
+            random.1.push(0x22 << 26);
+            let mut unit = ShaderUnit::new();
+            unit.program[..random.1.len()].copy_from_slice(&random.1);
+            unit.descriptors.iter_mut().for_each(|descriptor| *descriptor = random.below(1 << 31));
+            unit.descriptors[127] = IDENTITY;
+            unit.prepare();
+            let semantics: [u32; SEMANTICS] = std::array::from_fn(|i| if (4..12).contains(&i) { i as u32 - 4 } else if (14..22).contains(&i) { i as u32 - 6 } else { u32::MAX });
+            let source = vertex_es(&glsl::translate(&unit.prepared().unwrap(), 0, &semantics, None).unwrap()).unwrap();
+            // the exact one telling whether a NaN came up on the way, which a
+            // root of less than zero makes as well
+            let mut exact = source.replace("bvec2 condition;\n", "bvec2 condition;\nfloat odd = 0.0;\nlayout(location = 7) out float out_odd;\n").replace("    run();\n", "    run();\n    out_odd = odd;\n");
+            for i in 0..4 {
+                for end in ["", ".x", ".y", ".z", ".w"] {
+                    let from = format!("temp{i}{end} = result{end};\n");
+                    exact = exact.replace(&from, &format!("{from}if (isnan(result{})) odd = 1.0;\n", if end.is_empty() { ".x" } else { end }));
+                }
+            }
+            programs.push([exact, plain_multiplies(&source.replace("    out_view = ", "    out_odd = 0.0;\n    out_view = ").replace("bvec2 condition;\n", "bvec2 condition;\nlayout(location = 7) out float out_odd;\n"))]);
+        }
+        let number = |random: &mut Writer| [0.0f32, 0.0, 0.0, 1.0, 1.0, -1.0, 0.5, 2.0][random.below(8) as usize];
+        let mut inputs: Vec<f32> = (0..VERTICES * 16).map(|_| number(&mut random)).collect();
+        inputs[..16].fill(0.0);
+        let mut block = vec![0u32; (96 + 4 + 3) * 4];
+        block[..96 * 4].iter_mut().for_each(|word| *word = number(&mut random).to_bits());
+        (block[96 * 4], block[96 * 4 + 2]) = (2, 1);
+        let gl = gles.gl;
+        let results = gles.worker.clone().run(|| unsafe {
+            disturb();
+            let filled = |target: u32, bytes: &[u8]| {
+                let buffer = gl.create_buffer().unwrap();
+                gl.bind_buffer(target, Some(buffer));
+                gl.buffer_data_u8_slice(target, bytes, glow::STATIC_DRAW);
+                buffer
+            };
+            let array = gl.create_vertex_array().unwrap();
+            gl.bind_vertex_array(Some(array));
+            let vertices = filled(glow::ARRAY_BUFFER, word_bytes(&inputs.iter().map(|x| x.to_bits()).collect::<Vec<_>>()));
+            for slot in 0..4 {
+                gl.enable_vertex_attrib_array(slot);
+                gl.vertex_attrib_pointer_f32(slot, 4, glow::FLOAT, false, 64, slot as i32 * 16);
+            }
+            let uniforms = filled(glow::UNIFORM_BUFFER, word_bytes(&block));
+            gl.bind_buffer_base(glow::UNIFORM_BUFFER, 6, Some(uniforms));
+            let size = VERTICES * NUMBERS * 4;
+            let kept = filled(glow::TRANSFORM_FEEDBACK_BUFFER, &vec![0; size]);
+            gl.enable(glow::RASTERIZER_DISCARD);
+            let results: Vec<[Vec<f32>; 2]> = programs
+                .iter()
+                .map(|both| {
+                    [0, 1].map(|way| {
+                        let program = gl.create_program().unwrap();
+                        for (kind, source) in [(glow::VERTEX_SHADER, both[way].as_str()), (glow::FRAGMENT_SHADER, "#version 310 es\nvoid main() {}\n")] {
+                            let shader = gl.create_shader(kind).unwrap();
+                            gl.shader_source(shader, source);
+                            gl.compile_shader(shader);
+                            assert!(gl.get_shader_compile_status(shader), "{}\n{source}", gl.get_shader_info_log(shader));
+                            gl.attach_shader(program, shader);
+                            gl.delete_shader(shader);
+                        }
+                        gl.transform_feedback_varyings(program, &["out_color", "out_texcoords01", "out_quaternion", "out_view", "out_odd"], glow::INTERLEAVED_ATTRIBS);
+                        gl.link_program(program);
+                        assert!(gl.get_program_link_status(program), "{}", gl.get_program_info_log(program));
+                        gl.use_program(Some(program));
+                        gl.bind_buffer_base(glow::TRANSFORM_FEEDBACK_BUFFER, 0, Some(kept));
+                        gl.begin_transform_feedback(glow::POINTS);
+                        gl.draw_arrays(glow::POINTS, 0, VERTICES as i32);
+                        gl.end_transform_feedback();
+                        gl.finish();
+                        let mapped = gl.map_buffer_range(glow::TRANSFORM_FEEDBACK_BUFFER, 0, size as i32, glow::MAP_READ_BIT);
+                        assert!(!mapped.is_null());
+                        let read = std::slice::from_raw_parts(mapped as *const f32, VERTICES * NUMBERS).to_vec();
+                        gl.unmap_buffer(glow::TRANSFORM_FEEDBACK_BUFFER);
+                        gl.use_program(None);
+                        gl.delete_program(program);
+                        read
+                    })
+                })
+                .collect();
+            gl.disable(glow::RASTERIZER_DISCARD);
+            gl.bind_vertex_array(None);
+            gl.delete_vertex_array(array);
+            [vertices, uniforms, kept].into_iter().for_each(|buffer| gl.delete_buffer(buffer));
+            disturb();
+            results
+        });
+        let (mut wild, mut clean, mut differ) = (0, 0, 0);
+        for (number, [exact, plain]) in results.iter().enumerate() {
+            let bad = plain.iter().position(|x| !x.is_finite());
+            assert!(bad.is_none(), "program {number}, vertex {:?}, exact {:?}, plain {:?}\n{}", bad.map(|at| at / NUMBERS), bad.map(|at| exact[at]), bad.map(|at| plain[at]), programs[number][1]);
+            wild += exact.iter().filter(|x| !x.is_finite()).count();
+            for (exact, plain) in exact.chunks(NUMBERS).zip(plain.chunks(NUMBERS)).filter(|(exact, _)| exact[16] == 0.0) {
+                clean += 1;
+                differ += usize::from((0..16).any(|i| exact[i].is_finite() && (exact[i] - plain[i]).abs() > 1e-3 * exact[i].abs().max(1.0)));
+            }
+        }
+        // an infinity times one over another is 0 there and any number here
+        assert!(wild > 1000 && clean > 10000 && differ * 100 < clean, "{wild} numbers not finite, {clean} vertices with no NaN, {differ} of them differ");
+    }
+
     /// a draw's vertex program is built for the on/off uniforms it reads
     /// as the draw has them, eight sets of them at most, then whole.
     #[test]

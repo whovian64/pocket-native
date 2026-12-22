@@ -627,18 +627,16 @@ pub(super) fn lighting_source(shape: &[u32]) -> String {
 
 /// a vertex program multiplying as the host does rather than working out the
 /// PICA's 0 times infinity = 0 for every product, a third of what the Mali
-/// spent on a battle. what makes infinities, reciprocals, roots, logarithms
-/// and powers, is held at the largest finite float instead, so 0 times one
-/// of them still comes to 0.
+/// spent on a battle. the translation knows where infinities could come
+/// from, and capped holds what is worked out there far short of them, so
+/// that a sum of four stays finite too and 0 times it still comes to 0.
+/// past the PICA's largest float it is an infinity still to divide by.
 pub(super) fn plain_multiplies(source: &str) -> String {
-    const LARGEST: &str = "-3.4028235e38, 3.4028235e38";
     source
         .replace("    return mix(product, mix(mix(0.0, product, isnan(b)), product, isnan(a)), isnan(product));", "    return product;")
         .replace("    return mix(product, mix(mix(vec4(0.0), product, isnan(b)), product, isnan(a)), isnan(product));", "    return product;")
-        .replace("vec4(1.0 / a.x);", &format!("vec4(clamp(1.0 / a.x, {LARGEST}));"))
-        .replace("vec4(1.0 / sqrt(a.x));", &format!("vec4(clamp(1.0 / sqrt(a.x), {LARGEST}));"))
-        .replace("vec4(log2(a.x));", &format!("vec4(clamp(log2(a.x), {LARGEST}));"))
-        .replace("vec4(exp2(a.x));", &format!("vec4(clamp(exp2(a.x), {LARGEST}));"))
+        .replace("    return value;\n", "    return clamp(value, vec4(-4.2535296e37), vec4(4.2535296e37));\n")
+        .replace("    return false;\n", "    return abs(value) > 1.8446744e19;\n")
 }
 
 /// the six combiner stages of one combination as straight code, each

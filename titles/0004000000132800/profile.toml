@@ -1,5 +1,1 @@
 name = "Mario & Luigi: Paper Jam"
-
-# needs the PICA's own multiplication, 0 times infinity being 0
-[advanced]
-plain_math = false
