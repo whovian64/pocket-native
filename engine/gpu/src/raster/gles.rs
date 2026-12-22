@@ -6447,10 +6447,12 @@ impl Gles {
         // 256x320 buffer over its top picture's first 160 rows each frame
         // after a Final Smash. one memory gets leaves those rows to go up
         // from it, even where memory held the same before, as Federation
-        // Force clears its bottom screen over its top picture
+        // Force clears its bottom screen over its top picture. the row a fill
+        // ends in the middle of goes too: Kid Icarus clears 240x320 over
+        // 256x512, every picture
         let gpu_only = crate::fast_with(crate::speedup::CLEARS) && self.surfaces.iter().find(|s| s.addr == addr && s.size() == len).is_some_and(|s| s.kind.bytes().is_multiple_of(width));
         partial.retain(|&index| {
-            let took = self.fill_takes_rows(index, addr, end, false);
+            let took = self.fill_takes_rows(index, addr, end, crate::fast_with(crate::speedup::CLEARS));
             if took && !gpu_only {
                 let s = &mut self.surfaces[index];
                 (s.stale, s.checked) = (true, false);
