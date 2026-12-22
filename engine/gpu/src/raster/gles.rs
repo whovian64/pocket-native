@@ -7830,7 +7830,7 @@ mod tests {
     /// the copy of a drawn texture as the GPU holds it, RGBA rows from the
     /// texture's first.
     fn read_copy(gles: &mut Gles, texture: &DrawnTexture) -> Vec<u8> {
-        let (_, framebuffer) = gles.copies[texture];
+        let (_, framebuffer, _) = gles.copies[texture];
         let (gl, width, height) = (gles.gl, texture.width, texture.height);
         let worker = gles.worker.clone();
         worker.run(move || unsafe {
