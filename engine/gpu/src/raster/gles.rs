@@ -541,6 +541,21 @@ pub(crate) fn sync_why(why: &'static str) {
 /// a copy or transfer of a drawing left to the CPU, which reads it back,
 /// in the log once each, with the drawing it reads, for telling which a
 /// game needs done on the GPU.
+/// four byte pixels, rows of width of them, each drawn big across and down.
+fn enlarged(pixels: Vec<u8>, width: u32, big: u32) -> Vec<u8> {
+    if big == 1 {
+        return pixels;
+    }
+    let mut out = Vec::with_capacity(pixels.len() * (big * big) as usize);
+    for row in pixels.chunks((width * 4) as usize) {
+        let start = out.len();
+        row.chunks(4).for_each(|pixel| (0..big).for_each(|_| out.extend_from_slice(pixel)));
+        let end = out.len();
+        (1..big).for_each(|_| out.extend_from_within(start..end));
+    }
+    out
+}
+
 fn left_to_cpu(what: &str, input: u32, len: u32, details: String, surfaces: &[Surface]) {
     static LOGGED: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
     let Some(s) = surfaces.iter().find(|s| s.dirty_overlaps(input, len)) else { return };
@@ -3765,8 +3780,8 @@ impl Gles {
     /// the drawing and how many rows of memory come before it, which the
     /// copy takes from memory as they are.
     fn texture_over_drawing(&self, texture: &DrawnTexture) -> Option<(usize, u32)> {
-        // above the console's resolution this stays with memory for now
-        if self.scaled() {
+        // memory's rows go up as many times as big, whole ones
+        if !self.quarters.is_multiple_of(4) {
             return None;
         }
         static FROM_MEMORY: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -3842,7 +3857,7 @@ impl Gles {
                 return None;
             }
             if piece.2 > at {
-                if self.scaled() || at % across != 0 || piece.2 % across != 0 {
+                if !self.quarters.is_multiple_of(4) || at % across != 0 || piece.2 % across != 0 {
                     return None;
                 }
                 whole.push((None, 0, at, piece.2));
@@ -4448,6 +4463,7 @@ impl Gles {
             return Ok(copy);
         }
         // memory's rows the right way up, as the copy is
+        let big = self.quarters / 4;
         let decoded: Vec<(u32, u32, Vec<u8>)> = rows
             .iter()
             .map(|&(first, last, start)| {
@@ -4459,9 +4475,10 @@ impl Gles {
                         out[o..o + 4].copy_from_slice(&ColorFormat::Rgba8.decode(&bytes[at..at + 4]));
                     }
                 }
-                (first, last, out)
+                (first * big, last * big, enlarged(out, width, big))
             })
             .collect();
+        let width = width * big;
         self.over_drawing.insert(*texture, bytes);
         let (quarters, gl) = (self.quarters as i64, self.gl);
         self.worker.post_keeping(move || {
@@ -4553,7 +4570,8 @@ impl Gles {
         let image = surface.texture;
         // the copy's row y is the texture's row y, the drawing's first row
         // the texture's row lead
-        let base = surface.height as i32 - 1 + lead as i32;
+        let big = self.quarters / 4;
+        let base = ((surface.height + lead) * big) as i32 - 1;
         let opaque = matches!(texture.format, ColorFormat::Rgb8 | ColorFormat::Rgb565) as i32;
         let levels = match texture.format {
             ColorFormat::Rgba8 | ColorFormat::Rgb8 => [255.0; 4],
@@ -4571,8 +4589,9 @@ impl Gles {
                     rows[out..out + 4].copy_from_slice(&texture.format.decode(&bytes[at..at + bpp]));
                 }
             }
-            rows
+            enlarged(rows, width, big)
         });
+        let (width, height, lead) = (width * big, height * big, lead * big);
         self.over_drawing.insert(*texture, bytes);
         let gl = self.gl;
         self.worker.post_keeping(move || {
@@ -4688,17 +4707,12 @@ impl Gles {
                 (bytes, skip) if bytes == line && skip.is_multiple_of(tile) => (bytes + skip) / bpp / 8,
                 _ => return None,
             };
-            // The scaled path needs the whole rectangle in this drawing.
-            // Include the input gaps when checking its last row.
-            if self.scaled() && (size / line > (s.height - row) / 8 || output_width != line / bpp / 8) {
-                return None;
-            }
             Some((s.addr + row / 8 * tile_row, s.width, column, (line / bpp / 8, size / line * 8), output_width, format))
         }) else {
             if self.texture_copy_depth_tiles(memory, input, output, size, input_lines, output_lines)? || self.texture_copy_linear(memory, input, output, size, input_lines, output_lines)? {
                 return Ok(true);
             }
-            return Ok(!self.scaled() && self.copy_into_drawing(memory, input, output, size, input_lines, output_lines));
+            return Ok(self.copy_into_drawing(memory, input, output, size, input_lines, output_lines));
         };
         let transfer = Transfer {
             input: addr,
@@ -4897,7 +4911,9 @@ impl Gles {
         };
         let Some(offset) = output.checked_sub(s.addr) else { return false };
         let start = offset % tile_row;
-        if !s.tiled || !offset.is_multiple_of(tile) || !line.is_multiple_of(tile) || !size.is_multiple_of(line) || start + line > tile_row || offset - start + size / line * tile_row > s.size() {
+        // drawn bigger, each pixel goes up as many times
+        let big = s.qx / 4;
+        if (s.qx, s.qy) != (big * 4, big * 4) || !s.tiled || !offset.is_multiple_of(tile) || !line.is_multiple_of(tile) || !size.is_multiple_of(line) || start + line > tile_row || offset - start + size / line * tile_row > s.size() {
             return false;
         }
         crate::copy_lines(memory, input, output, size, input_lines, output_lines);
@@ -4925,7 +4941,9 @@ impl Gles {
         for (_, o) in self.surfaces.iter_mut().enumerate().filter(|(i, o)| *i != index && o.overlaps(output, span(output_lines))) {
             o.checked = false;
         }
-        let (gl, top) = (self.gl, (height - first - count) as i32);
+        let (gl, top) = (self.gl, ((height - first - count) * big) as i32);
+        let staging = enlarged(staging, across, big);
+        let (column, across, count) = (column * big, across * big, count * big);
         self.worker.post_keeping(move || {
             flush_clears(Some(texture));
             #[cfg(feature = "vulkan")]
@@ -5020,14 +5038,17 @@ impl Gles {
             return Ok(false);
         }
         let tail = (!beside && (addr as u64) < output_end && (t.output as u64) < input_end).then_some(gap as u32);
+        // into the taller drawing already there, as Federation Force copies 400
+        // rows into its 416, rather than one of its own it would take after
+        let height = if t.output_tiled && tail.is_none() { self.taller(t.output, output_kind, t.output_width, t.output_height) } else { t.output_height };
         self.current()?;
         let (source, target) = loop {
             let source = self.surface_rows(memory, addr, input_size, input_kind, tiled, Some((row, row + rows)))?;
             if tail.is_none() && t.target_column == 0 && crate::fast_with(crate::speedup::CLEARS) && t.copy == (t.output_width, t.output_height) {
-                self.takes_whole(t.output, (t.output_width, t.output_height), output_kind, t.output_tiled, true);
+                self.takes_rows(t.output, (t.output_width, height), output_kind, t.output_tiled, (0, t.output_height), true);
             }
-            let rows = tail.map(|_| (0, t.output_height - 8));
-            let target = self.surface_rows(memory, t.output, (t.output_width, t.output_height), output_kind, t.output_tiled, rows)?;
+            let rows = (0, t.output_height - if tail.is_some() { 8 } else { 0 });
+            let target = self.surface_rows(memory, t.output, (t.output_width, height), output_kind, t.output_tiled, Some(rows))?;
             if let Some(gap) = tail {
                 self.surfaces[target].tail_gap = gap;
             }
@@ -5121,9 +5142,9 @@ impl Gles {
             }
         };
         let gl = self.gl;
-        let t = t.clone();
+        let (t, t_height) = (t.clone(), t.output_height);
         let rows = t.copy.1 * t.scale.1;
-        let target_texture = self.surfaces[target].texture;
+        let (target_texture, height) = (self.surfaces[target].texture, self.surfaces[target].height);
         // in the surfaces' pixels: the copy, the rows, and where it reads
         let up_sx = move |length: u32| length * src_q.0 / 4;
         let up_sy = move |length: u32| length * src_q.1 / 4;
@@ -5139,7 +5160,7 @@ impl Gles {
                 let values = [
                     // a flip turns the rows read over, not the whole input
                     ("input_height", up_sy(rows) as i32),
-                    ("output_height", up_dy(t.output_height) as i32),
+                    ("output_height", up_dy(height) as i32),
                     ("flip", t.flip as i32),
                     ("input_format", format_index(t.input_format)),
                     ("output_format", format_index(t.output_format)),
@@ -5152,7 +5173,7 @@ impl Gles {
                 #[cfg(feature = "vulkan")]
                 if vulkan() {
                     let values: Vec<(&str, &[i32])> = pairs.iter().map(|(name, pair)| (*name, &pair[..])).chain(values.iter().map(|(name, value)| (*name, std::slice::from_ref(value)))).collect();
-                    let area = [up_dx(t.target_column) as i32, (up_dy(t.output_height) - up_dy(target_row) - up_dy(count)) as i32, up_dx(t.copy.0) as i32, up_dy(count) as i32];
+                    let area = [up_dx(t.target_column) as i32, (up_dy(height) - up_dy(target_row) - up_dy(count)) as i32, up_dx(t.copy.0) as i32, up_dy(count) as i32];
                     if let Err(error) = vk(|vk| vk.dispatch(program, [source, target_texture], &values, groups, area)) {
                         log::error!("Vulkan could not run a display transfer, {error}");
                     }
@@ -5179,7 +5200,7 @@ impl Gles {
             }
         });
         let target = &mut self.surfaces[target];
-        target.drew((0, target.height));
+        target.drew((0, t_height));
         target.screen_batch += 1;
         // a screen's goes to the GPU with the panel's picture
         if !vulkan() || t.output_tiled {
@@ -5197,8 +5218,8 @@ impl Gles {
     /// into their parts of the output, rather than the drawing being read
     /// back for the CPU.
     fn transfer_below_memory<M: GpuMemory>(&mut self, memory: &mut M, t: &Transfer) -> Result<bool, String> {
-        // above the console's resolution this stays with the CPU for now
-        if self.scaled() || t.flip || t.input_linear || t.column != 0 {
+        // between whole scales the parts' rows may not meet
+        if !self.quarters.is_multiple_of(4) || t.flip || t.input_linear || t.column != 0 {
             return Ok(false);
         }
         let (input_kind, output_kind) = (Kind::Color(t.input_format), Kind::Color(t.output_format));
@@ -6032,7 +6053,7 @@ impl Gles {
         others.sort_by_key(|&i| self.surfaces[i].version);
         for &other in &others {
             let s = &self.surfaces[index];
-            if let Some((addr, size)) = self.past_middle((s.addr, s.size(), s.kind, s.tiled), other) {
+            if let Some((addr, size)) = self.past_middle((s.addr, s.size(), s.kind), other) {
                 let (kind, tiled) = (self.surfaces[other].kind, self.surfaces[other].tiled);
                 self.surface_rows(memory, addr, size, kind, tiled, None)?;
             }
@@ -6242,15 +6263,12 @@ impl Gles {
     /// past it, their address and size: a surface of their own takes them, as
     /// the other can only keep the ones before. Paper Mario draws its bottom
     /// screen and its depth in the middle of its top screen's.
-    fn past_middle(&self, (addr, size, kind, tiled): (u32, u32, Kind, bool), other: usize) -> Option<(u32, (u32, u32))> {
+    fn past_middle(&self, (addr, size, kind): (u32, u32, Kind), other: usize) -> Option<(u32, (u32, u32))> {
         let o = &self.surfaces[other];
         let (first, last) = o.dirty?;
         let rows = if o.tiled { 8 } else { 1 };
         let unit = o.row_bytes() * rows;
-        let takes = match (kind, o.kind) {
-            (Kind::Color(_), Kind::Color(_)) => kind == o.kind && tiled == o.tiled || !self.scaled(),
-            _ => kind == o.kind,
-        };
+        let takes = kind == o.kind || matches!((kind, o.kind), (Kind::Color(_), Kind::Color(_)));
         let (from, to) = (addr.checked_sub(o.addr)?, addr.checked_sub(o.addr)? + size);
         if !takes || !crate::exact_with(crate::speedup::TILES) || from % unit != 0 || to % unit != 0 || o.height % rows != 0 {
             return None;
@@ -6668,16 +6686,12 @@ impl Gles {
         Ok(())
     }
 
-    /// the surface a transfer or a draw is about to fill, every pixel of it: what is
-    /// there now needn't come over first, nor what other drawings have there
-    /// go to memory. Paper Mario converts its top picture four times over
-    /// one another, each output starting inside the last. torn takes the
-    /// rows of others it covers in part too.
-    fn takes_whole(&mut self, addr: u32, size: (u32, u32), kind: Kind, tiled: bool, torn: bool) {
-        self.takes_rows(addr, size, kind, tiled, (0, size.1), torn);
-    }
-
-    /// some of its rows, which with its drawing so far must be one run.
+    /// rows of a surface a transfer or a draw is about to fill, every pixel
+    /// of them: what is there now needn't come over first, nor what other
+    /// drawings have there go to memory. Paper Mario converts its top picture
+    /// four times over one another, each output starting inside the last.
+    /// torn takes the rows of others they cover in part too. rows apart from
+    /// what the surface has drawn are left as any draw's.
     fn takes_rows(&mut self, start: u32, (width, height): (u32, u32), kind: Kind, tiled: bool, rows: (u32, u32), torn: bool) {
         let own = |s: &Surface| s.addr == start && s.width == width && s.height == height && s.kind == kind && s.tiled == tiled;
         let merged = match self.surfaces.iter().find(|s| own(s)).map(|s| s.dirty) {
@@ -7850,7 +7864,7 @@ impl Gles {
             let of_its_shape = |s: &Surface| s.width == draw.width && s.kind == kind && (s.addr != draw.target || s.height != height) && s.dirty_overlaps(addr, size);
             if !draw.textures.iter().flatten().filter_map(|texture| texture.drawn.as_ref()).any(reads) && (whole || !self.surfaces.iter().any(of_its_shape)) {
                 for other in 0..self.surfaces.len() {
-                    if let Some((addr, size)) = self.past_middle((addr, size, kind, true), other).filter(|_| (self.surfaces[other].addr, self.surfaces[other].width) != (draw.target, draw.width)) {
+                    if let Some((addr, size)) = self.past_middle((addr, size, kind), other).filter(|_| (self.surfaces[other].addr, self.surfaces[other].width) != (draw.target, draw.width)) {
                         let (kind, tiled) = (self.surfaces[other].kind, self.surfaces[other].tiled);
                         self.surface_rows(memory, addr, size, kind, tiled, None)?;
                     }
@@ -8818,9 +8832,14 @@ mod tests {
 
     /// the copy of a drawn texture as the GPU holds it, RGBA rows from the
     /// texture's first.
+    /// a texture's copy at the console's size, each of its pixels the same
+    /// all over where it is bigger.
     fn read_copy(gles: &mut Gles, texture: &DrawnTexture) -> Vec<u8> {
-        let (copy, framebuffer, _) = gles.copies[texture];
-        read_drawn(gles, copy, framebuffer, (texture.width * gles.quarters / 4, texture.height * gles.quarters / 4))
+        let ((copy, framebuffer, _), big) = (gles.copies[texture], gles.quarters / 4);
+        let read = read_drawn(gles, copy, framebuffer, (texture.width * big, texture.height * big));
+        let small: Vec<u8> = (0..texture.height * texture.width).flat_map(|i| { let at = ((i / texture.width * texture.width * big + i % texture.width) * big * 4) as usize; read[at..at + 4].to_vec() }).collect();
+        assert!(enlarged(small.clone(), texture.width, big) == read, "a pixel not the same all over");
+        small
     }
 
     fn read_drawn(gles: &Gles, texture: glow::Texture, framebuffer: glow::Framebuffer, (width, height): (u32, u32)) -> Vec<u8> {
@@ -8872,49 +8891,53 @@ mod tests {
                 return;
             }
         };
-        let format = ColorFormat::Rgba8;
-        let (base, width, lead, drawn) = (0x1000u32, 32u32, 16u32, 32u32);
-        let mut memory = Flat(vec![0; 0x20000]);
-        let bytes = width * (lead + drawn) * 4;
-        for (i, byte) in memory.0[base as usize..(base + bytes) as usize].iter_mut().enumerate() {
-            *byte = (i * 29 + i / 3) as u8;
-        }
-        let decoded = |memory: &Flat, addr: u32, rows: u32| {
-            let mut out = vec![0u8; (width * rows * 4) as usize];
-            for y in 0..rows {
-                for x in 0..width {
-                    let at = (addr + pixel_offset(true, x, y, width, 4) as u32) as usize;
-                    let o = ((y * width + x) * 4) as usize;
-                    out[o..o + 4].copy_from_slice(&format.decode(&memory.0[at..at + 4]));
-                }
+        for quarters in [4, 8] {
+            (gles.quarters, gles.set_quarters) = (quarters, quarters);
+            let format = ColorFormat::Rgba8;
+            let (base, width, lead, drawn) = (0x1000u32, 32u32, 16u32, 32u32);
+            let mut memory = Flat(vec![0; 0x20000]);
+            let bytes = width * (lead + drawn) * 4;
+            for (i, byte) in memory.0[base as usize..(base + bytes) as usize].iter_mut().enumerate() {
+                *byte = (i * 29 + i / 3) as u8;
             }
-            out
-        };
-        let drawing = base + lead / 8 * 8 * width * 4;
-        let index = gles.surface_rows(&mut memory, drawing, (width, drawn), Kind::Color(format), true, None).unwrap();
-        gles.surfaces[index].drew((0, drawn));
-        // the case that already worked, a texture the drawing is the whole of
-        // but for its copy, to check which way up the copy is
-        let inside = DrawnTexture { addr: drawing, width, height: drawn, format };
-        assert!(gles.holds(&inside));
-        gles.copy_texture(&mut memory, &inside).unwrap();
-        assert_eq!(read_copy(&mut gles, &inside), decoded(&memory, drawing, drawn));
-        // memory's rows first, then the drawing's
-        let over = DrawnTexture { addr: base, width, height: lead + drawn, format };
-        assert!(gles.holds(&over));
-        gles.copy_texture(&mut memory, &over).unwrap();
-        assert_eq!(read_copy(&mut gles, &over), decoded(&memory, base, lead + drawn));
-        // again unchanged, then with memory's rows changed, which the copy
-        // takes up
-        gles.copy_texture(&mut memory, &over).unwrap();
-        assert_eq!(read_copy(&mut gles, &over), decoded(&memory, base, lead + drawn));
-        for byte in &mut memory.0[base as usize..base as usize + 64] {
-            *byte ^= 0x5A;
+            let decoded = |memory: &Flat, addr: u32, rows: u32| {
+                let mut out = vec![0u8; (width * rows * 4) as usize];
+                for y in 0..rows {
+                    for x in 0..width {
+                        let at = (addr + pixel_offset(true, x, y, width, 4) as u32) as usize;
+                        let o = ((y * width + x) * 4) as usize;
+                        out[o..o + 4].copy_from_slice(&format.decode(&memory.0[at..at + 4]));
+                    }
+                }
+                out
+            };
+            let drawing = base + lead / 8 * 8 * width * 4;
+            let index = gles.surface_rows(&mut memory, drawing, (width, drawn), Kind::Color(format), true, None).unwrap();
+            gles.surfaces[index].drew((0, drawn));
+            // the case that already worked, a texture the drawing is the whole of
+            // but for its copy, to check which way up the copy is
+            let inside = DrawnTexture { addr: drawing, width, height: drawn, format };
+            assert!(gles.holds(&inside));
+            gles.copy_texture(&mut memory, &inside).unwrap();
+            assert_eq!(read_copy(&mut gles, &inside), decoded(&memory, drawing, drawn));
+            // memory's rows first, then the drawing's
+            let over = DrawnTexture { addr: base, width, height: lead + drawn, format };
+            assert!(gles.holds(&over));
+            gles.copy_texture(&mut memory, &over).unwrap();
+            assert_eq!(read_copy(&mut gles, &over), decoded(&memory, base, lead + drawn));
+            // again unchanged, then with memory's rows changed, which the copy
+            // takes up
+            gles.copy_texture(&mut memory, &over).unwrap();
+            assert_eq!(read_copy(&mut gles, &over), decoded(&memory, base, lead + drawn));
+            for byte in &mut memory.0[base as usize..base as usize + 64] {
+                *byte ^= 0x5A;
+            }
+            gles.copy_texture(&mut memory, &over).unwrap();
+            assert_eq!(read_copy(&mut gles, &over), decoded(&memory, base, lead + drawn));
+            // the drawing stayed on the GPU
+            assert!(gles.surfaces.iter().any(|s| s.addr == drawing && s.dirty.is_some()));
+            gles.forget(&mut memory).unwrap();
         }
-        gles.copy_texture(&mut memory, &over).unwrap();
-        assert_eq!(read_copy(&mut gles, &over), decoded(&memory, base, lead + drawn));
-        // the drawing stayed on the GPU
-        assert!(gles.surfaces.iter().any(|s| s.addr == drawing && s.dirty.is_some()));
     }
 
     #[test]
@@ -8960,60 +8983,64 @@ mod tests {
                 return;
             }
         };
-        let format = ColorFormat::Rgba8;
-        let (base, width, height) = (0x1000u32, 256u32, 128u32);
-        let mut memory = Flat(vec![0; 0x40000]);
-        for (i, byte) in memory.0[base as usize..(base + width * height * 4) as usize].iter_mut().enumerate() {
-            *byte = (i * 31 + i / 7) as u8;
-        }
-        let index = gles.surface_rows(&mut memory, base, (width, height), Kind::Color(format), true, None).unwrap();
-        gles.surfaces[index].drew((0, height));
-        // Moon's bloom samples the smaller buffers it drew in the bigger one's memory
-        for (offset, w, h) in [(0x10000u32, 64u32, 32u32), (0x8000, 128, 64), (0, 512, 16)] {
-            let texture = DrawnTexture { addr: base + offset, width: w, height: h, format };
-            assert!(gles.retiled_sources(&texture).is_some());
-            gles.copy_texture(&mut memory, &texture).unwrap();
-            let mut expected = vec![0u8; (w * h * 4) as usize];
-            for y in 0..h {
-                for x in 0..w {
-                    let at = (texture.addr + pixel_offset(true, x, y, w, 4) as u32) as usize;
-                    let o = ((y * w + x) * 4) as usize;
-                    expected[o..o + 4].copy_from_slice(&format.decode(&memory.0[at..at + 4]));
-                }
+        for quarters in [4, 8] {
+            (gles.quarters, gles.set_quarters) = (quarters, quarters);
+            let format = ColorFormat::Rgba8;
+            let (base, width, height) = (0x1000u32, 256u32, 128u32);
+            let mut memory = Flat(vec![0; 0x40000]);
+            for (i, byte) in memory.0[base as usize..(base + width * height * 4) as usize].iter_mut().enumerate() {
+                *byte = (i * 31 + i / 7) as u8;
             }
-            assert_eq!(read_copy(&mut gles, &texture), expected, "{w}x{h} at {offset:X}");
-        }
-        assert!(gles.surfaces[index].dirty.is_some(), "the drawing stayed on the GPU");
-        // and over two drawings, as Kingdom Hearts 3D's picture and the glow
-        // below it
-        let (top, below) = (0x20000u32, 0x20000 + 256 * 64 * 4);
-        for (i, byte) in memory.0[top as usize..(top + 0x20000) as usize].iter_mut().enumerate() {
-            *byte = (i * 13 + i / 5) as u8;
-        }
-        crate::journal::note(top, 0x20000);
-        for (addr, w, h) in [(top, 256, 64), (below, 128, 64)] {
-            let index = gles.surface_rows(&mut memory, addr, (w, h), Kind::Color(format), true, None).unwrap();
-            gles.surfaces[index].drew((0, h));
-        }
-        // and on past them into rows nothing drew, from memory, a small
-        // drawing of another kind there written back first
-        let small = gles.surface_rows(&mut memory, top + 256 * 112 * 4, (64, 16), Kind::Color(ColorFormat::Rgb5A1), true, None).unwrap();
-        gles.surfaces[small].drew((0, 16));
-        for (height, pieces, apart) in [(96, 2, 0), (128, 3, 1)] {
-            let texture = DrawnTexture { addr: top, width: 256, height, format };
-            assert_eq!(gles.retiled_sources(&texture).map(|(pieces, apart)| (pieces.len(), apart.len())), Some((pieces, apart)));
-            gles.copy_texture(&mut memory, &texture).unwrap();
-            let mut expected = vec![0u8; (256 * height * 4) as usize];
-            for y in 0..height {
-                for x in 0..256 {
-                    let at = (top + pixel_offset(true, x, y, 256, 4) as u32) as usize;
-                    let o = ((y * 256 + x) * 4) as usize;
-                    expected[o..o + 4].copy_from_slice(&format.decode(&memory.0[at..at + 4]));
+            let index = gles.surface_rows(&mut memory, base, (width, height), Kind::Color(format), true, None).unwrap();
+            gles.surfaces[index].drew((0, height));
+            // Moon's bloom samples the smaller buffers it drew in the bigger one's memory
+            for (offset, w, h) in [(0x10000u32, 64u32, 32u32), (0x8000, 128, 64), (0, 512, 16)] {
+                let texture = DrawnTexture { addr: base + offset, width: w, height: h, format };
+                assert!(gles.retiled_sources(&texture).is_some());
+                gles.copy_texture(&mut memory, &texture).unwrap();
+                let mut expected = vec![0u8; (w * h * 4) as usize];
+                for y in 0..h {
+                    for x in 0..w {
+                        let at = (texture.addr + pixel_offset(true, x, y, w, 4) as u32) as usize;
+                        let o = ((y * w + x) * 4) as usize;
+                        expected[o..o + 4].copy_from_slice(&format.decode(&memory.0[at..at + 4]));
+                    }
                 }
+                assert_eq!(read_copy(&mut gles, &texture), expected, "{w}x{h} at {offset:X}");
             }
-            assert_eq!(read_copy(&mut gles, &texture), expected, "256x{height} over two drawings");
+            assert!(gles.surfaces[index].dirty.is_some(), "the drawing stayed on the GPU");
+            // and over two drawings, as Kingdom Hearts 3D's picture and the glow
+            // below it
+            let (top, below) = (0x20000u32, 0x20000 + 256 * 64 * 4);
+            for (i, byte) in memory.0[top as usize..(top + 0x20000) as usize].iter_mut().enumerate() {
+                *byte = (i * 13 + i / 5) as u8;
+            }
+            crate::journal::note(top, 0x20000);
+            for (addr, w, h) in [(top, 256, 64), (below, 128, 64)] {
+                let index = gles.surface_rows(&mut memory, addr, (w, h), Kind::Color(format), true, None).unwrap();
+                gles.surfaces[index].drew((0, h));
+            }
+            // and on past them into rows nothing drew, from memory, a small
+            // drawing of another kind there written back first
+            let small = gles.surface_rows(&mut memory, top + 256 * 112 * 4, (64, 16), Kind::Color(ColorFormat::Rgb5A1), true, None).unwrap();
+            gles.surfaces[small].drew((0, 16));
+            for (height, pieces, apart) in [(96, 2, 0), (128, 3, 1)] {
+                let texture = DrawnTexture { addr: top, width: 256, height, format };
+                assert_eq!(gles.retiled_sources(&texture).map(|(pieces, apart)| (pieces.len(), apart.len())), Some((pieces, apart)));
+                gles.copy_texture(&mut memory, &texture).unwrap();
+                let mut expected = vec![0u8; (256 * height * 4) as usize];
+                for y in 0..height {
+                    for x in 0..256 {
+                        let at = (top + pixel_offset(true, x, y, 256, 4) as u32) as usize;
+                        let o = ((y * 256 + x) * 4) as usize;
+                        expected[o..o + 4].copy_from_slice(&format.decode(&memory.0[at..at + 4]));
+                    }
+                }
+                assert_eq!(read_copy(&mut gles, &texture), expected, "256x{height} over two drawings");
+            }
+            assert!(gles.surfaces[small].dirty.is_none(), "the small drawing was written back");
+            gles.forget(&mut memory).unwrap();
         }
-        assert!(gles.surfaces[small].dirty.is_none(), "the small drawing was written back");
     }
 
     #[test]
@@ -9164,7 +9191,6 @@ mod tests {
             // at the console's size and twice that
             gles.quarters = if run % 4 < 2 { 4 } else { 8 };
             gles.set_quarters = gles.quarters;
-            let big = gles.quarters / 4;
             // half of them all of one format, whose textures come from the
             // newest drawing
             let shapes = &shapes[..if run % 2 == 0 { 10 } else { shapes.len() }];
@@ -9230,7 +9256,7 @@ mod tests {
                             let at = texture.addr as usize + pixel_offset(true, x, y, width, 4);
                             match &read {
                                 Some(_) if !(own.0..own.1).contains(&y) => true,
-                                Some(read) => read[((y * width * big + x) * big * 4) as usize..][..4] == format.decode(&model[at..at + 4]),
+                                Some(read) => read[((y * width + x) * 4) as usize..][..4] == format.decode(&model[at..at + 4]),
                                 None => memory.0[at..at + 4] == model[at..at + 4],
                             }
                         };
@@ -9282,10 +9308,10 @@ mod tests {
         let first = gles.surface_rows(&mut memory, base, wide, Kind::Color(ColorFormat::Rgba8), false, None).unwrap();
         let second = gles.surface_rows(&mut memory, base + 150 * 1024, narrow, Kind::Color(ColorFormat::Rgb8), false, None).unwrap();
         gles.surfaces[first].drew((0, 400));
-        gles.takes_whole(base + 150 * 1024, narrow, Kind::Color(ColorFormat::Rgb8), false, true);
+        gles.takes_rows(base + 150 * 1024, narrow, Kind::Color(ColorFormat::Rgb8), false, (0, 400), true);
         assert_eq!((gles.surfaces[first].dirty, gles.surfaces[second].dirty), (Some((0, 150)), Some((0, 400))));
         // the row it ends in goes too
-        gles.takes_whole(base, wide, Kind::Color(ColorFormat::Rgba8), false, true);
+        gles.takes_rows(base, wide, Kind::Color(ColorFormat::Rgba8), false, (0, 400), true);
         assert_eq!((gles.surfaces[first].dirty, gles.surfaces[second].dirty), (Some((0, 400)), Some((356, 400))));
     }
 
@@ -10038,14 +10064,6 @@ mod tests {
                 gles.flush(&mut memory).unwrap();
                 assert_eq!(&memory.0[target as usize..(target + size) as usize], &expected[..], "{format:?} {first_tile} {tiles}");
             }
-            if gles.scaled() {
-                let index = gles.surfaces.iter().position(|s| s.addr == source && s.kind == Kind::Color(format)).unwrap();
-                gles.surfaces[index].drew((0, height));
-                let lines = (tile, tile_rows - tile);
-                assert!(!gles.texture_copy(&mut memory, source + 3 * tile_rows, target, tile * 2, lines, (0, 0)).unwrap());
-                assert!(!gles.texture_copy(&mut memory, source, target, tile * 2, lines, lines).unwrap());
-                continue;
-            }
             // into the same layout, gaps and all, as its battles save the
             // picture: the columns between the lines keep what was there
             {
@@ -10081,28 +10099,32 @@ mod tests {
                 return;
             }
         };
-        // Yo-kai Watch 2's top screen, 240x400, into a texture 256 wide that
-        // ends 512 bytes into it
-        let (width, height, padded) = (240u32, 400u32, 256u32);
-        let source = 0x80000u32;
-        let (line, skip) = (8 * width * 4, 8 * (padded - width) * 4);
-        let target = source - (height / 8 * (line + skip) - skip);
-        let size = width * height * 4;
-        let mut memory = Flat(vec![0; 0x100000]);
-        for (i, byte) in memory.0[source as usize..(source + size) as usize].iter_mut().enumerate() {
-            *byte = (i * 37 + i / 5) as u8;
+        for quarters in [4, 8] {
+            (gles.quarters, gles.set_quarters) = (quarters, quarters);
+            // Yo-kai Watch 2's top screen, 240x400, into a texture 256 wide that
+            // ends 512 bytes into it
+            let (width, height, padded) = (240u32, 400u32, 256u32);
+            let source = 0x80000u32;
+            let (line, skip) = (8 * width * 4, 8 * (padded - width) * 4);
+            let target = source - (height / 8 * (line + skip) - skip);
+            let size = width * height * 4;
+            let mut memory = Flat(vec![0; 0x100000]);
+            for (i, byte) in memory.0[source as usize..(source + size) as usize].iter_mut().enumerate() {
+                *byte = (i * 37 + i / 5) as u8;
+            }
+            let drawn = memory.0[source as usize..(source + size) as usize].to_vec();
+            let index = gles.surface_rows(&mut memory, source, (width, height), Kind::Color(ColorFormat::Rgba8), true, None).unwrap();
+            gles.surfaces[index].drew((0, height));
+            assert!(gles.texture_copy(&mut memory, source, target, size, (line, 0), (line, skip)).unwrap());
+            assert!(gles.surfaces[index].dirty.is_some(), "the drawing was not read back");
+            gles.flush(&mut memory).unwrap();
+            for row in 0..height / 8 {
+                let at = (target + row * (line + skip)) as usize;
+                assert_eq!(&memory.0[at..at + line as usize], &drawn[(row * line) as usize..((row + 1) * line) as usize], "row of tiles {row}");
+            }
+            assert_eq!(&memory.0[source as usize..(source + size) as usize], &drawn[..], "the drawing under the padding");
+            gles.forget(&mut memory).unwrap();
         }
-        let drawn = memory.0[source as usize..(source + size) as usize].to_vec();
-        let index = gles.surface_rows(&mut memory, source, (width, height), Kind::Color(ColorFormat::Rgba8), true, None).unwrap();
-        gles.surfaces[index].drew((0, height));
-        assert!(gles.texture_copy(&mut memory, source, target, size, (line, 0), (line, skip)).unwrap());
-        assert!(gles.surfaces[index].dirty.is_some(), "the drawing was not read back");
-        gles.flush(&mut memory).unwrap();
-        for row in 0..height / 8 {
-            let at = (target + row * (line + skip)) as usize;
-            assert_eq!(&memory.0[at..at + line as usize], &drawn[(row * line) as usize..((row + 1) * line) as usize], "row of tiles {row}");
-        }
-        assert_eq!(&memory.0[source as usize..(source + size) as usize], &drawn[..], "the drawing under the padding");
     }
 
     #[test]
@@ -10114,18 +10136,22 @@ mod tests {
                 return;
             }
         };
-        let (source, target, width, height) = (0x1000u32, 0x8000u32, 32u32, 24u32);
-        let tile_rows = 8 * width * 4;
-        let mut memory = Flat(vec![0; 0x20000]);
-        for (i, byte) in memory.0[source as usize..(source + 4 * tile_rows) as usize].iter_mut().enumerate() {
-            *byte = (i * 37 + i / 5) as u8;
+        for quarters in [4, 8] {
+            (gles.quarters, gles.set_quarters) = (quarters, quarters);
+            let (source, target, width, height) = (0x1000u32, 0x8000u32, 32u32, 24u32);
+            let tile_rows = 8 * width * 4;
+            let mut memory = Flat(vec![0; 0x20000]);
+            for (i, byte) in memory.0[source as usize..(source + 4 * tile_rows) as usize].iter_mut().enumerate() {
+                *byte = (i * 37 + i / 5) as u8;
+            }
+            let index = gles.surface_rows(&mut memory, source, (width, height), Kind::Color(ColorFormat::Rgba8), true, None).unwrap();
+            gles.surfaces[index].drew((0, height));
+            // a row of tiles more than the drawing has, as Federation Force copies 64 rows out of 56
+            assert!(gles.texture_copy(&mut memory, source, target, 4 * tile_rows, (0, 0), (0, 0)).unwrap());
+            gles.flush(&mut memory).unwrap();
+            assert_eq!(&memory.0[target as usize..(target + 4 * tile_rows) as usize], &memory.0[source as usize..(source + 4 * tile_rows) as usize]);
+            gles.forget(&mut memory).unwrap();
         }
-        let index = gles.surface_rows(&mut memory, source, (width, height), Kind::Color(ColorFormat::Rgba8), true, None).unwrap();
-        gles.surfaces[index].drew((0, height));
-        // a row of tiles more than the drawing has, as Federation Force copies 64 rows out of 56
-        assert!(gles.texture_copy(&mut memory, source, target, 4 * tile_rows, (0, 0), (0, 0)).unwrap());
-        gles.flush(&mut memory).unwrap();
-        assert_eq!(&memory.0[target as usize..(target + 4 * tile_rows) as usize], &memory.0[source as usize..(source + 4 * tile_rows) as usize]);
     }
 
     #[test]
@@ -10137,30 +10163,34 @@ mod tests {
                 return;
             }
         };
-        // Federation Force's strip, 16 wide, into the last two tiles of each
-        // row of tiles of a drawing 256 wide
-        let (target, source, width, height) = (0x1000u32, 0x40000u32, 256u32, 64u32);
-        let tile_row = 8 * width * 4;
-        let (line, skip, size) = (512u32, tile_row - 512, 512 * height / 8);
-        let mut memory = Flat(vec![0; 0x80000]);
-        for (i, byte) in memory.0[source as usize..(source + size) as usize].iter_mut().enumerate() {
-            *byte = (i * 37 + i / 5) as u8;
-        }
-        let index = gles.surface_rows(&mut memory, target, (width, height), Kind::Color(ColorFormat::Rgba8), true, None).unwrap();
-        gles.current().unwrap();
-        gles.clear(index, &[1, 2, 3, 4]).unwrap();
-        gles.surfaces[index].drew((0, height));
-        // another drawing right after it, which the copy's last gap would be
-        let after = gles.surface_rows(&mut memory, target + height / 8 * tile_row, (width, 16), Kind::Color(ColorFormat::Rgba8), true, None).unwrap();
-        gles.surfaces[after].drew((0, 16));
-        assert!(gles.texture_copy(&mut memory, source, target + tile_row - line, size, (line, 0), (line, skip)).unwrap());
-        assert!(gles.surfaces[index].dirty.is_some() && gles.surfaces[after].dirty.is_some(), "a drawing was read back");
-        gles.flush(&mut memory).unwrap();
-        for row in 0..height / 8 {
-            let at = (target + row * tile_row) as usize;
-            let strip = (source + row * line) as usize;
-            assert_eq!(&memory.0[at + skip as usize..at + tile_row as usize], &memory.0[strip..strip + line as usize], "strip, row of tiles {row}");
-            assert!(memory.0[at..at + skip as usize].chunks(4).all(|p| p == [1, 2, 3, 4]), "drawing, row of tiles {row}");
+        for quarters in [4, 8] {
+            (gles.quarters, gles.set_quarters) = (quarters, quarters);
+            // Federation Force's strip, 16 wide, into the last two tiles of each
+            // row of tiles of a drawing 256 wide
+            let (target, source, width, height) = (0x1000u32, 0x40000u32, 256u32, 64u32);
+            let tile_row = 8 * width * 4;
+            let (line, skip, size) = (512u32, tile_row - 512, 512 * height / 8);
+            let mut memory = Flat(vec![0; 0x80000]);
+            for (i, byte) in memory.0[source as usize..(source + size) as usize].iter_mut().enumerate() {
+                *byte = (i * 37 + i / 5) as u8;
+            }
+            let index = gles.surface_rows(&mut memory, target, (width, height), Kind::Color(ColorFormat::Rgba8), true, None).unwrap();
+            gles.current().unwrap();
+            gles.clear(index, &[1, 2, 3, 4]).unwrap();
+            gles.surfaces[index].drew((0, height));
+            // another drawing right after it, which the copy's last gap would be
+            let after = gles.surface_rows(&mut memory, target + height / 8 * tile_row, (width, 16), Kind::Color(ColorFormat::Rgba8), true, None).unwrap();
+            gles.surfaces[after].drew((0, 16));
+            assert!(gles.texture_copy(&mut memory, source, target + tile_row - line, size, (line, 0), (line, skip)).unwrap());
+            assert!(gles.surfaces[index].dirty.is_some() && gles.surfaces[after].dirty.is_some(), "a drawing was read back");
+            gles.flush(&mut memory).unwrap();
+            for row in 0..height / 8 {
+                let at = (target + row * tile_row) as usize;
+                let strip = (source + row * line) as usize;
+                assert_eq!(&memory.0[at + skip as usize..at + tile_row as usize], &memory.0[strip..strip + line as usize], "strip, row of tiles {row}");
+                assert!(memory.0[at..at + skip as usize].chunks(4).all(|p| p == [1, 2, 3, 4]), "drawing, row of tiles {row}");
+            }
+            gles.forget(&mut memory).unwrap();
         }
     }
 
