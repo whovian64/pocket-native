@@ -6176,7 +6176,7 @@ impl Gles {
             }
         });
         let o = &mut self.surfaces[other];
-        (o.dirty, o.checked, o.stale, o.picture) = (left, false, true, None);
+        (o.dirty, o.checked, o.stale, o.picture, o.uniform_clear, o.border_clear) = (left, false, true, None, None, None);
         let s = &mut self.surfaces[index];
         (s.dirty, s.picture, s.version, s.uniform_clear, s.border_clear) = (Some(merged), None, next_version(), None, None);
         Ok(true)
@@ -6406,7 +6406,7 @@ impl Gles {
         let end = addr as u64 + len as u64;
         for (other, s) in self.surfaces.iter_mut().enumerate() {
             if other != index && s.dirty.is_some() && s.addr >= addr && s.addr as u64 + s.size() as u64 <= end {
-                (s.dirty, s.picture) = (None, None);
+                (s.dirty, s.checked, s.stale, s.shadow, s.picture, s.uniform_clear, s.border_clear) = (None, false, true, Vec::new(), None, None, None);
             }
         }
         Ok(true)
@@ -6521,6 +6521,15 @@ impl Gles {
         self.aa_div.clear();
         self.aa_forbidden.clear();
         (self.fragment, self.stamped, self.tables) = (None, None, None);
+        #[cfg(feature = "vulkan")]
+        if vulkan() {
+            self.worker.post_keeping(|| {
+                let _ = vk(|vk| -> Result<(), String> {
+                    vk.purge_resident();
+                    Ok(())
+                });
+            });
+        }
         Ok(())
     }
 
@@ -6533,6 +6542,8 @@ impl Gles {
                 s.dirty = None;
                 s.shadow = Vec::new();
                 s.picture = None;
+                s.uniform_clear = None;
+                s.border_clear = None;
             }
         }
         sync_why("sync before overwriting");
@@ -6670,7 +6681,16 @@ impl Gles {
             unsafe {
                 textures.into_iter().for_each(|texture| delete_texture(&gl, texture));
                 programs.into_iter().for_each(|program| delete_program(&gl, program));
-                gl.finish();
+                if !vulkan() {
+                    gl.finish();
+                }
+            }
+            #[cfg(feature = "vulkan")]
+            if vulkan() {
+                let _ = vk(|vk| -> Result<(), String> {
+                    vk.purge_resident();
+                    Ok(())
+                });
             }
             programs::trim_heap();
         });
@@ -7504,7 +7524,7 @@ impl Gles {
         // Convert a full-surface solid-color clear quad into a deferred GPU clear.
         let pre_color_mask = if r[REG_COLOR_BUFFER_WRITE] != 0 { (r[REG_DEPTH_COLOR_MASK] >> 8) & 0xF } else { 0 };
         let pre_blend = (r[REG_COLOR_OPERATION] & 0x100 != 0).then_some(r[REG_BLEND_FUNC]);
-        let pre_opaque = pre_blend.is_none_or(|c| (c & 0xF0F0_0707) == 0);
+        let pre_opaque = pre_blend.is_none_or(|c| (c & 0xFFFF_0707) == 0x0101_0000);
         if vulkan()
             && draw_depth.is_none()
             && !shadow_write
@@ -7786,7 +7806,7 @@ impl Gles {
                 && depth.is_none()
                 && !shadow_write
                 && color_mask == 0xF
-                && blend.is_none_or(|c| (c & 0xF0F0_0707) == 0)
+                && blend.is_none_or(|c| (c & 0xFFFF_0707) == 0x0101_0000)
                 && matches!(LogicOp::read(r), None | Some(LogicOp::Copy))
                 && (r[REG_ALPHA_TEST] & 1) == 0
                 && !depth_test && !depth_write && !stencil_test
@@ -9898,4 +9918,25 @@ mod tests {
         assert!(!gles.holds(&texture), "read from memory");
     }
 
+
+    #[test]
+    fn fill_only_invalidates_shadow_of_contained_dirty_surface() {
+        let mut gles = match Gles::new() {
+            Ok(gles) => gles,
+            Err(_) => return,
+        };
+        let mut memory = Flat(vec![0; 0x10_0000]);
+        let outer_addr = 0x1000u32;
+        let inner_addr = 0x1000u32;
+        let outer = gles.surface_rows(&mut memory, outer_addr, (64, 64), Kind::Color(ColorFormat::Rgba8), true, None).unwrap();
+        let inner = gles.surface_rows(&mut memory, inner_addr, (64, 32), Kind::Color(ColorFormat::Rgba8), true, None).unwrap();
+        gles.surfaces[inner].dirty = Some((0, 32));
+        gles.surfaces[inner].shadow = vec![0xAA; gles.surfaces[inner].size() as usize];
+        let outer_len = gles.surfaces[outer].size();
+        let _ = gles.fill_only(outer_addr, outer_len, &[0, 0, 0, 255]).unwrap();
+        if crate::fast_with(crate::speedup::CLEARS) {
+            assert!(gles.surfaces[inner].dirty.is_none());
+            assert!(gles.surfaces[inner].shadow.is_empty());
+        }
+    }
 }
