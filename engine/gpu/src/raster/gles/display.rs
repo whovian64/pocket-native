@@ -1288,6 +1288,7 @@ pub(super) unsafe fn draw_parts(
                         gl.use_program(Some(fast));
                         gl.viewport(area[0], height - area[1] - area[3], area[2], area[3]);
                         gl.uniform_1_i32(gl.get_uniform_location(fast, "upright").as_ref(), upright);
+                        gl.uniform_4_i32(gl.get_uniform_location(fast, "screen").as_ref(), screen[0], screen[1], screen[2], screen[3]);
                         gl.bind_sampler(0, Some(linear));
                         gl.bind_texture(glow::TEXTURE_2D, Some(texture));
                         gl.draw_arrays(glow::TRIANGLES, 0, 3);
@@ -2486,6 +2487,7 @@ mod fast_present_tests {
                 gl.use_program(Some(prog_fast));
                 gl.viewport(0, 0, ow, oh);
                 gl.uniform_1_i32(gl.get_uniform_location(prog_fast, "upright").as_ref(), upright);
+                gl.uniform_4_i32(gl.get_uniform_location(prog_fast, "screen").as_ref(), 0, 0, tw, th);
                 gl.bind_sampler(0, Some(linear));
                 gl.bind_texture(glow::TEXTURE_2D, Some(src));
                 gl.draw_arrays(glow::TRIANGLES, 0, 3);

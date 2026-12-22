@@ -151,6 +151,8 @@ struct Recorder {
     pass: Option<NonZeroU32>,
     pass_area: vk::Rect2D,
     pass_depth_ro: bool,
+    pass_promoted: Option<(NonZeroU32, NonZeroU32)>,
+    pass_used_depth: bool,
     pipeline: vk::Pipeline,
     cache: Cache,
     /// draws and dispatches recorded since the last submit
@@ -243,6 +245,23 @@ impl VkResident {
         Ok((handle, 0))
     }
 
+    fn purge(&mut self, recorder: &mut Recorder) {
+        self.buffers.clear();
+        self.bytes = 0;
+        for slab in self.slabs.drain(..) {
+            let handle = slab.buffer.buffer;
+            for slot in &mut recorder.cache.vertices {
+                if slot.is_some_and(|(buf, ..)| buf == handle) {
+                    *slot = None;
+                }
+            }
+            if recorder.cache.index.is_some_and(|(buf, _)| buf == handle) {
+                recorder.cache.index = None;
+            }
+            recorder.doomed.push_back((recorder.serial, Doomed::Buffer(slab.buffer)));
+        }
+    }
+
     fn destroy(&mut self, device: &Device) {
         self.buffers.clear();
         self.bytes = 0;
@@ -274,7 +293,7 @@ impl Recorder {
     fn new(device: &Device) -> Result<Recorder, String> {
         let info = vk::CommandPoolCreateInfo::default().queue_family_index(device.family).flags(vk::CommandPoolCreateFlags::RESET_COMMAND_BUFFER);
         let pool = unsafe { device.device.create_command_pool(&info, None) }.map_err(vk_error("create a command pool"))?;
-        let mut recorder = Recorder { pool, command: vk::CommandBuffer::null(), serial: 1, done: 0, flying: VecDeque::new(), spare: Vec::new(), doomed: VecDeque::new(), pass: None, pass_area: vk::Rect2D::default(), pass_depth_ro: false, pipeline: vk::Pipeline::null(), cache: Cache::default(), recorded: 0 };
+        let mut recorder = Recorder { pool, command: vk::CommandBuffer::null(), serial: 1, done: 0, flying: VecDeque::new(), spare: Vec::new(), doomed: VecDeque::new(), pass: None, pass_area: vk::Rect2D::default(), pass_depth_ro: false, pass_promoted: None, pass_used_depth: false, pipeline: vk::Pipeline::null(), cache: Cache::default(), recorded: 0 };
         recorder.begin(device)?;
         Ok(recorder)
     }
@@ -295,10 +314,17 @@ impl Recorder {
         Ok(())
     }
 
-    fn end_pass(&mut self, device: &Device) {
+    fn end_pass(&mut self, device: &Device) -> Option<(NonZeroU32, NonZeroU32)> {
         if self.pass.take().is_some() {
             self.pass_depth_ro = false;
+            let wasted = self.pass_promoted.take().filter(|_| !self.pass_used_depth);
+            self.pass_used_depth = false;
             unsafe { device.device.cmd_end_render_pass(self.command) };
+            wasted
+        } else {
+            self.pass_promoted = None;
+            self.pass_used_depth = false;
+            None
         }
     }
 
@@ -444,6 +470,9 @@ pub(super) struct VkExec {
     prev_color_only: HashMap<NonZeroU32, bool>,
     /// (color, depth) pairs proven to alternate color-only -> color+depth; promote directly.
     promote_depth: std::collections::HashSet<(NonZeroU32, NonZeroU32)>,
+    promote_balance: HashMap<(NonZeroU32, NonZeroU32), i16>,
+    no_tight_area: std::collections::HashSet<(Option<NonZeroU32>, Option<NonZeroU32>)>,
+    no_depth_ro: std::collections::HashSet<(Option<NonZeroU32>, Option<NonZeroU32>)>,
 
     /// draws into other targets than the open pass's, waiting for it to end,
     /// with the textures they draw into and those they sample by target
@@ -1042,6 +1071,9 @@ impl VkExec {
             partner_depth: HashMap::new(),
             prev_color_only: HashMap::new(),
             promote_depth: std::collections::HashSet::new(),
+            promote_balance: HashMap::new(),
+            no_tight_area: std::collections::HashSet::new(),
+            no_depth_ro: std::collections::HashSet::new(),
             resident: VkResident::new(),
             held: Vec::new(),
             held_targets: Vec::new(),
@@ -1538,11 +1570,21 @@ void main() {{
         let [x, y, w, h] = area;
         // Origin-aligned 1:1 transfer where the two row inversions cancel.
         // Covers RGBA8/RGB8 inputs into RGBA8 (0), RGB8 (1), RGB565 (2), RGB5A1 (3), RGBA4 (4).
-        let direct = self.device.paints && x == 0 && y == 0
+        let src_row = value("source_row")[0];
+        let src_col = value("source_column")[0];
+        let tgt_row = value("target_row")[0];
+        let in_h = value("input_height")[0];
+        let out_h = value("output_height")[0];
+        let src_h = value("source_height")[0];
+        let aligned = (x & 15) == 0 && (y & 15) == 0
+            && ((w & 15) == 0 || x == 0)
+            && ((h & 15) == 0 || y + h == out_h);
+        let direct = self.device.paints && aligned && x == 0
             && scale == [1, 1] && matches!(input, 0 | 1) && (0..=4).contains(&output)
             && matches!(flip, 0 | 1) && value("size") == [w, h]
-            && ["input_height", "source_height", "output_height"].iter().all(|k| value(k) == [h])
-            && ["source_row", "source_column", "target_row"].iter().all(|k| value(k) == [0]);
+            && src_row >= 0 && src_col >= 0 && tgt_row >= 0
+            && in_h > 0 && out_h >= y + h && src_row + in_h <= src_h
+            && tgt_row + h <= out_h;
         let key = [if direct { -1 } else { scale[0] }, scale[1], flip, input, output];
         if let Some(&program) = self.transfers.get(&key) {
             return Ok(program);
@@ -1558,13 +1600,22 @@ precision highp float;
 precision highp int;
 layout(location = 0) out vec4 painted;
 uniform int input_height;
+uniform int output_height;
+uniform int source_height;
+uniform int source_row;
+uniform int source_column;
+uniform int target_row;
 layout(binding = 2) uniform highp texture2D source;
 layout(binding = 4) uniform sampler nearest;
 void main() {
     ivec2 pos = ivec2(gl_FragCoord.xy);
+    int at_y = output_height - 1 - target_row - pos.y;
+    pos.x += source_column;
 "#);
             if flip != 0 {
-                fragment.push_str("    pos.y = input_height - 1 - pos.y;\n");
+                fragment.push_str("    pos.y = source_height - 1 - (source_row + input_height - 1 - at_y);\n");
+            } else {
+                fragment.push_str("    pos.y = source_height - 1 - (source_row + at_y);\n");
             }
             fragment.push_str("    vec4 t = texelFetch(sampler2D(source, nearest), pos, 0);\n");
             match output {
@@ -1854,11 +1905,44 @@ void main() {
         Ok(())
     }
 
+    fn ban_promotion(&mut self, pair: (NonZeroU32, NonZeroU32)) {
+        let bal = self.promote_balance.entry(pair).or_insert(0);
+        *bal = (*bal - 6).max(-24);
+        if *bal < 2 {
+            self.promote_depth.remove(&pair);
+        }
+    }
+
+    fn reward_promotion_fields(
+        balance: &mut HashMap<(NonZeroU32, NonZeroU32), i16>,
+        promote_depth: &mut std::collections::HashSet<(NonZeroU32, NonZeroU32)>,
+        pair: (NonZeroU32, NonZeroU32),
+    ) {
+        let bal = balance.entry(pair).or_insert(0);
+        *bal = (*bal + 1).min(16);
+        if *bal >= 2 {
+            promote_depth.insert(pair);
+        }
+    }
+
+    pub(super) fn purge_resident(&mut self) {
+        self.resident.purge(&mut self.recorder);
+        self.partner_depth.clear();
+        self.prev_color_only.clear();
+        self.promote_depth.clear();
+        self.promote_balance.clear();
+        self.no_tight_area.clear();
+        self.no_depth_ro.clear();
+    }
+
     pub(super) fn delete_texture(&mut self, texture: glow::Texture) {
         self.partner_depth.remove(&texture.0);
         self.partner_depth.retain(|_, d| *d != texture.0);
         self.prev_color_only.remove(&texture.0);
         self.promote_depth.retain(|&(c, d)| c != texture.0 && d != texture.0);
+        self.promote_balance.retain(|&(c, d), _| c != texture.0 && d != texture.0);
+        self.no_tight_area.retain(|&(c, d)| c != Some(texture.0) && d != Some(texture.0));
+        self.no_depth_ro.retain(|&(c, d)| c != Some(texture.0) && d != Some(texture.0));
         self.clears.retain(|(pending, ..)| *pending != texture.0);
         if let Some(image) = self.images.remove(texture.0) {
             self.recorder.doomed.push_back((self.recorder.serial, Doomed::Image(image)));
@@ -2552,7 +2636,7 @@ void main() {
         let sampled = || job.bound.iter().map(|(texture, _)| texture.0).chain(job.cube.map(|(texture, _)| texture.0));
         let writes_ds = job.depth_mask || job.stencil.is_some_and(|(_, _, writable)| writable);
         let [sx, sy, sw, sh] = job.scissor;
-        let (sx0, sy0) = (sx.max(0), sy.max(0));
+        let (sx0, sy0) = (sx.clamp(0, orig_extent.0 as i32), sy.clamp(0, orig_extent.1 as i32));
         let job_sc = vk::Rect2D {
             offset: vk::Offset2D { x: sx0, y: sy0 },
             extent: vk::Extent2D {
@@ -2565,7 +2649,7 @@ void main() {
         // on the same color buffer without touching or sampling depth.
         let mut merged_into_open = false;
         if let Some(open_id) = self.recorder.pass {
-            if open_id != target_id && orig_depth.is_none() && job.depth.is_none() && !writes_ds && job.stencil.is_none() {
+            if open_id != target_id && orig_color.is_some() && job.shadow.is_none() && orig_depth.is_none() && job.depth.is_none() && !writes_ds && job.stencil.is_none() {
                 if let Some(open_t) = self.targets.get(open_id) {
                     if open_t.color == orig_color
                         && open_t.extent == orig_extent
@@ -2583,7 +2667,9 @@ void main() {
         // Adaptive partner-depth promotion: if (color, None) is repeatedly followed
         // by (color, depth) on the same color buffer, open (color, depth) directly
         // so consecutive post-processing / particle / HUD draws stay in one pass.
+        let mut promoted_pair: Option<(NonZeroU32, NonZeroU32)> = None;
         if !merged_into_open && self.recorder.pass.is_none_or(|open| open != target_id)
+            && !job.overwrite_scissor && job.shadow.is_none()
             && orig_depth.is_none() && job.depth.is_none() && !writes_ds && job.stencil.is_none()
         {
             if let Some(c) = orig_color {
@@ -2600,6 +2686,7 @@ void main() {
                             });
                             if let Some(partner_fb) = found {
                                 target_id = partner_fb;
+                                promoted_pair = Some((c, d));
                             }
                         }
                     }
@@ -2619,12 +2706,23 @@ void main() {
                 || job_sc.offset.y as u32 + job_sc.extent.height > a.offset.y as u32 + a.extent.height
         };
         let depth_upgrade = self.recorder.pass == Some(target_id) && self.recorder.pass_depth_ro && writes_ds;
+        let has_pending_clear = self.recorder.pass == Some(target_id)
+            && self.clears.iter().any(|(t, ..)| Some(*t) == color || Some(*t) == depth);
+        if area_miss && !job.overwrite_scissor {
+            self.no_tight_area.insert((color, depth));
+        }
+        if depth_upgrade {
+            self.no_depth_ro.insert((color, depth));
+        }
         if self.recorder.pass.is_some_and(|open| open != target_id)
             || sampled().any(|texture| Some(texture) == color || Some(texture) == depth)
             || area_miss
             || depth_upgrade
+            || has_pending_clear
         {
-            self.recorder.end_pass(&self.device);
+            if let Some(wasted) = self.recorder.end_pass(&self.device) {
+                self.ban_promotion(wasted);
+            }
         }
         if self.clears.iter().any(|(texture, ..)| sampled().any(|bound| bound == *texture)) {
             self.flush_clears(|texture| sampled().any(|bound| bound == texture));
@@ -2654,7 +2752,7 @@ void main() {
                 if let Some(d) = depth {
                     self.partner_depth.insert(c, d);
                     if cleared == [false, false] && self.prev_color_only.remove(&c) == Some(true) {
-                        self.promote_depth.insert((c, d));
+                        Self::reward_promotion_fields(&mut self.promote_balance, &mut self.promote_depth, (c, d));
                     } else if cleared[0] || cleared[1] {
                         self.prev_color_only.remove(&c);
                     }
@@ -2666,15 +2764,24 @@ void main() {
                     }
                 }
             }
-            // Tile-aligned (16x16) render_area on non-clearing passes avoids loading unused border tiles.
+            // Tile-aligned (16x16) render_area on non-clearing passes for full-width sub-screens
+            // (e.g. 480x640 bottom screen inside 480x800) or overwrite_scissor passes; adaptive ban on area_miss.
             let render_area = if cleared == [false, false] && !area_miss && job_sc.extent.width > 0 && job_sc.extent.height > 0 {
                 let ax0 = (job_sc.offset.x as u32) & !15;
                 let ay0 = (job_sc.offset.y as u32) & !15;
                 let ax1 = ((job_sc.offset.x as u32 + job_sc.extent.width + 15) & !15).min(extent.0);
                 let ay1 = ((job_sc.offset.y as u32 + job_sc.extent.height + 15) & !15).min(extent.1);
-                vk::Rect2D {
-                    offset: vk::Offset2D { x: ax0 as i32, y: ay0 as i32 },
-                    extent: vk::Extent2D { width: ax1.saturating_sub(ax0), height: ay1.saturating_sub(ay0) },
+                let tw = ax1.saturating_sub(ax0);
+                let th = ay1.saturating_sub(ay0);
+                let full_subscreen = tw == extent.0 && th >= extent.1 / 2 && th < extent.1
+                    && !self.no_tight_area.contains(&(color, depth));
+                if full_subscreen || job.overwrite_scissor {
+                    vk::Rect2D {
+                        offset: vk::Offset2D { x: ax0 as i32, y: ay0 as i32 },
+                        extent: vk::Extent2D { width: tw, height: th },
+                    }
+                } else {
+                    whole
                 }
             } else {
                 whole
@@ -2687,7 +2794,7 @@ void main() {
                 if cleared[0] { 1u8 } else if want_dc { 2u8 } else { 0u8 },
                 if cleared[1] { 1u8 } else { 0u8 },
             ];
-            let depth_ro = device.caps.store_op_none && depth.is_some() && !cleared[1] && !writes_ds;
+            let depth_ro = device.caps.store_op_none && depth.is_some() && !cleared[1] && !writes_ds && !self.no_depth_ro.contains(&(color, depth));
             let pass = match ((load_key, depth_ro), self.clearing.get(&(pass, load_key, depth_ro))) {
                 (([0, 0], false), _) => pass,
                 (_, Some(&pass)) => pass,
@@ -2713,6 +2820,16 @@ void main() {
             self.recorder.pass = Some(target_id);
             self.recorder.pass_area = render_area;
             self.recorder.pass_depth_ro = depth_ro;
+            self.recorder.pass_promoted = promoted_pair;
+            self.recorder.pass_used_depth = false;
+        }
+        if orig_depth.is_some() || job.depth.is_some() || writes_ds || job.stencil.is_some() {
+            if !self.recorder.pass_used_depth {
+                if let Some(pair) = self.recorder.pass_promoted {
+                    Self::reward_promotion_fields(&mut self.promote_balance, &mut self.promote_depth, pair);
+                }
+            }
+            self.recorder.pass_used_depth = true;
         }
         let mut i = 0;
         while i < self.clears.len() {
