@@ -832,6 +832,8 @@ pub struct Advanced {
     pub second_core: bool,
     /// the vblanks coming as fast as the frame cap shows the game's pictures.
     pub unlock_frame_rate: bool,
+    /// a game's own anti-aliasing not scaled up again past the resolution.
+    pub aa_cap: bool,
 }
 
 impl Default for Advanced {
@@ -879,6 +881,7 @@ impl Default for Advanced {
             third_core: false,
             second_core: false,
             unlock_frame_rate: false,
+            aa_cap: false,
         }
     }
 }
@@ -951,6 +954,7 @@ impl Advanced {
             ("ZAKURO_SEPARABLE_SHADERS", self.separable_shaders),
             ("ZAKURO_THIRD_CORE", self.third_core),
             ("ZAKURO_SECOND_CORE", self.second_core),
+            ("ZAKURO_AA_CAP", self.aa_cap),
         ] {
             if on {
                 std::env::set_var(variable, "1");

@@ -1105,6 +1105,7 @@ public final class Launcher extends Activity {
         {"While shaders build", "stand_ins", "Leave out", "Stand-in", "Stand-in draws new things plainly at once while their shaders build, no pop-in. Leave out keeps frames faster."},
         {"New 3DS third core", "third_core", "Off", "On", "A New 3DS game's third core on a core of its own. Helps with 6 or more cores, a bit slower on 4: try both."},
         {"3DS second core", "second_core", "Off", "On", "A game's second core on a core of its own. About even for most games in tests, a few may gain: try it on a slow one."},
+        {"Cap AA upscaling", "aa_cap", "Off", "On", "Faster at 2x and up in games with built-in anti-aliasing. Edges look a bit rougher."},
     };
     private static final int FRAME_SKIP = -1, LANGUAGE = -2, REGION = -3;
     /** the groups the menu in game puts them in, by their place in TOGGLES. */
@@ -1112,7 +1113,7 @@ public final class Launcher extends Activity {
     private static final int[][] GROUPED = {
         {0, 29, 30, FRAME_SKIP},
         {1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11},
-        {12, 13, 14, 15, 16, 17, 18, 31, 19, 20, 21, 22, 28, 33},
+        {12, 13, 14, 15, 16, 17, 18, 31, 19, 20, 21, 22, 28, 33, 36},
         {23, 24, 34, 35},
         {25, 26, 27},
         {LANGUAGE, REGION, 32},
@@ -1138,7 +1139,7 @@ public final class Launcher extends Activity {
             "gpu_texture_copies", "in_place", "past_drawing", "etc1", "etc1a4", "draw_ranges", "gpu_thread", "recompiled", "prewarm", "read_ahead", "background_shaders"}) {
             values.put(key, "true");
         }
-        for (String key : new String[] {"shown_only", "generic_shaders", "generic_lighting", "realtime_gpu", "exact_events", "separable_shaders", "new3ds", "third_core", "second_core"}) {
+        for (String key : new String[] {"shown_only", "generic_shaders", "generic_lighting", "realtime_gpu", "exact_events", "separable_shaders", "new3ds", "third_core", "second_core", "aa_cap"}) {
             values.put(key, "false");
         }
         values.put("frame_skip", "3");
