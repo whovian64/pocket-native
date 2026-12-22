@@ -394,7 +394,7 @@ pub fn run(mut args: Vec<String>) {
         apply_power(game.power(&settings));
     }
 
-    let read_ahead = readahead::ReadAhead::start(&path, &data, advanced.read_ahead);
+    let mut read_ahead = readahead::ReadAhead::start(&path, &data, advanced.read_ahead);
     // the buttons from a program around the frontend, an Android activity's
     // events, or else from evdev
     let pad = match input::shared() {
@@ -606,6 +606,8 @@ pub fn run(mut args: Vec<String>) {
     let (mut counted_transfers, mut counted_top, mut counted_bottom, mut counted_shown) = (0u64, 0u64, 0u64, 0u64);
     let mut counted_faults = 0;
     let (mut counted, mut rendered, mut since) = (0u32, 0u32, Instant::now());
+    // the longest of them, the stutter an average speed hides
+    let mut longest = 0.0f64;
     let mut busy = busy::Busy::start();
     let mut logs = 0u32;
     // ZAKURO_STATE_SAVE_AT=frame and ZAKURO_STATE_LOAD_AT=frame save and
@@ -1330,7 +1332,7 @@ pub fn run(mut args: Vec<String>) {
             let (transfers, top, bottom, shown) = (system.transfers(), system.top_pictures(), system.bottom_pictures(), system.shown());
             let (read_us, read_bytes) = zakuro_core::services::fs::rom_reads();
             log::info!(
-                "speed {speed:.0}%, rendered {rendered} of 300 frames, {} transfers, {} top pictures, {} bottom, rom {}ms/{}KiB, {} shown, {}",
+                "speed {speed:.0}%, rendered {rendered} of 300 frames, {} transfers, {} top pictures, {} bottom, rom {}ms/{}KiB, {} shown, longest frame {longest:.0} ms, {}",
                 transfers - counted_transfers,
                 top - counted_top,
                 bottom - counted_bottom,
@@ -1351,6 +1353,7 @@ pub fn run(mut args: Vec<String>) {
                 counted_faults = faults;
             }
             (counted, rendered, since) = (0, 0, Instant::now());
+            longest = 0.0;
             logs += 1;
             if logs.is_multiple_of(3) {
                 read_ahead.save();
@@ -1442,11 +1445,10 @@ pub fn run(mut args: Vec<String>) {
             waiting = true;
         }
 
-        if let Some(limit) = slow {
-            let took = (began.elapsed() - slept).as_secs_f64() * 1000.0;
-            if took > limit {
-                log::info!("slow frame {}: {took:.0} ms{}", frame_number - 1, if skip { ", skipped" } else { "" });
-            }
+        let took = (began.elapsed() - slept).as_secs_f64() * 1000.0;
+        longest = longest.max(took);
+        if slow.is_some_and(|limit| took > limit) {
+            log::info!("slow frame {}: {took:.0} ms{}", frame_number - 1, if skip { ", skipped" } else { "" });
         }
         if probe.as_ref().is_some_and(|probe| frame_number >= probe.frames) {
             break;
@@ -1481,7 +1483,7 @@ pub fn run(mut args: Vec<String>) {
             next = now - pace * 4;
         }
     }
-    read_ahead.save();
+    read_ahead.finish();
     // leaves the network and the room at once, rather than going quiet,
     // unless a Download Play child comes next and joins its host
     if exit_code != NEXT {

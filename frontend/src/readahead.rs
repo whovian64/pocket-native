@@ -35,6 +35,8 @@ fn read_ahead(path: &str, blocks: Vec<u32>) {
 pub struct ReadAhead {
     path: PathBuf,
     earlier: Vec<u32>,
+    saved: usize,
+    saving: Option<std::thread::JoinHandle<()>>,
 }
 
 impl ReadAhead {
@@ -48,16 +50,38 @@ impl ReadAhead {
         } else {
             log::info!("switch: ROM read-ahead off");
         }
-        ReadAhead { path, earlier }
+        ReadAhead { path, earlier, saved: 0, saving: None }
     }
 
-    /// saves the blocks this run read first, then the earlier ones it did not.
-    pub fn save(&self) {
+    /// saves the blocks this run read first, then the earlier ones it did not,
+    /// off the game's thread, as a card takes its time to write. nothing new
+    /// read, or the last save still going, waits for the next.
+    pub fn save(&mut self) {
         let now = zakuro_core::services::fs::rom_blocks();
+        if now.len() == self.saved || self.saving.as_ref().is_some_and(|saving| !saving.is_finished()) {
+            return;
+        }
+        self.saved = now.len();
         let seen: HashSet<u32> = now.iter().copied().collect();
         let merged: Vec<u8> = now.iter().chain(self.earlier.iter().filter(|block| !seen.contains(block))).take(READ_AHEAD_BLOCKS * 2).flat_map(|block| block.to_le_bytes()).collect();
-        if crate::settings::write_safely(&self.path, &merged).is_err() {
-            log::warn!("could not save {}", self.path.display());
+        let path = self.path.clone();
+        self.saving = Some(std::thread::spawn(move || {
+            if crate::settings::write_safely(&path, &merged).is_err() {
+                log::warn!("could not save {}", path.display());
+            }
+        }));
+    }
+
+    /// the last save, waited for.
+    pub fn finish(mut self) {
+        self.wait();
+        self.save();
+        self.wait();
+    }
+
+    fn wait(&mut self) {
+        if let Some(saving) = self.saving.take() {
+            let _ = saving.join();
         }
     }
 }
