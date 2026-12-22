@@ -701,6 +701,17 @@ unsafe fn enable_slots(gl: &glow::Context, enabled: &mut Option<u16>, want: u16)
     *enabled = Some(want);
 }
 
+/// points the bound vertex array's slots into the bound buffer of vertices
+/// shaded on the CPU.
+///
+/// SAFETY: on the GL thread
+unsafe fn triangle_slots(gl: &glow::Context) {
+    for location in 0..6 {
+        gl.enable_vertex_attrib_array(location);
+        gl.vertex_attrib_pointer_f32(location, 4, glow::FLOAT, false, VERTEX_SIZE as i32, (location * 16) as i32);
+    }
+}
+
 /// sets a slot's constant unless it holds it already.
 ///
 /// SAFETY: on the GL thread
@@ -761,23 +772,31 @@ impl Ring {
         self.push_aligned(gl, target, bytes, self.align)
     }
 
+    /// makes room for a push of len bytes: true where that took another
+    /// buffer, bound now, which what pointed into the old one has to be
+    /// pointed at.
+    fn room(&mut self, gl: &glow::Context, target: u32, len: usize, align: usize) -> Result<bool, String> {
+        if self.mapped.is_none() || len == 0 || len + align <= self.size / 4 {
+            return Ok(false);
+        }
+        // more than a quarter: a ring that holds it in place of this one,
+        // GL keeping the old buffer for the draws that read it
+        let mut bigger = Ring::new(gl, target, ((len + align) * 4).next_power_of_two(), self.align)?;
+        bigger.laps = self.laps + 1;
+        let old = std::mem::replace(self, bigger);
+        // SAFETY: the context is current
+        unsafe {
+            if let Some((_, fences)) = old.mapped {
+                fences.into_iter().flatten().for_each(|fence| gl.delete_sync(fence));
+            }
+            gl.delete_buffer(old.buffer);
+        }
+        Ok(true)
+    }
+
     fn push_aligned(&mut self, gl: &glow::Context, target: u32, bytes: &[u8], align: usize) -> Result<usize, String> {
         let _timed = timed(17);
-        if self.mapped.is_some() && !bytes.is_empty() && bytes.len() + align > self.size / 4 {
-            // more than a quarter: a ring that holds it in place of this one,
-            // GL keeping the old buffer for the draws that read it
-            let mut bigger = Ring::new(gl, target, ((bytes.len() + align) * 4).next_power_of_two(), self.align)?;
-            bigger.laps = self.laps + 1;
-            let old = std::mem::replace(self, bigger);
-            // SAFETY: the context is current
-            unsafe {
-                if let Some((_, fences)) = old.mapped {
-                    fences.into_iter().flatten().for_each(|fence| gl.delete_sync(fence));
-                }
-                gl.delete_buffer(old.buffer);
-            }
-            return self.push_aligned(gl, target, bytes, align);
-        }
+        self.room(gl, target, bytes.len(), align)?;
         let mut at = self.offset.div_ceil(align) * align;
         if let Some((base, fences)) = &mut self.mapped {
             let quarter = self.size / 4;
@@ -1384,6 +1403,9 @@ impl DrawJob {
                             gl.bind_vertex_array(Some(self.vertex_array));
                             cache.vertex_array = Some(self.vertex_array);
                         }
+                        if local.vertices.room(&gl, glow::ARRAY_BUFFER, vertices.len(), VERTEX_SIZE)? {
+                            triangle_slots(&gl);
+                        }
                         let offset = local.vertices.push(&gl, glow::ARRAY_BUFFER, &vertices)?;
                         BYTES.give(vertices);
                         gl.draw_arrays(glow::TRIANGLES, (offset / VERTEX_SIZE) as i32, count);
@@ -1452,11 +1474,15 @@ impl DrawJob {
                                     // rather than into a buffer of its own made each frame,
                                     // as all do without the mesh cache, new for every draw
                                     let cached = crate::fast_with(crate::speedup::MESHES);
+                                    let kept = |index: usize, array: &[u8]| streamed & 1 << index == 0 && (cached || array.len() > STREAMED_BYTES);
+                                    // the ring grown first, not between two of its arrays
+                                    let most = arrays.iter().enumerate().filter(|(index, array)| !kept(*index, array)).map(|(_, array)| array.len()).max();
+                                    local.inputs.room(&gl, glow::ARRAY_BUFFER, most.unwrap_or(0), 16)?;
                                     let mut buffers = Vec::with_capacity(arrays.len());
                                     for (index, array) in arrays.iter().enumerate() {
-                                        buffers.push(match streamed & 1 << index {
-                                            0 if cached || array.len() > STREAMED_BYTES => local.resident.buffer(&gl, array)?,
-                                            _ => (local.inputs.buffer, local.inputs.push_aligned(&gl, glow::ARRAY_BUFFER, array, 16)?),
+                                        buffers.push(match kept(index, array) {
+                                            true => local.resident.buffer(&gl, array)?,
+                                            false => (local.inputs.buffer, local.inputs.push_aligned(&gl, glow::ARRAY_BUFFER, array, 16)?),
                                         });
                                     }
                                     let want = slots.iter().enumerate().fold(0u16, |want, (slot, (_, attribute))| want | (matches!(attribute, Attribute::Array { .. }) as u16) << slot);
@@ -1494,6 +1520,9 @@ impl DrawJob {
                             }
                             Attributes::Packed { bytes, stride } => {
                                 let vertex_bytes = stride.max(1) * 16;
+                                if local.inputs.room(&gl, glow::ARRAY_BUFFER, bytes.len(), vertex_bytes)? {
+                                    local.cache.stride = None;
+                                }
                                 let offset = local.inputs.push_aligned(&gl, glow::ARRAY_BUFFER, &bytes, vertex_bytes)?;
                                 BYTES.give(bytes);
                                 local.cache.resident = None;
@@ -3260,10 +3289,7 @@ impl Gles {
             let vertices = Ring::new(&gl, glow::ARRAY_BUFFER, 8 << 20, VERTEX_SIZE)?;
             gl.bind_vertex_array(Some(vertex_array));
             gl.bind_buffer(glow::ARRAY_BUFFER, Some(vertices.buffer));
-            for location in 0..6 {
-                gl.enable_vertex_attrib_array(location);
-                gl.vertex_attrib_pointer_f32(location, 4, glow::FLOAT, false, VERTEX_SIZE as i32, (location * 16) as i32);
-            }
+            triangle_slots(&gl);
             let align = gl.get_parameter_i32(glow::UNIFORM_BUFFER_OFFSET_ALIGNMENT).max(16) as usize;
             let mut viewport = [0; 2];
             gl.get_parameter_i32_slice(glow::MAX_VIEWPORT_DIMS, &mut viewport);
