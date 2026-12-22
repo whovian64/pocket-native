@@ -4897,8 +4897,9 @@ impl Gles {
         if self.surfaces.iter().any(|s| s.dirty_overlaps(input, span(input_lines))) {
             return false;
         }
-        let mut drawn = (0..self.surfaces.len()).filter(|&i| self.surfaces[i].dirty_overlaps(output, span(output_lines)));
-        let (Some(index), None) = (drawn.next(), drawn.next()) else { return false };
+        let drawn = (0..self.surfaces.len()).filter(|&i| self.surfaces[i].dirty_overlaps(output, span(output_lines)));
+        let (colours, depths): (Vec<usize>, Vec<usize>) = drawn.partition(|&i| matches!(self.surfaces[i].kind, Kind::Color(_)));
+        let &[index] = &colours[..] else { return false };
         let s = &self.surfaces[index];
         let Kind::Color(format) = s.kind else { return false };
         let bpp = s.kind.bytes();
@@ -4914,6 +4915,11 @@ impl Gles {
         if !s.tiled || !offset.is_multiple_of(tile) || !line.is_multiple_of(tile) || !size.is_multiple_of(line) || start + line > tile_row || offset - start + size / line * tile_row > s.size() {
             return false;
         }
+        // the scene's depth, which the picture beside the strip is drawn over
+        if !self.drop_gone(memory, index, depths).is_empty() {
+            return false;
+        }
+        let s = &self.surfaces[index];
         crate::copy_lines(memory, input, output, size, input_lines, output_lines);
         let (first, count, column, across) = (offset / tile_row * 8, size / line * 8, start / tile * 8, line / bpp / 8);
         let (addr, width, height, texture) = (s.addr, s.width, s.height, s.texture);
@@ -10178,6 +10184,29 @@ mod tests {
             }
         };
         check_color_copy(&mut gles);
+    }
+
+    #[test]
+    fn a_strip_beside_a_picture_leaves_the_depth_under_it_be() {
+        let mut gles = match Gles::new() {
+            Ok(gles) => gles,
+            Err(error) => return eprintln!("no OpenGL ES here, skipped: {error}"),
+        };
+        if !crate::fast_with(crate::speedup::CLEARS) {
+            return;
+        }
+        // Federation Force: 16 columns of 256 filled over its scene's depth,
+        // the picture there drawn in its last rows by then
+        let mut memory = Flat(vec![0; 0xA0000]);
+        memory.0[0x90000..0x96400].fill(0x55);
+        let depth = gles.surface_rows(&mut memory, 0x1000, (240, 400), Kind::Depth(4), true, None).unwrap();
+        gles.drew(depth, (0, 400), None);
+        let colour = gles.surface_rows(&mut memory, 0x1000, (256, 416), Kind::Color(ColorFormat::Rgba8), true, Some((392, 416))).unwrap();
+        gles.drew(colour, (392, 416), None);
+        gles.surfaces[depth].dirty = Some((0, 400));
+        assert!(gles.texture_copy(&mut memory, 0x90000, 0x1000 + 0x1E00, 25_600, (512, 0), (512, 7680)).unwrap());
+        assert_eq!((gles.surfaces[depth].dirty, gles.surfaces[colour].dirty), (None, Some((392, 416))));
+        assert!((0..50).all(|row| memory.0[0x1000 + 0x1E00 + row * 0x2000..][..512].iter().all(|&byte| byte == 0x55)));
     }
 
     #[test]
