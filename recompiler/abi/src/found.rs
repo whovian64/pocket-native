@@ -119,6 +119,18 @@ pub fn parse(text: &str) -> Vec<(String, String)> {
         .collect()
 }
 
+/// the patches in titles a game's profile has on from its first start.
+pub fn tested(titles: &std::path::Path, id: &str) -> Vec<(String, String)> {
+    let read = |file: std::path::PathBuf| std::fs::read_to_string(file).unwrap_or_default();
+    let own = titles.join(id);
+    let profile = read(own.join("profile.toml"));
+    let on: Vec<&str> = profile.lines().find_map(|line| line.trim().strip_prefix("cheats_on")).map_or_else(Vec::new, |names| names.split('"').skip(1).step_by(2).collect());
+    if on.is_empty() {
+        return Vec::new();
+    }
+    [titles.join("patches.txt"), own.join("patches.txt")].into_iter().flat_map(|file| parse(&read(file))).filter(|(name, _)| on.contains(&name.as_str())).collect()
+}
+
 /// the patch a cheat was found by.
 pub fn patch_of(cheat: &Cheat) -> Option<&str> {
     cheat.notes.iter().find_map(|note| note.strip_prefix(NOTE))

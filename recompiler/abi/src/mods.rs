@@ -364,10 +364,11 @@ impl CodeMods {
     }
 
     /// those of a game a build can put in, its mods and
-    /// cheats/<title id>.txt, the found ones where the code has them. a mod
+    /// cheats/<title id>.txt, the found ones where the code has them, and the
+    /// tested ones, on where the file has no word of them yet. a mod
     /// with an exheader.bin has its code beside the game's, which the host
     /// lays out and runs as the game starts.
-    pub fn find(folders: &Folders, program_id: u64, text: &Range<u32>, code: &[u8]) -> Result<CodeMods, String> {
+    pub fn find(folders: &Folders, program_id: u64, text: &Range<u32>, code: &[u8], tested: &[(String, String)]) -> Result<CodeMods, String> {
         let file = folders.cheats(&folders::id(program_id));
         let mut cheats = match std::fs::read(&file) {
             Ok(bytes) => cheats::parse(&String::from_utf8_lossy(&bytes)),
@@ -376,6 +377,13 @@ impl CodeMods {
         };
         let hosts: Vec<String> = enabled(folders, program_id)?.into_iter().filter(|(_, root)| file_of(root, "exheader.bin").is_some()).map(|(name, _)| name).collect();
         let patches = patches(folders, program_id)?.into_iter().filter(|(name, _)| !hosts.contains(name)).collect();
+        for (name, patch) in tested {
+            if !cheats.iter().any(|cheat| cheat.name == *name) {
+                if let Some(codes) = crate::found::find(patch, code, text.start, 60) {
+                    cheats.push(Cheat { enabled: true, ..crate::found::cheat(name, patch, &codes) });
+                }
+            }
+        }
         let on: Vec<String> = cheats.iter().filter(|cheat| cheat.enabled).map(|cheat| cheat.name.clone()).collect();
         let lost = crate::found::refresh(&mut cheats, code, text.start, 60).into_iter().filter(|name| on.contains(name)).collect();
         Ok(CodeMods { lost, ..CodeMods::new(patches, &cheats, text).with_modules(modules(folders, program_id)?) })
@@ -591,7 +599,7 @@ mod tests {
         }
         let names = |patches: &[(String, Vec<u8>)]| patches.iter().map(|(name, bytes)| format!("{name} {}", String::from_utf8_lossy(bytes))).collect::<Vec<_>>();
         assert_eq!(names(&patches(&folders, 1).unwrap()), ["a a", "b bps"]);
-        assert_eq!(names(&CodeMods::find(&folders, 1, &TEXT, &[]).unwrap().patches), ["a a"]);
+        assert_eq!(names(&CodeMods::find(&folders, 1, &TEXT, &[], &[]).unwrap().patches), ["a a"]);
         assert_eq!(exheader(&folders, 1), Some(("b".to_owned(), game.join("b").join("exheader.bin"))));
         std::fs::write(game.join("b").join("off"), b"").unwrap();
         assert_eq!(exheader(&folders, 1), None);
@@ -664,7 +672,7 @@ mod tests {
         std::fs::write(game.mods("0004000000055D00").join("one").join("code.ips"), ips(&[(0x10, &[1, 2, 3, 4])])).unwrap();
         let cheats = "[Code]\n*citra_enabled\n00100010 E3A00001\n[Off]\n00100020 E3A00001\n[Data]\n*citra_enabled\n08100000 00000001\n";
         std::fs::write(game.cheats("0004000000055D00"), cheats).unwrap();
-        let mut mods = CodeMods::find(&game, id, &TEXT, &[]).unwrap();
+        let mut mods = CodeMods::find(&game, id, &TEXT, &[], &[]).unwrap();
         assert_eq!(mods.cheats, [("Code".to_owned(), vec![(0x0010_0010, vec![0x01, 0x00, 0xA0, 0xE3])])]);
         let mut code = vec![0u8; 0x40];
         assert!(mods.apply(&mut code, &TEXT).is_empty());
@@ -690,7 +698,7 @@ mod tests {
             std::fs::write(game.mods("0004000000055D00").join(name).join("code.ips"), patch).unwrap();
         }
         std::fs::write(game.cheats("0004000000055D00"), "[Far]\n*citra_enabled\n00101FF0 E3A00001\n").unwrap();
-        let mut mods = CodeMods::find(&game, 0x0004_0000_0005_5D00, &TEXT, &[]).unwrap();
+        let mut mods = CodeMods::find(&game, 0x0004_0000_0005_5D00, &TEXT, &[], &[]).unwrap();
         let mut code = vec![0u8; 0x40];
         let said = mods.apply(&mut code, &TEXT);
         assert_eq!(said.len(), 3, "{said:?}");
@@ -720,7 +728,7 @@ mod tests {
         let game = Folders::new(&top);
         let found = modules(&game, 0x0004_0000_0005_5D00).unwrap();
         assert_eq!(found, [("DllBag".to_owned(), b"bag".to_vec()), ("dllfield".to_owned(), b"b".to_vec())]);
-        let with = CodeMods::find(&game, 0x0004_0000_0005_5D00, &TEXT, &[]).unwrap();
+        let with = CodeMods::find(&game, 0x0004_0000_0005_5D00, &TEXT, &[], &[]).unwrap();
         assert!(!with.is_empty());
         assert_ne!(with.stamp(), 0);
         std::fs::remove_dir_all(top).unwrap();

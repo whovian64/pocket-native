@@ -19,7 +19,7 @@ use recomp3ds::{abi, codegen, image, imported, module_files, static_module, veri
 
 const USAGE: &str = "\
 usage, 3dsrecomp analyze <rom>
-       3dsrecomp build <rom> [<dir>] [--overrides <file or dir>] [--mods <Pocket Native folder>] [--update <decrypted update>]
+       3dsrecomp build <rom> [<dir>] [--overrides <file or dir>] [--mods <Pocket Native folder>] [--titles <dir>] [--update <decrypted update>]
        3dsrecomp port <rom> <dir> [--overrides <file or dir>] [--name <name>] [--zakuro <checkout>]
        3dsrecomp verify <rom> <library> [count]
        3dsrecomp shaders <rom> [<dir> [precache [<title list> [<other titles' lists>...]]]]
@@ -34,7 +34,8 @@ usage, 3dsrecomp analyze <rom>
 build without a dir works in the cache and installs the library where
 Zakuro finds it on its own, --mods puts the title's code mods and code
 cheats on in a Pocket Native folder, mods/<title id> and cheats/<title id>.txt,
-into its code. shaders with precache also lists the shaders
+into its code, --titles also the patches tested on the title the player has
+no word on yet. shaders with precache also lists the shaders
 the title's models need, those its title list holds and those of other
 titles' lists for shaders it has too, for the engine to build before the
 game starts. learn adds the shaders a run
@@ -52,6 +53,8 @@ struct Options {
     overrides: Option<PathBuf>,
     /// the Pocket Native folder, whose code mods for the title build takes.
     mods: Option<PathBuf>,
+    /// the kit's titles, whose tested patches build takes with them.
+    titles: Option<PathBuf>,
     /// what port calls the program.
     name: Option<String>,
     /// a Zakuro checkout for port to build against.
@@ -85,6 +88,7 @@ fn main() {
         match arg.as_str() {
             "--overrides" => options.overrides = Some(value().into()),
             "--mods" => options.mods = Some(value().into()),
+            "--titles" => options.titles = Some(value().into()),
             "--name" => options.name = Some(value()),
             "--zakuro" => options.zakuro = Some(value().into()),
             "--kit" => options.kit = Some(value().into()),
@@ -208,7 +212,7 @@ fn picked(options: &Options) -> Option<Vec<zakuro_fs::extras::Extra>> {
 
 fn build(path: &str, given: Option<&Path>, options: &Options) {
     let folders = options.mods.clone().map(recomp3ds::abi::folders::Folders::new);
-    let build_options = build::Options { dir: given, overrides: options.overrides.as_deref(), mods: folders.as_ref(), cancel: None, update: options.update.as_deref() };
+    let build_options = build::Options { dir: given, overrides: options.overrides.as_deref(), mods: folders.as_ref(), titles: options.titles.as_deref(), cancel: None, update: options.update.as_deref() };
     if let Err(error) = build::build(Path::new(path), &build_options, &print_event) {
         eprintln!("{error}");
         exit(1);
@@ -265,7 +269,7 @@ fn write_plan(prepared: &kit::Prepared, work: &Path) -> Result<(), String> {
 
 /// a Cargo project at dir that builds the title into a program of its own.
 fn port(path: &str, dir: &Path, options: &Options) {
-    let generated = build::generate(Path::new(path), |_| dir.join("code"), options.overrides.as_deref(), None, None, &print_event)
+    let generated = build::generate(Path::new(path), |_| dir.join("code"), options.overrides.as_deref(), None, None, None, &print_event)
         .unwrap_or_else(|error| {
             eprintln!("{error}");
             exit(1);
