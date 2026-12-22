@@ -605,11 +605,6 @@ pub fn run(mut args: Vec<String>) {
     let mut frame_number = 0u64;
     let (mut counted_transfers, mut counted_top, mut counted_bottom, mut counted_shown) = (0u64, 0u64, 0u64, 0u64);
     let mut counted_faults = 0;
-    let (mut counted, mut rendered, mut since) = (0u32, 0u32, Instant::now());
-    // the longest of them, the stutter an average speed hides
-    let mut longest = 0.0f64;
-    let mut busy = busy::Busy::start();
-    let mut logs = 0u32;
     // ZAKURO_STATE_SAVE_AT=frame and ZAKURO_STATE_LOAD_AT=frame save and
     // load the game's state as those frames begin
     let state_at = |name: &str| std::env::var(name).ok().and_then(|frame| frame.parse::<u64>().ok());
@@ -618,6 +613,11 @@ pub fn run(mut args: Vec<String>) {
     let slow: Option<f64> = std::env::var("ZAKURO_SLOW_FRAMES").ok().and_then(|ms| ms.parse().ok());
     prepare_shaders(&mut system, &font, &settings, &pad);
     zakuro_gpu::start_playing();
+    let (mut counted, mut rendered, mut since) = (0u32, 0u32, Instant::now());
+    // the longest of them, the stutter an average speed hides
+    let mut longest = 0.0f64;
+    let mut busy = busy::Busy::start();
+    let mut logs = 0u32;
     // Vulkan marked as it started, the pictures up before the game's first
     let mut starting = settings::starting(&config_dir).then(zakuro_gpu::shown);
     let hint = if probe.is_none() { hint::Hint::new(frame) } else { None };
