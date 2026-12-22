@@ -405,6 +405,19 @@ pub fn handle(system: &mut System, buffer: &CommandBuffer, header: Header) -> bo
             buffer.reply(&mut system.memory, command, &[]);
             true
         }
+        // CancelLibraryApplet(exiting): the applet closes and the title is told
+        // so. Bravely Second has the keyboard prepared while its menu is open,
+        // cancels it as the menu closes and waits for that
+        0x003B => {
+            let apt = &mut system.services.apt;
+            let keyboard = apt.keyboard.take().map(|pending| (super::keyboard::APPLET_ID, pending.config));
+            if let Some((sender, buffer)) = apt.library_applet.take().map(|applet| (applet, Vec::new())).or(keyboard) {
+                log::info!("apt: the title cancelled library applet 0x{sender:03X}");
+                send_parameter(system, Parameter { sender, destination: APPLICATION, signal: SIGNAL_WAKEUP_BY_EXIT, buffer, object: None });
+            }
+            buffer.reply(&mut system.memory, command, &[]);
+            true
+        }
         // PrepareToStartApplication / StartApplication and the rest of the
         // launching machinery, nothing to do while only one title runs.
         0x0015 | 0x0017 | 0x0019 | 0x001B | 0x001F => {

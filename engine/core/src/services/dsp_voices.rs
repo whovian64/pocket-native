@@ -290,6 +290,14 @@ impl Default for Voice {
 }
 
 impl Voice {
+    /// what the reset flag does: the voice stops and forgets its buffers, the
+    /// settings the title made stay. Ultimate NES Remix sets the gains of the
+    /// NES games' sound once and resets the voice as each one starts.
+    fn reset(&mut self) {
+        let Voice { sync_count, rate, format, stereo, interpolation, filters, gain, coefficients, .. } = std::mem::take(self);
+        *self = Voice { sync_count, rate, format, stereo, interpolation, filters, gain, coefficients, ..Voice::default() };
+    }
+
     /// starts the next buffer, the lowest id waiting.
     fn dequeue(&mut self, memory: &mut impl SampleMemory) -> bool {
         let Some(index) = (0..self.queue.len()).min_by_key(|&i| self.queue[i].id) else {
@@ -704,7 +712,7 @@ fn parse_config(voice: &mut Voice, memory: &mut Memory, base: u32, coefficients:
     }
 
     if flags & dirty::RESET != 0 {
-        *voice = Voice::default();
+        voice.reset();
     }
     if flags & dirty::PARTIAL_RESET != 0 {
         voice.queue.clear();
@@ -1177,6 +1185,24 @@ mod tests {
         let memory = &mut system.memory;
         memory.map(DSP_RAM_VADDR, DSP_RAM_PADDR, DSP_RAM_SIZE, Permission::RW, MemoryState::Static);
         test(memory, DSP_RAM_VADDR + 0x4_0000);
+    }
+
+    #[test]
+    fn a_reset_stops_the_voice_and_keeps_its_settings() {
+        with_filter_memory(|memory, base| {
+            let mut voice = voice_with(&[(1, 320), (2, 320)]);
+            voice.play_frame(&mut silence());
+            memory.write32(base + config::GAIN, 0.5f32.to_bits());
+            memory.write32(base + config::DIRTY, dirty::GAIN);
+            parse_config(&mut voice, memory, base, base + 0x1000);
+            (voice.rate, voice.stereo) = (1.25, true);
+
+            memory.write32(base + config::DIRTY, dirty::RESET);
+            parse_config(&mut voice, memory, base, base + 0x1000);
+            assert!(!voice.enabled && voice.queue.is_empty() && voice.playing.is_none());
+            assert_eq!((voice.current_buffer_id, voice.remaining), (0, 0));
+            assert_eq!((voice.gain[0][0], voice.rate, voice.stereo), (0.5, 1.25, true));
+        });
     }
 
     #[test]

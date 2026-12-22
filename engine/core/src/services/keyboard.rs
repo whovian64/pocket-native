@@ -112,7 +112,7 @@ impl Request {
 #[derive(Serialize, Deserialize)]
 pub struct Pending {
     pub request: Request,
-    config: Vec<u8>,
+    pub(super) config: Vec<u8>,
     /// the block the text goes back in.
     memory: Option<ObjectId>,
 }
