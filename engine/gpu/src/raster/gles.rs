@@ -4819,7 +4819,7 @@ impl Gles {
                 s.shadow[to..to + line as usize].copy_from_slice(&bytes[at..at + line as usize]);
             }
         }
-        (s.picture, s.version) = (None, next_version());
+        (s.picture, s.version, s.uniform_clear, s.border_clear) = (None, next_version(), None, None);
         for (_, o) in self.surfaces.iter_mut().enumerate().filter(|(i, o)| *i != index && o.overlaps(output, span(output_lines))) {
             o.checked = false;
         }
