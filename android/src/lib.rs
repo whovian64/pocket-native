@@ -120,7 +120,7 @@ fn android_main(app: AndroidApp) {
     let game = std::thread::Builder::new().name("game".into()).spawn(move || pocket_native::run(vec![rom])).expect("a thread for the game");
 
     let mut window = Some(window);
-    let mut last_size = None;
+    let (mut last_size, mut last_turn) = (None, std::time::Instant::now());
     // the frame rate the window was asked for, the game's wish
     let mut asked = (0.0, std::ptr::null_mut());
     loop {
@@ -159,9 +159,11 @@ fn android_main(app: AndroidApp) {
         }
         // the window's size now, which turns with the phone
         let size = window.as_ref().map(|window| (window.width(), window.height()));
-        // which way the device is turned, for the motion sensors' axes
-        if let Some((width, height)) = size.filter(|&size| last_size != Some(size)) {
-            last_size = size;
+        // which way the device is turned, for the motion sensors' axes: upside
+        // down the window keeps its size
+        let turned = input::MOTION.load(Ordering::Relaxed) && last_turn.elapsed() > Duration::from_secs(1);
+        if let Some((width, height)) = size.filter(|&size| turned || last_size != Some(size)) {
+            (last_size, last_turn) = (size, std::time::Instant::now());
             PORTRAIT.store(height > width, Ordering::Relaxed);
             ROTATION.store(display_rotation(&app), Ordering::Relaxed);
         }
@@ -750,7 +752,7 @@ fn display_refresh(app: &AndroidApp) -> f32 {
 }
 
 /// the device's accelerometer and gyroscope into the pad, on the 3DS's axes,
-/// as long as the app runs: the game's motion sensors read them in place of
+/// while the game has one on: its motion sensors read them in place of
 /// tilting with L2 and the right stick. Nothing happens on a device without.
 fn read_motion(pad: &std::sync::Mutex<Pad>) {
     use android_activity::ndk_sys as sys;
@@ -767,21 +769,28 @@ fn read_motion(pad: &std::sync::Mutex<Pad>) {
         if queue.is_null() {
             return;
         }
-        let mut found = 0;
-        for kind in [sys::ASENSOR_TYPE_ACCELEROMETER, sys::ASENSOR_TYPE_GYROSCOPE] {
-            let sensor = sys::ASensorManager_getDefaultSensor(manager, kind as i32);
-            if !sensor.is_null() && sys::ASensorEventQueue_registerSensor(queue, sensor, sys::ASensor_getMinDelay(sensor).max(10_000), 0) >= 0 {
-                found += 1;
-            }
-        }
-        log::info!("motion sensors: {found} of the accelerometer and gyroscope");
-        if found == 0 {
+        let mut sensors = [sys::ASENSOR_TYPE_ACCELEROMETER, sys::ASENSOR_TYPE_GYROSCOPE].map(|kind| sys::ASensorManager_getDefaultSensor(manager, kind as i32)).to_vec();
+        sensors.retain(|sensor| !sensor.is_null());
+        log::info!("motion sensors: {} of the accelerometer and gyroscope", sensors.len());
+        if sensors.is_empty() {
             return;
         }
+        let mut on = false;
         let (mut acceleration, mut rotation) = ([0.0, -1.0, 0.0], [0.0; 3]);
         let mut event: sys::ASensorEvent = std::mem::zeroed();
         loop {
-            sys::ALooper_pollOnce(100, std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null_mut());
+            let wanted = input::MOTION.load(Ordering::Relaxed) && !input::PAUSED.load(Ordering::Relaxed);
+            if wanted != on {
+                on = wanted;
+                for &sensor in &sensors {
+                    if on {
+                        sys::ASensorEventQueue_registerSensor(queue, sensor, sys::ASensor_getMinDelay(sensor).max(10_000), 0);
+                    } else {
+                        sys::ASensorEventQueue_disableSensor(queue, sensor);
+                    }
+                }
+            }
+            sys::ALooper_pollOnce(250, std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null_mut());
             let (turned, portrait) = (ROTATION.load(Ordering::Relaxed), PORTRAIT.load(Ordering::Relaxed));
             let mut changed = false;
             while sys::ASensorEventQueue_getEvents(queue, &mut event, 1) > 0 {
