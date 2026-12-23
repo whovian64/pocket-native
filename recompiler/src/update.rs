@@ -123,6 +123,7 @@ fn built(folders: &Folders, id: &str, titles: &Path, events: &(dyn Fn(Event) + S
         say("the game's code is the same".to_owned());
     } else {
         say(format!("compiling {} functions in {} files", made.changed.0, made.sources.len()));
+        let start = std::time::Instant::now();
         let progress = |done, total| {
             events(Event::Compiled { done, total });
             true
@@ -161,7 +162,7 @@ fn built(folders: &Folders, id: &str, titles: &Path, events: &(dyn Fn(Event) + S
             parts.packs.push(parts::pack(&dir, &made.sources, &kept)?);
         }
         parts.save(&kept)?;
-        events(Event::Built { library: library.clone(), took: std::time::Duration::ZERO });
+        events(Event::Built { library: library.clone(), took: start.elapsed() });
     }
 
     // a program of its own: one game's files took a gigabyte, and killed for
