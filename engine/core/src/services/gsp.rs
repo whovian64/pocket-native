@@ -414,13 +414,12 @@ fn fill_interrupt(both: bool, bank: u32) -> Option<InterruptId> {
 /// only if it is still that, as the game's own ldrex/strex on it: other cores'
 /// code may run meanwhile. a byte of it at a time, as before, without a view.
 fn swap_header(system: &mut System, at: u32, read: u32, new: u32) -> bool {
-    let base = system.memory.fastmem();
-    if base.is_null() {
+    let Some(base) = system.memory.fastmem() else {
         system.memory.write32(at, new);
         return true;
-    }
+    };
     // SAFETY: the guest's word at an aligned address in the host's view of it
-    let word = unsafe { std::sync::atomic::AtomicU32::from_ptr(base.add(at as usize) as *mut u32) };
+    let word = unsafe { std::sync::atomic::AtomicU32::from_ptr(base.wrapping_add(at as usize) as *mut u32) };
     let swapped = word.compare_exchange(read, new, std::sync::atomic::Ordering::SeqCst, std::sync::atomic::Ordering::SeqCst);
     if let Err(now) = swapped {
         raced(read, now);

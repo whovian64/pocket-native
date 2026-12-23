@@ -4244,6 +4244,7 @@ dependencies = [
  "log",
  "rayon",
  "recomp-abi",
+ "recomp3ds",
  "rustc-hash 1.1.0",
  "serde",
  "serde_json",

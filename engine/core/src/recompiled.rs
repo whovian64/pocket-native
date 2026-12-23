@@ -10,7 +10,7 @@ use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{PoisonError, RwLock};
 
-use recomp_abi::{Code, Context, Host, EXIT_BUDGET, EXIT_SVC, EXIT_UNWIND};
+use recomp_abi::{Code, Context, Host, EXIT_BUDGET, EXIT_SVC, EXIT_UNWIND, MOST_AT_ONCE};
 use zakuro_cpu::{Bus, Cpu, Exit};
 
 use crate::kernel::svc::SYSTEM_TICK_COST;
@@ -45,6 +45,7 @@ pub struct Library {
     /// whether there are any.
     taken: RwLock<Taken>,
     any_taken: AtomicBool,
+    closed: AtomicBool,
 }
 
 // SAFETY: each core reads and fills its own found only; the code's tables
@@ -255,10 +256,33 @@ pub(crate) fn svcs_in_place() -> bool {
     })
 }
 
+#[inline(never)]
+fn deep(ctx: &Context) -> bool {
+    let here = std::hint::black_box(0u8);
+    (ctx as *const Context as usize).saturating_sub(&raw const here as usize) > MOST_AT_ONCE as usize * 16
+}
+
+static INSIDE: [AtomicBool; 3] = [const { AtomicBool::new(false) }; 3];
+
+fn inside(is: bool) {
+    INSIDE[crate::dual::core() as usize].store(is, Ordering::SeqCst);
+}
+
+unsafe extern "C" fn svc(ctx: *mut Context, number: u32) {
+    inside(false);
+    unsafe {
+        run_svc(ctx, number);
+        inside(true);
+        if machine(ctx).library.closed.load(Ordering::SeqCst) && (*ctx).exit == 0 {
+            (*ctx).exit = EXIT_UNWIND;
+        }
+    }
+}
+
 /// runs an svc the code made and has the code go on after it, when the
 /// next step would only run that code on, see System::svc_in_place. one
 /// that can't run in place stops the code for the step to run it.
-unsafe extern "C" fn svc(ctx: *mut Context, number: u32) {
+unsafe fn run_svc(ctx: *mut Context, number: u32) {
     unsafe {
         let machine = machine(ctx);
         let ctx = &mut *ctx;
@@ -310,7 +334,7 @@ unsafe extern "C" fn svc(ctx: *mut Context, number: u32) {
         machine.cycles = system.cpu.cycles;
         match next {
             Some((budget, event)) => {
-                ctx.budget = budget.min(i32::MAX as u64) as i32;
+                ctx.budget = budget.min(MOST_AT_ONCE as u64) as i32;
                 machine.event = event;
                 machine.went_on += 1;
             }
@@ -320,6 +344,9 @@ unsafe extern "C" fn svc(ctx: *mut Context, number: u32) {
                 machine.left = true;
                 ctx.exit = EXIT_UNWIND;
             }
+        }
+        if ctx.exit == 0 && deep(ctx) {
+            ctx.exit = EXIT_UNWIND;
         }
         machine.budget = ctx.budget;
         (machine.floor, machine.due, machine.spin) =
@@ -392,9 +419,41 @@ impl Library {
         recomp_abi::Library::linked(linked).map(Library::new)
     }
 
-    /// whether the code reaches memory through the host's view of all of it.
-    pub fn needs_fastmem(&self) -> bool {
-        self.code.needs_fastmem()
+    pub fn in_pieces(&self) -> bool {
+        self.code.in_pieces()
+    }
+
+    pub(crate) fn close(&self) {
+        self.closed.store(true, Ordering::SeqCst);
+        for core in (0..INSIDE.len()).filter(|&core| core != crate::dual::core() as usize) {
+            while INSIDE[core].load(Ordering::SeqCst) {
+                std::thread::yield_now();
+            }
+        }
+    }
+
+    pub(crate) fn title(&self) -> Option<u64> {
+        self.code.title()
+    }
+
+    pub(crate) fn tell_trouble(&self) {
+        if let Some(trouble) = self.code.trouble() {
+            log::warn!("translated code: {trouble}");
+        }
+    }
+
+    pub fn needs_low(&self) -> bool {
+        self.code.needs_low()
+    }
+
+    pub fn fits(&self, fastmem: Option<*mut u8>) -> bool {
+        if self.in_pieces() && !cfg!(target_arch = "aarch64") {
+            return false;
+        }
+        match fastmem {
+            Some(base) => base.is_null() == self.code.needs_low(),
+            None => !self.code.needs_fastmem(),
+        }
     }
 
     /// the stamp of the code mods it was built with and the patch of what
@@ -423,6 +482,7 @@ impl Library {
             seen: [AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0)],
             taken: RwLock::default(),
             any_taken: AtomicBool::new(false),
+            closed: AtomicBool::new(false),
         }
     }
 
@@ -487,6 +547,9 @@ impl Library {
     /// the code that can run from address, bit 0 set for Thumb, in the
     /// executable or in a module that is loaded.
     fn lookup(&self, address: u32) -> Option<Code> {
+        if self.closed.load(Ordering::SeqCst) {
+            return None;
+        }
         let core = if crate::dual::any_active() { crate::dual::core() as usize } else { 0 };
         // what was found before a module was placed may have moved or gone
         let placings = self.placings.load(Ordering::Acquire);
@@ -534,10 +597,10 @@ impl Library {
     /// returning how many ran, why it stopped and the tick of the event its
     /// budget last stopped at. the library has to be out of the system.
     pub fn run(&self, system: &mut System, budget: u64, deadline: Option<u64>, event: Option<u64>) -> (u64, Stop, Option<u64>) {
-        let budget = budget.min(i32::MAX as u64) as i32;
+        let budget = budget.min(MOST_AT_ONCE as u64) as i32;
         let cycles = system.cpu.cycles;
         let (read_pages, write_pages) = system.memory.page_tables();
-        let fastmem = system.memory.fastmem();
+        let fastmem = system.memory.fastmem().unwrap_or(std::ptr::null_mut());
         // the code works on the VFP registers where they are, so the
         // interpreter sees its changes without copying them around
         let vfp = system.cpu.vfp.regs.as_mut_ptr();
@@ -606,7 +669,9 @@ impl Library {
             if ctx.budget <= 0 {
                 break Stop::Left;
             }
+            inside(true);
             let Some(code) = self.lookup(ctx.r[15] | ctx.thumb as u32) else {
+                inside(false);
                 break Stop::Left;
             };
             ctx.exit = 0;
@@ -614,6 +679,7 @@ impl Library {
             // SAFETY: the code came from the library and ctx is set up the
             // way it expects, with user pointing at machine
             unsafe { code(&mut ctx) };
+            inside(false);
             if let Some(exit) = machine.pending.take() {
                 break Stop::Exit(exit);
             }
@@ -641,7 +707,7 @@ impl Library {
         // SAFETY: the code is done with the system
         let cpu = unsafe { &mut (*system).cpu };
         load(&ctx, cpu);
-        let ran = machine.budget.saturating_sub(ctx.budget.max(0)).max(0) as u64;
+        let ran = machine.budget.saturating_sub(ctx.budget).max(0) as u64;
         // the interpreter counted the instructions it ran for the code, which
         // the budget already has
         cpu.cycles = machine.cycles + ran;

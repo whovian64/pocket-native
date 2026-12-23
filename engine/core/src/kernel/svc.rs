@@ -1166,6 +1166,10 @@ fn control_process_memory(system: &mut System) {
         errors::MISALIGNED_SIZE.0
     } else if system.memory.protect(addr, size, permission) {
         log::info!("the code changes what 0x{size:X} bytes of memory at 0x{addr:08X} may be used for, {permission:?}");
+        if permission.contains(Permission::WRITE) {
+            system.code_changed(addr..addr.saturating_add(size));
+            system.leave_changed_code();
+        }
         0
     } else {
         errors::INVALID_ADDRESS.0

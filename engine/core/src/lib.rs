@@ -215,6 +215,7 @@ pub struct System {
     /// code recompiled ahead of time, which runs instead of the interpreter
     /// wherever it has something.
     pub recompiled: Option<std::sync::Arc<recompiled::Library>>,
+    pub(crate) code: live::Code,
     /// where the title ran in the interpreter despite the library.
     pub hints: Option<hints::Hints>,
     gpu_queue: Option<GpuQueue>,
@@ -312,6 +313,7 @@ impl System {
             profile: None,
             recompiled: None,
             hints: None,
+            code: live::Code::default(),
             gpu_queue: None,
             interpreted_instructions: 0,
             recompiled_instructions: 0,
@@ -350,6 +352,8 @@ impl System {
 
     /// runs one frame's worth of emulation.
     pub fn run_frame(&mut self) -> FrameOutcome {
+        self.start_code();
+        self.leave_changed_code();
         let _host = recompiled::HostFloatMode::keep();
         // HID samples its inputs on its own, whether or not anyone pressed
         // anything

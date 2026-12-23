@@ -11,7 +11,8 @@ const SPAN: usize = (1 << 32) + 0x1000;
 /// views at once, tests make many.
 const SLOTS: usize = 64;
 
-static VIEWS: [AtomicUsize; SLOTS] = [const { AtomicUsize::new(0) }; SLOTS];
+static VIEWS: [AtomicUsize; SLOTS] = [const { AtomicUsize::new(NONE) }; SLOTS];
+const NONE: usize = usize::MAX;
 /// how many unmapped pages the code touched.
 pub static FAULTS: AtomicUsize = AtomicUsize::new(0);
 /// the first of those pages, at the guest's address.
@@ -27,8 +28,17 @@ pub struct View {
 
 impl View {
     /// a view with nothing mapped, none when the host cannot have one.
-    pub fn new() -> Option<View> {
+    pub fn new(low: bool) -> Option<View> {
         install();
+        let base = if low && recomp_abi::low::reserve() { std::ptr::null_mut() } else { View::anywhere()? };
+        let Some(slot) = VIEWS.iter().position(|view| view.compare_exchange(NONE, base as usize, Ordering::AcqRel, Ordering::Acquire).is_ok()) else {
+            View::free(base);
+            return None;
+        };
+        Some(View { base, slot })
+    }
+
+    fn anywhere() -> Option<*mut u8> {
         // SAFETY: a reservation of address space only, checked
         let base = unsafe {
             libc::mmap(
@@ -40,63 +50,58 @@ impl View {
                 0,
             )
         };
-        if base == libc::MAP_FAILED {
-            return None;
-        }
-        let base = base as *mut u8;
-        let Some(slot) = VIEWS.iter().position(|view| view.compare_exchange(0, base as usize, Ordering::AcqRel, Ordering::Acquire).is_ok()) else {
-            // SAFETY: the reservation just made
-            unsafe { libc::munmap(base as *mut libc::c_void, SPAN) };
-            return None;
-        };
-        Some(View { base, slot })
+        (base != libc::MAP_FAILED).then_some(base as *mut u8)
+    }
+
+    fn free(base: *mut u8) {
+        let (from, to) = if base.is_null() { (recomp_abi::low::FROM, recomp_abi::low::END) } else { (0, SPAN) };
+        // SAFETY: the reservation View::new made
+        unsafe { libc::munmap(base.wrapping_add(from) as *mut libc::c_void, to - from) };
     }
 
     pub fn base(&self) -> *mut u8 {
         self.base
     }
 
+    fn out_of_reach(&self, vaddr: u32) -> bool {
+        self.base.is_null() && (vaddr as usize) < recomp_abi::low::FROM
+    }
+
     /// size bytes of the shared file from offset at vaddr.
     pub fn map(&self, vaddr: u32, size: u32, fd: i32, offset: u64) -> bool {
-        if vaddr as usize + size as usize > SPAN {
+        if vaddr as usize + size as usize > SPAN || self.out_of_reach(vaddr) {
             return false;
         }
-        // SAFETY: inside the reservation, which only this view uses
-        let mapped = unsafe {
-            libc::mmap(
-                self.base.add(vaddr as usize) as *mut libc::c_void,
-                size as usize,
-                libc::PROT_READ | libc::PROT_WRITE,
-                libc::MAP_SHARED | libc::MAP_FIXED,
-                fd,
-                offset as libc::off_t,
-            )
-        };
-        mapped != libc::MAP_FAILED
+        self.places(vaddr).all(|place| {
+            // SAFETY: inside the reservation, which only this view uses
+            let mapped = unsafe { libc::mmap(place, size as usize, libc::PROT_READ | libc::PROT_WRITE, libc::MAP_SHARED | libc::MAP_FIXED, fd, offset as libc::off_t) };
+            mapped != libc::MAP_FAILED
+        })
+    }
+
+    fn places(&self, vaddr: u32) -> impl Iterator<Item = *mut libc::c_void> {
+        let base = self.base.wrapping_add(vaddr as usize);
+        let again = base.wrapping_add(recomp_abi::low::TO);
+        std::iter::once(base).chain(self.base.is_null().then_some(again)).map(|place| place as *mut libc::c_void)
     }
 
     /// leaves size bytes at vaddr unmapped again.
     pub fn unmap(&self, vaddr: u32, size: u32) {
         let size = (size as usize).min(SPAN - vaddr as usize);
-        // SAFETY: as in map
-        unsafe {
-            libc::mmap(
-                self.base.add(vaddr as usize) as *mut libc::c_void,
-                size,
-                libc::PROT_NONE,
-                libc::MAP_PRIVATE | libc::MAP_ANONYMOUS | libc::MAP_FIXED | libc::MAP_NORESERVE,
-                -1,
-                0,
-            );
+        if self.out_of_reach(vaddr) {
+            return;
+        }
+        for place in self.places(vaddr) {
+            // SAFETY: as in map
+            unsafe { libc::mmap(place, size, libc::PROT_NONE, libc::MAP_PRIVATE | libc::MAP_ANONYMOUS | libc::MAP_FIXED | libc::MAP_NORESERVE, -1, 0) };
         }
     }
 }
 
 impl Drop for View {
     fn drop(&mut self) {
-        VIEWS[self.slot].store(0, Ordering::Release);
-        // SAFETY: the reservation View::new made
-        unsafe { libc::munmap(self.base as *mut libc::c_void, SPAN) };
+        VIEWS[self.slot].store(NONE, Ordering::Release);
+        View::free(self.base);
     }
 }
 
@@ -124,7 +129,14 @@ extern "C" fn on_fault(signal: libc::c_int, info: *mut libc::siginfo_t, context:
         let address = (*info).si_addr() as usize;
         for view in &VIEWS {
             let base = view.load(Ordering::Acquire);
-            if base != 0 && (base..base + SPAN).contains(&address) {
+            if base == NONE {
+                continue;
+            }
+            if base == 0 && recomp_abi::low::helped(address, context) {
+                return;
+            }
+            let from = if base == 0 { recomp_abi::low::FROM } else { base };
+            if (from..base + SPAN).contains(&address) {
                 let page = address & !0xFFF;
                 if libc::mprotect(page as *mut libc::c_void, 0x1000, libc::PROT_READ | libc::PROT_WRITE) != 0 {
                     const NO_ROOM: &[u8] = b"no memory for a page of the title's that nothing is mapped at\n";
@@ -159,6 +171,12 @@ extern "C" fn on_fault(signal: libc::c_int, info: *mut libc::siginfo_t, context:
 }
 
 #[cfg(test)]
+pub(crate) fn low_for_a_test() -> std::sync::MutexGuard<'static, ()> {
+    static ONE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    ONE.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -166,16 +184,23 @@ mod tests {
     /// written down by its guest address
     #[test]
     fn an_unmapped_page_reads_zeros_and_is_written_down() {
-        let Some(view) = View::new() else { return };
+        let Some(view) = View::new(false) else { return };
         // SAFETY: inside the view, the handler maps the page
-        assert_eq!(unsafe { view.base().add(0x0EAB_CDEF).read_volatile() }, 0);
+        assert_eq!(unsafe { view.base().wrapping_add(0x0EAB_CDEF).read_volatile() }, 0);
         let count = FAULTS.load(Ordering::Relaxed).min(FAULTED.len());
         assert!(FAULTED[..count].iter().any(|page| page.load(Ordering::Relaxed) == 0x0EAB_C000));
     }
 
     #[test]
+    fn the_first_page_reads_zeros_for_other_code() {
+        let memory = crate::memory::Memory::new(false, 64 << 20);
+        let Some(base) = memory.fastmem() else { return };
+        assert_eq!(unsafe { base.wrapping_add(8).read_volatile() }, 0);
+    }
+
+    #[test]
     fn a_page_mapped_since_the_fault_stays() {
-        let Some(view) = View::new() else { return };
+        let Some(view) = View::new(false) else { return };
         let at = view.base().wrapping_add(0x0800_0000);
         unsafe {
             libc::mmap(at.cast(), 0x1000, libc::PROT_READ | libc::PROT_WRITE, libc::MAP_PRIVATE | libc::MAP_ANONYMOUS | libc::MAP_FIXED, -1, 0);
@@ -187,13 +212,23 @@ mod tests {
         }
     }
 
+    #[test]
+    fn exclusives_stay_off_the_ends_of_a_low_view() {
+        let _low = low_for_a_test();
+        let memory = crate::memory::Memory::with_view(false, 64 << 20, true);
+        let Some(base) = memory.fastmem() else { return };
+        let reached = |addr: u32| memory.atomic_place(addr, 4).is_some();
+        assert_eq!([0, 0xFFFC, 0x1_0000, 0x0800_0000, 0xFFFE_FFFC, 0xFFFF_0000].map(reached), [!base.is_null(), !base.is_null(), true, true, true, !base.is_null()]);
+        assert!(memory.atomic_place(0x0800_0002, 4).is_none());
+    }
+
     /// a title's addresses near the end of its own don't reach the host's
     #[test]
     fn nothing_past_the_view_is_mapped() {
-        let Some(view) = View::new() else { return };
+        let Some(view) = View::new(false) else { return };
         assert!(!view.map(0xFFFF_F000, 0x10_0000, -1, 0));
         // SAFETY: a page of its own, at a place asked for right after the view
-        let after = unsafe { view.base().add(SPAN) };
+        let after = view.base().wrapping_add(SPAN);
         let page = unsafe { libc::mmap(after.cast(), 0x1000, libc::PROT_READ | libc::PROT_WRITE, libc::MAP_PRIVATE | libc::MAP_ANONYMOUS | libc::MAP_FIXED_NOREPLACE, -1, 0) };
         if page == after.cast() {
             unsafe { after.write_volatile(1) };
