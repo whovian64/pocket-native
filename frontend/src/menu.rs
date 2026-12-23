@@ -1867,7 +1867,7 @@ impl Menu {
             };
             let selected = index == self.cursor;
             if selected {
-                canvas.fill([x0 + 8.0, y - 2.0, x1 - 8.0, y + 17.0], rgba(HIGHLIGHT, 255));
+                canvas.fill([x0 + 8.0, y + 2.0, x1 - 8.0, y + 2.0 + ROW], rgba(HIGHLIGHT, 255));
             }
             let (name, value, dim) = self.row(field, settings, game, profile);
             // a cheat's name, the file's, cut short to stay clear of its value
@@ -1908,7 +1908,7 @@ impl Menu {
                         let bars = WIRELESS.lock().unwrap_or_else(PoisonError::into_inner).found.get(index).map_or(0, |player| player.bars);
                         for bar in 0..3u8 {
                             let (left, tall) = (x1 - 34.0 + f32::from(bar) * 6.0, 6.0 + f32::from(bar) * 4.0);
-                            canvas.fill([left, y + 14.0 - tall, left + 4.0, y + 14.0], rgba(if bar < bars { color } else { DIM }, 255));
+                            canvas.fill([left, y + 17.0 - tall, left + 4.0, y + 17.0], rgba(if bar < bars { color } else { DIM }, 255));
                         }
                         x1 - 42.0
                     }
