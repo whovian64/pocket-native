@@ -146,7 +146,7 @@ const SHORT_KIB: usize = 512 * 1024;
 
 /// the memory there is room for in, where Linux says.
 #[cfg(not(windows))]
-fn available_kib() -> Option<usize> {
+pub fn available_kib() -> Option<usize> {
     std::fs::read_to_string("/proc/meminfo")
         .ok()
         .and_then(|info| info.lines().find_map(|line| line.strip_prefix("MemAvailable:"))?.split_whitespace().next()?.parse().ok())
@@ -156,7 +156,7 @@ fn available_kib() -> Option<usize> {
 /// without it every core got a compiler, more memory than a PC has on a
 /// big game.
 #[cfg(windows)]
-fn available_kib() -> Option<usize> {
+pub fn available_kib() -> Option<usize> {
     #[repr(C)]
     struct MemoryStatus {
         length: u32,

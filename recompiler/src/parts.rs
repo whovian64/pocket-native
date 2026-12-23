@@ -29,10 +29,61 @@ fn more(hash: u64, bytes: &[u8]) -> u64 {
     bytes.iter().fold(hash, |hash, &byte| (hash ^ u64::from(byte)).wrapping_mul(0x0000_0100_0000_01B3))
 }
 
+/// what goes through it hashed as hash does.
+struct Hashed<T> {
+    inner: T,
+    hash: u64,
+}
+
+impl<T> Hashed<T> {
+    fn new(inner: T) -> Hashed<T> {
+        Hashed { inner, hash: hash(b"") }
+    }
+}
+
+impl<T: Read> Read for Hashed<T> {
+    fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
+        let read = self.inner.read(buffer)?;
+        self.hash = more(self.hash, &buffer[..read]);
+        Ok(read)
+    }
+}
+
+impl<T: Write> Write for Hashed<T> {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        let written = self.inner.write(bytes)?;
+        self.hash = more(self.hash, &bytes[..written]);
+        Ok(written)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.inner.flush()
+    }
+}
+
+/// a file's hash, a piece at a time: a library is up to 250 MB.
+pub fn hash_file(path: &Path) -> std::io::Result<u64> {
+    let mut file = Hashed::new(std::fs::File::open(path)?);
+    std::io::copy(&mut std::io::BufReader::with_capacity(1 << 20, &mut file), &mut std::io::sink())?;
+    Ok(file.hash)
+}
+
+/// the packs in folder no list names gone: a build cut short left them.
+pub fn tidy(folder: &Path, packs: &[(String, u64)]) {
+    for entry in std::fs::read_dir(folder).into_iter().flatten().flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if name.ends_with(".pack") && !packs.iter().any(|(pack, _)| *pack == name) {
+            let _ = std::fs::remove_file(entry.path());
+        }
+    }
+}
+
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Parts {
-    /// the packs of objects, in the order they came.
-    pub packs: Vec<String>,
+    /// the packs of objects, in the order they came, each with its hash: a
+    /// build or a copy to the card cut short leaves a list with packs that
+    /// aren't its own.
+    pub packs: Vec<(String, u64)>,
     /// each generated function and what it was made from.
     pub functions: HashMap<String, u64>,
     /// each file compiled whole, the overrides and the tables.
@@ -44,7 +95,7 @@ pub struct Parts {
 impl Parts {
     fn text(&self) -> String {
         let mut text = format!("{FORMAT}\nlibrary {:016x}\n", self.library);
-        self.packs.iter().for_each(|pack| text += &format!("pack {pack}\n"));
+        self.packs.iter().for_each(|(pack, hash)| text += &format!("pack {pack} {hash:016x}\n"));
         self.files.iter().for_each(|(name, hash)| text += &format!("file {name} {hash:016x}\n"));
         let functions: BTreeMap<&String, &u64> = self.functions.iter().collect();
         functions.iter().for_each(|(name, hash)| text += &format!("code {name} {hash:016x}\n"));
@@ -61,7 +112,7 @@ impl Parts {
         for line in lines {
             match line.split(' ').collect::<Vec<_>>()[..] {
                 ["library", hash] => parts.library = number(hash)?,
-                ["pack", name] => parts.packs.push(name.to_owned()),
+                ["pack", name, hash] => parts.packs.push((name.to_owned(), number(hash)?)),
                 ["file", name, hash] => drop(parts.files.insert(name.to_owned(), number(hash)?)),
                 ["code", name, hash] => drop(parts.functions.insert(name.to_owned(), number(hash)?)),
                 _ => return None,
@@ -75,7 +126,7 @@ impl Parts {
         let packed = std::fs::read(folder.join(LIST)).ok()?;
         let text = miniz_oxide::inflate::decompress_to_vec_zlib(&packed).ok()?;
         let parts = Parts::read(std::str::from_utf8(&text).ok()?)?;
-        (!parts.packs.is_empty() && parts.packs.iter().all(|pack| folder.join(pack).is_file())).then_some(parts)
+        (!parts.packs.is_empty() && parts.packs.iter().all(|(pack, _)| folder.join(pack).is_file())).then_some(parts)
     }
 
     /// the list in folder, which its packs are in already, and what an
@@ -85,12 +136,7 @@ impl Parts {
         let (list, made) = (folder.join(LIST), folder.join("list.new"));
         std::fs::write(&made, miniz_oxide::deflate::compress_to_vec_zlib(self.text().as_bytes(), 6)).map_err(|e| at(&made, e))?;
         crate::swap::put(&made, &list)?;
-        for entry in std::fs::read_dir(folder).into_iter().flatten().flatten() {
-            let name = entry.file_name().to_string_lossy().into_owned();
-            if name.ends_with(".pack") && !self.packs.contains(&name) {
-                let _ = std::fs::remove_file(entry.path());
-            }
-        }
+        tidy(folder, &self.packs);
         Ok(())
     }
 
@@ -102,21 +148,18 @@ impl Parts {
     pub fn write_made(&self, dir: &Path) -> Result<(), String> {
         std::fs::write(dir.join(MADE), self.text()).map_err(|e| format!("{}, {e}", dir.join(MADE).display()))
     }
-
-    /// the name the next pack goes by.
-    pub fn next_pack(&self) -> String {
-        let next = self.packs.iter().filter_map(|pack| pack.strip_suffix(".pack")?.parse::<u32>().ok()).max().map_or(0, |last| last + 1);
-        format!("{next:03}.pack")
-    }
 }
 
-/// the objects of sources in dir as one pack, each deflated on its own.
-pub fn pack(dir: &Path, sources: &[String], to: &Path) -> Result<(), String> {
+/// the objects of sources in dir as one more pack in folder, each deflated
+/// on its own, never over one there, which the list there may go by.
+pub fn pack(dir: &Path, sources: &[String], folder: &Path) -> Result<(String, u64), String> {
+    let there = std::fs::read_dir(folder).into_iter().flatten().flatten();
+    let next = there.filter_map(|entry| entry.file_name().to_str()?.strip_suffix(".pack")?.parse::<u32>().ok()).max().map_or(0, |last| last + 1);
+    let name = format!("{next:03}.pack");
+    let to = &folder.join(&name);
     let at = |error: std::io::Error| format!("{}, {error}", to.display());
-    if let Some(folder) = to.parent() {
-        std::fs::create_dir_all(folder).map_err(at)?;
-    }
-    let mut out = std::io::BufWriter::new(std::fs::File::create(to).map_err(at)?);
+    std::fs::create_dir_all(folder).map_err(at)?;
+    let mut out = Hashed::new(std::io::BufWriter::new(std::fs::File::create(to).map_err(at)?));
     for source in sources {
         let object = dir.join(source).with_extension("o");
         let bytes = std::fs::read(&object).map_err(|e| format!("{}, {e}", object.display()))?;
@@ -126,38 +169,38 @@ pub fn pack(dir: &Path, sources: &[String], to: &Path) -> Result<(), String> {
         out.write_all(&(packed.len() as u64).to_le_bytes()).map_err(at)?;
         out.write_all(&packed).map_err(at)?;
     }
-    out.into_inner().map_err(|e| at(e.into_error()))?.sync_all().map_err(at)
+    let hash = out.hash;
+    out.inner.into_inner().map_err(|e| at(e.into_error()))?.sync_all().map_err(at)?;
+    Ok((name, hash))
 }
 
 /// a pack's objects written into dir, but those of the sources in without,
-/// which its files compiled whole join, and where each went.
-fn unpack(pack: &Path, dir: &Path, without: &mut BTreeSet<String>) -> Result<Vec<PathBuf>, String> {
-    let at = |error: std::io::Error| format!("{}, {error}", pack.display());
+/// which its files compiled whole join, and where each went. one that isn't
+/// all there or not the one with that hash is damaged.
+fn unpack(pack: &Path, hash: u64, dir: &Path, without: &mut BTreeSet<String>) -> Result<Vec<PathBuf>, String> {
     let damaged = || format!("{} {DAMAGED}", pack.display());
-    let mut from = std::io::BufReader::new(std::fs::File::open(pack).map_err(at)?);
+    let mut from = Hashed::new(std::io::BufReader::new(std::fs::File::open(pack).map_err(|e| format!("{}, {e}", pack.display()))?));
     let mut objects = Vec::new();
     loop {
         let mut word = [0u8; 4];
         match from.read_exact(&mut word) {
             Ok(()) => {}
-            Err(error) if error.kind() == std::io::ErrorKind::UnexpectedEof => return Ok(objects),
-            Err(error) => return Err(at(error)),
+            Err(error) if error.kind() == std::io::ErrorKind::UnexpectedEof && from.hash == hash => return Ok(objects),
+            Err(_) => return Err(damaged()),
         }
         let mut name = vec![0u8; (u32::from_le_bytes(word) as usize).min(4096)];
         from.read_exact(&mut name).map_err(|_| damaged())?;
         let source = String::from_utf8(name).map_err(|_| damaged())?;
         let mut size = [0u8; 8];
         from.read_exact(&mut size).map_err(|_| damaged())?;
-        let size = u64::from_le_bytes(size);
+        let mut packed = Vec::new();
+        from.by_ref().take(u64::from_le_bytes(size)).read_to_end(&mut packed).map_err(|_| damaged())?;
         if without.contains(&source) {
-            std::io::copy(&mut from.by_ref().take(size), &mut std::io::sink()).map_err(at)?;
             continue;
         }
         if whole(&source) {
             without.insert(source.clone());
         }
-        let mut packed = Vec::new();
-        from.by_ref().take(size).read_to_end(&mut packed).map_err(at)?;
         let object = miniz_oxide::inflate::decompress_to_vec_zlib(&packed).map_err(|_| damaged())?;
         // one folder for all, the name in it the source's, its folders too
         let to = dir.join(format!("{:04}-{}.o", objects.len(), source.replace(['/', '\\'], "-")));
@@ -175,10 +218,10 @@ pub fn objects(folder: &Path, parts: &Parts, now: &Parts, fresh: &[String], dir:
     let gone = SINGLE.iter().filter(|table| !now.files.contains_key(**table)).map(|table| (*table).to_owned());
     let mut without: BTreeSet<String> = fresh.iter().filter(|source| whole(source)).cloned().chain(gone).collect();
     let mut objects = Vec::new();
-    for pack in parts.packs.iter().rev() {
+    for (pack, hash) in parts.packs.iter().rev() {
         let into = dir.join(pack.trim_end_matches(".pack"));
         std::fs::create_dir_all(&into).map_err(|e| format!("{}, {e}", into.display()))?;
-        objects.extend(unpack(&folder.join(pack), &into, &mut without)?);
+        objects.extend(unpack(&folder.join(pack), *hash, &into, &mut without)?);
     }
     Ok(objects)
 }
@@ -360,11 +403,13 @@ mod tests {
     /// go unseen: only the types and the include go for everything.
     #[test]
     fn the_real_header_comes_apart() {
-        let header = Header::new(crate::abi::HEADER);
+        let header = Header::new(&format!("{}\n{}", crate::abi::HEADER, crate::codegen::around()));
         for name in ["mem_read8", "mem_write32", "swap8", "strex8", "strex64", "media_lane", "media_parallel", "RECOMP_FLAGS_DECL", "recomp_shared", "CALL", "RETURNED_T", "RECOMP_APART", "C_LE", "F_Z"] {
             assert!(header.items.contains_key(name), "{name}");
         }
         assert!(header.items["strex8"].1.contains("RECOMP_STREX") && header.items["RECOMP_STREX"].1.contains("recomp_shared") && header.items["swap8"].1.contains("RECOMP_ATOMIC"));
+        // what each file of functions begins with is part of it too
+        assert!(header.items["RECOMP_VIEW"].1.contains("view") && header.seeds.contains("RECOMP_APART"));
         assert!(!header.seeds.contains("strex8") && !header.seeds.contains("mem_read8"), "{:?}", header.seeds);
     }
 
@@ -379,18 +424,18 @@ mod tests {
         }
         let names = |list: &[&str]| list.iter().map(|name| (*name).to_owned()).collect::<Vec<String>>();
         assert_eq!(Parts::load(&kept), None);
-        let mut parts = Parts { packs: vec!["000.pack".into()], functions: [("f_1".to_owned(), 1), ("a_2".to_owned(), 2)].into(), files: [("entries.c".to_owned(), 3)].into(), library: 4 };
-        pack(&made, &names(&["code000.c", "entries.c", "hand/x.c"]), &kept.join("000.pack")).unwrap();
+        let mut parts = Parts { packs: Vec::new(), functions: [("f_1".to_owned(), 1), ("a_2".to_owned(), 2)].into(), files: [("entries.c".to_owned(), 3)].into(), library: 4 };
+        parts.packs.push(pack(&made, &names(&["code000.c", "entries.c", "hand/x.c"]), &kept).unwrap());
+        assert_eq!(parts.packs[0], ("000.pack".to_owned(), hash_file(&kept.join("000.pack")).unwrap()));
         parts.save(&kept).unwrap();
         assert_eq!(Parts::load(&kept).as_ref(), Some(&parts));
-        assert_eq!(parts.next_pack(), "001.pack");
 
         std::fs::write(made.join("code000.o"), "new code").unwrap();
         std::fs::write(made.join("hand/x.o"), "new hand").unwrap();
-        pack(&made, &names(&["code000.c", "hand/x.c"]), &kept.join("001.pack")).unwrap();
+        parts.packs.push(pack(&made, &names(&["code000.c", "hand/x.c"]), &kept).unwrap());
+        assert_eq!(parts.packs[1].0, "001.pack");
         // one no list names goes with the next save, one it names stays
         std::fs::write(kept.join("007.pack"), "left").unwrap();
-        parts.packs.push("001.pack".into());
         parts.save(&kept).unwrap();
         assert!(!kept.join("007.pack").exists() && kept.join("000.pack").exists());
         let read = |now: &Parts, fresh: &[&str]| objects(&kept, &parts, now, &names(fresh), &dir.join("link")).unwrap().iter().map(|object| std::fs::read_to_string(object).unwrap()).collect::<Vec<_>>();
@@ -400,10 +445,17 @@ mod tests {
         // a table the library no longer has
         assert_eq!(read(&Parts::default(), &["hand/x.c"]), ["new code", "old code"]);
 
-        // one cut short is told from a full card
-        let pack = kept.join("001.pack");
-        std::fs::write(&pack, &std::fs::read(&pack).unwrap()[..20]).unwrap();
-        assert!(objects(&kept, &parts, &parts, &[], &dir.join("link")).unwrap_err().ends_with(DAMAGED));
+        // one cut short, between two objects too, and another build's under
+        // its name are told from a full card
+        let file = kept.join("001.pack");
+        let (whole, other) = (std::fs::read(&file).unwrap(), std::fs::read(kept.join("000.pack")).unwrap());
+        let first = 4 + 9 + 8 + u64::from_le_bytes(whole[13..21].try_into().unwrap()) as usize;
+        for bytes in [&whole[..20], &whole[..first], &[], &other] {
+            std::fs::write(&file, bytes).unwrap();
+            assert!(objects(&kept, &parts, &parts, &[], &dir.join("link")).unwrap_err().ends_with(DAMAGED), "{}", bytes.len());
+        }
+        std::fs::write(&file, &whole).unwrap();
+        assert!(objects(&kept, &parts, &parts, &[], &dir.join("link")).is_ok());
 
         // a pack that is gone leaves no parts to go by
         std::fs::remove_file(kept.join("001.pack")).unwrap();

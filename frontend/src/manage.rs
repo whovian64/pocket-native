@@ -64,6 +64,7 @@ fn reason(error: &str) -> &'static str {
         _ if any(&["no ROM"]) => "ROM missing",
         _ if any(&["on a PC"]) => "Too big, update on a PC",
         _ if any(&["signal: 9", "os error 12", "out of memory"]) => "Not enough memory",
+        _ if any(&["still running"]) => "Already updating",
         _ => "Update failed",
     }
 }
@@ -111,11 +112,21 @@ impl Build {
                 Err(TryRecvError::Disconnected) => break,
             }
         }
+        // killed for memory it leaves its compilers, which the next game's
+        // would run beside
+        self.end();
         Some(match self.child.wait() {
             Ok(status) if status.success() => Ok(()),
             Ok(status) => Err(self.progress.error.take().unwrap_or_else(|| status.signal().map_or("it ended".to_owned(), |signal| format!("signal: {signal}")))),
             Err(error) => Err(error.to_string()),
         })
+    }
+
+    /// ends it, when it hasn't, with its compilers.
+    fn end(&self) {
+        // SAFETY: a signal to the group this started, its leader not waited
+        // for yet
+        unsafe { libc::kill(-(self.child.id() as i32), libc::SIGKILL) };
     }
 
     fn remaining(&self) -> Option<Duration> {
@@ -130,9 +141,7 @@ impl Drop for Build {
     /// the next time.
     fn drop(&mut self) {
         if matches!(self.child.try_wait(), Ok(None)) {
-            // SAFETY: a signal to the group this started, its leader not
-            // waited for yet
-            unsafe { libc::kill(-(self.child.id() as i32), libc::SIGKILL) };
+            self.end();
             let _ = self.child.wait();
         }
     }
@@ -535,6 +544,7 @@ mod tests {
         assert_eq!(reason("no ROM at roms/0004000000AA0100.3ds"), "ROM missing");
         assert_eq!(reason("clang, signal: 9 (SIGKILL)"), "Not enough memory");
         assert_eq!(reason("a function too big to compile here, update on a PC"), "Too big, update on a PC");
+        assert_eq!(reason("another update is still running"), "Already updating");
         assert_eq!(reason("something else"), "Update failed");
     }
 
@@ -564,15 +574,24 @@ mod tests {
         tool("sleep 100 & echo $! > pid; echo 'compiled 1 of 3'; wait");
         [DOWN, A, A].iter().for_each(|&key| assert!(manage.input(key)));
         until(&mut manage, 20, |manage| manage.build.as_ref().is_some_and(|build| build.progress.done == 1));
-        let pid = std::fs::read_to_string(tools.join("pid")).unwrap();
+        let ended = || {
+            let (pid, started) = (std::fs::read_to_string(tools.join("pid")).unwrap(), Instant::now());
+            while std::fs::read_to_string(format!("/proc/{}/stat", pid.trim())).is_ok_and(|stat| !stat.contains(") Z ")) {
+                assert!(started.elapsed() < Duration::from_secs(5), "its compiler runs on");
+            }
+        };
         manage.input(DOWN);
         assert!(manage.build.is_some(), "only B stops it");
         manage.input(B);
         assert!(manage.build.is_none() && manage.page == Page::List && manage.outdated() == 2);
-        let started = Instant::now();
-        while std::fs::read_to_string(format!("/proc/{}/stat", pid.trim())).is_ok_and(|stat| !stat.contains(") Z ")) {
-            assert!(started.elapsed() < Duration::from_secs(5), "its compiler runs on");
-        }
+        ended();
+
+        // the kernel took it for its memory and left its compiler
+        tool("sleep 100 >/dev/null 2>&1 & echo $! > pid; echo 'compiled 1 of 3'; kill -9 $$");
+        [A, A].iter().for_each(|&key| assert!(manage.input(key)));
+        until(&mut manage, 20, |manage| manage.build.is_none());
+        assert_eq!(manage.failed.values().map(String::as_str).collect::<Vec<_>>(), ["Not enough memory"]);
+        ended();
 
         let done = format!("printf '%s' '{}' > \"$2/games/$3/built.txt\"; echo '== done'", env!("CARGO_PKG_VERSION"));
         tool(&done);

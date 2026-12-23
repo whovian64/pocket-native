@@ -140,7 +140,7 @@ pub fn generate_since(
         .map(|(i, ((name, program), analysis))| codegen::Unit { module: (i > 0).then_some(name.as_str()), program, analysis })
         .collect();
     let flags = compile::flags();
-    let (header, assembly) = (parts::Header::new(&format!("{flags};\n{}", abi::HEADER)), parts::hash(format!("{flags}{}", codegen::a64::around()).as_bytes()));
+    let (header, assembly) = (parts::Header::new(&format!("{flags};\n{}\n{}", abi::HEADER, codegen::around())), parts::hash(format!("{flags}{}", codegen::a64::around()).as_bytes()));
     let mut made = Parts::default();
     // assembling takes a twentieth of the time a byte that compiling does
     let (mut functions, mut cost, mut whole_cost, mut branches) = (0, 0, 0, 0);

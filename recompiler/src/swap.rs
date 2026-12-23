@@ -4,6 +4,8 @@
 
 use std::path::{Path, PathBuf};
 
+use crate::parts::hash_file;
+
 fn beside(path: &Path, ending: &str) -> PathBuf {
     let mut name = path.file_name().unwrap_or_default().to_owned();
     name.push(ending);
@@ -59,10 +61,10 @@ pub fn put(made: &Path, path: &Path) -> Result<(), String> {
 }
 
 /// a file as the card has it, read again once written out: one that isn't
-/// what was written never takes another's place.
-pub fn checked(path: &Path) -> Result<Vec<u8>, String> {
+/// what was written never takes another's place. gives its hash.
+pub fn checked(path: &Path) -> Result<u64, String> {
     let at = |error: std::io::Error| format!("{}, {error}", path.display());
-    let written = std::fs::read(path).map_err(at)?;
+    let written = hash_file(path).map_err(at)?;
     let file = std::fs::File::open(path).map_err(at)?;
     file.sync_all().map_err(at)?;
     #[cfg(target_os = "linux")]
@@ -74,7 +76,7 @@ pub fn checked(path: &Path) -> Result<Vec<u8>, String> {
         // SAFETY: a plain call on an open file, POSIX_FADV_DONTNEED
         unsafe { posix_fadvise(file.as_raw_fd(), 0, 0, 4) };
     }
-    if std::fs::read(path).map_err(at)? != written {
+    if hash_file(path).map_err(at)? != written {
         return Err(format!("{} didn't come back from the card as it was written", path.display()));
     }
     Ok(written)

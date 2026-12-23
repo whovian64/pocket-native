@@ -15,9 +15,34 @@ use crate::{compile, kit, swap};
 /// the share of a whole build from which all of it is built anew: what the
 /// new functions take the place of stays in the library, unused.
 const MOST: f64 = 0.7;
-/// the branches of a function too big for a handheld's compiler: 2,060 took
-/// clang 362 MB and 7,505 took it 3.4 GB and two minutes of a fast PC.
+/// the branches of a function too big for a handheld's compiler: 7,505 took
+/// clang 3.4 GB and two minutes of a fast PC.
 const BRANCHES: usize = 3000;
+
+/// the most branches a function may have for the memory there is, which
+/// goes by their square: 2,060 took 362 MB.
+fn most_branches(available_kib: Option<usize>) -> usize {
+    available_kib.map_or(BRANCHES, |kib| BRANCHES.min((2060.0 * (kib as f64 * 0.8 / (362.0 * 1024.0)).sqrt()) as usize))
+}
+
+/// held while a game builds, by the program however it ends: another one
+/// would work in the same folder.
+#[cfg(unix)]
+fn alone(root: &Path) -> Result<std::fs::File, String> {
+    use std::os::fd::AsRawFd;
+    unsafe extern "C" {
+        fn flock(fd: i32, operation: i32) -> i32;
+    }
+    let folder = std::fs::File::open(root).map_err(|e| format!("{}, {e}", root.display()))?;
+    // SAFETY: a plain call on an open file, LOCK_EX | LOCK_NB
+    let taken = unsafe { flock(folder.as_raw_fd(), 2 | 4) } != 0 && std::io::Error::last_os_error().kind() == std::io::ErrorKind::WouldBlock;
+    if taken { Err("another update is still running".to_owned()) } else { Ok(folder) }
+}
+
+#[cfg(not(unix))]
+fn alone(_: &Path) -> Result<(), String> {
+    Ok(())
+}
 
 /// what a build cut short left in a game's folder put right.
 pub fn recover(game: &Path) -> Result<(), String> {
@@ -29,6 +54,18 @@ pub fn recover(game: &Path) -> Result<(), String> {
 
 /// builds the game id with this version, its titles in titles.
 pub fn update(folders: &Folders, id: &str, titles: &Path, events: &(dyn Fn(Event) + Sync)) -> Result<(), String> {
+    let _alone = alone(folders.root())?;
+    if !built(folders, id, titles, events)? {
+        // its parts are no use, and without their list all of it is built
+        let list = folders.game(id).join("parts").join(parts::LIST);
+        std::fs::remove_file(&list).map_err(|e| format!("{}, {e}", list.display()))?;
+        built(folders, id, titles, events)?;
+    }
+    Ok(())
+}
+
+/// false when the parts there are don't make the game.
+fn built(folders: &Folders, id: &str, titles: &Path, events: &(dyn Fn(Event) + Sync)) -> Result<bool, String> {
     let say = |text: String| events(Event::Note(text));
     let (game, rom, work) = (folders.game(id), folders.rom(id), folders.root().join(WORK));
     let library = game.join("title.so");
@@ -53,16 +90,18 @@ pub fn update(folders: &Folders, id: &str, titles: &Path, events: &(dyn Fn(Event
     let its_update = Some(rom.with_extension("update.3ds")).filter(|update| update.is_file());
     let generate = |since: Option<&Parts>| build::generate_since(&rom, |_| dir.clone(), None, Some(folders), Some(titles), its_update.as_deref(), since, events);
     let mut before = Parts::load(&kept);
+    parts::tidy(&kept, before.as_ref().map_or(&[], |before| &before.packs));
     let mut made = generate(before.as_ref())?;
     if before.is_some() && made.changed.1 > MOST {
         before = None;
         made = generate(None)?;
     }
-    if made.branches > BRANCHES {
+    drop(made.title);
+    if made.branches > most_branches(compile::available_kib()) {
         let _ = std::fs::remove_dir_all(&work);
         return Err("a function too big to compile here, update on a PC".to_owned());
     }
-    let whole = std::fs::read(&library).is_ok_and(|bytes| before.as_ref().is_some_and(|before| before.library == parts::hash(&bytes)));
+    let whole = before.as_ref().is_some_and(|before| parts::hash_file(&library).is_ok_and(|hash| hash == before.library));
     if whole && made.sources.is_empty() && before.as_ref().is_some_and(|before| before.files.len() == made.parts.files.len()) {
         say("the game's code is the same".to_owned());
     } else {
@@ -78,29 +117,31 @@ pub fn update(folders: &Folders, id: &str, titles: &Path, events: &(dyn Fn(Event
         if let Some(before) = &before {
             match parts::objects(&kept, before, &parts, &made.sources, &link) {
                 Ok(kept) => objects.extend(kept),
-                // without its list all of the game is built, once
                 Err(error) if error.ends_with(parts::DAMAGED) => {
                     say(error);
-                    std::fs::remove_file(kept.join(parts::LIST)).map_err(|e| format!("{}, {e}", kept.display()))?;
-                    return update(folders, id, titles, events);
+                    return Ok(false);
                 }
                 Err(error) => return Err(error),
             }
             parts.packs = before.packs.clone();
         }
         let linked = work.join("title.so");
-        compile::shared_over(&objects, &linked)?;
+        match compile::shared_over(&objects, &linked) {
+            Err(error) if before.is_some() && error.contains("undefined symbol") => {
+                say(error);
+                return Ok(false);
+            }
+            linked => linked?,
+        }
         let _ = std::fs::remove_dir_all(&link);
-        parts.library = parts::hash(&swap::checked(&linked)?);
+        parts.library = swap::checked(&linked)?;
         // the library first: with the list from before it, the next update
         // makes the same again, where a list alone would pass the old one
         // for the new
         std::fs::create_dir_all(&game).map_err(|e| format!("{}, {e}", game.display()))?;
         swap::put(&linked, &library)?;
         if !made.sources.is_empty() {
-            let pack = parts.next_pack();
-            parts::pack(&dir, &made.sources, &kept.join(&pack))?;
-            parts.packs.push(pack);
+            parts.packs.push(parts::pack(&dir, &made.sources, &kept)?);
         }
         parts.save(&kept)?;
         events(Event::Built { library: library.clone(), took: std::time::Duration::ZERO });
@@ -117,7 +158,7 @@ pub fn update(folders: &Folders, id: &str, titles: &Path, events: &(dyn Fn(Event
     swap::put(&stamp, &game.join(kit::BUILT))?;
     let _ = std::fs::remove_dir_all(&work);
     say("== done".to_owned());
-    Ok(())
+    Ok(true)
 }
 
 /// lists the game's shaders again with this version.
@@ -133,4 +174,28 @@ pub fn shaders(folders: &Folders, id: &str, titles: &Path, events: &(dyn Fn(Even
         swap::put(&fresh, &vertex)?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_function_may_be_as_big_as_the_memory_there_is() {
+        assert_eq!(most_branches(None), BRANCHES);
+        assert_eq!(most_branches(Some(1_500_000)), BRANCHES);
+        assert!((2000..2500).contains(&most_branches(Some(550_000))));
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn two_never_build_at_once() {
+        let dir = std::env::temp_dir().join(format!("pn-alone-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let first = alone(&dir).unwrap();
+        assert!(alone(&dir).is_err());
+        drop(first);
+        assert!(alone(&dir).is_ok());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 }

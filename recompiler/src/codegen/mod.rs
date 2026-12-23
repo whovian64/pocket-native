@@ -90,6 +90,17 @@ fn jump(out: &mut String, scope: &Scope, target: u32, thumb: bool) -> bool {
 
 /// where a source file says which of its functions stay apart.
 const APART: &str = "/* apart */\n";
+/// what a file of functions begins with.
+const BEGINS: &str = "#include \"recomp.h\"\n#ifdef RECOMP_FASTMEM\n#undef RECOMP_VIEW\n#define RECOMP_VIEW(ctx) view\n#endif\n";
+
+fn declared(name: &str) -> String {
+    format!("RECOMP_APART void {name}(Context *ctx);\n")
+}
+
+/// all there is around the functions in a file of C, which each goes by.
+pub fn around() -> String {
+    format!("{BEGINS}{}", declared("function"))
+}
 
 /// instructions per source file, so the files compile in parallel.
 const FILE_SIZE: usize = 20_000;
@@ -324,7 +335,7 @@ pub fn generate_some(units: &[Unit], overrides: &[Override], a64: bool, keep: &m
         let mut kept_module = false;
         for (&entry, function) in &functions {
             if source.is_empty() {
-                source.push_str("#include \"recomp.h\"\n#ifdef RECOMP_FASTMEM\n#undef RECOMP_VIEW\n#define RECOMP_VIEW(ctx) view\n#endif\n");
+                source.push_str(BEGINS);
                 source.push_str(APART);
             }
             if included.insert(index) {
@@ -365,7 +376,7 @@ pub fn generate_some(units: &[Unit], overrides: &[Override], a64: bool, keep: &m
                 kept_module |= taken;
                 if taken || unit.module.is_some() {
                     if unit.module.is_none() {
-                        emit!(apart, "RECOMP_APART void {c_name}(Context *ctx);");
+                        apart.push_str(&declared(&c_name));
                     }
                     source.push_str(&text);
                     size += function.instructions.len();

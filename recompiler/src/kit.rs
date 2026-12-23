@@ -449,9 +449,8 @@ pub fn finish(kit: &Kit, prepared: &Prepared, events: &(dyn Fn(Event) + Sync)) -
     let _ = std::fs::remove_dir_all(&parts);
     // a phone builds whole games itself
     if let Some(mut made) = Parts::made(&prepared.dir).filter(|_| cfg!(not(target_os = "android"))) {
-        made.packs = vec![made.next_pack()];
-        made.library = parts::hash(&std::fs::read(games.join("title.so")).map_err(|e| at(&games, e))?);
-        parts::pack(&prepared.dir, &prepared.sources, &parts.join(&made.packs[0]))?;
+        made.library = parts::hash_file(&games.join("title.so")).map_err(|e| at(&games, e))?;
+        made.packs = vec![parts::pack(&prepared.dir, &prepared.sources, &parts)?];
         made.save(&parts)?;
     }
     let _ = std::fs::remove_dir_all(kit.work.join("zig-cache"));
