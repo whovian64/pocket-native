@@ -162,14 +162,14 @@ set(CMAKE_FIND_ROOT_PATH_MODE_LIBRARY ONLY)
 set(CMAKE_FIND_ROOT_PATH_MODE_INCLUDE ONLY)
 set(CMAKE_EXE_LINKER_FLAGS "-static" CACHE STRING "")
 END
-        flags="-Xclang -tune-cpu -Xclang cortex-a55 -fno-unwind-tables -fno-asynchronous-unwind-tables -DLLD_ELF_ALONE"
+        flags="-Xclang -tune-cpu -Xclang cortex-a55 -fno-unwind-tables -fno-asynchronous-unwind-tables -g0 -DLLD_ELF_ALONE"
         cmake -B "$out/build-linux" "${common[@]}" "${cross[@]}" -DCMAKE_TOOLCHAIN_FILE="$out/linux.cmake" -DCMAKE_C_FLAGS_RELEASE="-O2 -DNDEBUG" -DCMAKE_CXX_FLAGS_RELEASE="-O2 -DNDEBUG" \
             -DLLVM_HOST_TRIPLE=aarch64-linux-musl -DLLVM_ENABLE_PIC=OFF -DLLVM_ENABLE_UNWIND_TABLES=OFF -DLLVM_ENABLE_PLUGINS=OFF -DCLANG_PLUGIN_SUPPORT=OFF \
             -DLLVM_TOOL_LLVM_OBJCOPY_BUILD=OFF -DLLVM_PARALLEL_LINK_JOBS=1 -DCMAKE_C_FLAGS="$flags" -DCMAKE_CXX_FLAGS="$flags" >/dev/null
         ninja -C "$out/build-linux" -j "$jobs" llvm-driver
         link=$(cd "$out/build-linux" && ninja -t commands llvm-driver | tail -1 | sed 's/^: && //; s/ && cd .*//; s|-o bin/llvm|-o llvm.zig|')
         link=$(cd "$out/build-linux" && ZIG_VERBOSE_LINK=1 bash -c "$link" 2>&1 | grep '^ld.lld ' | sed 's/^ld.lld //; s/-o llvm.zig/-o llvm.stripped/')
-        (cd "$out/build-linux" && "${LLD:-ld.lld-18}" $link --icf=safe)
+        (cd "$out/build-linux" && "${LLD:-ld.lld-18}" $link --icf=safe -s)
         cp "${zig%/zig}/lib/libc/musl/COPYRIGHT" "$src/LICENSE-musl.txt"
         pack linux "$out/build-linux/llvm.stripped" llvm
         ;;
