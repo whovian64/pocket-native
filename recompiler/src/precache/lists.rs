@@ -25,16 +25,31 @@ pub(super) fn add(title: &Title, found: &[Shbin], dir: &Path, lists: &[&Path], l
     let raw = raw_programs(title, found.len(), dir, lists)?;
     let mut listed = HashSet::new();
     let mut ours: Option<HashSet<String>> = None;
+    // a list of its own long enough to tell what the title draws
+    let mut told = false;
     for (k, path) in lists.iter().enumerate() {
         let Some(text) = std::fs::read_to_string(path).ok().filter(|text| text.lines().next() == Some(TITLE_HEADER)) else { continue };
         // a line with no vertex program is the title's own alone
         let own = k == 0;
         let shared: Vec<(String, &str)> = text.lines().skip(1).filter_map(|line| line.split_once(' ')).filter_map(|(vertex, setup)| Some((numbered(vertex, own, &files, &raw)?, setup))).collect();
+        if own {
+            let played: Vec<String> = shared.iter().map(|(at, setup)| format!("{at} {setup}")).collect();
+            let models;
+            (told, models) = models_drawn(played.iter().map(String::as_str), lines.keys().map(String::as_str));
+            if !models {
+                println!("the models' shaders left out, a run drew next to nothing with them");
+                lines.clear();
+            }
+        }
         // another game's list on binaries many games share, its materials
         // not this one's, goes after what this game's models draw
         let alike = own || shares_materials(ours.get_or_insert_with(|| lines.keys().filter_map(|line| line.split_once(' ')).map(|(_, setup)| material(setup)).collect()), shared.iter().map(|(_, setup)| *setup));
         let mut known = 0;
         for (at, setup) in shared {
+            // next to none of the others were ever drawn
+            if told && !alike && !ours.as_ref().is_some_and(|ours| ours.contains(&material(setup))) {
+                continue;
+            }
             if let Some(line) = Some(format!("{at} {setup}")).filter(|line| listed.insert(line.clone())) {
                 known += 1;
                 let rank = lines.entry(line).or_default();
@@ -54,6 +69,20 @@ pub(super) fn material(setup: &str) -> String {
     let mut stages: Vec<(u32, &str)> = setup.split(' ').filter_map(|field| Some((u32::from_str_radix(field.split_once('=')?.0, 16).ok()?, field))).filter(|&(reg, _)| (0xC0..=0xFF).contains(&reg) && reg & 5 == 0).collect();
     stages.sort_unstable();
     stages.iter().map(|&(_, field)| field).collect::<Vec<_>>().join(" ")
+}
+
+/// whether what a run played is enough to tell what the title draws, and
+/// whether it draws its models as their files have it: a title's code may
+/// have their materials with other vertex programs.
+pub(super) fn models_drawn<'a>(played: impl Iterator<Item = &'a str>, models: impl Iterator<Item = &'a str>) -> (bool, bool) {
+    let drawn = |line: &'a str| {
+        let (vertex, setup) = line.split_once(' ').filter(|&(vertex, _)| vertex != "0")?;
+        Some((vertex.split(':').take(2).collect::<Vec<_>>(), material(setup)))
+    };
+    let [played, models]: [HashSet<_>; 2] = [played.filter_map(drawn).collect(), models.filter_map(drawn).collect()];
+    let materials: HashSet<&String> = models.iter().map(|(_, material)| material).collect();
+    let seen = played.iter().filter(|(_, material)| materials.contains(material)).count();
+    (played.len() >= 20, seen < 20 || played.intersection(&models).count() * 20 >= seen)
 }
 
 /// whether at least a quarter of another list's materials are among ours,

@@ -36,6 +36,10 @@ const ETC1A4: u32 = 13;
 /// a Mali-G31 takes about a third of a second a program the first time.
 const MOST: usize = 2000;
 
+/// a line's rank counts the materials that give it, one likely drawn that way
+/// more than any number of others.
+const LIKELY: usize = 1 << 20;
+
 /// what a title's files hold.
 #[derive(Default)]
 struct Found {
@@ -163,6 +167,20 @@ mod tests {
         assert!(lists::shares_materials(&ours, ["2 83=6 c0=a c8=b 100=1", "1 c0=d", "1 c0=e", "1 c0=f"].into_iter()));
         assert!(!lists::shares_materials(&ours, ["1 c0=d", "1 c0=e", "1 c0=f", "1 c0=a 2=1", "1 c0=g"].into_iter()));
         assert!(lists::shares_materials(&HashSet::new(), ["1 c0=d"].into_iter()));
+    }
+
+    #[test]
+    fn a_list_of_its_own_says_whether_the_models_are_drawn_as_they_are() {
+        let line = |n: usize, entry: &str| format!("3:{entry} 2001 c0={n:x} c8=1");
+        let played: Vec<String> = (0..40).map(|n| line(n, "1c:s5")).collect();
+        let drawn = |entry: &str| lists::models_drawn(played.iter().map(String::as_str), (0..40).map(|n| line(n, entry)).collect::<Vec<_>>().iter().map(String::as_str));
+        assert_eq!(drawn("1c"), (true, true));
+        // the same materials with another vertex program
+        assert_eq!(drawn("1d"), (true, false));
+        assert_eq!(lists::models_drawn(["3:1c 1 c0=1"].into_iter(), ["3:1d 1 c0=1"].into_iter()), (false, true));
+        // a run that never got to them says nothing of the models
+        assert_eq!(lists::models_drawn(played.iter().map(String::as_str), ["3:1d 1 c0=ff c8=1"].into_iter()), (true, true));
+        assert_eq!(lists::models_drawn(played.iter().map(String::as_str), std::iter::empty()), (true, true));
     }
 
     #[test]

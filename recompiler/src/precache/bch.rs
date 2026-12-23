@@ -3,7 +3,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
-use super::{commands, cstr, light_regs, u16_at, u32_at, Found, COORDINATES, DISABLE, ETC1A4, FOG_MODES, STAGES, UNIT_PARAMS};
+use super::{commands, cstr, light_regs, u16_at, u32_at, Found, COORDINATES, DISABLE, ETC1A4, FOG_MODES, LIKELY, STAGES, UNIT_PARAMS};
 use crate::shaders::{self, Shbin};
 
 /// an H3D material: the registers its commands set, its flags, the
@@ -78,17 +78,19 @@ pub(super) fn lines(seen: &Found, found: &[Shbin], lines: &mut HashMap<String, u
         // the fog the material asks for, which the scene's may be or not
         let fogs: &[u32] = if material.flags & 0x10 != 0 { &FOG_MODES } else { &[0] };
         let mut own = HashSet::new();
-        for light in &lightings {
+        for (nth, light) in lightings.iter().enumerate() {
             for &fog in fogs {
                 out.insert(0xE0, r(0xE0) & 0xFFFF8 | fog);
                 let regs: Vec<String> = out.iter().chain(light).filter(|&(&register, &value)| value != 0 && register < 0x300).map(|(register, value)| format!("{register:x}={value:x}")).collect();
                 for vertex in &vertices {
-                    own.insert(format!("{vertex} {flags:x} {}", regs.join(" ")));
+                    own.insert((nth == 0 && fog == 0, format!("{vertex} {flags:x} {}", regs.join(" "))));
                 }
             }
         }
-        for line in own {
-            *lines.entry(line).or_default() += 1;
+        // next to none of the games light one of these with two lights or
+        // fog it, whatever their files have: those after all the others
+        for (likely, line) in own {
+            *lines.entry(line).or_default() += if likely { LIKELY } else { 1 };
         }
     }
     if !models.materials.is_empty() {

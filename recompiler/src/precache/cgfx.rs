@@ -3,7 +3,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
-use super::{commands, cstr, light_regs, u16_at, u32_at, Found, COORDINATES, DISABLE, ETC1A4, FOG_MODES, STAGES, UNIT_PARAMS};
+use super::{commands, cstr, light_regs, u16_at, u32_at, Found, COORDINATES, DISABLE, ETC1A4, FOG_MODES, LIKELY, STAGES, UNIT_PARAMS};
 use crate::shaders::{self, Shbin};
 
 /// the lookup tables, reflection red, green and blue, distribution 0 and 1
@@ -126,7 +126,7 @@ pub(super) fn lines(seen: &Found, found: &[Shbin], named: &HashSet<Vec<u8>>) -> 
             }
         }
         for line in own {
-            *lines.entry(line).or_default() += 1;
+            *lines.entry(line).or_default() += LIKELY;
         }
     }
     println!("{} NintendoWare materials, their shaders {paired:?}, light sets of {:?}{}", models.materials.len(), models.light_counts, if models.w_buffer { ", a w buffer" } else { "" });
