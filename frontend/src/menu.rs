@@ -154,7 +154,7 @@ const ON_OFF: [&str; 2] = ["Off", "On"];
 /// the advanced settings that turn on and off, see settings::Advanced: the
 /// name, the setting, what off and on show as, and the help under the list.
 #[allow(clippy::type_complexity)]
-const TOGGLES: [(&str, fn(&mut Advanced) -> &mut bool, [&str; 2], &str); 39] = [
+const TOGGLES: [(&str, fn(&mut Advanced) -> &mut bool, [&str; 2], &str); 40] = [
     ("Skip bottom screen", |a| &mut a.skip_bottom, ON_OFF, "Redraws the bottom screen less often when it's still. Turn off if it flickers or goes black."),
     ("Speed hacks", |a| &mut a.fast, ON_OFF, "Turns all speed hacks below on or off. Turn off first if a game looks wrong."),
     ("Quick surface checks", |a| &mut a.quick_checks, ON_OFF, "Checks fewer spots for changed images. Turn off if old images or garbage linger."),
@@ -194,6 +194,7 @@ const TOGGLES: [(&str, fn(&mut Advanced) -> &mut bool, [&str; 2], &str); 39] = [
     ("Unlock frame rate", |a| &mut a.unlock_frame_rate, ON_OFF, "Lets the game draw up to the frame cap. Games that count frames run faster."),
     ("Cap AA upscaling", |a| &mut a.aa_cap, ON_OFF, "Faster at 2x and up in games with built-in anti-aliasing. Edges look a bit rougher."),
     ("Dynamic resolution", |a| &mut a.dynamic_resolution, ON_OFF, "Lowers the resolution while the GPU can't keep up."),
+    ("Shared shaders", |a| &mut a.shared_shaders, ON_OFF, "Reuses shader parts on Mali GPUs, for less stutter. Turn off if graphics look wrong."),
 ];
 
 /// the paused page, the pages it opens and the pages those open.
@@ -544,7 +545,7 @@ fn every(page: Page, profile: &Profile, settings: &Settings) -> Vec<(&'static st
             ("", vec![Field::Restart, Field::Compatible, Field::Defaults, Field::Back]),
         ],
         Page::Hacks => vec![(restart, toggles(1..=11)), back],
-        Page::Graphics => vec![(restart, [toggles(12..=18), vec![Field::Toggle(31)], toggles(19..=22), vec![Field::Toggle(28), Field::Toggle(33), Field::Toggle(37)]].concat()), back],
+        Page::Graphics => vec![(restart, [toggles(12..=18), vec![Field::Toggle(31)], toggles(19..=22), vec![Field::Toggle(28), Field::Toggle(33), Field::Toggle(37), Field::Toggle(39)]].concat()), back],
         Page::Cpu => vec![(restart, [toggles(23..=24), toggles(34..=35)].concat()), back],
         Page::Loading => vec![(restart, toggles(25..=27)), back],
         Page::System => vec![(restart, vec![Field::Language, Field::Region, Field::Name, Field::Toggle(32)]), back],

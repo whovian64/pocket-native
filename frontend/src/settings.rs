@@ -819,8 +819,11 @@ pub struct Advanced {
     /// frame slower for it, which a faster GPU than the R36S's can take.
     pub stand_ins: bool,
     /// each shader's two halves built on their own and put together when
-    /// drawn, a vertex half once whatever it meets: an experiment, OpenGL ES
-    /// drivers may not take it.
+    /// drawn, a vertex half once whatever it meets, where the engine finds
+    /// the driver gains from it: Mali's. off on Android, where a phone's
+    /// slowed down over time with it (#42).
+    pub shared_shaders: bool,
+    /// the same on any driver, an experiment.
     pub separable_shaders: bool,
     /// a game with a New 3DS mode run as on a New 3DS.
     pub new3ds: bool,
@@ -878,6 +881,7 @@ impl Default for Advanced {
             read_ahead: true,
             background_shaders: true,
             stand_ins: !small,
+            shared_shaders: cfg!(not(target_os = "android")),
             separable_shaders: false,
             new3ds: false,
             third_core: false,
@@ -911,6 +915,7 @@ impl Advanced {
             draw_ranges: false,
             exact_events: true,
             background_shaders: false,
+            shared_shaders: false,
             separable_shaders: false,
             third_core: false,
             second_core: false,
@@ -964,6 +969,12 @@ impl Advanced {
             } else {
                 std::env::remove_var(variable);
             }
+        }
+        if !self.shared_shaders && !self.separable_shaders {
+            if Advanced::default().shared_shaders {
+                log::info!("switch: shared shaders off");
+            }
+            std::env::set_var("ZAKURO_SEPARABLE_SHADERS", "0");
         }
         if !self.prewarm {
             log::info!("switch: shader prewarm off");

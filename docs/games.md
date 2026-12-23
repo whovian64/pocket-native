@@ -151,6 +151,8 @@ read_ahead = true         # ROM read-ahead
 background_shaders = true # new shaders compiled in the background
 stand_ins = false         # new things drawn plainly while their shaders build,
                           # rather than left out
+shared_shaders = true     # shader parts built once and reused, on Mali GPUs,
+                          # off by default on Android
 new3ds = false            # a game with a New 3DS mode run as on a New 3DS
 ```
 

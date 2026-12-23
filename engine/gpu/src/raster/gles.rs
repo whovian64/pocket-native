@@ -111,7 +111,11 @@ const PROJECTED: u32 = 1 << 28;
 /// the pixels generic stand-ins fill before the work goes to the GPU: they
 /// cost ten times a draw's own program, and the kernel ends a job half a
 /// second long. MK7's bottom screen at 2x hung the RG DS's G52 that way.
-const STAND_IN_PIXELS: u32 = 1 << 19;
+const STAND_IN_PIXELS: u32 = 1 << 18;
+
+/// what stand-ins for one program may fill before its fragment stage is
+/// waited for instead: they took the RG DS's GPU as long as building it.
+const STAND_IN_WORTH: u32 = 1 << 17;
 
 /// what a draw adds to those, its triangles inside the scissor box of so
 /// many pixels, lit ones costing more.
@@ -1311,6 +1315,12 @@ impl DrawJob {
                 }
                 cleared = true;
             }
+            local.stand_in += self.stand_in;
+            if local.stand_in > STAND_IN_PIXELS {
+                local.stand_in = self.stand_in;
+                // SAFETY: the context is current on this thread
+                unsafe { gl.flush() };
+            }
             if std::mem::take(&mut local.disturbed) || cleared {
                 // what only draws set stays: the uniform blocks and tables
                 // they bound and the shaded vertex array's attributes
@@ -1616,11 +1626,6 @@ impl DrawJob {
                 }
                 if self.shadow.is_some() {
                     gl.memory_barrier(glow::ALL_BARRIER_BITS);
-                }
-                local.stand_in += self.stand_in;
-                if local.stand_in > STAND_IN_PIXELS {
-                    local.stand_in = 0;
-                    gl.flush();
                 }
             }
             Ok(())
@@ -3296,6 +3301,17 @@ pub struct Gles {
     quarters: u32,
     /// the quarters set, or fewer after Vulkan ran out of memory.
     set_quarters: u32,
+    /// the contexts its programs' stages are shared by, see SHARE_GROUP.
+    group: usize,
+    /// with split shaders, the stages of the programs asked for and the
+    /// fingerprint of both.
+    halves: rustc_hash::FxHashMap<ProgramKey, ([u64; 2], u64)>,
+    /// the pixels generic stand-ins filled for a program that still builds.
+    stood_in: rustc_hash::FxHashMap<ProgramKey, u32>,
+    /// the programs the compiler threads load rather than build.
+    loads: rustc_hash::FxHashSet<ProgramKey>,
+    /// the vertex programs whole, see whole_stage, none for one never whole.
+    wholes: rustc_hash::FxHashMap<VertexProgram, Option<u64>>,
     /// the longest side the driver takes for a texture, a renderbuffer and
     /// the viewport.
     largest: u32,
@@ -3483,6 +3499,11 @@ impl Gles {
                 kept_pipelines: None,
                 quarters: 4,
                 set_quarters: 4,
+                group: programs::SHARE_GROUP.get(),
+                halves: Default::default(),
+                stood_in: Default::default(),
+                loads: Default::default(),
+                wholes: Default::default(),
                 largest,
                 natives: Default::default(),
                 aa_div: Default::default(),
@@ -5477,6 +5498,12 @@ impl Gles {
                 if !self.preloading && compiler.bumped.insert(key.clone()) {
                     compiler.jobs.bump(&key);
                 }
+                // its stages built for others before its turn came
+                if !self.preloading {
+                    if let Some(program) = self.together(&key) {
+                        return Ok(Some(program));
+                    }
+                }
                 if !wait {
                     return Ok(None);
                 }
@@ -5493,26 +5520,9 @@ impl Gles {
                 }
             }
         }
-        let mut debug_constants = *constants;
-        let debug = std::env::var("ZAKURO_FS_DEBUG").unwrap_or_default();
-        if debug == "nolight" {
-            debug_constants[26] = 0;
-        }
-        let fragment = if debug == "trivial" {
-            "#version 310 es\nprecision highp float;\nlayout(location = 0) in vec4 in_color;\nlayout(location = 0) out vec4 out_color;\nvoid main() { out_color = clamp(in_color, 0.0, 1.0); }\n".to_owned()
-        } else {
-            fragment_source(&debug_constants, writes_depth, lighting)
-        };
-        let vertex_source = match vertex {
-            0 => VERTEX_SOURCE.to_owned(),
-            hash => self.vertex_sources.get(&hash).cloned().ok_or("a vertex program that was never translated")?,
-        };
-        let mut compiled = if crate::fast_with(crate::speedup::PLAIN_MATH) { plain_multiplies(&vertex_source) } else { vertex_source };
-        if vertex != 0 {
-            suit_driver(&mut compiled);
-        }
+        let (compiled, fragment) = self.sources(&key)?;
         let fingerprint = fnv(&[&compiled, &fragment]);
-        if [fnv(&[&compiled]), fnv(&[&fragment]), fingerprint].iter().any(|fingerprint| self.crashed.contains(fingerprint)) {
+        if [fnv(&[&compiled]), fnv(&[&fragment]), fingerprint, programs::halves(&compiled, &fragment)[0]].iter().any(|fingerprint| self.crashed.contains(fingerprint)) {
             if super::first_time(&format!("crashed {fingerprint:x}")) {
                 log::warn!("the driver crashed on this program before, its draws go through the software paths:\n{compiled}\n{fragment}");
             }
@@ -5522,11 +5532,19 @@ impl Gles {
         if let Some(inputs) = inputs {
             self.inputs.insert(key.clone(), inputs());
         }
+        if separable() {
+            self.halves.insert(key.clone(), (programs::halves(&compiled, &fragment), fingerprint));
+            if let Some(program) = (!self.precaching).then(|| self.together(&key)).flatten() {
+                return Ok(Some(program));
+            }
+        }
         if !wait && !self.spirv_ready.contains(&key) {
             if let Some(compiler) = self.compiler.as_mut() {
                 compiler.pending.insert(key.clone());
-                let load = !separable() && cached.as_deref().is_some_and(packed::holds);
-                if !load {
+                let load = if separable() { programs::stages_saved(&compiled, &fragment) } else { cached.as_deref().is_some_and(packed::holds) };
+                if load {
+                    self.loads.insert(key.clone());
+                } else {
                     BUILDING.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 }
                 self.fingerprints.0.insert(key.clone(), fingerprint);
@@ -5571,6 +5589,84 @@ impl Gles {
             return worker.run(|| build(self));
         }
         build(self)
+    }
+
+    /// a program's vertex and fragment shader.
+    fn sources(&self, key: &ProgramKey) -> Result<(String, String), String> {
+        let mut debug_constants = key.0;
+        let debug = std::env::var("ZAKURO_FS_DEBUG").unwrap_or_default();
+        if debug == "nolight" {
+            debug_constants[26] = 0;
+        }
+        let fragment = if debug == "trivial" {
+            "#version 310 es\nprecision highp float;\nlayout(location = 0) in vec4 in_color;\nlayout(location = 0) out vec4 out_color;\nvoid main() { out_color = clamp(in_color, 0.0, 1.0); }\n".to_owned()
+        } else {
+            fragment_source(&debug_constants, key.1, &key.2)
+        };
+        let vertex_source = match key.3 {
+            0 => VERTEX_SOURCE.to_owned(),
+            hash => self.vertex_sources.get(&hash).cloned().ok_or("a vertex program that was never translated")?,
+        };
+        let mut compiled = if crate::fast_with(crate::speedup::PLAIN_MATH) { plain_multiplies(&vertex_source) } else { vertex_source };
+        if key.3 != 0 {
+            suit_driver(&mut compiled);
+        }
+        Ok((compiled, fragment))
+    }
+
+    /// a program with split shaders whose stages happen to be built, asking
+    /// for none that isn't.
+    fn ready(&mut self, key: ProgramKey) -> Option<glow::Program> {
+        if let Some(&program) = self.programs.get(&key) {
+            return Some(program);
+        }
+        if !self.halves.contains_key(&key) {
+            let (vertex, fragment) = self.sources(&key).ok()?;
+            self.halves.insert(key.clone(), (programs::halves(&vertex, &fragment), fnv(&[&vertex, &fragment])));
+        }
+        self.together(&key)
+    }
+
+    /// with split shaders, what a draw goes with while its own program
+    /// builds: its vertex program whole with its own fragment stage, which
+    /// draws the same, else with the generic one, else its own vertex stage
+    /// with that, asked for. the generic one takes a handheld's GPU many
+    /// times as long, so a draw that may be left out is.
+    fn meanwhile(&mut self, constants: &[u32; FRAGMENT_CONSTANTS], writes_depth: bool, lighting: &[u32], vertex: u64, whole: Option<u64>, skippable: bool) -> Option<(glow::Program, bool)> {
+        let own = (*constants, writes_depth, lighting.to_vec(), vertex);
+        let own_stage = |this: &mut Self| whole.and_then(|whole| this.ready((*constants, writes_depth, lighting.to_vec(), whole))).map(|program| (program, false));
+        if let Some(program) = own_stage(self) {
+            return Some(program);
+        }
+        if skippable {
+            return None;
+        }
+        // stand-ins cost as much as the wait by now
+        while self.stood_in.get(&own).is_some_and(|&pixels| pixels > STAND_IN_WORTH) && self.compiler.as_ref().is_some_and(|compiler| compiler.pending.contains(&own)) {
+            std::thread::sleep(std::time::Duration::from_millis(1));
+            self.take_compiled(false);
+            if let Some(program) = self.programs.get(&own).map(|&program| (program, false)).or_else(|| own_stage(self)) {
+                return Some(program);
+            }
+        }
+        let generic = generic_constants(constants);
+        let program = match whole.and_then(|whole| self.ready((generic, writes_depth, Vec::new(), whole))) {
+            Some(program) => program,
+            None => self.program(&generic, writes_depth, &[], vertex, false, None).ok().flatten()?,
+        };
+        Some((program, true))
+    }
+
+    /// a program whose stages are both built, with split shaders: nothing is
+    /// left for the driver to do.
+    fn together(&mut self, key: &ProgramKey) -> Option<glow::Program> {
+        let &(halves, fingerprint) = self.halves.get(key)?;
+        let program = programs::put_together(self.group, halves)?;
+        self.programs.insert(key.clone(), program);
+        self.fingerprints.1.insert(program, fingerprint);
+        self.note_program(key);
+        self.cap_programs(key);
+        Some(program)
     }
 
     /// past the cap, the programs drawn with longest ago let go of, down to
@@ -5639,8 +5735,12 @@ impl Gles {
             let compiler = self.compiler.as_mut().expect("the compiler is still there");
             compiler.pending.remove(&key);
             compiler.bumped.remove(&key);
+            self.loads.remove(&key);
+            self.stood_in.remove(&key);
             let fingerprint = self.fingerprints.0.remove(&key);
             match result {
+                // put together already, its stages built for others meanwhile
+                Ok(program) if separable() && self.programs.contains_key(&key) => programs::forget(self.group, program),
                 Ok(program) => {
                     self.programs.insert(key.clone(), program);
                     if let Some(fingerprint) = fingerprint {
@@ -7960,9 +8060,10 @@ impl Gles {
         let check = *CHECK.get_or_init(|| crate::switch("ZAKURO_CHECK_REUSE", "reused colour words checked"));
         let key = (draw.fragment_state, enabled | split << 4, sources.map(|source| source.is_some()), shaded, writes_depth, vertex);
         let same = self.fragment.as_ref().is_some_and(|(last, ..)| *last == key);
-        let (words, program, hash, exact) = if same && !check {
+        let (mut generic, mut stood_in) = (false, None);
+        let (words, program, hash) = if same && !check {
             let (_, last, program, hash) = self.fragment.as_ref().expect("the last draw's");
-            (last.clone(), *program, *hash, true)
+            (last.clone(), *program, *hash)
         } else {
             let mut words = WORDS.take(UNIFORM_WORDS);
             for base in STAGE_REGISTERS {
@@ -8001,19 +8102,38 @@ impl Gles {
             let flags = enabled | split << 4 | sources.into_iter().enumerate().map(|(unit, source)| (source as u32) << (8 + unit)).sum::<u32>() | depth_flags << 12 | (writes_depth as u32) << 16 | (draw.lighting.is_some() as u32) << 17;
             let inputs = || std::iter::once(format!("{flags:x}")).chain(key_registers().filter(|&register| r[register] != 0).map(|register| format!("{register:x}={:x}", r[register]))).collect::<Vec<_>>().join(" ");
             let mut exact = true;
+            generic = self.generic;
             // a stand-in takes a program of its own only when one was built,
             // its own vertex program comes first and makes it needless
             let built = match draw.stand_in && !shadow_write {
                 true => Ok(self.programs.get(&(constants, writes_depth, lighting.clone(), vertex)).copied()),
-                false => self.program(&constants, writes_depth, &lighting, vertex, draw.small || shadow_write, Some(&inputs)),
+                false => self.program(&constants, writes_depth, &lighting, vertex, draw.small && !separable() || shadow_write, Some(&inputs)),
+            };
+            // one saved before is there in a few milliseconds, with nothing
+            // building ahead of it: waited for by a draw that can't be left
+            // out, where the generic one can hold a small GPU for a second
+            let built = match built {
+                Ok(None) if !draw.skippable && BUILDING.load(std::sync::atomic::Ordering::Relaxed) == 0 && self.loads.contains(&(constants, writes_depth, lighting.clone(), vertex)) => {
+                    self.program(&constants, writes_depth, &lighting, vertex, true, None)
+                }
+                built => built,
             };
             let program = match built {
                 Ok(Some(program)) => program,
                 // with split shaders its vertex stage goes with the generic
                 // fragment stage meanwhile, no link, else shaded on the CPU
-                Ok(None) if vertex != 0 => match (separable() && !shadow_write).then(|| self.program(&generic_constants(&constants), writes_depth, &[], vertex, false, None)) {
-                    Some(Ok(Some(program))) => {
-                        exact = false;
+                Ok(None) if vertex != 0 => match (separable() && !shadow_write).then(|| {
+                    let whole = match draw.geometry {
+                        Geometry::Shaded(shading) if !flip => self.whole_stage(shading.unit, shading.semantics).filter(|&whole| whole != vertex),
+                        _ => None,
+                    };
+                    self.meanwhile(&constants, writes_depth, &lighting, vertex, whole, draw.skippable)
+                }).flatten() {
+                    Some((program, stand_in)) => {
+                        (exact, generic) = (false, stand_in);
+                        if stand_in {
+                            stood_in = Some((constants, writes_depth, lighting.clone(), vertex));
+                        }
                         program
                     }
                     _ => return Err(COMPILING.to_owned()),
@@ -8021,7 +8141,7 @@ impl Gles {
                 Ok(None) if draw.skippable => return Ok(()),
                 Ok(None) if shadow_write => return Ok(()),
                 Ok(None) => {
-                    exact = false;
+                    (exact, generic) = (false, true);
                     self.program(&generic_constants(&constants), writes_depth, &[], 0, true, None)?.ok_or("no generic program")?
                 }
                 Err(error) => {
@@ -8050,7 +8170,7 @@ impl Gles {
                     SHARED.give(old);
                 }
             }
-            (shared, program, hash, exact)
+            (shared, program, hash)
         };
         if self.stamped != Some((program, self.flushes)) {
             self.stamped = Some((program, self.flushes));
@@ -8216,7 +8336,10 @@ impl Gles {
         static CULL: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         let culled = crate::fast() && !*CULL.get_or_init(|| crate::switch("ZAKURO_NO_CULL", "culling off")) && count >= 300 && color_mask != 0 && !stencil_test;
         let scissor = [up_x(left), up_y(bottom), up_x(right) - up_x(left), up_y(top) - up_y(bottom)];
-        let stand_in = if exact && !self.generic { 0 } else { stand_in_pixels(&draw.geometry, scissor, kx * ky, draw.lighting.is_some()) };
+        let stand_in = if generic { stand_in_pixels(&draw.geometry, scissor, kx * ky, draw.lighting.is_some()) } else { 0 };
+        if let Some(key) = stood_in {
+            *self.stood_in.entry(key).or_default() += stand_in;
+        }
         let job = DrawJob {
             // the area too: a mesh drawn for both screens into one buffer, as Pokemon-Amie does, is two
             occlusion: culled.then(|| (mesh as u64 ^ vertex.rotate_left(17) ^ (draw.target as u64) << 32 ^ (left as u64 | (bottom as u64) << 12 | (right as u64) << 24 | (top as u64) << 36).rotate_left(20), self.pictures)),
@@ -8398,6 +8521,23 @@ impl Gles {
             }
         }
         self.vertex_stage(unit, semantics, switches)
+    }
+
+    /// a vertex program whole beside those built for sets of on/off
+    /// uniforms, for draws whose own is still to build: its draws don't take
+    /// it for good, as they do one a list has only whole.
+    fn whole_stage(&mut self, unit: &ShaderUnit, semantics: [u32; SEMANTICS]) -> Option<u64> {
+        let program = (unit.fingerprint(), unit.entry_point, semantics);
+        if let Some(&whole) = self.wholes.get(&program) {
+            return whole;
+        }
+        let taken = self.translated.contains_key(&(program, None));
+        let whole = self.vertex_stage(unit, semantics, None).ok();
+        if !taken && unit.switches_read() != 0 && !switches_kept() {
+            self.translated.remove(&(program, None));
+        }
+        self.wholes.insert(program, whole);
+        whole
     }
 
     fn vertex_stage(&mut self, unit: &ShaderUnit, semantics: [u32; SEMANTICS], switches: Option<u16>) -> Result<u64, String> {
@@ -9548,6 +9688,11 @@ mod tests {
                 return;
             }
         };
+        #[cfg(feature = "vulkan")]
+        if vulkan() {
+            eprintln!("no split programs through Vulkan, skipped");
+            return;
+        }
         if (0..PIPELINE_FNS.len()).any(|index| pipeline_fn(index) == 0) {
             eprintln!("no program pipelines here, skipped");
             return;

@@ -1107,6 +1107,7 @@ public final class Launcher extends Activity {
         {"3DS second core", "second_core", "Off", "On", "A game's second core on a core of its own. About even for most games in tests, a few may gain: try it on a slow one."},
         {"Cap AA upscaling", "aa_cap", "Off", "On", "Faster at 2x and up in games with built-in anti-aliasing. Edges look a bit rougher."},
         {"Dynamic resolution", "dynamic_resolution", "Off", "On", "Lowers the resolution while the GPU can't keep up."},
+        {"Shared shaders", "shared_shaders", "Off", "On", "Reuses shader parts on Mali GPUs, for less stutter. Turn off if graphics look wrong."},
     };
     private static final int FRAME_SKIP = -1, LANGUAGE = -2, REGION = -3;
     /** the groups the menu in game puts them in, by their place in TOGGLES. */
@@ -1114,7 +1115,7 @@ public final class Launcher extends Activity {
     private static final int[][] GROUPED = {
         {0, 29, 30, FRAME_SKIP},
         {1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11},
-        {12, 13, 14, 15, 16, 17, 18, 31, 19, 20, 21, 22, 28, 33, 36, 37},
+        {12, 13, 14, 15, 16, 17, 18, 31, 19, 20, 21, 22, 28, 33, 36, 37, 38},
         {23, 24, 34, 35},
         {25, 26, 27},
         {LANGUAGE, REGION, 32},
@@ -1123,7 +1124,7 @@ public final class Launcher extends Activity {
     private static final String[][] COMPATIBLE = {
         {"skip_bottom", "false"}, {"skip_right_eye", "false"}, {"shown_only", "false"}, {"fast", "false"}, {"gpu_texture_copies", "false"},
         {"in_place", "false"}, {"past_drawing", "false"}, {"draw_ranges", "false"}, {"exact_events", "true"}, {"background_shaders", "false"},
-        {"separable_shaders", "false"}, {"third_core", "false"}, {"second_core", "false"},
+        {"shared_shaders", "false"}, {"separable_shaders", "false"}, {"third_core", "false"}, {"second_core", "false"},
     };
     /** the languages and regions as the console numbers them. */
     private static final String[] LANGUAGES = {"Japanese", "English", "French", "German", "Italian", "Spanish", "Chinese (simplified)", "Korean", "Dutch", "Portuguese", "Russian", "Chinese (traditional)"};
@@ -1140,7 +1141,7 @@ public final class Launcher extends Activity {
             "gpu_texture_copies", "in_place", "past_drawing", "etc1", "etc1a4", "draw_ranges", "gpu_thread", "recompiled", "prewarm", "read_ahead", "background_shaders", "dynamic_resolution", "shown_only"}) {
             values.put(key, "true");
         }
-        for (String key : new String[] {"generic_shaders", "generic_lighting", "realtime_gpu", "exact_events", "separable_shaders", "new3ds", "third_core", "second_core", "aa_cap"}) {
+        for (String key : new String[] {"generic_shaders", "generic_lighting", "realtime_gpu", "exact_events", "shared_shaders", "separable_shaders", "new3ds", "third_core", "second_core", "aa_cap"}) {
             values.put(key, "false");
         }
         values.put("frame_skip", "3");
