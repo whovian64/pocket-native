@@ -544,7 +544,7 @@ impl std::ops::Index<usize> for Ops {
 
 /// the most vertices or primitives that go one by one, where a batch works
 /// for all its lanes: Monster Hunter draws hundreds of lone ones a frame.
-const FEW: usize = 2;
+const FEW: usize = 4;
 
 /// runs the vertex shader over many vertices, a batch of them at a time,
 /// giving what running it on each would give.
