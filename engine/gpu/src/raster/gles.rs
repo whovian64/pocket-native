@@ -2794,6 +2794,9 @@ type VertexProgram = (u64, u32, [u32; SEMANTICS]);
 /// lists or drawn, before draws take it whole.
 const SWITCH_SETS: u8 = 8;
 
+/// how long a draw waits on a saved program
+const LOAD_WAIT: std::time::Duration = std::time::Duration::from_millis(250);
+
 /// what a driver draws a translated vertex program wrong without.
 ///
 /// Mesa through OpenGL ES, 25.0.7: it numbers the inputs before it drops
@@ -3355,6 +3358,8 @@ pub struct Gles {
     stood_in: rustc_hash::FxHashMap<ProgramKey, u32>,
     /// the programs the compiler threads load rather than build.
     loads: rustc_hash::FxHashSet<ProgramKey>,
+    /// when one of those last took longer than a draw waits.
+    late_load: Option<std::time::Instant>,
     /// the vertex programs whole, see whole_stage, none for one never whole.
     wholes: rustc_hash::FxHashMap<VertexProgram, Option<u64>>,
     /// the longest side the driver takes for a texture, a renderbuffer and
@@ -3550,6 +3555,7 @@ impl Gles {
                 halves: Default::default(),
                 stood_in: Default::default(),
                 loads: Default::default(),
+                late_load: None,
                 wholes: Default::default(),
                 largest,
                 natives: Default::default(),
@@ -8183,10 +8189,27 @@ impl Gles {
             };
             // one saved before is there in a few milliseconds, with nothing
             // building ahead of it: waited for by a draw that can't be left
-            // out, where the generic one can hold a small GPU for a second
+            // out, where the generic one can hold a small GPU for a second.
+            // one that takes longer is missing from the driver's own cache
+            // and built again, and so are the next ones, six seconds of them
+            // in a frame of 3D Land on the RG DS: those go as new ones do
             let built = match built {
-                Ok(None) if !draw.skippable && BUILDING.load(std::sync::atomic::Ordering::Relaxed) == 0 && self.loads.contains(&(constants, writes_depth, lighting.clone(), vertex)) => {
-                    self.program(&constants, writes_depth, &lighting, vertex, true, None)
+                Ok(None) if !draw.skippable && BUILDING.load(std::sync::atomic::Ordering::Relaxed) == 0 && self.late_load.is_none_or(|at| at.elapsed() > std::time::Duration::from_secs(10)) => {
+                    let key = (constants, writes_depth, lighting.clone(), vertex);
+                    let since = std::time::Instant::now();
+                    let mut built = Ok(None);
+                    while matches!(built, Ok(None)) && self.loads.contains(&key) {
+                        if since.elapsed() > LOAD_WAIT {
+                            self.late_load = Some(std::time::Instant::now());
+                            break;
+                        }
+                        // asked for again, it is taken next
+                        built = self.program(&constants, writes_depth, &lighting, vertex, false, None);
+                        if matches!(built, Ok(None)) {
+                            std::thread::sleep(std::time::Duration::from_micros(500));
+                        }
+                    }
+                    built
                 }
                 built => built,
             };
