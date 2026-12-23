@@ -364,7 +364,16 @@ fn packed(data: &[u8], source: &str, file: &mut dyn FnMut(&[u8], &str), depth: u
         if data[at] != 0x78 || (u16::from(data[at]) << 8 | u16::from(data[at + 1])) % 31 != 0 {
             continue;
         }
-        if let Ok(plain) = miniz_oxide::inflate::decompress_to_vec_zlib_with_limit(&data[at..], MEMBER) {
+        // little room first, all of it is cleared before each try and most
+        // of these are no stream
+        let mut room = MEMBER >> 10;
+        let plain = loop {
+            match miniz_oxide::inflate::decompress_to_vec_zlib_with_limit(&data[at..], room) {
+                Err(error) if error.status == miniz_oxide::inflate::TINFLStatus::HasMoreOutput && room < MEMBER => room <<= 5,
+                tried => break tried,
+            }
+        };
+        if let Ok(plain) = plain {
             visit(&plain, &format!("{source}@{at:x}"), file, depth + 1);
             any = true;
         }
@@ -917,6 +926,14 @@ mod tests {
         let mut seen = Vec::new();
         visit(&data, "/dt", &mut |file, source| seen.push((source.to_owned(), file.to_vec())), 0);
         assert_eq!(seen, [("/dt@40".to_owned(), b"first file".to_vec()), ("/dt@1000".to_owned(), b"DVLB and more".to_vec())]);
+        // as big as the room tried first, bigger, and too big
+        for size in [MEMBER >> 10, (MEMBER >> 10) + 1, 3 << 20, MEMBER, MEMBER + 1] {
+            let stream = miniz_oxide::deflate::compress_to_vec_zlib(&vec![7; size], 1);
+            data[0x1000..0x1000 + stream.len()].copy_from_slice(&stream);
+            let mut seen = Vec::new();
+            visit(&data, "/dt", &mut |file, _| seen.push(file.len()), 0);
+            assert_eq!(seen, [&[10][..], &[size][..(size <= MEMBER) as usize]].concat());
+        }
         // smaller, the file as it is
         let mut seen = Vec::new();
         visit(&data[..PACK - 1], "/dt", &mut |_, source| seen.push(source.to_owned()), 0);
