@@ -191,12 +191,14 @@ pub fn learn(files: &Files, found: &[Shbin], recorded: &Path) -> std::io::Result
     let mut raw: Vec<(String, String, String)> = Vec::new();
     let (mut lines, mut unknown) = (BTreeSet::new(), 0);
     let uploaded: HashMap<u64, u64> = found.iter().flat_map(|shbin| [(raw_key(shbin.uploaded(), &shbin.descriptors), shbin.key()), (shbin.key(), shbin.key())]).collect();
-    // one from a command list goes with the output map the run saw, as its
-    // entry in the vertex list is one of those it may be set up with
-    let commands: HashSet<u64> = found.iter().filter(|shbin| shbin.commands).map(Shbin::key).collect();
+    // one that starts where its binary's table has no shader, as Federation
+    // Force's all do, goes with the output map the run saw, and one from a
+    // command list, which may be set up with others than the vertex list's
+    let listed: HashSet<(u64, u32)> = found.iter().filter(|shbin| !shbin.commands).flat_map(|shbin| shbin.entries.iter().filter(|entry| !entry.geometry).map(|entry| (shbin.key(), entry.main))).collect();
     let named = |key: u64, vertex: &str| {
-        let entry = vertex.split(':').skip(1).take(if commands.contains(&key) { 25 } else { 1 }).collect::<Vec<_>>().join(":");
-        format!("{key:016x}:{entry}")
+        let fields: Vec<&str> = vertex.split(':').skip(1).collect();
+        let known = fields.len() < 25 || u32::from_str_radix(fields[0], 16).is_ok_and(|entry| listed.contains(&(key, entry)));
+        format!("{key:016x}:{}", fields[..if known { 1 } else { 25 }].join(":"))
     };
     for line in text.lines().skip(1) {
         let Some((vertex, setup)) = line.split_once(' ') else { continue };
