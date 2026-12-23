@@ -1,7 +1,8 @@
-//! the shader binaries a title carries, DVLB, in its code and its RomFS:
-//! loose, compressed with LZ11, or inside SARC, darc and GARC archives.
+//! the shader programs a title carries, DVLB binaries or the GPU commands
+//! that upload one, in its code and its RomFS: loose, compressed, or inside
+//! archives.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use crate::rom::{DirEntry, Title};
 
@@ -9,6 +10,8 @@ use crate::rom::{DirEntry, Title};
 /// start in it.
 pub struct Shbin {
     pub source: String,
+    /// from a command list, whose shader has the output map set there.
+    pub commands: bool,
     pub code: Vec<u32>,
     pub descriptors: Vec<u32>,
     pub entries: Vec<Entry>,
@@ -19,52 +22,105 @@ pub struct Entry {
     /// where main starts and ends, in words.
     pub main: u32,
     pub end: u32,
-    /// the outputs: kind, register and component mask.
-    pub outputs: Vec<(u16, u16, u32)>,
+    /// the output map: the registers used, how many, and each one's four
+    /// semantics, 0x1F where none.
+    pub outmap: (u32, u32, [u32; 7]),
 }
 
 impl Shbin {
     /// what a title's list knows the binary by, the same in every copy of
     /// the game: FNV-1a over its program and its descriptors.
     pub fn key(&self) -> u64 {
-        self.code.iter().chain(&self.descriptors).flat_map(|word| word.to_le_bytes()).fold(0xCBF2_9CE4_8422_2325, |hash, byte| (hash ^ byte as u64).wrapping_mul(0x100_0000_01B3))
+        crate::precache::raw_key(&self.code, &self.descriptors)
+    }
+
+    /// what of the program a title uploads: a vertex shader's memory holds
+    /// 512 words, and some binaries are longer.
+    pub fn uploaded(&self) -> &[u32] {
+        &self.code[..self.code.len().min(512)]
     }
 }
 
-impl Entry {
-    /// the output map a game sets for the entry, worked out from its table
-    /// as libctru's shader programs do: the output registers used, how many,
-    /// and each one's four semantics, 0x1F where none.
-    pub fn outmap(&self) -> (u32, u32, [u32; 7]) {
-        let mut map = [0x1F1F_1F1Fu32; 7];
-        let mut mask = 0u32;
-        for &(kind, register, components) in &self.outputs {
-            let register = register as usize;
-            if register >= 7 {
-                continue;
-            }
-            mask |= 1 << register;
-            let (mut semantic, mut left) = match kind {
-                0 => (0x00, 4),
-                1 => (0x04, 4),
-                2 => (0x08, 4),
-                3 => (0x0C, 2),
-                4 => (0x10, 1),
-                5 => (0x0E, 2),
-                6 => (0x16, 2),
-                8 => (0x12, 3),
-                _ => continue,
-            };
-            for component in 0..4 {
-                if left > 0 && components & (1 << component) != 0 {
-                    map[register] = (map[register] & !(0xFF << (component * 8))) | semantic << (component * 8);
-                    semantic += 1;
-                    left -= 1;
+/// a program and its descriptors as the 3DS's graphics library makes them of
+/// several binaries loaded together: one after the other, their jumps moved
+/// along, each descriptor numbered when first used, from 16 on but for a
+/// multiply-add's, which has the 16 before.
+pub fn join(parts: &[&Shbin]) -> Option<(Vec<u32>, Vec<u32>)> {
+    let (mut code, mut low, mut high) = (Vec::new(), Vec::new(), Vec::new());
+    for part in parts {
+        let base = code.len() as u32;
+        for &word in &part.code {
+            code.push(match word >> 26 {
+                // break, nop, end, emit
+                0x20..=0x23 | 0x2A | 0x2B => word,
+                // calls, branches, loops
+                0x24..=0x29 | 0x2C | 0x2D => word & !(0xFFF << 10) | (((word >> 10 & 0xFFF) + base) & 0xFFF) << 10,
+                op => {
+                    let (table, first, mask): (&mut Vec<u32>, _, _) = if op >= 0x30 { (&mut low, 0, 0x1F) } else { (&mut high, 16, 0x7F) };
+                    let descriptor = *part.descriptors.get((word & mask) as usize)?;
+                    let at = table.iter().position(|&known| known == descriptor).unwrap_or_else(|| {
+                        table.push(descriptor);
+                        table.len() - 1
+                    });
+                    word & !mask | (first + at as u32) & mask
                 }
+            });
+        }
+    }
+    if code.len() > 4096 || low.len() > 16 || high.len() > 112 {
+        return None;
+    }
+    low.resize(16, 0x8D86_C36F);
+    Some((code, [low, high].concat()))
+}
+
+/// the binaries a program in memory was joined from, two at least.
+pub fn joined<'a>(program: &[u32], descriptors: &[u32], found: &'a [Shbin]) -> Option<Vec<&'a Shbin>> {
+    let (mut parts, mut at) = (Vec::new(), 0);
+    loop {
+        let rest = &program[at..];
+        let mut next = found.iter().filter(|shbin| shbin.code.len() <= rest.len() && shbin.code.iter().zip(rest).all(|(a, b)| a >> 26 == b >> 26)).collect::<Vec<_>>();
+        next.sort_by_key(|shbin| std::cmp::Reverse(shbin.code.len()));
+        let fits = |shbin: &&Shbin| join(&[&parts[..], &[*shbin]].concat()).is_some_and(|(code, _)| program.starts_with(&code));
+        let Some(shbin) = next.into_iter().filter(|shbin| !shbin.code.is_empty()).find(fits) else { break };
+        at += shbin.code.len();
+        parts.push(shbin);
+    }
+    (parts.len() > 1 && descriptors.starts_with(&join(&parts)?.1)).then_some(parts)
+}
+
+/// the output map a game sets for an entry, worked out from its table of
+/// outputs, kind, register and component mask, as libctru's shader programs
+/// do.
+fn outmap(outputs: &[(u16, u16, u32)]) -> (u32, u32, [u32; 7]) {
+    let mut map = [0x1F1F_1F1Fu32; 7];
+    let mut mask = 0u32;
+    for &(kind, register, components) in outputs {
+        let register = register as usize;
+        if register >= 7 {
+            continue;
+        }
+        mask |= 1 << register;
+        let (mut semantic, mut left) = match kind {
+            0 => (0x00, 4),
+            1 => (0x04, 4),
+            2 => (0x08, 4),
+            3 => (0x0C, 2),
+            4 => (0x10, 1),
+            5 => (0x0E, 2),
+            6 => (0x16, 2),
+            8 => (0x12, 3),
+            _ => continue,
+        };
+        for component in 0..4 {
+            if left > 0 && components & (1 << component) != 0 {
+                map[register] = (map[register] & !(0xFF << (component * 8))) | semantic << (component * 8);
+                semantic += 1;
+                left -= 1;
             }
         }
-        (mask, mask.count_ones(), map)
     }
+    (mask, mask.count_ones(), map)
 }
 
 /// the vertex shaders found, for the engine to build at a start: each
@@ -80,18 +136,25 @@ pub fn write_vertex_list(found: &[Shbin], dir: &std::path::Path) -> std::io::Res
     let mut list = String::from("pocket-native vertex 1\n");
     let mut count = 0;
     for (n, shbin) in found.iter().enumerate() {
-        let mut words = vec![0u32; 4096 + 128];
-        words[..shbin.code.len()].copy_from_slice(&shbin.code);
-        words[4096..4096 + shbin.descriptors.len()].copy_from_slice(&shbin.descriptors);
-        std::fs::write(dir.join(format!("{n}.pica")), words.iter().flat_map(|w| w.to_le_bytes()).collect::<Vec<u8>>())?;
+        write_program(&shbin.code, &shbin.descriptors, dir, n)?;
         for entry in shbin.entries.iter().filter(|entry| !entry.geometry) {
-            let (mask, total, map) = entry.outmap();
+            let (mask, total, map) = entry.outmap;
             list += &format!("{n} {:x} {mask:x} {total} {}\n", entry.main, map.map(|word| format!("{word:x}")).join(" "));
             count += 1;
         }
     }
     std::fs::write(dir.join("vertex.txt"), list)?;
     Ok(count)
+}
+
+/// a program and its descriptors as the GPU's shader memory holds them, the
+/// n-th file of dir.
+pub fn write_program(code: &[u32], descriptors: &[u32], dir: &std::path::Path, n: usize) -> std::io::Result<()> {
+    let mut words = vec![0u32; 4096 + 128];
+    words[..code.len()].copy_from_slice(code);
+    words[4096..4096 + descriptors.len()].copy_from_slice(descriptors);
+    std::fs::create_dir_all(dir)?;
+    std::fs::write(dir.join(format!("{n}.pica")), words.iter().flat_map(|w| w.to_le_bytes()).collect::<Vec<u8>>())
 }
 
 /// files up to this size are read whole and searched.
@@ -106,16 +169,83 @@ pub fn find(title: &Title) -> Vec<Shbin> {
     let mut found = Vec::new();
     files(title, &mut |data, source| {
         let mut at = 0;
-        while let Some(next) = data[at..].windows(4).position(|window| window == b"DVLB") {
-            if let Some(shbin) = dvlb(&data[at + next..], source) {
+        while let Some(next) = word_at(data, at, *b"DVLB", 1) {
+            if let Some(shbin) = dvlb(&data[next..], source) {
                 found.push(shbin);
             }
-            at += next + 4;
+            at = next + 4;
         }
+        uploads(data, source, &mut found);
     });
     let mut seen = HashSet::new();
     found.retain(|shbin| seen.insert((shbin.code.clone(), shbin.descriptors.clone())));
     found
+}
+
+/// where a word is next, at a multiple of step bytes from at: a block at a
+/// time, which the compiler does many bytes at once.
+fn word_at(data: &[u8], mut at: usize, word: [u8; 4], step: usize) -> Option<usize> {
+    const BLOCK: usize = 4096;
+    while let Some(block) = data.get(at..at + BLOCK + 3) {
+        let is = |k: usize| block[k] == word[0] && block[k + 1] == word[1] && block[k + 2] == word[2] && block[k + 3] == word[3];
+        let any = if step == 4 {
+            block[..BLOCK].as_chunks::<4>().0.iter().fold(false, |any, chunk| any | (u32::from_le_bytes(*chunk) == u32::from_le_bytes(word)))
+        } else {
+            let [a, b, c, d] = [&block[..BLOCK], &block[1..BLOCK + 1], &block[2..BLOCK + 2], &block[3..BLOCK + 3]];
+            a.iter().zip(b).zip(c).zip(d).fold(0u8, |any, (((a, b), c), d)| any | ((*a == word[0]) & (*b == word[1]) & (*c == word[2]) & (*d == word[3])) as u8) != 0
+        };
+        if any {
+            return (0..BLOCK).step_by(step).find(|&k| is(k)).map(|k| at + k);
+        }
+        at += BLOCK;
+    }
+    (at..data.len().saturating_sub(3)).step_by(step).find(|&k| data[k..k + 4] == word)
+}
+
+/// the vertex programs command lists upload, as Pokémon and Smash keep some of
+/// theirs, each with the entry and the output map set after it.
+fn uploads(data: &[u8], source: &str, found: &mut Vec<Shbin>) {
+    let mut at = 0;
+    while let Some(next) = word_at(data, at + 4, [0xCB, 0x02, 0x0F, 0x00], 4) {
+        at = next - 4;
+        let (mut code, mut descriptors, mut to, mut descriptor) = (Vec::new(), Vec::new(), 0usize, 0usize);
+        let mut regs = HashMap::new();
+        while let (Some(param), Some(header)) = (u32_at(data, at), u32_at(data, at + 4)) {
+            let (register, extra) = (header & 0xFFFF, header >> 20 & 0xFF);
+            // the next program's upload, or no command at all
+            if register >= 0x300 || header >> 16 & 0xF == 0 || header >> 28 & 7 != 0 || register == 0x2CB && !code.is_empty() && param == 0 {
+                break;
+            }
+            for k in 0..=extra as usize {
+                let Some(value) = (if k == 0 { Some(param) } else { u32_at(data, at + 4 + 4 * k) }) else { break };
+                let register = if header >> 31 != 0 { register + k as u32 } else { register };
+                let put = |words: &mut Vec<u32>, to: &mut usize, most: usize| {
+                    if *to < most {
+                        words.resize(words.len().max(*to + 1), 0);
+                        words[*to] = value;
+                        *to += 1;
+                    }
+                };
+                match register {
+                    0x2CB => to = (value & 0xFFF) as usize,
+                    0x2CC..=0x2D3 => put(&mut code, &mut to, 4096),
+                    0x2D5 => descriptor = (value & 0x7F) as usize,
+                    0x2D6..=0x2DD => put(&mut descriptors, &mut descriptor, 128),
+                    _ => _ = regs.insert(register, value),
+                }
+            }
+            at += 8 + 4 * (extra + (extra & 1)) as usize;
+        }
+        if code.len() < 8 || descriptors.is_empty() {
+            continue;
+        }
+        let map = std::array::from_fn(|k| regs.get(&(0x50 + k as u32)).copied().unwrap_or(0x1F1F_1F1F));
+        let entries = match (regs.get(&0x2BA), regs.get(&0x2BD), regs.get(&0x4F)) {
+            (Some(main), Some(mask), Some(total)) => vec![Entry { geometry: false, main: main & 0xFFFF, end: code.len() as u32, outmap: (*mask, *total, map) }],
+            _ => Vec::new(),
+        };
+        found.push(Shbin { source: source.to_owned(), commands: true, code, descriptors, entries });
+    }
 }
 
 /// every file a title has, its code first, each unpacked from the
@@ -162,6 +292,8 @@ fn visit(data: &[u8], source: &str, file: &mut dyn FnMut(&[u8], &str), depth: u3
     let plain = match data[0] {
         0x10 => lz10(data).map(|plain| (plain, "lz10")),
         0x11 => lz11(data).map(|plain| (plain, "lz11")),
+        // Intelligent Systems' .lz, LZ11 after a word of its own
+        0x13 if data[4] == 0x11 => lz11(&data[4..]).map(|plain| (plain, "lz13")),
         b'Y' if &data[0..4] == b"Yaz0" => yaz0(data).map(|plain| (plain, "yaz0")),
         _ => None,
     };
@@ -174,17 +306,31 @@ fn visit(data: &[u8], source: &str, file: &mut dyn FnMut(&[u8], &str), depth: u3
         b"darc" => darc(data),
         b"CRAG" => garc(data),
         b"NARC" => narc(data),
+        b"ARC0" => arc0(data),
+        b"XPCK" => xpck(data),
         _ => mini(data),
     };
     if let Some(members) = members {
         for (index, (start, end)) in members.into_iter().enumerate() {
             if let Some(member) = data.get(start..end) {
                 visit(member, &format!("{source}#{index}"), file, depth + 1);
+                // Level-5's have no magic to go by
+                if let Some(plain) = matches!(&data[0..4], b"ARC0" | b"XPCK").then(|| level5(member)).flatten() {
+                    visit(&plain, &format!("{source}#{index} (level5)"), file, depth + 1);
+                }
             }
         }
         return;
     }
-    if data.len() >= PACK && packed(data, source, file, depth) {
+    // Monster Games' resources, packed with QuickLZ
+    if data.starts_with(b"0TSR") {
+        for at in (0..data.len()).step_by(0x80).filter(|&at| data[at..].starts_with(b"PMCr")) {
+            if let Some(plain) = data.get(at + 16..).and_then(quicklz) {
+                visit(&plain, &format!("{source}@{at:x}"), file, depth + 1);
+            }
+        }
+    }
+    if (data.len() >= PACK || data[0] == 0x78) && packed(data, source, file, depth) {
         return;
     }
     file(data, source);
@@ -230,10 +376,10 @@ pub(crate) fn dvlb(data: &[u8], source: &str) -> Option<Shbin> {
             return None;
         }
         let (outputs_at, output_count) = (dvle + u32_at(data, dvle + 0x28)? as usize, u32_at(data, dvle + 0x2C)? as usize);
-        let outputs = (0..output_count.min(16)).filter_map(|o| Some((u16_at(data, outputs_at + o * 8)?, u16_at(data, outputs_at + o * 8 + 2)?, u32_at(data, outputs_at + o * 8 + 4)?))).collect();
-        entries.push(Entry { geometry: *data.get(dvle + 6)? != 0, main: u32_at(data, dvle + 8)?, end: u32_at(data, dvle + 0xC)?, outputs });
+        let outputs: Vec<_> = (0..output_count.min(16)).filter_map(|o| Some((u16_at(data, outputs_at + o * 8)?, u16_at(data, outputs_at + o * 8 + 2)?, u32_at(data, outputs_at + o * 8 + 4)?))).collect();
+        entries.push(Entry { geometry: *data.get(dvle + 6)? != 0, main: u32_at(data, dvle + 8)?, end: u32_at(data, dvle + 0xC)?, outmap: outmap(&outputs) });
     }
-    Some(Shbin { source: source.to_owned(), code, descriptors, entries })
+    Some(Shbin { source: source.to_owned(), commands: false, code, descriptors, entries })
 }
 
 /// LZ11 as Nintendo's tools pack it, None for what only starts like it.
@@ -364,6 +510,127 @@ fn yaz0(data: &[u8]) -> Option<Vec<u8>> {
     Some(out)
 }
 
+/// Huffman codes of 4 or 8 bits as the DS and 3DS tools pack them: the tree,
+/// then words read from the top bit.
+fn huffman(data: &[u8], size: usize, bits: u32) -> Option<Vec<u8>> {
+    let mut at = (*data.first()? as usize + 1) * 2;
+    let mut out = Vec::with_capacity(size);
+    let (mut node, mut low) = (1, None);
+    while out.len() < size {
+        let word = u32_at(data, at)?;
+        at += 4;
+        for shift in (0..32).rev() {
+            let (bit, here) = (word >> shift & 1, *data.get(node)?);
+            node = (node & !1) + (here as usize & 0x3F) * 2 + 2 + bit as usize;
+            if here >> (7 - bit) & 1 == 0 {
+                continue;
+            }
+            let leaf = *data.get(node)?;
+            node = 1;
+            match low.take() {
+                _ if bits == 8 => out.push(leaf),
+                None => low = Some(leaf),
+                Some(low) => out.push(low | leaf << 4),
+            }
+            if out.len() == size {
+                break;
+            }
+        }
+    }
+    Some(out)
+}
+
+/// what Level-5's tools packed, the size and how in one word, None for what
+/// only starts like it.
+fn level5(data: &[u8]) -> Option<Vec<u8>> {
+    let head = u32_at(data, 0)?;
+    let (size, body) = ((head >> 3) as usize, data.get(4..)?);
+    if size == 0 || size > 128 * body.len() {
+        return None;
+    }
+    match head & 7 {
+        0 if size == body.len() => Some(body.to_vec()),
+        // LZ10 but for its first word
+        1 => lz10(&[&((size as u32) << 8 | 0x10).to_le_bytes(), body].concat()),
+        2 => huffman(body, size, 4),
+        3 => huffman(body, size, 8),
+        4 => {
+            let (mut out, mut at) = (Vec::with_capacity(size), 0);
+            while out.len() < size {
+                let flag = *body.get(at)? as usize;
+                if flag & 0x80 != 0 {
+                    out.resize(out.len() + (flag & 0x7F) + 3, *body.get(at + 1)?);
+                    at += 2;
+                } else {
+                    out.extend(body.get(at + 1..at + 2 + flag)?);
+                    at += 2 + flag;
+                }
+            }
+            out.truncate(size);
+            Some(out)
+        }
+        _ => None,
+    }
+}
+
+/// Level-5's ARC0, .fa files: the files' table, packed, says where each is
+/// in the data.
+fn arc0(data: &[u8]) -> Option<Vec<(usize, usize)>> {
+    let (table, names, files) = (u32_at(data, 0xC)? as usize, u32_at(data, 0x10)? as usize, u32_at(data, 0x14)? as usize);
+    let table = level5(data.get(table..names)?)?;
+    let members = table.as_chunks::<16>().0.iter().filter_map(|entry| Some((files + u32_at(entry, 8)? as usize, u32_at(entry, 12)? as usize)));
+    Some(members.map(|(start, size)| (start, start + size)).collect())
+}
+
+/// Level-5's XPCK, the small archives inside an ARC0.
+fn xpck(data: &[u8]) -> Option<Vec<(usize, usize)>> {
+    let count = (u16_at(data, 4)? & 0xFFF) as usize;
+    let (entries, files) = (u16_at(data, 6)? as usize * 4, u16_at(data, 0xA)? as usize * 4);
+    let member = |entry: usize| {
+        let start = files + (u16_at(data, entry + 6)? as usize | (*data.get(entry + 10)? as usize) << 16) * 4;
+        Some((start, start + (u16_at(data, entry + 8)? as usize | (*data.get(entry + 11)? as usize) << 16)))
+    };
+    (0..count).map(|k| member(entries + 12 * k)).collect()
+}
+
+/// QuickLZ at its third level, the only one seen: a word of flags, a bit for
+/// each literal or match, the matches in five sizes.
+fn quicklz(data: &[u8]) -> Option<Vec<u8>> {
+    if data.first()? & 0x4F != 0x4F {
+        return None;
+    }
+    let size = u32_at(data, 5)? as usize;
+    if size > MEMBER {
+        return None;
+    }
+    let (mut out, mut at, mut flags) = (Vec::with_capacity(size), 9, 1u32);
+    while out.len() < size {
+        if flags == 1 {
+            flags = u32_at(data, at)?;
+            at += 4;
+        }
+        // the last ten bytes are literals, whatever the flags say
+        if flags & 1 != 0 && out.len() + 10 < size {
+            let word = (0..4).fold(0, |word, k| word | u32::from(data.get(at + k).copied().unwrap_or(0)) << (8 * k));
+            let (distance, length, used) = match word {
+                _ if word & 3 == 0 => (word >> 2 & 0x3F, 3, 1),
+                _ if word & 2 == 0 => (word >> 2 & 0x3FFF, 3, 2),
+                _ if word & 1 == 0 => (word >> 6 & 0x3FF, (word >> 2 & 0xF) + 3, 2),
+                _ if word & 0x7F != 3 => (word >> 7 & 0x1FFFF, (word >> 2 & 0x1F) + 2, 3),
+                _ => (word >> 15, (word >> 7 & 0xFF) + 3, 4),
+            };
+            let from = out.len().checked_sub(distance as usize).filter(|_| distance > 0)?;
+            (from..from + length as usize).for_each(|k| out.push(out[k]));
+            at += used;
+        } else {
+            out.push(*data.get(at)?);
+            at += 1;
+        }
+        flags >>= 1;
+    }
+    Some(out)
+}
+
 /// a SARC's members, where each starts and ends.
 fn sarc(data: &[u8]) -> Option<Vec<(usize, usize)>> {
     let header = u16_at(data, 4)? as usize;
@@ -464,13 +731,12 @@ mod tests {
     #[test]
     fn an_entry_maps_its_outputs_as_libctru_does() {
         // position in o0, color in o1, texcoord0 in o2's xy
-        let entry = Entry { geometry: false, main: 0, end: 0, outputs: vec![(0, 0, 0xF), (2, 1, 0xF), (3, 2, 0x3)] };
-        assert_eq!(entry.outmap(), (0b111, 3, [0x0302_0100, 0x0B0A_0908, 0x1F1F_0D0C, 0x1F1F_1F1F, 0x1F1F_1F1F, 0x1F1F_1F1F, 0x1F1F_1F1F]));
+        assert_eq!(outmap(&[(0, 0, 0xF), (2, 1, 0xF), (3, 2, 0x3)]), (0b111, 3, [0x0302_0100, 0x0B0A_0908, 0x1F1F_0D0C, 0x1F1F_1F1F, 0x1F1F_1F1F, 0x1F1F_1F1F, 0x1F1F_1F1F]));
     }
 
     #[test]
     fn a_run_s_vertex_program_is_found_by_its_binary() {
-        let shbin = |code: Vec<u32>| Shbin { source: String::new(), code, descriptors: vec![7], entries: Vec::new() };
+        let shbin = |code: Vec<u32>| Shbin { source: String::new(), commands: false, code, descriptors: vec![7], entries: Vec::new() };
         let found = [shbin(vec![1, 2]), shbin(vec![1, 2, 3])];
         let dir = std::env::temp_dir().join(format!("pn-learn-{}", std::process::id()));
         std::fs::create_dir_all(dir.join("shaders.txt.vertex")).unwrap();
@@ -494,8 +760,91 @@ mod tests {
     }
 
     #[test]
+    fn a_command_list_s_vertex_program_is_found() {
+        let mut list: Vec<u32> = vec![0x244, 1];
+        let mut set = |register: u32, values: &[u32], sequential: bool| {
+            list.extend([values[0], register | 0xF_0000 | (values.len() as u32 - 1) << 20 | (sequential as u32) << 31]);
+            list.extend(&values[1..]);
+            // two words and a pair each, what pads one is no command
+            if values.len() % 2 == 0 {
+                list.push(0xEAD0_FEAD);
+            }
+        };
+        let code: Vec<u32> = (0..18).map(|k| 0x4C00_0000 + k).collect();
+        set(0x2CB, &[0], false);
+        set(0x2CC, &code[..10], false);
+        set(0x2CC, &code[10..], false);
+        set(0x2D5, &[0], false);
+        set(0x2D6, &[5, 6, 7], false);
+        set(0x2BA, &[0x7FFF_0004], false);
+        set(0x2BD, &[3], false);
+        set(0x4F, &[2], false);
+        set(0x50, &[0x0302_0100, 0x1F1F_0D0C], true);
+        // the next program, too short to be one
+        set(0x2CB, &[0], false);
+        set(0x2CC, &code[..2], false);
+        let data: Vec<u8> = list.iter().flat_map(|word| word.to_le_bytes()).collect();
+        let mut found = Vec::new();
+        uploads(&data, "file", &mut found);
+        assert_eq!(found.len(), 1);
+        assert_eq!((&found[0].code, &found[0].descriptors), (&code, &vec![5, 6, 7]));
+        assert_eq!((found[0].entries[0].main, found[0].entries[0].outmap), (4, (3, 2, [0x0302_0100, 0x1F1F_0D0C, 0x1F1F_1F1F, 0x1F1F_1F1F, 0x1F1F_1F1F, 0x1F1F_1F1F, 0x1F1F_1F1F])));
+    }
+
+    #[test]
+    fn a_program_joined_from_binaries_is_told_by_them() {
+        let shbin = |code: Vec<u32>, descriptors: Vec<u32>| Shbin { source: String::new(), commands: false, code, descriptors, entries: Vec::new() };
+        // a multiply-add, a move, a jump, an end
+        let found = [shbin(vec![0x4C00_0001, 0x8800_0000], vec![9, 8]), shbin(vec![0xE000_0002, 0x4C00_0000, 0xB000_0000 | 1 << 10, 0x4C00_0001, 0x8800_0000], vec![7, 8, 6])];
+        let (code, descriptors) = join(&[&found[0], &found[1]]).unwrap();
+        assert_eq!(code, vec![0x4C00_0010, 0x8800_0000, 0xE000_0000, 0x4C00_0011, 0xB000_0000 | 3 << 10, 0x4C00_0010, 0x8800_0000]);
+        assert_eq!((descriptors[0], descriptors[1], &descriptors[16..]), (6, 0x8D86_C36F, &[8, 7][..]));
+        let (mut memory, mut table) = (code, descriptors);
+        memory.resize(4096, 0);
+        table.resize(128, 0);
+        let keys = |parts: Vec<&Shbin>| parts.iter().map(|part| part.key()).collect::<Vec<_>>();
+        assert_eq!(joined(&memory, &table, &found).map(keys), Some(vec![found[0].key(), found[1].key()]));
+        table[17] = 5;
+        assert!(joined(&memory, &table, &found).is_none());
+        assert!(joined(&memory[1..], &table, &found).is_none());
+    }
+
+    #[test]
+    fn a_word_is_found_anywhere() {
+        let mut data = vec![0u8; 3 * 4096 + 7];
+        for at in [0, 5, 4094, 4096, 8191, 3 * 4096 + 3] {
+            data[at..at + 4].copy_from_slice(b"DVLB");
+            assert_eq!(word_at(&data, 0, *b"DVLB", 1), Some(at));
+            assert_eq!(word_at(&data, 0, *b"DVLB", 4), (at % 4 == 0).then_some(at));
+            assert_eq!(word_at(&data, at + 1, *b"DVLB", 1), None);
+            data[at..at + 4].fill(0);
+        }
+        assert_eq!(word_at(b"DVL", 0, *b"DVLB", 1), None);
+    }
+
+    #[test]
+    fn packed_files_unpack() {
+        // Level-5's four ways, each four bytes over
+        assert_eq!(level5(&[&(4u32 << 3).to_le_bytes()[..], b"abcd"].concat()).unwrap(), b"abcd");
+        assert_eq!(level5(&[&(8u32 << 3 | 1).to_le_bytes()[..], &[0x40, b'a', 0x40, 0x00]].concat()).unwrap(), b"aaaaaaaa");
+        assert_eq!(level5(&[&(6u32 << 3 | 4).to_le_bytes()[..], &[0x81, b'a', 0x01, b'b', b'c']].concat()).unwrap(), b"aaaabc");
+        // a tree of two leaves, a for 0 and b for 1
+        assert_eq!(level5(&[&(4u32 << 3 | 3).to_le_bytes()[..], &[1, 0xC0, b'a', b'b'], &0x6000_0000u32.to_le_bytes()].concat()).unwrap(), b"abba");
+        assert!(level5(&[0xFF; 8]).is_none());
+        // QuickLZ: a literal, a match of eleven one back, ten literals
+        let mut packed = vec![0x4F, 0, 0, 0, 0];
+        packed.extend(22u32.to_le_bytes());
+        packed.extend(0x8000_0002u32.to_le_bytes());
+        packed.push(b'a');
+        packed.extend(((1u32 << 6 | 8 << 2 | 2) as u16).to_le_bytes());
+        packed.extend(b"0123456789");
+        assert_eq!(quicklz(&packed).unwrap(), b"aaaaaaaaaaaa0123456789");
+        assert!(quicklz(&packed[..14]).is_none());
+    }
+
+    #[test]
     fn a_run_s_switches_stay_with_its_lines() {
-        let shbin = |code: Vec<u32>| Shbin { source: String::new(), code, descriptors: vec![7], entries: Vec::new() };
+        let shbin = |code: Vec<u32>| Shbin { source: String::new(), commands: false, code, descriptors: vec![7], entries: Vec::new() };
         let found = [shbin(vec![1, 2]), shbin(vec![1, 2, 3])];
         let dir = std::env::temp_dir().join(format!("pn-learn-switches-{}", std::process::id()));
         std::fs::create_dir_all(dir.join("shaders.txt.vertex")).unwrap();

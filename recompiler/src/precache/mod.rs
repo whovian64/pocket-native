@@ -12,7 +12,6 @@ mod lists;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::Path;
 
-#[cfg(test)]
 pub(crate) use lists::raw_key;
 pub use lists::{learn, Files, TITLE_HEADER};
 
@@ -68,26 +67,48 @@ pub fn write(title: &Title, found: &[Shbin], dir: &Path, lists: &[&Path]) -> std
     let mut lines = cgfx::lines(&seen, found, &named);
     bch::lines(&seen, found, &mut lines);
     lists::add(title, found, dir, lists, &mut lines)?;
-    unfolded_out(&mut lines);
+    fold(&mut lines);
     let mut lines: Vec<(String, usize)> = lines.into_iter().collect();
     if lines.is_empty() {
         return Ok(0);
     }
     lines.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
-    if lines.len() > MOST {
-        println!("{} shaders worked out, the {MOST} the most materials share kept", lines.len());
-        lines.truncate(MOST);
+    // the title's own list whole, each of its lines was drawn
+    let most = MOST.max(lines.iter().take_while(|&&(_, rank)| rank == usize::MAX).count());
+    if lines.len() > most {
+        println!("{} shaders worked out, the {most} the most materials share kept", lines.len());
+        lines.truncate(most);
     }
     std::fs::create_dir_all(dir)?;
     std::fs::write(dir.join("precache.txt"), std::iter::once(HEADER).chain(lines.iter().map(|(line, _)| line.as_str())).collect::<Vec<_>>().join("\n") + "\n")?;
     Ok(lines.len())
 }
 
-/// leaves out the whole lines of a program the lists have with its on/off
-/// uniforms, which the engine leaves out too.
-fn unfolded_out(lines: &mut HashMap<String, usize>) {
-    let folded: HashSet<String> = lines.keys().filter_map(|line| Some(line.split(' ').next()?.rsplit_once(":s")?.0.to_owned())).collect();
-    lines.retain(|line, _| line.split(' ').next().is_none_or(|vertex| !folded.contains(vertex)));
+/// gives the whole lines of a program the lists have with its on/off
+/// uniforms those too, which the engine would leave out otherwise: the set
+/// drawn with the same material, as it all but always goes by that, else
+/// the one most lines have.
+fn fold(lines: &mut HashMap<String, usize>) {
+    let mut sets: HashMap<(String, Option<String>), BTreeMap<String, usize>> = HashMap::new();
+    for line in lines.keys() {
+        let Some((vertex, setup)) = line.split_once(' ') else { continue };
+        let Some((program, set)) = vertex.rsplit_once(":s") else { continue };
+        for material in [None, Some(lists::material(setup))] {
+            *sets.entry((program.to_owned(), material)).or_default().entry(set.to_owned()).or_default() += 1;
+        }
+    }
+    if sets.is_empty() {
+        return;
+    }
+    for (line, rank) in std::mem::take(lines) {
+        let folded = line.split_once(' ').and_then(|(program, setup)| {
+            let of = |material| sets.get(&(program.to_owned(), material));
+            let (set, _) = of(Some(lists::material(setup))).or_else(|| of(None))?.iter().max_by_key(|&(set, count)| (*count, std::cmp::Reverse(set)))?;
+            Some(format!("{program}:s{set} {setup}"))
+        });
+        let known = lines.entry(folded.unwrap_or(line)).or_default();
+        *known = (*known).max(rank);
+    }
 }
 
 /// the lighting registers for config 0 and 1, the tables' absolutes,
@@ -151,12 +172,14 @@ mod tests {
     }
 
     #[test]
-    fn whole_lines_of_a_folded_program_are_left_out() {
-        let mut lines: HashMap<String, usize> = ["3:1c:s5 a", "3:1c b", "3:1d b", "0 c"].into_iter().map(|line| (line.to_owned(), 1)).collect();
-        unfolded_out(&mut lines);
-        let mut left: Vec<&str> = lines.keys().map(String::as_str).collect();
-        left.sort();
-        assert_eq!(left, ["0 c", "3:1c:s5 a", "3:1d b"]);
+    fn whole_lines_take_the_sets_a_program_is_drawn_with() {
+        let list = [("3:1c:s5 1 c0=a", 9), ("3:1c:s5 1 c0=b", 9), ("3:1c:s9 1 c0=c", 9), ("3:1c 2 c0=c", 4), ("3:1c 1 c0=d", 3), ("3:1c 1 c0=a", 2), ("3:1d 1 c0=c", 1), ("0 1 c0=c", 1)];
+        let mut lines: HashMap<String, usize> = list.iter().map(|&(line, rank)| (line.to_owned(), rank)).collect();
+        fold(&mut lines);
+        let mut lines: Vec<(&str, usize)> = lines.iter().map(|(line, &rank)| (line.as_str(), rank)).collect();
+        lines.sort();
+        // by its material, else the set most have, one drawn already once
+        assert_eq!(lines, [("0 1 c0=c", 1), ("3:1c:s5 1 c0=a", 9), ("3:1c:s5 1 c0=b", 9), ("3:1c:s5 1 c0=d", 3), ("3:1c:s9 1 c0=c", 9), ("3:1c:s9 2 c0=c", 4), ("3:1d 1 c0=c", 1)]);
     }
 
     #[test]
@@ -174,13 +197,13 @@ mod tests {
         let line = |n: usize, entry: &str| format!("3:{entry} 2001 c0={n:x} c8=1");
         let played: Vec<String> = (0..40).map(|n| line(n, "1c:s5")).collect();
         let drawn = |entry: &str| lists::models_drawn(played.iter().map(String::as_str), (0..40).map(|n| line(n, entry)).collect::<Vec<_>>().iter().map(String::as_str));
-        assert_eq!(drawn("1c"), (true, true));
+        assert!(drawn("1c"));
         // the same materials with another vertex program
-        assert_eq!(drawn("1d"), (true, false));
-        assert_eq!(lists::models_drawn(["3:1c 1 c0=1"].into_iter(), ["3:1d 1 c0=1"].into_iter()), (false, true));
+        assert!(!drawn("1d"));
+        assert!(lists::models_drawn(["3:1c 1 c0=1"].into_iter(), ["3:1d 1 c0=1"].into_iter()));
         // a run that never got to them says nothing of the models
-        assert_eq!(lists::models_drawn(played.iter().map(String::as_str), ["3:1d 1 c0=ff c8=1"].into_iter()), (true, true));
-        assert_eq!(lists::models_drawn(played.iter().map(String::as_str), std::iter::empty()), (true, true));
+        assert!(lists::models_drawn(played.iter().map(String::as_str), ["3:1d 1 c0=ff c8=1"].into_iter()));
+        assert!(lists::models_drawn(played.iter().map(String::as_str), std::iter::empty()));
     }
 
     #[test]

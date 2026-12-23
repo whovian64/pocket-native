@@ -52,7 +52,7 @@ pub(super) fn lines(seen: &Found, found: &[Shbin], named: &HashSet<Vec<u8>>) -> 
         let Some(n) = found.iter().position(|other| other.code == shbin.code && other.descriptors == shbin.descriptors) else { continue };
         let mut variants = Variants::new();
         for entry in found[n].entries.iter().filter(|entry| !entry.geometry) {
-            let semantics: Vec<u32> = entry.outmap().2.iter().flat_map(|word| (0..4).map(move |byte| word >> (byte * 8) & 0x1F)).collect();
+            let semantics: Vec<u32> = entry.outmap.2.iter().flat_map(|word| (0..4).map(move |byte| word >> (byte * 8) & 0x1F)).collect();
             let texcoords = [0xC, 0xE, 0x16].iter().filter(|kind| semantics.contains(kind)).count() as u32;
             variants.entry(texcoords).or_default().push(format!("{n}:{:x}", entry.main));
         }
