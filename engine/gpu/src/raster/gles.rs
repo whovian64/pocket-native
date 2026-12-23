@@ -618,6 +618,25 @@ fn fnv(parts: &[&str]) -> u64 {
     hash
 }
 
+/// a shader's text hashed, eight bytes at a time as they are long and hashed
+/// again at each step from the draw to the saved program
+fn source_hash(parts: &[&str]) -> u64 {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    let mut mix = |word: u64| {
+        hash = (hash ^ word).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+        hash ^= hash >> 32;
+    };
+    for part in parts {
+        let (words, rest) = part.as_bytes().as_chunks::<8>();
+        words.iter().for_each(|word| mix(u64::from_le_bytes(*word)));
+        let mut last = [0; 8];
+        last[..rest.len()].copy_from_slice(rest);
+        mix(u64::from_le_bytes(last));
+        mix(part.len() as u64);
+    }
+    hash
+}
+
 fn format_index(format: ColorFormat) -> i32 {
     match format {
         ColorFormat::Rgba8 => 0,
@@ -2796,6 +2815,11 @@ const SWITCH_SETS: u8 = 8;
 
 /// how long a draw waits on a saved program
 const LOAD_WAIT: std::time::Duration = std::time::Duration::from_millis(250);
+
+/// a vertex program with the multiplies the settings ask for.
+fn with_multiplies(source: String) -> String {
+    if crate::fast_with(crate::speedup::PLAIN_MATH) { plain_multiplies(&source) } else { source }
+}
 
 /// what a driver draws a translated vertex program wrong without.
 ///
@@ -5582,8 +5606,9 @@ impl Gles {
             }
         }
         let (compiled, fragment) = self.sources(&key)?;
-        let fingerprint = fnv(&[&compiled, &fragment]);
-        if [fnv(&[&compiled]), fnv(&[&fragment]), fingerprint, programs::halves(&compiled, &fragment)[0]].iter().any(|fingerprint| self.crashed.contains(fingerprint)) {
+        let fingerprint = source_hash(&[&compiled, &fragment]);
+        let halves = programs::halves(&compiled, &fragment);
+        if [source_hash(&[&compiled]), halves[1], fingerprint, halves[0]].iter().any(|fingerprint| self.crashed.contains(fingerprint)) {
             if super::first_time(&format!("crashed {fingerprint:x}")) {
                 log::warn!("the driver crashed on this program before, its draws go through the software paths:\n{compiled}\n{fragment}");
             }
@@ -5601,7 +5626,7 @@ impl Gles {
             self.inputs.insert(key.clone(), inputs());
         }
         if separable() {
-            self.halves.insert(key.clone(), (programs::halves(&compiled, &fragment), fingerprint));
+            self.halves.insert(key.clone(), (halves, fingerprint));
             if let Some(program) = (!self.precaching).then(|| self.together(&key)).flatten() {
                 return Ok(Some(program));
             }
@@ -5675,14 +5700,10 @@ impl Gles {
         } else {
             fragment_source(&debug_constants, key.1, &key.2)
         };
-        let vertex_source = match key.3 {
-            0 => VERTEX_SOURCE.to_owned(),
+        let compiled = match key.3 {
+            0 => with_multiplies(VERTEX_SOURCE.to_owned()),
             hash => self.vertex_sources.get(&hash).cloned().ok_or("a vertex program that was never translated")?,
         };
-        let mut compiled = if crate::fast_with(crate::speedup::PLAIN_MATH) { plain_multiplies(&vertex_source) } else { vertex_source };
-        if key.3 != 0 {
-            suit_driver(&mut compiled);
-        }
         Ok((compiled, fragment))
     }
 
@@ -5694,7 +5715,7 @@ impl Gles {
         }
         if !self.halves.contains_key(&key) {
             let (vertex, fragment) = self.sources(&key).ok()?;
-            self.halves.insert(key.clone(), (programs::halves(&vertex, &fragment), fnv(&[&vertex, &fragment])));
+            self.halves.insert(key.clone(), (programs::halves(&vertex, &fragment), source_hash(&[&vertex, &fragment])));
         }
         self.together(&key)
     }
@@ -8671,8 +8692,12 @@ impl Gles {
         let translated = translated.and_then(|source| vertex_es(&source));
         let result = match translated {
             Ok(source) => {
-                let hash = fnv(&[&source]);
-                self.vertex_sources.insert(hash, source);
+                let hash = source_hash(&[&source]);
+                self.vertex_sources.entry(hash).or_insert_with(|| {
+                    let mut source = with_multiplies(source);
+                    suit_driver(&mut source);
+                    source
+                });
                 self.vertex_inputs.insert(hash, (program, uploaded, switches));
                 // the manifest's lines need it, a vertex shader from the
                 // kit's list included

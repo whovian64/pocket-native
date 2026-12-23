@@ -1006,7 +1006,7 @@ fn spirv(key: u64, stage: naga::ShaderStage, source: &str) -> Result<Vec<u32>, S
 
 /// a program's stages, vertex then fragment, with their keys
 fn stages<'a>(vertex: &'a str, fragment: &'a str) -> [(u64, naga::ShaderStage, &'a str); 2] {
-    [(fnv(&["vertex", vertex]), naga::ShaderStage::Vertex, vertex), (fnv(&["fragment", fragment]), naga::ShaderStage::Fragment, fragment)]
+    [(source_hash(&["vertex", vertex]), naga::ShaderStage::Vertex, vertex), (source_hash(&["fragment", fragment]), naga::ShaderStage::Fragment, fragment)]
 }
 
 /// how many vertex inputs a program's source takes

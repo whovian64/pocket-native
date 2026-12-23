@@ -36,7 +36,7 @@ pub(super) fn cache_dir() -> Option<std::path::PathBuf> {
 }
 
 pub(super) fn program_cache_path(renderer: &str, vertex: &str, fragment: &str) -> Option<std::path::PathBuf> {
-    Some(cache_dir()?.join("gles").join(format!("{:016x}.bin", fnv(&[renderer, vertex, fragment]))))
+    Some(cache_dir()?.join("gles").join(format!("{:016x}.bin", source_hash(&[renderer, vertex, fragment]))))
 }
 
 /// a program as the driver saved it
@@ -186,7 +186,7 @@ pub(super) fn crashed() -> rustc_hash::FxHashSet<u64> {
 pub(super) fn at_compiler(sources: [&str; 2]) {
     use std::sync::atomic::Ordering::Relaxed;
     let present: Vec<&str> = sources.into_iter().filter(|source| !source.is_empty()).collect();
-    AT_COMPILER.fingerprint.store(fnv(&present), Relaxed);
+    AT_COMPILER.fingerprint.store(source_hash(&present), Relaxed);
     for ((pointer, len), source) in AT_COMPILER.sources.iter().zip(sources) {
         pointer.store(source.as_ptr().cast_mut(), Relaxed);
         len.store(source.len(), Relaxed);
@@ -483,7 +483,7 @@ pub(super) fn stages_saved(vertex: &str, fragment: &str) -> bool {
 
 /// a stage of a separable program, built or loaded once and kept.
 pub(super) fn stage_program(gl: &glow::Context, stage: u32, source: &str) -> Result<glow::Program, String> {
-    let key = (SHARE_GROUP.get(), stage, fnv(&[source]));
+    let key = (SHARE_GROUP.get(), stage, source_hash(&[source]));
     let _at_work = AtWork::on(key);
     if let Some(&found) = STAGE_PROGRAMS.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).get_or_insert_with(Default::default).get(&key) {
         return Ok(found);
@@ -564,7 +564,8 @@ pub(super) fn stage_program(gl: &glow::Context, stage: u32, source: &str) -> Res
 /// stage kept. Left at full, the pipeline does not validate and Mali leaves
 /// out every draw
 fn meeting<'a>(vertex: &'a str, fragment: &str) -> std::borrow::Cow<'a, str> {
-    if fragment.contains("precision mediump float;") {
+    // among its first lines, or nowhere in tens of kilobytes
+    if fragment.lines().take(8).any(|line| line == "precision mediump float;") {
         vertex.replace("out vec4 out_color;", "out mediump vec4 out_color;").replace("out vec4 out_quaternion;", "out mediump vec4 out_quaternion;").into()
     } else {
         vertex.into()
@@ -573,7 +574,7 @@ fn meeting<'a>(vertex: &'a str, fragment: &str) -> std::borrow::Cow<'a, str> {
 
 /// a program's stages by their fingerprints.
 pub(super) fn halves(vertex: &str, fragment: &str) -> [u64; 2] {
-    [fnv(&[&*meeting(vertex, fragment)]), fnv(&[fragment])]
+    [source_hash(&[&*meeting(vertex, fragment)]), source_hash(&[fragment])]
 }
 
 /// a program of two stages that are both built, which takes the driver
@@ -734,7 +735,7 @@ pub(super) fn count_build(vertex: &str, fragment: &str, waited: std::time::Durat
         );
     }
     for (index, source) in [vertex, fragment].into_iter().enumerate() {
-        if !counts.seen[index].insert(fnv(&[source])) {
+        if !counts.seen[index].insert(source_hash(&[source])) {
             counts.repeated[index] += 1;
         }
     }
@@ -792,7 +793,7 @@ pub(super) fn compiled_shader(stage: u32, source: &str) -> Option<glow::Shader> 
     if *OFF.get_or_init(|| crate::switch("ZAKURO_NO_SHADER_REUSE", "every program compiles both its stages")) {
         return None;
     }
-    SHADERS.with(|shaders| shaders.borrow().get(&(stage, fnv(&[source]))).copied())
+    SHADERS.with(|shaders| shaders.borrow().get(&(stage, source_hash(&[source]))).copied())
 }
 
 /// keeps a stage that compiled for the next program with the same source,
@@ -813,7 +814,7 @@ pub(super) fn keep_shader(gl: &glow::Context, stage: u32, source: &str, shader: 
                     gl.delete_shader(old);
                 }
             }
-            if let Some(old) = shaders.insert((stage, fnv(&[source])), shader) {
+            if let Some(old) = shaders.insert((stage, source_hash(&[source])), shader) {
                 gl.delete_shader(old);
             }
         });
@@ -933,7 +934,7 @@ pub(super) fn build_program(gl: &glow::Context, vertex: &str, fragment: &str, ca
                 if unexplained(&error) && (cached.is_some() || shaders.iter().any(|&(_, kept)| kept)) {
                     SHADERS.with(|kept| {
                         for (stage, source) in sources {
-                            if let Some(shader) = kept.borrow_mut().remove(&(stage, fnv(&[source]))) {
+                            if let Some(shader) = kept.borrow_mut().remove(&(stage, source_hash(&[source]))) {
                                 gl.delete_shader(shader);
                             }
                         }

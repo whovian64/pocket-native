@@ -764,35 +764,71 @@ pub(super) fn fragment_source(constants: &[u32; FRAGMENT_CONSTANTS], writes_dept
     ] {
         out += &format!("#define WITH_{name} {}\n", on as u32);
     }
-    let mut skipping = false;
-    for line in FRAGMENT_SOURCE.lines().skip(1) {
-        if !lighting.is_empty() && line.starts_with("void shade(") {
-            out += &lighting_source(lighting);
-            skipping = true;
-            continue;
-        }
-        if skipping {
-            if line.starts_with("#endif") {
-                skipping = false;
-            } else {
-                continue;
+    let mut out = touched_up(out);
+    for piece in fragment_pieces() {
+        match piece {
+            Piece::Shade(_) if !lighting.is_empty() => out += &touched_up(lighting_source(lighting)),
+            Piece::Stage(first, _) if !dynamic => {
+                if *first {
+                    out += &touched_up(combiner_source(constants));
+                }
             }
-        }
-        if let Some(rest) = line.strip_prefix("layout(constant_id = ") {
-            let (id, rest) = rest.split_once(')').unwrap_or_default();
-            let name = rest.trim().trim_start_matches("const uint ").split(' ').next().unwrap_or_default();
-            out += &format!("const uint {name} = {}u;\n", constants[id.parse::<usize>().unwrap_or(0)]);
-        } else if line.contains("noperspective in float in_depth") {
-            out += "layout(location = 3) in float in_depth_w;\nlayout(location = 6) in float in_w;\n#define in_depth (in_depth_w / in_w)\n";
-        } else if line.trim_start().starts_with("combine_stage(") && constants[29] == 0 {
-            if line.trim_start().starts_with("combine_stage(0u") {
-                out += &combiner_source(constants);
-            }
-        } else {
-            out += &line.replace("set = 0, ", "").replace("precise ", "");
-            out.push('\n');
+            Piece::Text(text) | Piece::Shade(text) | Piece::Stage(_, text) => out += text,
+            Piece::Constant(id, name) => out += &format!("const uint {name} = {}u;\n", constants[*id]),
         }
     }
+    out
+}
+
+/// raster.frag cut where the fragment stages differ: gone over line by line
+/// for each, it held up a scene's first frame longer than its draws did
+enum Piece {
+    Text(String),
+    Constant(usize, &'static str),
+    /// the lights worked out from the registers, for a stage without its own
+    Shade(String),
+    /// a combiner stage's call, where the first is a stage's own go instead
+    Stage(bool, String),
+}
+
+fn fragment_pieces() -> &'static [Piece] {
+    // Adreno's own compare apart, the rest is settled for the run
+    static PIECES: [std::sync::OnceLock<Vec<Piece>>; 2] = [const { std::sync::OnceLock::new() }; 2];
+    PIECES[ADRENO.load(std::sync::atomic::Ordering::Relaxed) as usize].get_or_init(|| {
+        let (mut pieces, mut text, mut shade) = (Vec::new(), String::new(), false);
+        let whole = |text: &mut String| Piece::Text(touched_up(std::mem::take(text)));
+        for line in FRAGMENT_SOURCE.lines().skip(1) {
+            if line.starts_with("void shade(") {
+                pieces.push(whole(&mut text));
+                shade = true;
+            } else if shade && line.starts_with("#endif") {
+                pieces.push(Piece::Shade(touched_up(std::mem::take(&mut text))));
+                shade = false;
+            }
+            if let Some(rest) = line.strip_prefix("layout(constant_id = ") {
+                let (id, rest) = rest.split_once(')').unwrap_or_default();
+                let name = rest.trim().trim_start_matches("const uint ").split(' ').next().unwrap_or_default();
+                pieces.push(whole(&mut text));
+                pieces.push(Piece::Constant(id.parse().unwrap_or(0), name));
+            } else if line.contains("noperspective in float in_depth") {
+                text += "layout(location = 3) in float in_depth_w;\nlayout(location = 6) in float in_w;\n#define in_depth (in_depth_w / in_w)\n";
+            } else {
+                let kept = line.replace("set = 0, ", "").replace("precise ", "") + "\n";
+                if line.trim_start().starts_with("combine_stage(") {
+                    pieces.push(whole(&mut text));
+                    pieces.push(Piece::Stage(line.trim_start().starts_with("combine_stage(0u"), touched_up(kept)));
+                } else {
+                    text += &kept;
+                }
+            }
+        }
+        pieces.push(whole(&mut text));
+        pieces
+    })
+}
+
+/// what fast mode and the driver have different in a fragment stage's text
+fn touched_up(mut out: String) -> String {
     if crate::fast_with(crate::speedup::HALF) {
         // in fast mode the colors at half precision, which the GPU works
         // twice as fast as full, what places texels, depth and lights kept
