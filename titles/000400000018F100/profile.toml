@@ -1,5 +1,1 @@
 name = "Dragon Quest VIII - Journey of the Cursed King"
-
-# culling makes the trees flicker in and out
-[advanced]
-cull = false

@@ -1137,10 +1137,10 @@ public final class Launcher extends Activity {
         }
         values.put("stand_ins", String.valueOf(strong));
         for (String key : new String[] {"skip_right_eye", "fast", "tile_copies", "gpu_clears", "gpu_arrays", "cull", "gpu_drawing", "gpu_vertices", "gpu_transfers",
-            "gpu_texture_copies", "in_place", "past_drawing", "etc1", "etc1a4", "draw_ranges", "gpu_thread", "recompiled", "prewarm", "read_ahead", "background_shaders", "dynamic_resolution"}) {
+            "gpu_texture_copies", "in_place", "past_drawing", "etc1", "etc1a4", "draw_ranges", "gpu_thread", "recompiled", "prewarm", "read_ahead", "background_shaders", "dynamic_resolution", "shown_only"}) {
             values.put(key, "true");
         }
-        for (String key : new String[] {"shown_only", "generic_shaders", "generic_lighting", "realtime_gpu", "exact_events", "separable_shaders", "new3ds", "third_core", "second_core", "aa_cap"}) {
+        for (String key : new String[] {"generic_shaders", "generic_lighting", "realtime_gpu", "exact_events", "separable_shaders", "new3ds", "third_core", "second_core", "aa_cap"}) {
             values.put(key, "false");
         }
         values.put("frame_skip", "3");

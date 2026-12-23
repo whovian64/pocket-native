@@ -847,7 +847,7 @@ impl Default for Advanced {
             skip_bottom: small,
             skip_right_eye: true,
             frame_skip: 3,
-            shown_only: false,
+            shown_only: true,
             fast: true,
             quick_checks: small,
             half_precision: small,
