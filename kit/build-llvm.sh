@@ -9,8 +9,10 @@
 # and wasi-sdk are downloaded once into the out dir and checked, the NDK
 # comes from the Android build image. Leaves llvm-18.1.8-android.zip,
 # whose SHA-256 Builder.java checks, and llvm-18.1.8-wasi.zip in the out dir.
+# linux needs ld.lld-18, or LLD, too and leaves llvm-18.1.8-linux.tar.zst, for
+# LLVM_PACK of kit/build-release.sh
 set -euo pipefail
-out="$(realpath -m "${1:?usage: kit/build-llvm.sh <out dir> [android] [wasi]}")"
+out="$(realpath -m "${1:?usage: kit/build-llvm.sh <out dir> [android] [wasi] [linux]}")"
 shift
 [ $# -gt 0 ] || set -- android wasi-fast
 # wasi-fast, the page's compiler: Release with WebAssembly SIMD, 15% faster
@@ -162,12 +164,12 @@ set(CMAKE_EXE_LINKER_FLAGS "-static" CACHE STRING "")
 END
         flags="-Xclang -tune-cpu -Xclang cortex-a55 -fno-unwind-tables -fno-asynchronous-unwind-tables -DLLD_ELF_ALONE"
         cmake -B "$out/build-linux" "${common[@]}" "${cross[@]}" -DCMAKE_TOOLCHAIN_FILE="$out/linux.cmake" -DCMAKE_BUILD_TYPE=MinSizeRel \
-            -DLLVM_HOST_TRIPLE=aarch64-linux-musl -DLLVM_ENABLE_PIC=OFF -DLLVM_ENABLE_PLUGINS=OFF -DCLANG_PLUGIN_SUPPORT=OFF \
+            -DLLVM_HOST_TRIPLE=aarch64-linux-musl -DLLVM_ENABLE_PIC=OFF -DLLVM_ENABLE_UNWIND_TABLES=OFF -DLLVM_ENABLE_PLUGINS=OFF -DCLANG_PLUGIN_SUPPORT=OFF \
             -DLLVM_TOOL_LLVM_OBJCOPY_BUILD=OFF -DLLVM_PARALLEL_LINK_JOBS=1 -DCMAKE_C_FLAGS="$flags" -DCMAKE_CXX_FLAGS="$flags" >/dev/null
         ninja -C "$out/build-linux" -j "$jobs" llvm-driver
-        link=$(cd "$out/build-linux" && rm bin/llvm && ninja -v llvm-driver | grep -o "$out/zig-c++ .* -o bin/llvm .*" | sed 's/ && :$//')
-        link=$(cd "$out/build-linux" && rm bin/llvm && bash -c "$link --verbose-link" 2>&1 | grep -m1 '^ld.lld ')
-        (cd "$out/build-linux" && bash -c "${LLD:-ld.lld-18} ${link#ld.lld } --icf=all -s -o llvm.stripped")
+        link=$(cd "$out/build-linux" && ninja -t commands llvm-driver | tail -1 | sed 's/^: && //; s/ && cd .*//; s|-o bin/llvm|-o llvm.zig|')
+        link=$(cd "$out/build-linux" && ZIG_VERBOSE_LINK=1 bash -c "$link" 2>&1 | grep '^ld.lld ' | sed 's/^ld.lld //; s/-o llvm.zig/-o llvm.stripped/')
+        (cd "$out/build-linux" && "${LLD:-ld.lld-18}" $link --icf=safe)
         cp "${zig%/zig}/lib/libc/musl/COPYRIGHT" "$src/LICENSE-musl.txt"
         pack linux "$out/build-linux/llvm.stripped" llvm
         ;;
