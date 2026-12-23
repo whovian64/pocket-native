@@ -836,9 +836,11 @@ out highp vec2 v_uv;
 void main() {
     vec2 corner = vec2(float((gl_VertexID & 1) * 4 - 1), float((gl_VertexID & 2) * 2 - 1));
     vec2 p = corner * 0.5 + 0.5;
-    vec2 at = upright != 0 ? vec2(p.x, 1.0 - p.y) : vec2(p.y, 1.0 - p.x);
-    vec2 tex = vec2(textureSize(source, 0));
-    v_uv = (vec2(screen.xy) + at * vec2(screen.zw)) / tex;
+    // screen as PRESENT_SOURCE has it: the width, the height, the buffer's
+    // length and where in it the screen starts
+    vec2 at = vec2(p.x, 1.0 - p.y) * vec2(screen.xy);
+    vec2 texel = upright != 0 ? at : vec2(float(screen.y) - at.y, float(screen.z - screen.w) - at.x);
+    v_uv = texel / vec2(textureSize(source, 0));
     gl_Position = vec4(corner, 0.0, 1.0);
 }
 "#;
