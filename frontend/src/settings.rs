@@ -915,7 +915,6 @@ impl Advanced {
             draw_ranges: false,
             exact_events: true,
             background_shaders: false,
-            shared_shaders: false,
             separable_shaders: false,
             third_core: false,
             second_core: false,

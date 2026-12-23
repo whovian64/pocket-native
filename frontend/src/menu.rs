@@ -851,7 +851,10 @@ fn label(field: Field, settings: &Settings, game: &GameSettings, profile: &Profi
             ("Import driver", value.into())
         }
         Field::Restart => ("Restart game", String::new()),
-        Field::Compatible => ("Most compatible", String::new()),
+        Field::Compatible => {
+            let now = Advanced::of(game, profile);
+            ("Most compatible", if now.clone().compatible() == now { "On".into() } else { String::new() })
+        }
         Field::Defaults => ("Reset to defaults", String::new()),
         Field::Back => ("Back", String::new()),
         Field::Open(page) => {
@@ -2113,6 +2116,23 @@ mod tests {
     /// the tests that set the drivers listed or the picker's, or read its
     /// news through the menu's input, one at a time.
     static PICKER: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    #[test]
+    fn most_compatible_says_when_it_is_on() {
+        let (settings, profile) = (Settings::default(), Profile::default());
+        let value = |game: &GameSettings| label(Field::Compatible, &settings, game, &profile).1;
+        let mut game = GameSettings::default();
+        assert_eq!(value(&game), "");
+        game.advanced = Some(Advanced::default().compatible());
+        assert_eq!(value(&game), "On");
+        // saved by 0.7.1, which had no shared shaders
+        let saved: String = toml::to_string(&game).unwrap().lines().filter(|line| !line.starts_with("shared_shaders")).map(|line| format!("{line}\n")).collect();
+        let old: GameSettings = toml::from_str(&saved).unwrap();
+        assert_eq!(old.advanced.as_ref().unwrap().shared_shaders, Advanced::default().shared_shaders);
+        assert_eq!(value(&old), "On");
+        game.advanced.as_mut().unwrap().fast = true;
+        assert_eq!(value(&game), "");
+    }
 
     /// every field each page can have, on any handheld.
     fn everywhere(profile: &Profile) -> Vec<Field> {
