@@ -54,7 +54,7 @@ impl Saved {
         Saved {
             out: value("out=").unwrap_or_else(|| kit.join("build")),
             keys: value("keys=").or_else(|| Some(kit.join("aes_keys.txt")).filter(|keys| keys.is_file())),
-            precache: text.lines().any(|line| line == "precache=1"),
+            precache: !text.lines().any(|line| line == "precache=0"),
             game_only: text.lines().any(|line| line == "game_only=1"),
         }
     }
@@ -64,8 +64,8 @@ impl Saved {
         if let Some(keys) = &self.keys {
             text += &format!("keys={}\n", keys.display());
         }
-        if self.precache {
-            text += "precache=1\n";
+        if !self.precache {
+            text += "precache=0\n";
         }
         if self.game_only {
             text += "game_only=1\n";
@@ -379,7 +379,7 @@ impl eframe::App for App {
                 }
             });
             let precache = egui::Checkbox::new(&mut self.saved.precache, "Precache shaders");
-            let hint = "Works out the shaders a game's 3D models need from its files, for the handheld to build the first time the game starts instead of while you play. That first start takes longer. Shaders it can't work out are built as the game needs them, as before.";
+            let hint = "Works out the shaders a game's 3D models need from its files, for the handheld to build the first time the game starts instead of while you play. That first start takes longer, a few minutes for the biggest games. Shaders it can't work out are built as the game needs them, as before.";
             if ui.add_enabled(idle, precache).on_hover_text(hint).changed() {
                 self.saved.store(&self.kit);
             }

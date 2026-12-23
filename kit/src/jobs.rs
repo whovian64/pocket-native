@@ -164,12 +164,11 @@ fn command(kit: &Path, kind: Kind, out: &Path, keys: Option<&Path>, precache: bo
     if kind == Kind::Build {
         command.args(roms);
     }
-    for (variable, on) in [("PN_PRECACHE", precache), ("PN_GAME_ONLY", game_only)] {
-        if on {
-            command.env(variable, "1");
-        } else {
-            command.env_remove(variable);
-        }
+    command.env("PN_PRECACHE", if precache { "1" } else { "0" });
+    if game_only {
+        command.env("PN_GAME_ONLY", "1");
+    } else {
+        command.env_remove("PN_GAME_ONLY");
     }
     command.current_dir(kit).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
     command

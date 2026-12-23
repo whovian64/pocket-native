@@ -1,12 +1,13 @@
-# build.ps1 [rom...] [-Keys aes_keys.txt] [-Out folder] [-Precache] [-GameOnly]
+# build.ps1 [rom...] [-Keys aes_keys.txt] [-Out folder] [-NoPrecache] [-GameOnly]
 #
 # build.sh for Windows: builds Pocket Native and games for the handheld from
 # your own ROMs, .3ds/.cci or .cia files, compressed (.zcci/.zcia) or not,
 # with your console's aes_keys.txt where they are encrypted, on this PC with
 # a kit that carries its programs, else inside a container (Docker Desktop
 # or Podman). With no ROM it asks for them.
-# -Precache (or PN_PRECACHE=1) lists the shaders the games' models need for
-# the handheld to build when a game first starts. -GameOnly (or
+# The shaders the games' models need are listed for the handheld to build
+# when a game first starts, -NoPrecache (or PN_PRECACHE=0) leaves that out.
+# -GameOnly (or
 # PN_GAME_ONLY=1) leaves Pocket Native itself out, for a card or the
 # Android app that has it already. Leaves "Pocket Native" in
 # the output folder, build\ by default, to copy into roms\ports on the card.
@@ -15,9 +16,10 @@ param(
     [string]$Keys = "",
     [string]$Out = "",
     [switch]$Precache,
+    [switch]$NoPrecache,
     [switch]$GameOnly
 )
-if ($Precache) { $env:PN_PRECACHE = "1" }
+if ($NoPrecache -or (-not $Precache -and $env:PN_PRECACHE -eq "0")) { $env:PN_PRECACHE = "" } else { $env:PN_PRECACHE = "1" }
 if ($GameOnly) { $env:PN_GAME_ONLY = "1" }
 
 $repo = Split-Path -Parent $PSScriptRoot

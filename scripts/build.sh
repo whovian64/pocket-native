@@ -1,12 +1,12 @@
 #!/bin/bash
-# build.sh <rom>... [--keys aes_keys.txt] [--out dir] [--precache] [--game-only] [--wait]
+# build.sh <rom>... [--keys aes_keys.txt] [--out dir] [--no-precache] [--game-only] [--wait]
 #
 # Builds Pocket Native and games for the handheld from your own ROMs,
 # .3ds/.cci or .cia files, compressed (.zcci/.zcia) or not, with your
 # console's aes_keys.txt where they are encrypted, on this PC with a kit
-# that carries its programs, else inside a container (podman or docker). With no ROM it asks for them, --precache (or
-# PN_PRECACHE=1) lists the shaders the games' models need for the handheld
-# to build when a game first starts, --game-only (or PN_GAME_ONLY=1) leaves
+# that carries its programs, else inside a container (podman or docker). With no ROM it asks for them. The
+# shaders the games' models need are listed for the handheld to build when a
+# game first starts, --no-precache (or PN_PRECACHE=0) leaves that out, --game-only (or PN_GAME_ONLY=1) leaves
 # Pocket Native itself out, for a card or the Android app that has it
 # already, and --wait waits for Enter at the end.
 # Leaves "Pocket Native" in the output directory, build/ by default, to copy
@@ -23,13 +23,16 @@ while [ $# -gt 0 ]; do
     case "$1" in
         --keys) keys="$(absolute "$2")"; shift 2 ;;
         --out) out="$(mkdir -p "$2" && cd "$2" && pwd -P)"; shift 2 ;;
-        --precache) export PN_PRECACHE=1; shift ;;
+        --precache) PN_PRECACHE=1; shift ;;
+        --no-precache) PN_PRECACHE=0; shift ;;
         --game-only) export PN_GAME_ONLY=1; shift ;;
         --wait) trap 'code=$?; read -rp "press Enter to close " _ || true; exit $code' EXIT; shift ;;
         -h|--help) sed -n '2,10p' "$0"; exit 0 ;;
         *) roms+=("$(absolute "$1")"); shift ;;
     esac
 done
+if [ "${PN_PRECACHE:-1}" = 0 ]; then PN_PRECACHE=""; else PN_PRECACHE=1; fi
+export PN_PRECACHE
 
 # a file picker from the desktop's own toolkit, one path a line
 pick() {
