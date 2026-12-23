@@ -133,7 +133,7 @@ impl Doomed {
                 Doomed::Buffer(buffer) => device.destroy_buffer(&buffer),
                 Doomed::Image(image) => device.destroy_image(image),
                 Doomed::Framebuffer(framebuffer) => device.device.destroy_framebuffer(framebuffer, None),
-                Doomed::Pipeline(pipeline) => device.device.destroy_pipeline(pipeline, None),
+                Doomed::Pipeline(pipeline) => device.destroy_pipeline(pipeline),
                 Doomed::Module(module) => device.device.destroy_shader_module(module, None),
                 Doomed::Sampler(sampler) => device.device.destroy_sampler(sampler, None),
                 Doomed::Semaphore(semaphore) => device.device.destroy_semaphore(semaphore, None),
@@ -1055,7 +1055,7 @@ impl Maker {
                 let mut kept = self.made.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
                 kept.push_back(pipeline);
                 if kept.len() > 64 {
-                    kept.pop_front().into_iter().for_each(|oldest| unsafe { device.destroy_pipeline(oldest, None) });
+                    kept.pop_front().into_iter().for_each(|oldest| self.device.destroy_pipeline(oldest));
                 }
             });
         }
@@ -1068,7 +1068,7 @@ impl Drop for Maker {
     fn drop(&mut self) {
         unsafe {
             let made = self.made.get_mut().unwrap_or_else(|poisoned| poisoned.into_inner());
-            made.drain(..).for_each(|pipeline| self.device.device.destroy_pipeline(pipeline, None));
+            made.drain(..).for_each(|pipeline| self.device.destroy_pipeline(pipeline));
             self.device.device.destroy_render_pass(self.pass, None);
             self.device.device.destroy_pipeline_layout(self.layout.pipeline, None);
             self.device.device.destroy_descriptor_set_layout(self.layout.set, None);
@@ -2588,7 +2588,7 @@ void main() {
                         let (bindings, attributes) = shaded_input(&ANY_INPUT[..inputs]);
                         match device.pipeline(cache, layout, pass, vertex, fragment, Baked { blend: None, color_mask: 0xF, depth_only: false }, (&bindings, &attributes, ANY_INPUT)) {
                             Ok(pipeline) => {
-                                unsafe { device.device.destroy_pipeline(pipeline, None) };
+                                device.destroy_pipeline(pipeline);
                                 made.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                             }
                             Err(error) => log::warn!("could not make a pipeline before the game, {error}"),
@@ -3224,7 +3224,7 @@ impl Drop for VkExec {
             let _ = self.recorder.retire(device, u64::MAX);
             for program in self.programs.drain() {
                 for (_, pipeline) in program.pipelines {
-                    device.device.destroy_pipeline(pipeline, None);
+                    device.destroy_pipeline(pipeline);
                 }
             }
             for (_, (module, _)) in self.modules.drain() {

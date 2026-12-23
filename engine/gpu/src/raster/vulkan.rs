@@ -11,6 +11,7 @@ pub(crate) struct Caps {
     pub(crate) dynamic_state: bool,
     pub(crate) dynamic_state2: bool,
     pub(crate) dynamic_state3: bool,
+    /// pipelines linked from halves the driver compiles once each
     pub(crate) pipeline_library: bool,
     pub(crate) fragment_stores: bool,
     pub(crate) logic_op: bool,
@@ -66,6 +67,8 @@ pub(crate) struct Device {
     pub(crate) dynamic: Option<ash::ext::extended_dynamic_state::Device>,
     pub(crate) memory_fd: Option<ash::khr::external_memory_fd::Device>,
     pub(crate) semaphore_fd: Option<ash::khr::external_semaphore_fd::Device>,
+    /// the parts of linked pipelines, which those still point into
+    parts: std::sync::Mutex<std::collections::HashMap<vk::Pipeline, Vec<vk::Pipeline>>>,
     /// our PanVK's, a draw's lowest and highest index, so it reads none of
     /// them back
     pub(crate) index_range: Option<unsafe extern "system" fn(vk::CommandBuffer, u32, u32)>,
@@ -178,7 +181,7 @@ impl Device {
             dynamic_state: has(ash::ext::extended_dynamic_state::NAME) && dynamic_features.extended_dynamic_state == vk::TRUE,
             dynamic_state2: has(ash::ext::extended_dynamic_state2::NAME),
             dynamic_state3: has(ash::ext::extended_dynamic_state3::NAME),
-            pipeline_library: has(ash::ext::graphics_pipeline_library::NAME),
+            pipeline_library: has(ash::ext::graphics_pipeline_library::NAME) && has(ash::khr::pipeline_library::NAME),
             fragment_stores: features.fragment_stores_and_atomics == vk::TRUE,
             logic_op: features.logic_op == vk::TRUE,
             etc2: features.texture_compression_etc2 == vk::TRUE,
@@ -212,6 +215,9 @@ impl Device {
             ((ids.device_uuid, ids.driver_uuid), if named { format!("{} {} (driver id {})", text(driver.driver_name_as_c_str()), text(driver.driver_info_as_c_str()), driver.driver_id.as_raw()) } else { String::new() })
         };
         caps.clip_control &= std::env::var_os("ZAKURO_VK_DEPTH").is_none();
+        // Adreno's: the others compile halves by themselves anyway, make
+        // slower ones of them or haven't been tried
+        caps.pipeline_library &= std::env::var("ZAKURO_VK_HALVES").map_or(driver.contains("(driver id 18)"), |on| on == "1");
         SCALED.store(caps.scaled, std::sync::atomic::Ordering::Relaxed);
         GL_DEPTH.store(caps.clip_control, std::sync::atomic::Ordering::Relaxed);
         let priorities = [1.0];
@@ -226,6 +232,8 @@ impl Device {
             (caps.push_descriptor, ash::khr::push_descriptor::NAME),
             (caps.dynamic_state, ash::ext::extended_dynamic_state::NAME),
             (caps.clip_control, ash::ext::depth_clip_control::NAME),
+            (caps.pipeline_library, ash::khr::pipeline_library::NAME),
+            (caps.pipeline_library, ash::ext::graphics_pipeline_library::NAME),
             (caps.share || caps.planes, ash::khr::external_memory_fd::NAME),
             (caps.planes, ash::ext::external_memory_dma_buf::NAME),
             (caps.share || caps.sync_files, ash::khr::external_semaphore_fd::NAME),
@@ -241,9 +249,13 @@ impl Device {
         }
         let mut dynamic_on = vk::PhysicalDeviceExtendedDynamicStateFeaturesEXT::default().extended_dynamic_state(true);
         let mut clip_on = vk::PhysicalDeviceDepthClipControlFeaturesEXT::default().depth_clip_control(true);
+        let mut library_on = vk::PhysicalDeviceGraphicsPipelineLibraryFeaturesEXT::default().graphics_pipeline_library(true);
         let mut info = vk::DeviceCreateInfo::default().queue_create_infos(&queues).enabled_extension_names(&extensions).enabled_features(&enabled);
         if caps.dynamic_state {
             info = info.push_next(&mut dynamic_on);
+        }
+        if caps.pipeline_library {
+            info = info.push_next(&mut library_on);
         }
         if caps.clip_control {
             info = info.push_next(&mut clip_on);
@@ -295,6 +307,7 @@ impl Device {
             dynamic,
             memory_fd,
             semaphore_fd,
+            parts: Default::default(),
             index_range,
             #[cfg(target_os = "android")]
             hardware_buffers,
@@ -1046,6 +1059,9 @@ impl Device {
             vk::DynamicState::VERTEX_INPUT_BINDING_STRIDE_EXT,
         ];
         let dynamic = vk::PipelineDynamicStateCreateInfo::default().dynamic_states(&states);
+        if self.caps.pipeline_library {
+            return self.linked(cache, layout, pass, &stages, (&input, &assembly, &viewport, &raster, &multisample, &depth, &blend, &dynamic));
+        }
         let info = vk::GraphicsPipelineCreateInfo::default()
             .stages(&stages)
             .vertex_input_state(&input)
@@ -1059,6 +1075,41 @@ impl Device {
             .layout(layout.pipeline)
             .render_pass(pass);
         unsafe { self.device.create_graphics_pipelines(cache, &[info], None) }.map(|pipelines| pipelines[0]).map_err(|(_, error)| vk_error("create a pipeline")(error))
+    }
+
+    /// the same out of its two shaders each compiled by itself, which the
+    /// driver keeps for every other pipeline with one of them
+    #[allow(clippy::type_complexity)]
+    fn linked(&self, cache: vk::PipelineCache, layout: &Layout, pass: vk::RenderPass, stages: &[vk::PipelineShaderStageCreateInfo; 2], (input, assembly, viewport, raster, multisample, depth, blend, dynamic): (&vk::PipelineVertexInputStateCreateInfo, &vk::PipelineInputAssemblyStateCreateInfo, &vk::PipelineViewportStateCreateInfo, &vk::PipelineRasterizationStateCreateInfo, &vk::PipelineMultisampleStateCreateInfo, &vk::PipelineDepthStencilStateCreateInfo, &vk::PipelineColorBlendStateCreateInfo, &vk::PipelineDynamicStateCreateInfo)) -> Result<vk::Pipeline, String> {
+        use vk::GraphicsPipelineLibraryFlagsEXT as Part;
+        let make = |info: vk::GraphicsPipelineCreateInfo| unsafe { self.device.create_graphics_pipelines(cache, &[info.layout(layout.pipeline)], None) }.map(|pipelines| pipelines[0]).map_err(|(_, error)| vk_error("create a pipeline")(error));
+        let part = |flags: Part, info: vk::GraphicsPipelineCreateInfo| {
+            let mut kind = vk::GraphicsPipelineLibraryCreateInfoEXT::default().flags(flags);
+            make(vk::GraphicsPipelineCreateInfo { flags: vk::PipelineCreateFlags::LIBRARY_KHR, p_next: std::ptr::from_mut(&mut kind).cast(), render_pass: pass, p_dynamic_state: dynamic, ..info })
+        };
+        let parts = [
+            part(Part::VERTEX_INPUT_INTERFACE | Part::PRE_RASTERIZATION_SHADERS, vk::GraphicsPipelineCreateInfo::default().stages(&stages[..1]).vertex_input_state(input).input_assembly_state(assembly).viewport_state(viewport).rasterization_state(raster)),
+            part(Part::FRAGMENT_SHADER, vk::GraphicsPipelineCreateInfo::default().stages(&stages[1..]).depth_stencil_state(depth).multisample_state(multisample)),
+            part(Part::FRAGMENT_OUTPUT_INTERFACE, vk::GraphicsPipelineCreateInfo::default().color_blend_state(blend).multisample_state(multisample)),
+        ];
+        let made: Vec<vk::Pipeline> = parts.iter().flatten().copied().collect();
+        let whole = parts.into_iter().collect::<Result<Vec<_>, _>>().and_then(|parts| {
+            let mut libraries = vk::PipelineLibraryCreateInfoKHR::default().libraries(&parts);
+            make(vk::GraphicsPipelineCreateInfo::default().push_next(&mut libraries))
+        });
+        match whole {
+            Ok(whole) => _ = self.parts.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).insert(whole, made),
+            Err(_) => made.into_iter().for_each(|part| unsafe { self.device.destroy_pipeline(part, None) }),
+        }
+        whole
+    }
+
+    /// lets go of a pipeline that no draw uses any more, its parts with it
+    pub(crate) fn destroy_pipeline(&self, pipeline: vk::Pipeline) {
+        let parts = self.parts.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).remove(&pipeline);
+        for pipeline in std::iter::once(pipeline).chain(parts.into_iter().flatten()) {
+            unsafe { self.device.destroy_pipeline(pipeline, None) };
+        }
     }
 }
 
