@@ -10,7 +10,7 @@
 # comes from the Android build image. Leaves llvm-18.1.8-android.zip,
 # whose SHA-256 Builder.java checks, and llvm-18.1.8-wasi.zip in the out dir.
 # linux needs ld.lld-18, or LLD, too and leaves llvm-18.1.8-linux.tar.zst, for
-# LLVM_PACK of kit/build-release.sh
+# LLVM_HANDHELD of kit/build-release.sh
 set -euo pipefail
 out="$(realpath -m "${1:?usage: kit/build-llvm.sh <out dir> [android] [wasi] [linux]}")"
 shift
@@ -143,9 +143,9 @@ END
         ;;
     linux)
         # one static program for any ARMv8 handheld, zig's musl and libc++ in
-        # it. small before fast, as an update compiles little and all of it is
-        # downloaded: no unwind tables, no objcopy, and of lld ELF's alone.
-        # linked by lld itself, zig's can't fold the functions that are the same
+        # it, all of it downloaded: no unwind tables, no objcopy, of lld ELF's
+        # alone, and O2, as Os took a third longer over a game's C. linked by
+        # lld itself, zig's can't fold the functions that are the same
         zig="${ZIG_DIR:?zig 0.13.0, as kit/build-panvk.sh takes it}/zig"
         for tool in "cc:cc -target aarch64-linux-musl" "c++:c++ -target aarch64-linux-musl" "ar:ar" "ranlib:ranlib"; do
             printf '#!/bin/bash\nexec "%s" %s "$@"\n' "$zig" "${tool#*:}" > "$out/zig-${tool%%:*}" && chmod +x "$out/zig-${tool%%:*}"
@@ -163,7 +163,7 @@ set(CMAKE_FIND_ROOT_PATH_MODE_INCLUDE ONLY)
 set(CMAKE_EXE_LINKER_FLAGS "-static" CACHE STRING "")
 END
         flags="-Xclang -tune-cpu -Xclang cortex-a55 -fno-unwind-tables -fno-asynchronous-unwind-tables -DLLD_ELF_ALONE"
-        cmake -B "$out/build-linux" "${common[@]}" "${cross[@]}" -DCMAKE_TOOLCHAIN_FILE="$out/linux.cmake" -DCMAKE_BUILD_TYPE=MinSizeRel \
+        cmake -B "$out/build-linux" "${common[@]}" "${cross[@]}" -DCMAKE_TOOLCHAIN_FILE="$out/linux.cmake" -DCMAKE_C_FLAGS_RELEASE="-O2 -DNDEBUG" -DCMAKE_CXX_FLAGS_RELEASE="-O2 -DNDEBUG" \
             -DLLVM_HOST_TRIPLE=aarch64-linux-musl -DLLVM_ENABLE_PIC=OFF -DLLVM_ENABLE_UNWIND_TABLES=OFF -DLLVM_ENABLE_PLUGINS=OFF -DCLANG_PLUGIN_SUPPORT=OFF \
             -DLLVM_TOOL_LLVM_OBJCOPY_BUILD=OFF -DLLVM_PARALLEL_LINK_JOBS=1 -DCMAKE_C_FLAGS="$flags" -DCMAKE_CXX_FLAGS="$flags" >/dev/null
         ninja -C "$out/build-linux" -j "$jobs" llvm-driver

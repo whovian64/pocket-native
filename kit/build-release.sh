@@ -3,7 +3,7 @@
 # in the handhelds' build image (its old C library runs on most systems) and
 # Windows cross built with MinGW, each carrying the kit with the programs to
 # build games without a container, and those programs again as the assets
-# update.sh and update.ps1 fetch. LLVM_PACK names llvm-18.1.8-linux.tar.zst,
+# update.sh and update.ps1 fetch. LLVM_HANDHELD names llvm-18.1.8-linux.tar.zst,
 # which kit/build-llvm.sh linux makes, for games to be updated on a handheld,
 # without it Manage Games is left out
 set -euo pipefail
@@ -39,9 +39,9 @@ mkdir -p "$work/bin/linux/aarch64/drivers" && cp -r "$work/panvk/out/panvk" "$wo
 cat "$work/panvk/out/panvk/LICENSES.txt" >> "$work/bin/linux/aarch64/THIRD_PARTY_LICENSES.txt"
 rm "$work/bin/linux/aarch64/drivers/panvk/LICENSES.txt"
 # what Manage Games updates games with
-if [ -n "${LLVM_PACK:-}" ]; then
+if [ -n "${LLVM_HANDHELD:-}" ]; then
     tools="$work/bin/linux/aarch64/tools"
-    mkdir -p "$work/llvm" "$tools" && tar --zstd -xf "$LLVM_PACK" -C "$work/llvm"
+    mkdir -p "$work/llvm" "$tools" && tar --zstd -xf "$LLVM_HANDHELD" -C "$work/llvm"
     run "$linux" sh -c 'cd /src && cargo build -q --release --locked --target aarch64-unknown-linux-gnu -p recomp3ds --bin 3dsrecomp &&
         aarch64-linux-gnu-strip -o /work/bin/linux/aarch64/tools/3dsrecomp $CARGO_TARGET_DIR/aarch64-unknown-linux-gnu/release/3dsrecomp &&
         python3 tools/third_party.py /work/bin/linux/aarch64/tools/LICENSES.txt recomp3ds aarch64-unknown-linux-gnu >/dev/null'
