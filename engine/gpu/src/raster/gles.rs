@@ -1333,6 +1333,10 @@ impl DrawJob {
                     local.cache.framebuffer = Some(self.framebuffer);
                 }
             }
+            GAME_DRAWN.set(true);
+            if RESTED.take() {
+                local.cache.program = None;
+            }
             let cache = &mut local.cache;
             let factor = |raw: u32| FACTORS.get((raw & 0xF) as usize).copied().unwrap_or(glow::ONE);
             let equation = |raw: u32| EQUATIONS.get((raw & 7) as usize).copied().unwrap_or(glow::FUNC_ADD);
@@ -2112,6 +2116,7 @@ unsafe fn mirror(gl: &glow::Context, slot: usize, pixels: &[u8], (width, height)
             }
         };
         gl.bind_texture(glow::TEXTURE_2D, Some(mirror));
+        rest(&gl);
         gl.tex_sub_image_2d(glow::TEXTURE_2D, 0, 0, 0, width as i32, height as i32, glow::RGBA, glow::UNSIGNED_BYTE, glow::PixelUnpackData::Slice(Some(pixels)));
         Ok(mirror)
     })
@@ -2743,6 +2748,41 @@ fn disturb() {
             local.disturbed = true;
         }
     });
+}
+
+thread_local! {
+    /// whether a game's program is the last one drawn with, and whether
+    /// another took its place since, for the next draw to bind its own.
+    static GAME_DRAWN: std::cell::Cell<bool> = const { std::cell::Cell::new(true) };
+    static RESTED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static RESTING: std::cell::OnceCell<Option<glow::Program>> = const { std::cell::OnceCell::new() };
+}
+
+/// Panfrost uploads and blits by drawing with a shader of its own, and builds
+/// the vertex program bound meanwhile once more to go with that, though
+/// nothing is drawn with it: half a second for a game's on the RG DS, in
+/// play. so one with next to nothing in it is bound before, which a draw of
+/// no vertices has the driver take up.
+///
+/// # Safety
+/// on the GL thread
+unsafe fn rest(gl: &glow::Context) {
+    if !GAME_DRAWN.replace(false) {
+        return;
+    }
+    let draw = display::MULTI_DRAW.load(std::sync::atomic::Ordering::Relaxed);
+    let resting = RESTING.with(|resting| {
+        *resting.get_or_init(|| {
+            let wanted = draw != 0 && programs::RENDERER.get().is_some_and(|renderer| renderer.contains("Panfrost"));
+            wanted.then(|| link(gl, PACK_VERTEX_SOURCE, "#version 310 es\nvoid main() {}\n").map_err(|error| log::warn!("no program for between draws, {error}")).ok()).flatten()
+        })
+    });
+    if let Some(program) = resting {
+        let draw: extern "system" fn(u32, *const i32, *const i32, i32) = std::mem::transmute(draw);
+        gl.use_program(Some(program));
+        draw(glow::TRIANGLES, &0, &0, 1);
+        RESTED.set(true);
+    }
 }
 
 type Job = Box<dyn FnOnce() + Send>;
@@ -3393,6 +3433,7 @@ impl Gles {
             let blank = gl.create_texture()?;
             gl.bind_texture(glow::TEXTURE_2D, Some(blank));
             gl.tex_storage_2d(glow::TEXTURE_2D, 1, glow::RGBA8, 1, 1);
+            rest(&gl);
             gl.tex_sub_image_2d(glow::TEXTURE_2D, 0, 0, 0, 1, 1, glow::RGBA, glow::UNSIGNED_BYTE, glow::PixelUnpackData::Slice(Some(&[0, 0, 0, 255])));
             #[cfg(feature = "vulkan")]
             let blank = match vulkan() {
@@ -3670,6 +3711,7 @@ impl Gles {
             gl.bind_framebuffer(glow::DRAW_FRAMEBUFFER, Some(mid.framebuffer));
             gl.disable(glow::SCISSOR_TEST);
             gl.color_mask(true, true, true, true);
+            rest(&gl);
             gl.blit_framebuffer(0, 0, size.0, size.1, 0, 0, size.0, size.1, glow::COLOR_BUFFER_BIT, glow::NEAREST);
             gl.bind_framebuffer(glow::FRAMEBUFFER, None);
         }
@@ -3764,6 +3806,7 @@ impl Gles {
         gl.stencil_mask(0xFF);
         for &rows in rows {
             let (a, b) = rect(rows);
+            rest(&gl);
             gl.blit_framebuffer(a[0], a[1], a[2], a[3], b[0], b[1], b[2], b[3], mask, glow::NEAREST);
         }
         gl.bind_framebuffer(glow::FRAMEBUFFER, None);
@@ -4090,6 +4133,7 @@ impl Gles {
                     gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_MAG_FILTER, glow::NEAREST as i32);
                     gl.framebuffer_texture_2d(glow::READ_FRAMEBUFFER, attachment, glow::TEXTURE_2D, Some(old), 0);
                     gl.framebuffer_texture_2d(glow::DRAW_FRAMEBUFFER, attachment, glow::TEXTURE_2D, Some(texture), 0);
+                    rest(&gl);
                     gl.blit_framebuffer(0, 0, from.0, from.1, 0, 0, to.0, to.1, mask, filter);
                     gl.framebuffer_texture_2d(glow::READ_FRAMEBUFFER, attachment, glow::TEXTURE_2D, None, 0);
                     gl.framebuffer_texture_2d(glow::DRAW_FRAMEBUFFER, attachment, glow::TEXTURE_2D, None, 0);
@@ -4212,6 +4256,7 @@ impl Gles {
                     gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_MAG_FILTER, glow::NEAREST as i32);
                     gl.framebuffer_texture_2d(glow::READ_FRAMEBUFFER, attachment, glow::TEXTURE_2D, Some(old), 0);
                     gl.framebuffer_texture_2d(glow::DRAW_FRAMEBUFFER, attachment, glow::TEXTURE_2D, Some(texture), 0);
+                    rest(&gl);
                     gl.blit_framebuffer(0, 0, from.0, from.1, 0, 0, to.0, to.1, mask, filter);
                     gl.framebuffer_texture_2d(glow::READ_FRAMEBUFFER, attachment, glow::TEXTURE_2D, None, 0);
                     gl.framebuffer_texture_2d(glow::DRAW_FRAMEBUFFER, attachment, glow::TEXTURE_2D, None, 0);
@@ -4570,6 +4615,7 @@ impl Gles {
                     for at in (from..to).step_by(run as usize) {
                         let (x, y) = ((at - offset) % other_across * 8, (at - offset) / other_across * 8);
                         let (to_x, to_y) = (at % across * 8, at / across * 8);
+                        rest(&gl);
                         gl.blit_framebuffer(up(x), up(height - y - 8), up(x + run * 8), up(height - y), up(to_x), up(to_y + 8), up(to_x + run * 8), up(to_y), glow::COLOR_BUFFER_BIT, glow::NEAREST);
                     }
                 }
@@ -4577,6 +4623,7 @@ impl Gles {
                 if !decoded.is_empty() {
                     gl.bind_texture(glow::TEXTURE_2D, Some(copy));
                     for (first, last, out) in &decoded {
+                        rest(&gl);
                         gl.tex_sub_image_2d(glow::TEXTURE_2D, 0, 0, *first as i32, width as i32, (last - first) as i32, glow::RGBA, glow::UNSIGNED_BYTE, glow::PixelUnpackData::Slice(Some(out)));
                     }
                 }
@@ -4681,6 +4728,7 @@ impl Gles {
                 gl.disable(glow::SCISSOR_TEST);
                 if let Some(rows) = &rows {
                     gl.bind_texture(glow::TEXTURE_2D, Some(copy));
+                    rest(&gl);
                     gl.tex_sub_image_2d(glow::TEXTURE_2D, 0, 0, 0, width as i32, lead as i32, glow::RGBA, glow::UNSIGNED_BYTE, glow::PixelUnpackData::Slice(Some(rows)));
                 }
             }
@@ -5006,6 +5054,7 @@ impl Gles {
             // SAFETY: on the GL thread, the rows and columns are inside the texture
             unsafe {
                 gl.bind_texture(glow::TEXTURE_2D, Some(texture));
+                rest(&gl);
                 gl.tex_sub_image_2d(glow::TEXTURE_2D, 0, column as i32, top, across as i32, count as i32, glow::RGBA, glow::UNSIGNED_BYTE, glow::PixelUnpackData::Slice(Some(&staging)));
             }
         });
@@ -6390,6 +6439,7 @@ impl Gles {
                 gl.depth_mask(true);
                 gl.stencil_mask(0xFF);
                 for [x, y, to_x, to_y, wide, high] in rects {
+                    rest(&gl);
                     gl.blit_framebuffer(x, y, x + wide, y + high, to_x, to_y, to_x + wide, to_y + high, mask, glow::NEAREST);
                 }
                 gl.bind_framebuffer(glow::FRAMEBUFFER, None);
@@ -6577,6 +6627,7 @@ impl Gles {
                     for &range in ranges {
                         let (top, count, rows) = part(range);
                         let rows = &staging[rows];
+                        rest(&gl);
                         gl.tex_sub_image_2d(glow::TEXTURE_2D, 0, 0, top, width as i32, count, glow::RGBA, glow::UNSIGNED_BYTE, glow::PixelUnpackData::Slice(Some(rows)));
                     }
                 }
@@ -6612,6 +6663,7 @@ impl Gles {
                     for range in ranges.iter().flat_map(apart) {
                         let (top, count, rows) = part(range);
                         let rows = &staging[rows];
+                        rest(&gl);
                         gl.tex_sub_image_2d(
                             glow::TEXTURE_2D,
                             0,
@@ -7490,6 +7542,7 @@ impl Gles {
             // SAFETY: on the GL thread, the name is new and the texels cover
             // the texture
             unsafe {
+                rest(&gl);
                 gl.bind_texture(if cube { glow::TEXTURE_CUBE_MAP } else { glow::TEXTURE_2D }, Some(texture));
                 match packed {
                     Some((packing @ (Packing::Etc1 | Packing::Etc1A4), blocks)) => {
@@ -7597,6 +7650,7 @@ impl Gles {
                 gl.tex_storage_2d(glow::TEXTURE_2D, picture.levels.len() as i32, glow::RGBA8, picture.width as i32, picture.height as i32);
                 for (index, level) in picture.levels.iter().enumerate() {
                     let bytes = &picture.texels[level.offset..level.offset + (level.width * level.height * 4) as usize];
+                    rest(&gl);
                     gl.tex_sub_image_2d(glow::TEXTURE_2D, index as i32, 0, 0, level.width as i32, level.height as i32, glow::RGBA, glow::UNSIGNED_BYTE, glow::PixelUnpackData::Slice(Some(bytes)));
                 }
             }
@@ -8476,6 +8530,7 @@ impl Gles {
                 for (read, draw, mask, (width, height), ..) in copies {
                     gl.bind_framebuffer(glow::READ_FRAMEBUFFER, Some(read));
                     gl.bind_framebuffer(glow::DRAW_FRAMEBUFFER, Some(draw));
+                    rest(&gl);
                     gl.blit_framebuffer(0, 0, width, height, 0, 0, width, height, mask, glow::NEAREST);
                 }
                 gl.bind_framebuffer(glow::FRAMEBUFFER, None);

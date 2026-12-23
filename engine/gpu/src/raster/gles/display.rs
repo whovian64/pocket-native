@@ -943,6 +943,7 @@ pub(super) unsafe fn draw_overlay(gl: &glow::Context, panel: &mut Panel, overlay
         let [x, y] = texture.offset.unwrap_or_default();
         gl.bind_texture(glow::TEXTURE_2D, Some(made));
         let rows = texture.pixels.len() as u32 / 4 / texture.size[0].max(1);
+        super::rest(gl);
         gl.tex_sub_image_2d(glow::TEXTURE_2D, 0, x as i32, y as i32, texture.size[0] as i32, rows as i32, glow::RGBA, glow::UNSIGNED_BYTE, glow::PixelUnpackData::Slice(Some(&texture.pixels)));
     }
     for id in &overlay.free {
@@ -1254,6 +1255,7 @@ pub(super) unsafe fn draw_parts(
                             }
                         };
                         gl.bind_texture(glow::TEXTURE_2D, Some(texture));
+                        super::rest(gl);
                         gl.tex_sub_image_2d(glow::TEXTURE_2D, 0, 0, 0, width as i32, height as i32, glow::RGBA, glow::UNSIGNED_BYTE, glow::PixelUnpackData::Slice(Some(&pixels)));
                         (texture, [width as i32, height as i32, 0, 0], 1, fit.area(area), smooth, index == 0, true)
                     }
@@ -1761,7 +1763,13 @@ pub(super) static DRAW_RANGE: std::sync::atomic::AtomicUsize = std::sync::atomic
 /// glFramebufferParameteri, which glow does not wrap either.
 pub(super) static FRAMEBUFFER_PARAMETER: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
+/// glMultiDrawArrays, which ES has as an extension's.
+pub(super) static MULTI_DRAW: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
 pub(super) fn remember(name: &str, address: *const c_void) -> *const c_void {
+    if name == "glMultiDrawArrays" {
+        MULTI_DRAW.store(address as usize, std::sync::atomic::Ordering::Relaxed);
+    }
     if name == "glDrawRangeElementsBaseVertex" {
         DRAW_RANGE.store(address as usize, std::sync::atomic::Ordering::Relaxed);
     }
