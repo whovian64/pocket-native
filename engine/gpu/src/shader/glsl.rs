@@ -182,7 +182,8 @@ struct Translator<'a> {
     roots: HashSet<u32>,
     /// what the temporaries hold where each loop open here is left.
     left: Vec<Temps>,
-    /// the input registers stage_shading packs, those any word reads.
+    /// the input registers stage_shading packs, those read from the entry on
+    /// whatever the on/off uniforms.
     packed: u16,
     entry: u32,
     /// the runs execution can reach, by their first address.
@@ -195,20 +196,8 @@ struct Translator<'a> {
 impl<'a> Translator<'a> {
     fn new(program: &'a Program, entry: u32, switches: Option<u16>) -> Result<Translator<'a>, String> {
         let ops = &program.ops;
-        // split where any word could send execution, find what is reachable,
-        // then split again only where the reachable flow sends it, which
-        // words of earlier programs left in memory no longer cut up
-        let everywhere = starts(ops, entry, 0..ops.len() as u32);
-        let first = reachable(ops, &everywhere, entry, switches)?;
-        let flows: Vec<u32> = first
-            .values()
-            .filter_map(|run| match run.exit {
-                Exit::Flow(at) => Some(at),
-                _ => None,
-            })
-            .collect();
-        let runs = reachable(ops, &starts(ops, entry, flows), entry, switches)?;
-        Ok(Translator { ops, temps: Temps::default(), names: 512, squares: HashMap::new(), over: HashMap::new(), roots: HashSet::new(), left: Vec::new(), packed: program.inputs, entry, runs, read: 0, switches })
+        let runs = runs(ops, entry, switches)?;
+        Ok(Translator { ops, temps: Temps::default(), names: 512, squares: HashMap::new(), over: HashMap::new(), roots: HashSet::new(), left: Vec::new(), packed: program.reads(entry).0, entry, runs, read: 0, switches })
     }
 
     /// whether anything reachable is a flow instruction, which needs the
@@ -934,6 +923,40 @@ fn starts(ops: &Ops, entry: u32, flows: impl IntoIterator<Item = u32>) -> BTreeS
     starts
 }
 
+/// the runs execution can reach from an entry point.
+fn runs(ops: &Ops, entry: u32, switches: Option<u16>) -> Result<BTreeMap<u32, Run>, String> {
+    // split where any word could send execution, find what is reachable,
+    // then split again only where the reachable flow sends it, which
+    // words of earlier programs left in memory no longer cut up
+    let everywhere = starts(ops, entry, 0..ops.len() as u32);
+    let first = reachable(ops, &everywhere, entry, switches)?;
+    let flows: Vec<u32> = first
+        .values()
+        .filter_map(|run| match run.exit {
+            Exit::Flow(at) => Some(at),
+            _ => None,
+        })
+        .collect();
+    reachable(ops, &starts(ops, entry, flows), entry, switches)
+}
+
+/// every instruction execution can reach from an entry point, by address,
+/// none where its flow goes too many ways to follow.
+pub(super) fn reachable_ops(ops: &Ops, entry: u32) -> Option<Vec<u32>> {
+    let runs = runs(ops, entry, None).ok()?;
+    Some(
+        runs.into_values()
+            .flat_map(|run| {
+                let flow = match run.exit {
+                    Exit::Flow(at) => Some(at),
+                    _ => None,
+                };
+                run.body.into_iter().chain(flow)
+            })
+            .collect(),
+    )
+}
+
 /// the run from start, up to the next start, an end or a flow instruction.
 fn scan(ops: &Ops, starts: &BTreeSet<u32>, start: u32) -> Run {
     let mut body = Vec::new();
@@ -1383,6 +1406,40 @@ mod tests {
         unit.entry_point = entry;
         unit.prepare();
         unit
+    }
+
+    /// the words an earlier program left past a program's end, with inputs
+    /// and on/off uniforms of their own, leave its text and what it is drawn
+    /// with as they are.
+    #[test]
+    fn leftover_words_change_nothing() {
+        let mut clean = ShaderUnit::new();
+        // an if on switch 2 around a second move, out of inputs 1 and 3, a
+        // move's second operand input 0
+        clean.program[0] = 0x13 << 26 | 1 << 12;
+        clean.program[1] = 0x27 << 26 | 2 << 22 | 3 << 10;
+        clean.program[2] = 0x13 << 26 | 3 << 12;
+        clean.program[3] = 0x22 << 26;
+        clean.descriptors[0] = 0xF | 0x1B << 5;
+        let mut left = clean.clone();
+        left.program[4] = 0x27 << 26 | 9 << 22 | 6 << 10;
+        left.program[5] = 0x13 << 26 | 2 << 12;
+        left.program[6] = 0x22 << 26;
+        let semantics = std::array::from_fn(|i| if i < 4 { i as u32 } else { u32::MAX });
+        let [clean, left] = [clean, left].map(|mut unit| {
+            unit.prepare();
+            assert_eq!((unit.inputs_read(), unit.switches_read()), (0b1011, 0b100));
+            [None, Some(0), Some(4)].map(|switches| translate(&unit.prepared().unwrap(), 0, &semantics, switches).unwrap())
+        });
+        assert_eq!(clean, left);
+        // from the other's entry it is the other
+        let mut other = ShaderUnit::new();
+        other.program[4] = 0x27 << 26 | 9 << 22 | 6 << 10;
+        other.program[5] = 0x13 << 26 | 2 << 12;
+        other.program[6] = 0x22 << 26;
+        other.entry_point = 4;
+        other.prepare();
+        assert_eq!((other.inputs_read(), other.switches_read()), (0b101, 1 << 9));
     }
 
     /// semantics the way raster.rs makes them, some components on output

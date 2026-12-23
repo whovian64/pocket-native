@@ -168,16 +168,18 @@ impl ShaderUnit {
         self.decoded = Some(program);
     }
 
-    /// the input registers the program reads, one bit each, all of them
-    /// until it is prepared.
+    /// the input registers the program reads from its entry point on, one
+    /// bit each, all of them until it is prepared.
+    #[cfg(feature = "gles")]
     pub fn inputs_read(&self) -> u16 {
-        self.decoded.as_ref().map_or(u16::MAX, |program| program.inputs)
+        self.decoded.as_ref().map_or(u16::MAX, |program| program.reads(self.entry_point).0)
     }
 
-    /// the on/off uniforms the program's flow reads, one bit each, none
+    /// the on/off uniforms its flow reads from there, one bit each, none
     /// until it is prepared.
+    #[cfg(feature = "gles")]
     pub fn switches_read(&self) -> u16 {
-        self.decoded.as_ref().map_or(0, |program| program.switches)
+        self.decoded.as_ref().map_or(0, |program| program.reads(self.entry_point).1)
     }
 
     /// a hash of the program and its descriptors, the same for the same
@@ -423,6 +425,20 @@ impl Op {
     }
 }
 
+impl Op {
+    /// the input registers and the on/off uniform it reads, one bit each.
+    fn reads(&self) -> (u16, u16) {
+        let sources = match self.opcode {
+            OpCode::CallU | OpCode::IfU | OpCode::JmpU => return (0, 1 << self.instruction.bool_index()),
+            OpCode::Mad | OpCode::MadI => 3,
+            OpCode::Mova | OpCode::Cmp => 2,
+            opcode if opcode.writes() => 2,
+            _ => 0,
+        };
+        (self.sources[..sources].iter().filter(|source| source.register < 0x10).fold(0, |inputs, source| inputs | 1 << source.register), 0)
+    }
+}
+
 /// a shader unit's program, decoded once to be run on every vertex.
 pub struct Program {
     ops: Ops,
@@ -433,7 +449,10 @@ pub struct Program {
     /// a hash of the words it came from, which the GPU keeps programs by.
     fingerprint: u64,
     /// the on/off uniforms its flow instructions read, one bit each.
-    pub(crate) switches: u16,
+    switches: u16,
+    /// the inputs and on/off uniforms read from each entry point drawn from.
+    #[cfg(feature = "gles")]
+    reads: std::sync::Mutex<Vec<(u32, (u16, u16))>>,
     /// the key of the shader binary the title uploaded, as a title's shader
     /// list knows it: FNV-1a over the program and descriptors it sent.
     pub(crate) key: Option<u64>,
@@ -446,20 +465,9 @@ impl Program {
         let ops = Ops { ops: unit.program[..used].iter().map(decode).collect(), zero: decode(&0) };
         let (mut inputs, mut outputs, mut switches) = (0u16, 0u16, 0u16);
         for op in ops.ops.iter().chain((used < PROGRAM_SIZE).then_some(&ops.zero)) {
-            if matches!(op.opcode, OpCode::CallU | OpCode::IfU | OpCode::JmpU) {
-                switches |= 1 << op.instruction.bool_index();
-            }
-            let sources = match op.opcode {
-                OpCode::Mad | OpCode::MadI => 3,
-                OpCode::Mova | OpCode::Cmp => 2,
-                opcode if opcode.writes() => 2,
-                _ => continue,
-            };
-            for source in &op.sources[..sources] {
-                if source.register < 0x10 {
-                    inputs |= 1 << source.register;
-                }
-            }
+            let reads = op.reads();
+            inputs |= reads.0;
+            switches |= reads.1;
             if op.opcode.writes() && op.destination < 0x10 {
                 outputs |= 1 << op.destination;
             }
@@ -468,7 +476,32 @@ impl Program {
             let words = unit.program[..unit.program_write_offset].iter().chain(&unit.descriptors[..unit.descriptor_write_offset]);
             words.flat_map(|word| word.to_le_bytes()).fold(0xCBF2_9CE4_8422_2325, |hash, byte| (hash ^ byte as u64).wrapping_mul(0x100_0000_01B3))
         });
-        Program { ops, inputs, outputs, fingerprint: unit.fingerprint(), switches, key }
+        Program {
+            ops,
+            inputs,
+            outputs,
+            fingerprint: unit.fingerprint(),
+            switches,
+            #[cfg(feature = "gles")]
+            reads: Default::default(),
+            key,
+        }
+    }
+
+    /// the inputs and on/off uniforms read where execution gets to from an
+    /// entry point. the memory has words of earlier programs too, and what
+    /// those read would make one program another after each of them.
+    #[cfg(feature = "gles")]
+    fn reads(&self, entry: u32) -> (u16, u16) {
+        let mut known = self.reads.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(&(_, reads)) = known.iter().find(|(from, _)| *from == entry) {
+            return reads;
+        }
+        let reads = glsl::reachable_ops(&self.ops, entry).map_or((self.inputs, self.switches), |ops| {
+            ops.iter().map(|&at| self.ops[at as usize].reads()).fold((0, 0), |all, op| (all.0 | op.0, all.1 | op.1))
+        });
+        known.push((entry, reads));
+        reads
     }
 }
 
