@@ -519,8 +519,9 @@ pub struct Gpu {
     /// top one drawn into the buffer the left eye's just went out of, of top
     /// screen draws alone, going to one of the top screen's right buffers.
     /// four of them in turn and the next ones are skipped. a picture that
-    /// looked like one and was not pauses it until four more, and the third
-    /// time that comes soon after it took up again turns it off for the title.
+    /// looked like one and was not pauses it until four more, twice as many
+    /// each time until a long run holds, and the third time that comes soon
+    /// after it took up again turns it off for the title.
     pub skip_right_eye: bool,
     right_buffers: Vec<u32>,
     shown_buffers: Vec<u32>,
@@ -528,7 +529,8 @@ pub struct Gpu {
     stereo: bool,
     left_eye: Option<u32>,
     right_eye_candidate: bool,
-    right_eye_seen: u8,
+    right_eye_seen: u32,
+    right_eye_wait: u32,
     right_eye_short: u8,
     /// misses while paused, since the last long run. three, and a picture
     /// sent to what looks like the right eye's own buffer is copied again.
@@ -643,6 +645,7 @@ impl Gpu {
             left_eye: None,
             right_eye_candidate: false,
             right_eye_seen: 0,
+            right_eye_wait: 4,
             right_eye_short: 0,
             right_eye_missed: 0,
             period_target: 0,
@@ -1986,10 +1989,9 @@ impl Gpu {
         if self.right_eye_wrong {
             return;
         }
-        // under four it was still paused and skipped nothing: Shantae and
-        // Mario Party missed thrice in a second at a scene change and drew
-        // both eyes from then on
-        if self.right_eye_seen < 4 {
+        // still paused it skipped nothing: Shantae and Mario Party missed
+        // thrice in a second at a scene change and drew both eyes from then on
+        if self.right_eye_seen < self.right_eye_wait {
             (self.right_eye_seen, self.right_eye_candidate) = (0, false);
             self.right_eye_missed = self.right_eye_missed.saturating_add(1);
             if self.right_eye_missed == 3 {
@@ -1997,11 +1999,11 @@ impl Gpu {
             }
             return;
         }
-        if self.right_eye_seen < 60 {
-            self.right_eye_short += 1;
-        } else {
-            self.right_eye_short = 0;
-        }
+        let run = self.right_eye_seen - self.right_eye_wait;
+        self.right_eye_short = if run < 56 { self.right_eye_short + 1 } else { 0 };
+        // each miss is a picture lost: Cave Story 3D missed 31 times in a
+        // session, seldom enough to go on
+        self.right_eye_wait = if run < 3600 { (self.right_eye_wait * 2).min(1 << 14) } else { 4 };
         if self.right_eye_short < 3 {
             log::info!("right eye skipping paused after {} pictures, {why}", self.right_eye_seen);
             (self.right_eye_seen, self.right_eye_candidate) = (0, false);
@@ -2041,7 +2043,7 @@ impl Gpu {
             (self.screens_drawn, self.skipping_frame) = (screen, skip_draws);
             let target = self.internal[REG_COLOR_BUFFER_ADDRESS] << 3;
             self.right_eye_candidate = screen == 2 && self.stereo && !self.right_eye_wrong && self.left_eye == Some(target);
-            let right_eye = self.right_eye_candidate && fast() && self.skip_right_eye && self.right_eye_seen >= 4;
+            let right_eye = self.right_eye_candidate && fast() && self.skip_right_eye && self.right_eye_seen >= self.right_eye_wait;
             if screen == 2 {
                 self.left_eye = None;
             }
@@ -2887,11 +2889,11 @@ mod tests {
         assert!(!gpu.right_eye_wrong, "misses after long runs pause it");
         assert_eq!(gpu.right_eye_seen, 0, "and it learns the eye again");
         for _ in 0..2 {
-            gpu.right_eye_seen = 5;
+            gpu.right_eye_seen = gpu.right_eye_wait + 1;
             gpu.right_eye_off("a short run broke");
         }
         assert!(!gpu.right_eye_wrong, "two short runs are still paused");
-        gpu.right_eye_seen = 5;
+        gpu.right_eye_seen = gpu.right_eye_wait + 1;
         gpu.right_eye_off("a short run broke");
         assert!(gpu.right_eye_wrong, "the third short run turns it off for good");
     }
@@ -2906,6 +2908,28 @@ mod tests {
         }
         assert!(!gpu.right_eye_wrong, "nothing was skipped while paused");
         assert_eq!(gpu.right_eye_short, 0);
+    }
+
+    #[test]
+    fn a_right_eye_missed_now_and_then_is_missed_less_and_less() {
+        let mut gpu = Gpu::new();
+        // Cave Story 3D's, every 1,000 pictures or so
+        let misses = (0..100_000)
+            .filter(|at| {
+                gpu.right_eye_seen += 1;
+                let missed = at % 1000 == 999 && gpu.right_eye_seen >= gpu.right_eye_wait;
+                if at % 1000 == 999 {
+                    gpu.right_eye_off("the left's picture");
+                }
+                missed
+            })
+            .count();
+        assert!(misses <= 9, "{misses}");
+        assert!(!gpu.right_eye_wrong);
+        // a run of a minute, and it is back at once after a miss
+        gpu.right_eye_seen = gpu.right_eye_wait + 3600;
+        gpu.right_eye_off("a scene change");
+        assert_eq!(gpu.right_eye_wait, 4);
     }
 
     #[test]
@@ -2928,7 +2952,7 @@ mod tests {
     fn a_long_right_eye_run_clears_earlier_short_misses() {
         let mut gpu = Gpu::new();
         for _ in 0..2 {
-            gpu.right_eye_seen = 5;
+            gpu.right_eye_seen = gpu.right_eye_wait + 1;
             gpu.right_eye_off("a short run broke");
         }
         assert!(!gpu.right_eye_wrong);
@@ -2938,7 +2962,7 @@ mod tests {
         assert!(!gpu.right_eye_wrong);
         // another brief transition later must not trip the permanent cutoff
         for _ in 0..2 {
-            gpu.right_eye_seen = 5;
+            gpu.right_eye_seen = gpu.right_eye_wait + 1;
             gpu.right_eye_off("save screen transition");
         }
         assert!(!gpu.right_eye_wrong, "short misses separated by a long run only pause skipping");
