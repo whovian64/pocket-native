@@ -71,21 +71,9 @@ pub fn ever_drawn(addr: u32, len: u32) -> bool {
 static WIDE: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0x3F80_0000);
 static TALL: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0x3F80_0000);
 
-/// the programs made from then on widen, those made before only once the
-/// game starts again.
 pub fn set_wide((wide, tall): (f32, f32)) {
-    if wide < 1.0 || tall < 1.0 {
-        may_widen();
-    }
     WIDE.store(wide.to_bits(), std::sync::atomic::Ordering::Relaxed);
     TALL.store(tall.to_bits(), std::sync::atomic::Ordering::Relaxed);
-}
-
-/// the programs made from now on able to widen, before the panel says how
-/// much, for those the start prepares.
-pub fn may_widen() {
-    #[cfg(feature = "gles")]
-    shader::glsl::WIDE.store(true, std::sync::atomic::Ordering::Relaxed);
 }
 
 /// where the titles' shader lists are and the game's title id, before the

@@ -1317,13 +1317,13 @@ impl DrawJob {
                 }
             }
             // SAFETY: on the GL thread
-            let query = match self.occlusion {
-                Some((key, picture)) => match unsafe { local.occlusion.check(&gl, key, picture, if let Submit::Shaded { uniforms, .. } = &self.geometry { uniforms } else { &[] }) } {
-                    (false, _) => return Ok(()),
-                    (true, query) => query,
-                },
-                None => None,
+            let look = match (self.occlusion, &self.geometry) {
+                (Some((key, picture)), Submit::Shaded { uniforms, .. }) => unsafe { local.occlusion.look(&gl, key, picture, uniforms) },
+                _ => Sight::default(),
             };
+            if look.left_out && look.near.is_none() {
+                return Ok(());
+            }
             let mut cleared = false;
             let mut i = 0;
             while i < local.clears.len() {
@@ -1516,6 +1516,17 @@ impl DrawJob {
                             gl.bind_buffer_range(glow::UNIFORM_BUFFER, 6, Some(local.shading.buffer), offset as i32, uniforms.len() as i32 * 4);
                             local.cache.shading = Some(uniforms_hash);
                         }
+                        // the vertex programs' depth_map.zw, what widescreen
+                        // scales a position by. below 0, upside down and
+                        // mirrored, it does a flat drawing's too
+                        let nearer = look.near.map(|(_, past)| {
+                            let mut words = uniforms.to_vec();
+                            for word in &mut words[FLOAT_UNIFORMS * 4 + 22..FLOAT_UNIFORMS * 4 + 24] {
+                                let scale = f32::from_bits(*word);
+                                *word = (if scale == 0.0 { 1.0 } else { scale } / -(1.0 + past)).to_bits();
+                            }
+                            words
+                        });
                         SHARED.give(uniforms);
                         let cache = &mut local.cache;
                         if cache.vertex_array != Some(self.shaded_array) {
@@ -1640,17 +1651,33 @@ impl DrawJob {
                         // buffer, memory the CPU does not cache
                         let draw_range = DRAW_RANGE.load(std::sync::atomic::Ordering::Relaxed);
                         static NO_RANGE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-                        if let Some(query) = query {
+                        let call = || {
+                            if draw_range != 0 && range.0 <= range.1 && !*NO_RANGE.get_or_init(|| crate::switch("ZAKURO_NO_RANGE", "vertex ranges off")) {
+                                let draw: extern "C" fn(u32, u32, u32, i32, u32, *const c_void, i32) = std::mem::transmute(draw_range);
+                                draw(glow::TRIANGLES, range.0, range.1, count, kind, index_offset as *const c_void, base_vertex);
+                            } else {
+                                gl.draw_elements_base_vertex(glow::TRIANGLES, count, kind, index_offset as i32, base_vertex);
+                            }
+                        };
+                        if !look.left_out {
+                            look.seen.inspect(|&query| gl.begin_query(glow::ANY_SAMPLES_PASSED_CONSERVATIVE, query));
+                            call();
+                            look.seen.inspect(|_| gl.end_query(glow::ANY_SAMPLES_PASSED_CONSERVATIVE));
+                        }
+                        if let Some(((query, _), words)) = look.near.zip(nearer) {
+                            let offset = local.shading.push(&gl, glow::UNIFORM_BUFFER, word_bytes(&words))?;
+                            gl.bind_buffer_range(glow::UNIFORM_BUFFER, 6, Some(local.shading.buffer), offset as i32, words.len() as i32 * 4);
+                            gl.scissor(viewport[0], viewport[1], viewport[2], viewport[3]);
+                            gl.color_mask(false, false, false, false);
+                            gl.depth_mask(false);
+                            gl.disable(glow::DEPTH_TEST);
+                            // one showing its back is about to turn round
+                            gl.disable(glow::CULL_FACE);
                             gl.begin_query(glow::ANY_SAMPLES_PASSED_CONSERVATIVE, query);
-                        }
-                        if draw_range != 0 && range.0 <= range.1 && !*NO_RANGE.get_or_init(|| crate::switch("ZAKURO_NO_RANGE", "vertex ranges off")) {
-                            let draw: extern "C" fn(u32, u32, u32, i32, u32, *const c_void, i32) = std::mem::transmute(draw_range);
-                            draw(glow::TRIANGLES, range.0, range.1, count, kind, index_offset as *const c_void, base_vertex);
-                        } else {
-                            gl.draw_elements_base_vertex(glow::TRIANGLES, count, kind, index_offset as i32, base_vertex);
-                        }
-                        if query.is_some() {
+                            call();
                             gl.end_query(glow::ANY_SAMPLES_PASSED_CONSERVATIVE);
+                            let cache = &mut local.cache;
+                            (cache.shading, cache.scissor, cache.color_mask, cache.depth_mask, cache.depth, cache.cull) = (None, None, None, None, None, None);
                         }
                         drop(called);
                     }
@@ -2439,6 +2466,9 @@ struct Occlusion {
 #[derive(Default)]
 struct Copies {
     picture: u64,
+    /// pictures it was drawn in so far, what its times are counted by: a game
+    /// makes anything from one to ten of them a frame
+    times: u64,
     drawn: usize,
     /// how many the last two pictures drew
     counts: [usize; 2],
@@ -2447,71 +2477,84 @@ struct Copies {
 
 #[derive(Default)]
 struct Hidden {
-    query: Option<(glow::Query, u64)>,
-    until: u64,
-    /// when a query found it off screen
-    hidden_at: Option<std::time::Instant>,
+    /// the query asked, when, and whether it looked past the edges
+    query: Option<(glow::Query, (u64, std::time::Instant), bool)>,
+    /// when it was last found out of view
+    since: Option<(u64, std::time::Instant)>,
+    /// not on screen when last drawn, to be looked for past the edges
+    gone: bool,
     /// found on screen, drawn without a query until then
     next: u64,
-    /// its uniforms when last tried, and when last found off screen
+    /// its uniforms when last looked for, and when last found out of view
     tried: Vec<u32>,
     uniforms: Vec<u32>,
-    /// how often in a row it was found off screen, and the most its uniforms
-    /// moved from one time to the next
+    /// how often in a row it was found out of view, and the most each of its
+    /// uniforms moved from one time to the next
     found: u32,
-    usual: f32,
+    usual: Vec<f32>,
+    /// how far past the edges it is looked for, 0 before the first time
+    past: f32,
 }
 
-/// how far a mesh's uniforms, its place and the camera's among them, are from
-/// what they were: the most any value moved, as a share of its register's
-/// largest.
-fn moved(before: &[u32], now: &[u32]) -> f32 {
-    if before.len() != now.len() {
-        return f32::INFINITY;
-    }
-    before.chunks(4).zip(now.chunks(4)).filter(|(a, b)| a != b).fold(0.0, |most, (a, b)| {
+/// what becomes of a mesh in a picture: drawn or not, the query to draw it
+/// inside, and the one to look for it past the screen's edges with.
+#[derive(Default)]
+struct Sight {
+    left_out: bool,
+    seen: Option<glow::Query>,
+    near: Option<(glow::Query, f32)>,
+}
+
+/// how far each of a mesh's uniforms, its place and the camera's among them,
+/// is from what it was, as a share of the register's largest value.
+fn moves<'a>(before: &'a [u32], now: &'a [u32]) -> impl Iterator<Item = f32> + 'a {
+    before.chunks(4).zip(now.chunks(4)).map(|(a, b)| {
+        if a == b {
+            return 0.0;
+        }
         let (a, b) = (a.iter().map(|&bits| f32::from_bits(bits)), b.iter().map(|&bits| f32::from_bits(bits)));
         let size = a.clone().chain(b.clone()).filter(|value| value.is_finite()).fold(1e-3, |size: f32, value| size.max(value.abs()));
-        a.zip(b).map(|(a, b)| (a - b).abs() / size).filter(|by| by.is_finite()).fold(most, f32::max)
+        a.zip(b).map(|(a, b)| (a - b).abs() / size).filter(|by| by.is_finite()).fold(0.0, f32::max)
     })
 }
 
 /// heavy draws left out and heavy draws looked at, for ZAKURO_GLES_TIMES.
 static CULLED: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
 
-/// pictures a mesh found off screen is left out for, two or three frames,
-/// and no longer than this: a game that shows fewer pictures a frame would
-/// leave it out for a fifth of a second, and its coming back into view late
-/// shows as popping in
-const HIDDEN_PICTURES: u64 = 8;
-const HIDDEN_TIME: std::time::Duration = std::time::Duration::from_millis(50);
-/// pictures one found off screen and then on it is drawn without a query: a
-/// mesh going in and out of view, a part of a model turning, flickers
-const BACK_PICTURES: u64 = 32;
-/// pictures one found on screen is drawn without a query: each query costs a
+/// how many times and how long a mesh found out of view is left out at most:
+/// it is looked for again after AGAIN_TIMES, and the answer takes a few
+const HIDDEN_TIMES: u64 = 8;
+const HIDDEN_TIME: std::time::Duration = std::time::Duration::from_millis(200);
+const AGAIN_TIMES: u64 = 4;
+/// how far past the screen's edges a mesh is looked for, as a share of half
+/// the screen: an answer is a picture or two old when it comes, and a mesh
+/// that came into view meanwhile was drawn, left out and drawn again, a
+/// flash. half as far each time one found there was still not on screen
+/// BACK_TIMES later, slower than that would take
+const NEAR_MOST: f32 = 0.3;
+const NEAR_LEAST: f32 = 0.02;
+const BACK_TIMES: u64 = 16;
+/// times one found on screen is drawn without a query: each query costs a
 /// tiled GPU's driver work, and what is on screen mostly stays there
-const SEEN_PICTURES: u64 = 4;
-/// how far a mesh's uniforms may move while it is left out: a cut to another
-/// camera or a quick turn brings it into view. or as far as they always do,
-/// where something in them never stands still, once found off screen this
-/// many times in a row
-const HIDDEN_MOVE: f32 = 0.05;
+const SEEN_TIMES: u64 = 2;
+/// a mesh's uniforms may move half of that while it is left out, a cut to
+/// another camera or a quick turn brings it into view. and each twice as far
+/// as it always does, a wind that never stands still, once found out of view
+/// this many times in a row
 const HIDDEN_OFTEN: u32 = 8;
 /// copies of a mesh before and after one that have to be off screen too: one
 /// more or less drawn before them and each is in another's place
 const HIDDEN_BESIDE: usize = 2;
 
 impl Occlusion {
-    /// whether to draw the mesh, and the query to draw it inside when it is
-    /// tried again.
     /// SAFETY: on the GL thread
-    unsafe fn check(&mut self, gl: &glow::Context, key: u64, picture: u64, uniforms: &[u32]) -> (bool, Option<glow::Query>) {
+    unsafe fn look(&mut self, gl: &glow::Context, key: u64, picture: u64, uniforms: &[u32]) -> Sight {
         let Occlusion { meshes, free } = self;
         if meshes.len() > 8192 {
             meshes.retain(|_, mesh| {
-                let recent = mesh.picture + HIDDEN_PICTURES >= picture;
+                let recent = mesh.picture + 32 >= picture;
                 if !recent {
-                    free.extend(mesh.copies.drain(..).filter_map(|copy| copy.query.map(|(query, _)| query)));
+                    free.extend(mesh.copies.drain(..).filter_map(|copy| copy.query.map(|(query, ..)| query)));
                 }
                 recent
             });
@@ -2519,58 +2562,73 @@ impl Occlusion {
         let copies = meshes.entry(key).or_default();
         if copies.picture != picture {
             copies.counts = [copies.drawn, copies.counts[0]];
-            (copies.picture, copies.drawn) = (picture, 0);
+            (copies.picture, copies.drawn, copies.times) = (picture, 0, copies.times + 1);
         }
-        let index = copies.drawn;
+        let (index, now) = (copies.drawn, copies.times);
         copies.drawn += 1;
         if copies.copies.len() <= index {
             copies.copies.resize_with(index + 1, Hidden::default);
         }
         let stable = copies.counts[0] == copies.counts[1] && copies.drawn <= copies.counts[0];
         let beside = index.saturating_sub(HIDDEN_BESIDE)..(index + HIDDEN_BESIDE + 1).min(copies.counts[0]).max(index);
-        let alone = beside.into_iter().any(|copy| copy != index && copies.copies.get(copy).is_none_or(|copy| picture >= copy.until));
+        let alone = beside.into_iter().any(|copy| copy != index && copies.copies.get(copy).is_none_or(|copy| copy.since.is_none()));
         let mesh = &mut copies.copies[index];
         if !stable {
-            mesh.until = 0;
-            free.extend(mesh.query.take().map(|(query, _)| query));
-            return (true, None);
+            (mesh.since, mesh.gone) = (None, false);
+            free.extend(mesh.query.take().map(|(query, ..)| query));
+            return Sight::default();
         }
-        unsafe {
-            if let Some((query, tried)) = mesh.query {
-                if picture > tried && gl.get_query_parameter_u32(query, glow::QUERY_RESULT_AVAILABLE) != 0 {
-                    if gl.get_query_parameter_u32(query, glow::QUERY_RESULT) == 0 {
-                        (mesh.until, mesh.hidden_at) = (tried + HIDDEN_PICTURES, Some(std::time::Instant::now()));
-                        if mesh.found > 0 {
-                            mesh.usual = (mesh.usual * 0.9).max(moved(&mesh.uniforms, &mesh.tried));
-                        }
-                        mesh.found += 1;
-                        std::mem::swap(&mut mesh.uniforms, &mut mesh.tried);
-                    } else {
-                        (mesh.until, mesh.found, mesh.usual) = (0, 0, 0.0);
-                        mesh.next = picture + if mesh.hidden_at.take().is_some() { BACK_PICTURES } else { SEEN_PICTURES };
-                    }
-                    free.push(query);
-                    mesh.query = None;
+        let answered = |&(query, tried, _): &(glow::Query, (u64, std::time::Instant), bool)| now > tried.0 && unsafe { gl.get_query_parameter_u32(query, glow::QUERY_RESULT_AVAILABLE) } != 0;
+        if let Some((query, tried, near)) = mesh.query.filter(answered) {
+            let seen = unsafe { gl.get_query_parameter_u32(query, glow::QUERY_RESULT) } != 0;
+            free.push(query);
+            (mesh.query, mesh.gone) = (None, !near && !seen);
+            if seen {
+                (mesh.since, mesh.found) = (None, 0);
+                (mesh.next, mesh.past) = match near {
+                    true => (now + BACK_TIMES, (mesh.past / 2.0).max(NEAR_LEAST)),
+                    false => (now + SEEN_TIMES, NEAR_MOST),
+                };
+            } else if near {
+                mesh.since = Some(tried);
+                if mesh.found == 0 {
+                    mesh.usual.clear();
+                    mesh.usual.resize(uniforms.len().div_ceil(4), 0.0);
+                } else {
+                    mesh.usual.iter_mut().zip(moves(&mesh.uniforms, &mesh.tried)).for_each(|(usual, by)| *usual = (*usual * 0.9).max(by));
                 }
+                mesh.found += 1;
+                std::mem::swap(&mut mesh.uniforms, &mut mesh.tried);
             }
-            CULLED[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            let still = |mesh: &Hidden| {
-                let by = moved(&mesh.uniforms, uniforms);
-                by <= HIDDEN_MOVE || mesh.found > HIDDEN_OFTEN && by <= mesh.usual
-            };
-            if picture < mesh.until && !alone && mesh.hidden_at.is_some_and(|at| at.elapsed() < HIDDEN_TIME) && still(mesh) {
-                CULLED[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                return (false, None);
+        }
+        CULLED[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let often = mesh.found > HIDDEN_OFTEN;
+        let still = mesh.since.is_some() && moves(&mesh.uniforms, uniforms).zip(&mesh.usual).all(|(by, &usual)| by <= mesh.past / 2.0 + if often { usual * 2.0 } else { 0.0 });
+        if often && !still {
+            mesh.past = NEAR_MOST;
+        }
+        let hidden = mesh.since.filter(|&(tried, at)| still && now < tried + HIDDEN_TIMES && at.elapsed() < HIDDEN_TIME);
+        let left_out = hidden.is_some() && !alone;
+        if left_out {
+            CULLED[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+        let near = match hidden {
+            Some((tried, _)) => now >= tried + AGAIN_TIMES,
+            None => mesh.gone || mesh.since.is_some(),
+        };
+        if mesh.query.is_some() || !near && (left_out || now < mesh.next) {
+            return Sight { left_out, ..Sight::default() };
+        }
+        let Some(query) = free.pop().or_else(|| unsafe { gl.create_query() }.ok()) else { return Sight { left_out, ..Sight::default() } };
+        mesh.query = Some((query, (now, std::time::Instant::now()), near));
+        if near {
+            if mesh.past == 0.0 {
+                mesh.past = NEAR_MOST;
             }
-            if mesh.query.is_some() || picture < mesh.next {
-                return (true, None);
-            }
-            let Some(query) = free.pop().or_else(|| gl.create_query().ok()) else { return (true, None) };
-            mesh.query = Some((query, picture));
             mesh.tried.clear();
             mesh.tried.extend_from_slice(uniforms);
-            (true, Some(query))
         }
+        Sight { left_out, seen: (!near).then_some(query), near: near.then_some((query, mesh.past)) }
     }
 }
 
@@ -8502,7 +8560,7 @@ impl Gles {
             }
         };
         static CULL: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        let culled = crate::fast() && !*CULL.get_or_init(|| crate::switch("ZAKURO_NO_CULL", "culling off")) && count >= 300 && color_mask != 0 && !stencil_test;
+        let culled = crate::fast() && !*CULL.get_or_init(|| crate::switch("ZAKURO_NO_CULL", "culling off")) && count >= 300 && color_mask != 0 && !stencil_test && !shadow_write;
         let scissor = [up_x(left), up_y(bottom), up_x(right) - up_x(left), up_y(top) - up_y(bottom)];
         let stand_in = if generic { stand_in_pixels(&draw.geometry, scissor, kx * ky, draw.lighting.is_some()) } else { 0 };
         if let Some(key) = stood_in {
@@ -8879,11 +8937,10 @@ mod tests {
     fn how_far_uniforms_moved() {
         let bits = |values: [f32; 8]| values.map(f32::to_bits);
         let before = bits([1.0, 0.0, 0.0, 100.0, 0.5, 0.0, 0.0, 0.0]);
-        assert_eq!(moved(&before, &before), 0.0);
-        // a step to the side against where it is, the most of the registers
-        assert!((moved(&before, &bits([1.0, 0.0, 0.0, 98.0, 0.5, 0.0, 0.0, 0.0])) - 0.02).abs() < 1e-6);
-        assert!((moved(&before, &bits([1.0, 0.0, 0.0, 98.0, -0.5, 0.0, 0.0, 0.0])) - 2.0).abs() < 1e-6);
-        assert_eq!(moved(&before, &before[..4]), f32::INFINITY);
+        let far = |now: [f32; 8]| moves(&before, &bits(now)).collect::<Vec<_>>();
+        assert_eq!(moves(&before, &before).collect::<Vec<_>>(), [0.0, 0.0]);
+        assert!((far([1.0, 0.0, 0.0, 98.0, 0.5, 0.0, 0.0, 0.0])[0] - 0.02).abs() < 1e-6);
+        assert!((far([1.0, 0.0, 0.0, 98.0, -0.5, 0.0, 0.0, 0.0])[1] - 2.0).abs() < 1e-6);
     }
 
     #[cfg(feature = "vulkan")]

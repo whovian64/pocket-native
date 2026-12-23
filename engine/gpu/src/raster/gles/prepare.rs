@@ -277,9 +277,8 @@ impl Gles {
         let driver = if vulkan() { self.worker.run_keeping(|| vk(|vk| vk.shaders_for())) } else { String::new() };
         #[cfg(not(feature = "vulkan"))]
         let driver = "";
-        let wide = crate::shader::glsl::WIDE.load(std::sync::atomic::Ordering::Relaxed);
         let [half, plain] = [crate::speedup::HALF, crate::speedup::PLAIN_MATH].map(crate::fast_with);
-        let stamp = program_cache_path(&format!("{} {} {wide} {half} {plain} {} {driver}", self.name, env!("CARGO_PKG_VERSION"), separable()), [source_hash(&["precache"]), source_hash(&[&text, own.as_deref().unwrap_or_default()])]).map(|path| path.with_extension("precached"));
+        let stamp = program_cache_path(&format!("{} {} {half} {plain} {} {driver}", self.name, env!("CARGO_PKG_VERSION"), separable()), [source_hash(&["precache"]), source_hash(&[&text, own.as_deref().unwrap_or_default()])]).map(|path| path.with_extension("precached"));
         // beside what it says is saved
         #[cfg(feature = "vulkan")]
         let stamp = if vulkan() { stamp.and_then(|path| Some(vk::spirv_dir()?.join(path.file_name()?))) } else { stamp };

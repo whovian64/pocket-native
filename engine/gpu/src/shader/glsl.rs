@@ -251,9 +251,7 @@ impl<'a> Translator<'a> {
             range.map(|which| component(which, missing)).collect::<Vec<_>>().join(", ")
         };
         let _ = writeln!(out, "    vec4 position = vec4({});", vector(0..4, "0.0"));
-        if WIDE.load(std::sync::atomic::Ordering::Relaxed) {
-            out.push_str("    if (depth_map.z != 0.0 && position.w != 1.0) {\n        position = vec4(position.xy * depth_map.zw, position.zw);\n    }\n");
-        }
+        out.push_str("    if (depth_map.z < 0.0 || depth_map.z != 0.0 && position.w != 1.0) {\n        position = vec4(position.xy * depth_map.zw, position.zw);\n    }\n");
         out.push_str(EPILOGUE);
         let _ = writeln!(out, "    out_color = vec4({});", vector(4..8, "1.0"));
         let _ = writeln!(out, "    out_texcoords01 = vec4({});", vector(8..12, "0.0"));
@@ -1303,8 +1301,6 @@ const BLOCK_ENDS: &str = r#"        while (blocks > 0) {
             }
         }
 "#;
-
-pub(crate) static WIDE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// shade.vert's main from the position on, the PICA placing vertices on a
 /// sixteenth of a pixel, halves to even as both round them, and clipping z
