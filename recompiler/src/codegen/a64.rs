@@ -18,15 +18,11 @@
 //! and keeps the C caller's x26.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::fmt::Write;
 
+use recomp_emit::emit;
+
+use super::words::{prefix, reg, wide, Cond, Float, Label, Out, Reg, Second, M};
 use crate::discover::{Function, Mode, Program};
-
-macro_rules! emit {
-    ($out:expr, $($arg:tt)*) => {
-        writeln!($out, $($arg)*).unwrap()
-    };
-}
 
 /// what every assembly file starts with: writing the guest's state back to
 /// the context and reading it again, and the frame.
@@ -159,9 +155,6 @@ const DEPTH: u32 = 84;
 const EXIT_UNWIND: u32 = 3;
 const DEPTH_LIMIT: u32 = 2048;
 
-/// A32 condition codes as A64 writes them, in the same order.
-const CONDITIONS: [&str; 14] = ["eq", "ne", "hs", "lo", "mi", "pl", "vs", "vc", "hi", "ls", "ge", "lt", "gt", "le"];
-
 /// where the host leads a translated function it took out, whose way in
 /// from the others comes here with its address in w22: everything back to
 /// the context, and out to the host for it to go on from there.
@@ -189,8 +182,8 @@ pub fn named(name: &str) -> bool {
 }
 
 /// the name of a function's assembly.
-pub fn name(prefix: &str, entry: u32) -> String {
-    format!("{prefix}a_{entry:08X}")
+pub fn name(u: u32, entry: u32) -> String {
+    Label::Name { u, at: entry }.to_string()
 }
 
 /// a function being translated.
@@ -200,10 +193,11 @@ struct Writer<'a> {
     /// what calls go to, by entry with bit 0 set for Thumb.
     functions: &'a BTreeMap<u32, String>,
     /// the C that runs the function, which every fallback ends in.
-    fallback: String,
+    fallback: Label,
+    unit: u32,
     /// what the unit's names start with, a module's not empty: its code
     /// moves, its addresses offsets from where the host loaded it.
-    prefix: &'a str,
+    prefix: String,
     relative: bool,
     /// local labels made so far.
     made: std::cell::Cell<u32>,
@@ -234,35 +228,38 @@ struct Writer<'a> {
     /// what the code seldom runs, past the function's end, and the stubs
     /// shared there it used: leaving, the C's dispatch as the context is,
     /// and the way out over the depth limit.
-    cold: std::cell::RefCell<String>,
+    cold: std::cell::RefCell<Out>,
     shared: std::cell::Cell<[bool; 5]>,
 }
 
 impl<'a> Writer<'a> {
-    fn new(entry: u32, labels: &'a BTreeSet<u32>, functions: &'a BTreeMap<u32, String>, fallback: String, prefix: &'a str) -> Self {
-        let relative = !prefix.is_empty();
-        Writer { entry, labels, functions, fallback, prefix, relative, made: Default::default(), vector: Default::default(), cache: Default::default(), used: Default::default(), written: Default::default(), doubles: Default::default(), seen: Default::default(), first_written: Default::default(), so_far: Default::default(), conditional: Default::default(), stale: Default::default(), needs_c: Default::default(), cold: Default::default(), shared: Default::default() }
+    fn new(entry: u32, labels: &'a BTreeSet<u32>, functions: &'a BTreeMap<u32, String>, fallback: Label, unit: u32, cold: Out) -> Self {
+        Writer { entry, labels, functions, fallback, unit, prefix: prefix(unit), relative: unit > 0, made: Default::default(), vector: Default::default(), cache: Default::default(), used: Default::default(), written: Default::default(), doubles: Default::default(), seen: Default::default(), first_written: Default::default(), so_far: Default::default(), conditional: Default::default(), stale: Default::default(), needs_c: Default::default(), cold: cold.into(), shared: Default::default() }
     }
 
     /// a stub shared past the end: 0 leaves, 1 hands over to the C as
     /// the context is, 2 leaves over the depth limit with w16 one past it,
     /// 3 leaves after call_inner's slow way back, 4 finds the block of the
     /// guest address in w16, into x15, 0 when none is translated.
-    fn stub(&self, which: usize) -> String {
+    fn stub(&self, which: usize) -> Label {
         let mut shared = self.shared.get();
         shared[which] = true;
         self.shared.set(shared);
-        format!(".L{}{:08X}", ["l", "r", "u", "d", "t"][which], self.entry)
+        Label::Stub(self.entry, which as u32)
     }
 
-    fn local(&self) -> String {
+    fn number(&self) -> u32 {
         let made = self.made.get();
         self.made.set(made + 1);
-        format!(".La{:08X}_{made}", self.entry)
+        made
     }
 
-    fn block(&self, address: u32) -> String {
-        format!(".Lb{:08X}_{address:08X}", self.entry)
+    fn local(&self) -> Label {
+        Label::Local(self.entry, self.number())
+    }
+
+    fn block(&self, address: u32) -> Label {
+        Label::Block(self.entry, address)
     }
 
     /// the host register a single is kept in in this block, if it is.
@@ -282,7 +279,7 @@ impl<'a> Writer<'a> {
 
     /// the singles the block wrote, back to memory, before anything leaves
     /// the block or calls out of it.
-    fn spill(&self, out: &mut String) {
+    fn spill(&self, out: &mut Out) {
         if self.stale.get() {
             return;
         }
@@ -298,11 +295,11 @@ impl<'a> Writer<'a> {
 
     /// the cached singles read from memory again after a call, and at the
     /// block's start but for those it writes first.
-    fn fill(&self, out: &mut String) {
+    fn fill(&self, out: &mut Out) {
         self.fill_but(out, &BTreeSet::new());
     }
 
-    fn fill_but(&self, out: &mut String, left: &BTreeSet<u32>) {
+    fn fill_but(&self, out: &mut Out, left: &BTreeSet<u32>) {
         if let Some(cache) = self.cache.borrow().as_ref() {
             for (single, host) in cache.iter().filter(|(single, _)| !left.contains(single)) {
                 emit!(out, "\tldr s{host}, [x24, #{}]", 4 * single);
@@ -316,14 +313,14 @@ impl<'a> Writer<'a> {
 const CACHE: [u32; 20] = [20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 0, 1, 2, 3, 4, 5, 6, 7];
 
 /// a guest single's bits into or out of a w register.
-fn word_load(out: &mut String, w: &Writer, single: u32, register: &str) {
+fn word_load(out: &mut Out, w: &Writer, single: u32, register: Reg) {
     match w.cached(single, false) {
         Some(host) => emit!(out, "\tfmov {register}, s{host}"),
         None => emit!(out, "\tldr {register}, [x24, #{}]", 4 * single),
     }
 }
 
-fn word_store(out: &mut String, w: &Writer, single: u32, register: &str) {
+fn word_store(out: &mut Out, w: &Writer, single: u32, register: Reg) {
     match w.cached(single, true) {
         Some(host) => emit!(out, "\tfmov s{host}, {register}"),
         None => emit!(out, "\tstr {register}, [x24, #{}]", 4 * single),
@@ -332,7 +329,7 @@ fn word_store(out: &mut String, w: &Writer, single: u32, register: &str) {
 
 /// a guest address into a register: in a module, an offset from its base,
 /// which w27 holds.
-fn guest(out: &mut String, w: &Writer, register: &str, at: u32) {
+fn guest(out: &mut Out, w: &Writer, register: Reg, at: u32) {
     if !w.relative {
         constant(out, register, at);
     } else if at < 4096 {
@@ -344,7 +341,7 @@ fn guest(out: &mut String, w: &Writer, register: &str, at: u32) {
 }
 
 /// a 32-bit constant into a register.
-fn constant(out: &mut String, register: &str, value: u32) {
+fn constant(out: &mut Out, register: Reg, value: u32) {
     emit!(out, "\tmovz {register}, #0x{:X}", value & 0xFFFF);
     if value >> 16 != 0 {
         emit!(out, "\tmovk {register}, #0x{:X}, lsl #16", value >> 16);
@@ -352,26 +349,26 @@ fn constant(out: &mut String, register: &str, value: u32) {
 }
 
 /// hands over to the C at address, everything written back.
-fn fallback(out: &mut String, w: &Writer, at: u32) {
+fn fallback(out: &mut Out, w: &Writer, at: u32, to: Label) {
     w.needs_c.set(true);
     w.spill(out);
     emit!(out, "\tpn_flush");
-    guest(out, w, "w16", at);
+    guest(out, w, reg(16), at);
     emit!(out, "\tstr w16, [x19, #{R15}]");
     emit!(out, "\tmov x0, x19");
     emit!(out, "\tpn_leave");
-    emit!(out, "\tb {}", w.fallback);
+    emit!(out, "\tb {to}");
 }
 
 /// goes on at the ARM address in w22, as the C's dispatch does.
-fn dispatch(out: &mut String, w: &Writer) {
+fn dispatch(out: &mut Out, w: &Writer) {
     jump_to(out, w, false);
 }
 
 /// a return to the address in w22, which may switch to Thumb: to a
 /// translated caller with the registers live, to anything else through the
 /// context.
-fn return_to(out: &mut String, w: &Writer) {
+fn return_to(out: &mut Out, w: &Writer) {
     w.spill(out);
     let outer = w.local();
     emit!(out, "\tldr x16, [sp, #80]");
@@ -394,13 +391,13 @@ fn return_to(out: &mut String, w: &Writer) {
 /// a jump to the address in w22, which may switch to Thumb, through the
 /// C's dispatch, or the function there when cached, as for a jump through
 /// a register or a load of pc.
-fn jump_to(out: &mut String, w: &Writer, cached: bool) {
+fn jump_to(out: &mut Out, w: &Writer, cached: bool) {
     w.spill(out);
     let (c, flushed, found) = (w.local(), w.local(), w.local());
     emit!(out, "{TEST_MARK}tbnz w22, #0, {c}");
     // to a translated block of this function straight, its flags kept, x15
     // none when there is no such block
-    let local = |out: &mut String| {
+    let local = |out: &mut Out| {
         emit!(out, "\tand w16, w22, #0xfffffffc");
         if w.relative {
             emit!(out, "\tsub w16, w16, w27");
@@ -417,7 +414,7 @@ fn jump_to(out: &mut String, w: &Writer, cached: bool) {
         // is, called the way jump calls a known one: its way in, or that
         // there is none, kept beside the jump once found
         let (missed, known, over, stale) = (w.local(), w.local(), w.local(), w.stale.get());
-        let cache = format!("{}k", w.local());
+        let cache = Label::Cache(w.entry, w.number());
         emit!(out, "\tadrp x16, {cache}");
         emit!(out, "\tadd x16, x16, :lo12:{cache}");
         emit!(out, "\tldr w17, [x16]");
@@ -450,12 +447,7 @@ fn jump_to(out: &mut String, w: &Writer, cached: bool) {
         emit!(out, "\tcbz x15, {c}");
         let mut cold = w.cold.borrow_mut();
         // empty, an odd address no jump here goes to
-        emit!(cold, "\t.pushsection .data");
-        emit!(cold, "\t.p2align 3");
-        emit!(cold, "{cache}:");
-        emit!(cold, "\t.word 1, 0");
-        emit!(cold, "\t.quad 0");
-        emit!(cold, "\t.popsection");
+        cold.cache(cache);
         emit!(cold, "{over}:");
         emit!(cold, "\tsub w28, w28, #1");
         emit!(cold, "\tpn_flush");
@@ -490,7 +482,7 @@ enum Callee<'a> {
 
 /// a call, everything written back, r15 already in the context, counting
 /// depth as CALL does.
-fn call_out(out: &mut String, w: &Writer, callee: Callee) {
+fn call_out(out: &mut Out, w: &Writer, callee: Callee) {
     w.spill(out);
     emit!(out, "\tldr w16, [x19, #{DEPTH}]");
     emit!(out, "\tadd w16, w16, #1");
@@ -529,14 +521,15 @@ fn call_out(out: &mut String, w: &Writer, callee: Callee) {
 }
 
 /// the way into a translated function of the unit for another, or none.
-fn inner(w: &Writer, name: &str) -> Option<String> {
-    name.strip_prefix(w.prefix)?.strip_prefix("a_").map(|rest| format!("{}b_{rest}", w.prefix))
+fn inner(w: &Writer, target: u32) -> Option<Label> {
+    let way = Label::Inner { u: w.unit, at: target };
+    w.functions.get(&target).filter(|name| name.strip_prefix(w.prefix.as_str()).is_some_and(|rest| rest.starts_with("a_"))).map(|_| way)
 }
 
 /// a call into a translated function the registers live, counting depth
 /// as CALL does without touching NZCV, then dec as it comes back. over the
 /// limit everything goes back to the context with r15 at target.
-fn call_inner(out: &mut String, w: &Writer, target: u32, name: &str) {
+fn call_inner(out: &mut Out, w: &Writer, target: u32, name: Label) {
     w.spill(out);
     let over = w.local();
     emit!(out, "\tadd w28, w28, #1");
@@ -547,7 +540,7 @@ fn call_inner(out: &mut String, w: &Writer, target: u32, name: &str) {
         emit!(cold, "{over}:");
         emit!(cold, "\tsub w28, w28, #1");
         emit!(cold, "\tpn_flush");
-        guest(&mut cold, w, "w16", target);
+        guest(&mut cold, w, reg(16), target);
         emit!(cold, "\tstr w16, [x19, #{R15}]");
         emit!(cold, "\tmov w16, #{EXIT_UNWIND}");
         emit!(cold, "\tstr w16, [x19, #{EXIT}]");
@@ -559,7 +552,7 @@ fn call_inner(out: &mut String, w: &Writer, target: u32, name: &str) {
 
 /// after call_inner the slow way back, the callee gone through the
 /// context, whose depth is one too many.
-fn depth_back(out: &mut String) {
+fn depth_back(out: &mut Out) {
     emit!(out, "\tldr w28, [x19, #{DEPTH}]");
     emit!(out, "\tsub w28, w28, #1");
     emit!(out, "\tstr w28, [x19, #{DEPTH}]");
@@ -567,32 +560,32 @@ fn depth_back(out: &mut String) {
 
 /// a guest call with link the return address, as call in mod.rs writes it,
 /// to Thumb code where thumb.
-fn call(out: &mut String, w: &Writer, link: u32, target: u32, thumb: bool) -> Option<bool> {
-    if let Some(name) = w.functions.get(&target).and_then(|name| inner(w, name)).filter(|_| !thumb) {
-        guest(out, w, "w14", link);
-        call_inner(out, w, target, &name);
+fn call(out: &mut Out, w: &Writer, link: u32, target: u32, thumb: bool) -> Option<bool> {
+    if let Some(name) = inner(w, target).filter(|_| !thumb) {
+        guest(out, w, reg(14), link);
+        call_inner(out, w, target, name);
         let (slow, other, done) = (w.local(), w.local(), w.local());
         // back the plain way: on unless it isn't to the next instruction
         emit!(out, "\tcbz x26, {slow}");
         emit!(out, "\tsub w28, w28, #1");
-        guest(out, w, "w17", link);
+        guest(out, w, reg(17), link);
         emit!(out, "\tsub w16, w22, w17");
         emit!(out, "\tcbnz w16, {other}");
-        let mut cold = String::new();
+        let mut cold = out.like();
         emit!(cold, "{slow}:");
         depth_back(&mut cold);
         returned(&mut cold, w, link);
         emit!(cold, "\tb {done}");
         emit!(cold, "{other}:");
         jump_to(&mut cold, w, false);
-        w.cold.borrow_mut().push_str(&cold);
+        w.cold.borrow_mut().append(&cold);
         emit!(out, "{done}:");
         w.fill(out);
         return Some(true);
     }
-    guest(out, w, "w14", link);
+    guest(out, w, reg(14), link);
     emit!(out, "\tpn_flush");
-    guest(out, w, "w16", target);
+    guest(out, w, reg(16), target);
     emit!(out, "\tstr w16, [x19, #{R15}]");
     if thumb {
         emit!(out, "\tmov w16, #1");
@@ -607,13 +600,13 @@ fn call(out: &mut String, w: &Writer, link: u32, target: u32, thumb: bool) -> Op
 /// after a call: the caller leaves too when the host has to take over, and
 /// anything but a plain return to link goes through the C's dispatch, the
 /// context as it is.
-fn returned(out: &mut String, w: &Writer, link: u32) {
+fn returned(out: &mut Out, w: &Writer, link: u32) {
     // the host takes over, or anything but a plain return to the next
     // instruction goes through the C's dispatch, the context as it is
     emit!(out, "\tldr w16, [x19, #{EXIT}]");
     emit!(out, "\tcbnz w16, {}", w.stub(0));
     emit!(out, "\tldr w16, [x19, #{R15}]");
-    guest(out, w, "w17", link);
+    guest(out, w, reg(17), link);
     emit!(out, "\tcmp w16, w17");
     emit!(out, "\tldrb w16, [x19, #{THUMB}]");
     emit!(out, "\tccmp w16, #0, #0, eq");
@@ -623,13 +616,13 @@ fn returned(out: &mut String, w: &Writer, link: u32) {
 
 /// a branch without link: to a label of this function, a known function as
 /// a tail call, or the C's dispatch.
-fn jump(out: &mut String, w: &Writer, target: u32) -> Option<bool> {
+fn jump(out: &mut Out, w: &Writer, target: u32) -> Option<bool> {
     if w.labels.contains(&target) {
         w.spill(out);
         emit!(out, "\tb {}", w.block(target));
-    } else if let Some(name) = w.functions.get(&target).and_then(|name| inner(w, name)) {
+    } else if let Some(name) = inner(w, target) {
         // a tail call: its return is this function's
-        call_inner(out, w, target, &name);
+        call_inner(out, w, target, name);
         emit!(out, "\tcbz x26, {}", w.stub(3));
         emit!(out, "\tsub w28, w28, #1");
         return_to(out, w);
@@ -637,13 +630,13 @@ fn jump(out: &mut String, w: &Writer, target: u32) -> Option<bool> {
         w.stale.set(false);
     } else if let Some(name) = w.functions.get(&target) {
         emit!(out, "\tpn_flush");
-        guest(out, w, "w16", target);
+        guest(out, w, reg(16), target);
         emit!(out, "\tstr w16, [x19, #{R15}]");
         call_out(out, w, Callee::Named(name));
         emit!(out, "\tb pn_leave_sub");
         w.stale.set(false);
     } else {
-        guest(out, w, "w22", target);
+        guest(out, w, reg(22), target);
         dispatch(out, w);
     }
     Some(false)
@@ -655,30 +648,27 @@ fn sign_extend_24(value: u32) -> u32 {
 
 /// the instruction at address as assembly, and whether execution carries
 /// on to the next one, or None when the translator doesn't take it.
-fn lower(w: &Writer, address: u32, op: u32) -> Option<(String, bool)> {
+fn lower(out: &mut Out, w: &Writer, address: u32, op: u32) -> Option<bool> {
     let condition = op >> 28;
-    if condition == 0xF {
-        let mut body = String::new();
-        return unconditional(&mut body, w, address, op).map(|continues| (body, continues));
+    match condition {
+        0xF => return unconditional(out, w, address, op),
+        0xE => return instruction(out, w, address, op),
+        _ => {}
     }
-    let mut body = String::new();
-    w.conditional.set(condition != 0xE);
+    let mut body = out.like();
+    w.conditional.set(true);
     let continues = instruction(&mut body, w, address, op);
     w.conditional.set(false);
-    let continues = continues?;
-    if condition == 0xE {
-        return Some((body, continues));
-    }
+    continues?;
     let skip = w.local();
-    let mut out = String::new();
-    emit!(out, "\tb.{} {skip}", CONDITIONS[(condition ^ 1) as usize]);
-    out.push_str(&body);
+    emit!(out, "\tb.{} {skip}", Cond(condition ^ 1));
+    out.append(&body);
     emit!(out, "{skip}:");
-    Some((out, true))
+    Some(true)
 }
 
 /// blx to Thumb, clrex, pld and the barriers.
-fn unconditional(out: &mut String, w: &Writer, a: u32, op: u32) -> Option<bool> {
+fn unconditional(out: &mut Out, w: &Writer, a: u32, op: u32) -> Option<bool> {
     if op & 0xFE00_0000 == 0xFA00_0000 {
         let offset = (sign_extend_24(op & 0x00FF_FFFF) << 2) | (((op >> 24) & 1) << 1);
         return call(out, w, a + 4, (a + 8).wrapping_add(offset) & !1, true);
@@ -690,7 +680,7 @@ fn unconditional(out: &mut String, w: &Writer, a: u32, op: u32) -> Option<bool> 
     matches!((op >> 25) & 7, 0b010 | 0b011).then_some(true)
 }
 
-fn instruction(out: &mut String, w: &Writer, a: u32, op: u32) -> Option<bool> {
+fn instruction(out: &mut Out, w: &Writer, a: u32, op: u32) -> Option<bool> {
     match (op >> 25) & 7 {
         0b000 if op & 0x90 == 0x90 && (op >> 5) & 3 != 0 => extra_transfer(out, w, a, op),
         0b000 if op & 0x90 == 0x90 && op & (1 << 24) != 0 => None,
@@ -742,7 +732,7 @@ fn instruction(out: &mut String, w: &Writer, a: u32, op: u32) -> Option<bool> {
 /// the media instructions gcc and games use most: the extends with an add
 /// or not, pkhbt and pkhtb, rev, rev16, rbit and revsh. saturating, sel and
 /// the packed extends are the C's.
-fn pack_extend_reverse(out: &mut String, op: u32) -> Option<bool> {
+fn pack_extend_reverse(out: &mut Out, op: u32) -> Option<bool> {
     let op1 = (op >> 20) & 0x1F;
     let op2 = (op >> 5) & 7;
     let (rd, rn, rm) = ((op >> 12) & 0xF, (op >> 16) & 0xF, op & 0xF);
@@ -772,7 +762,7 @@ fn pack_extend_reverse(out: &mut String, op: u32) -> Option<bool> {
             } else {
                 emit!(out, "\tror w16, w{rm}, #{rotate}");
             }
-            let extend = ["", "", "sxtb", "sxth", "", "", "uxtb", "uxth"][(op1 & 7) as usize];
+            let extend = [M::Sxtb, M::Sxth, M::Uxtb, M::Uxth][(op1 >> 1 & 2 | op1 & 1) as usize];
             emit!(out, "\t{extend} w16, w16");
             if rn == 15 {
                 emit!(out, "\tmov w{rd}, w16");
@@ -838,7 +828,7 @@ fn pack_extend_reverse(out: &mut String, op: u32) -> Option<bool> {
 /// media_lane does: each lane widened and added or subtracted at 32 bits,
 /// halved or saturated, ge from the sum for the plain forms alone.
 /// saturating narrows through v16, which leaves NZCV alone.
-fn parallel(out: &mut String, op: u32) -> Option<bool> {
+fn parallel(out: &mut Out, op: u32) -> Option<bool> {
     let op1 = (op >> 20) & 0x1F;
     let op2 = (op >> 5) & 7;
     let (rd, rn, rm) = ((op >> 12) & 0xF, (op >> 16) & 0xF, op & 0xF);
@@ -853,14 +843,14 @@ fn parallel(out: &mut String, op: u32) -> Option<bool> {
     if !plain && !matches!(op2, 1 | 2) {
         let subtract = matches!(op2, 3 | 7);
         let name = match (signed, saturating, subtract) {
-            (true, true, false) => "sqadd",
-            (true, true, true) => "sqsub",
-            (true, false, false) => "shadd",
-            (true, false, true) => "shsub",
-            (false, true, false) => "uqadd",
-            (false, true, true) => "uqsub",
-            (false, false, false) => "uhadd",
-            (false, false, true) => "uhsub",
+            (true, true, false) => M::Sqadd,
+            (true, true, true) => M::Sqsub,
+            (true, false, false) => M::Shadd,
+            (true, false, true) => M::Shsub,
+            (false, true, false) => M::Uqadd,
+            (false, true, true) => M::Uqsub,
+            (false, false, false) => M::Uhadd,
+            (false, false, true) => M::Uhsub,
         };
         let lanes = if op2 <= 3 { "4h" } else { "8b" };
         emit!(out, "\tfmov s16, w{rn}");
@@ -876,14 +866,14 @@ fn parallel(out: &mut String, op: u32) -> Option<bool> {
     } else {
         (0..4).map(|i| (8 * i, 8 * i, 8, op2 == 7)).collect()
     };
-    let extract = if signed { "sbfx" } else { "ubfx" };
+    let extract = if signed { M::Sbfx } else { M::Ubfx };
     if plain {
         emit!(out, "\tmov w23, #0");
     }
     for (index, &(at_n, at_m, width, subtract)) in lanes.iter().enumerate() {
         emit!(out, "\t{extract} w16, w{rn}, #{at_n}, #{width}");
         emit!(out, "\t{extract} w17, w{rm}, #{at_m}, #{width}");
-        emit!(out, "\t{} w16, w16, w17", if subtract { "sub" } else { "add" });
+        emit!(out, "\t{} w16, w16, w17", if subtract { M::Sub } else { M::Add });
         if plain {
             if signed || subtract {
                 emit!(out, "\tlsr w15, w16, #31");
@@ -923,13 +913,13 @@ fn parallel(out: &mut String, op: u32) -> Option<bool> {
 }
 
 /// an svc the host runs in place, the code going on unless it says not to.
-fn svc(out: &mut String, w: &Writer, a: u32, op: u32) -> Option<bool> {
+fn svc(out: &mut Out, w: &Writer, a: u32, op: u32) -> Option<bool> {
     w.spill(out);
     emit!(out, "\tpn_flush");
-    guest(out, w, "w16", a + 4);
+    guest(out, w, reg(16), a + 4);
     emit!(out, "\tstr w16, [x19, #{R15}]");
     emit!(out, "\tmov x0, x19");
-    constant(out, "w1", op & 0x00FF_FFFF);
+    constant(out, reg(1), op & 0x00FF_FFFF);
     emit!(out, "\tldr x16, [x19, #{HOST}]");
     emit!(out, "\tldr x16, [x16, #{SVC}]");
     emit!(out, "\tblr x16");
@@ -950,7 +940,7 @@ fn dreg(vd: u32, extra: bool) -> u32 {
 
 /// a VFP register of either size into or out of v, doubles taking the two
 /// singles at 2N.
-fn vfp_load(out: &mut String, w: &Writer, double: bool, register: u32, v: u32) {
+fn vfp_load(out: &mut Out, w: &Writer, double: bool, register: u32, v: u32) {
     if double {
         w.doubles.set(true);
         emit!(out, "\tldr d{v}, [x24, #{}]", 8 * (register & 15));
@@ -961,7 +951,7 @@ fn vfp_load(out: &mut String, w: &Writer, double: bool, register: u32, v: u32) {
     }
 }
 
-fn vfp_store(out: &mut String, w: &Writer, double: bool, register: u32, v: u32) {
+fn vfp_store(out: &mut Out, w: &Writer, double: bool, register: u32, v: u32) {
     if double {
         w.doubles.set(true);
         emit!(out, "\tstr d{v}, [x24, #{}]", 8 * (register & 15));
@@ -974,18 +964,18 @@ fn vfp_store(out: &mut String, w: &Writer, double: bool, register: u32, v: u32) 
 
 /// a VFP register to read: the host register a cached single is in, else
 /// loaded into v.
-fn vfp_operand(out: &mut String, w: &Writer, double: bool, register: u32, v: u32) -> String {
+fn vfp_operand(out: &mut Out, w: &Writer, double: bool, register: u32, v: u32) -> Float {
     if let Some(host) = w.cached(register, false).filter(|_| !double) {
-        return format!("s{host}");
+        return Float { n: host, v: 's' };
     }
     vfp_load(out, w, double, register, v);
-    format!("{}{v}", if double { 'd' } else { 's' })
+    Float { n: v, v: if double { 'd' } else { 's' } }
 }
 
 /// where a result goes: the host register of a cached single, else v19,
 /// which vfp_store writes back after.
-fn vfp_result(w: &Writer, double: bool, register: u32) -> Option<String> {
-    w.cached(register, true).filter(|_| !double).map(|host| format!("s{host}"))
+fn vfp_result(w: &Writer, double: bool, register: u32) -> Option<Float> {
+    w.cached(register, true).filter(|_| !double).map(|host| Float { n: host, v: 's' })
 }
 
 /// notes a destination past the first bank, which a short vector would run
@@ -998,7 +988,7 @@ fn scalar(w: &Writer, double: bool, d: u32) {
 
 /// the arithmetic, unary operations, comparisons and conversions, as gcc
 /// writes vfp.rs's C: products rounded before they are added, never fused.
-fn vfp_data(out: &mut String, w: &Writer, op: u32) -> Option<bool> {
+fn vfp_data(out: &mut Out, w: &Writer, op: u32) -> Option<bool> {
     let coprocessor = (op >> 8) & 0xF;
     if coprocessor != 10 && coprocessor != 11 {
         return None;
@@ -1017,9 +1007,9 @@ fn vfp_data(out: &mut String, w: &Writer, op: u32) -> Option<bool> {
     scalar(w, double, rd);
     let a = vfp_operand(out, w, double, rn, 16);
     let b = vfp_operand(out, w, double, rm, 17);
-    let acc = if operation <= 3 { vfp_operand(out, w, double, rd, 18) } else { String::new() };
+    let acc = if operation <= 3 { vfp_operand(out, w, double, rd, 18) } else { a };
     let target = vfp_result(w, double, rd);
-    let d = target.clone().unwrap_or(format!("{v}19"));
+    let d = target.unwrap_or(Float { n: 19, v });
     if operation <= 3 {
         emit!(out, "\tfmul {v}19, {a}, {b}");
     }
@@ -1043,7 +1033,7 @@ fn vfp_data(out: &mut String, w: &Writer, op: u32) -> Option<bool> {
     Some(true)
 }
 
-fn vfp_extension(out: &mut String, w: &Writer, op: u32, double: bool, rd: u32, rm: u32) -> Option<bool> {
+fn vfp_extension(out: &mut Out, w: &Writer, op: u32, double: bool, rd: u32, rm: u32) -> Option<bool> {
     let top = op & (1 << 7) != 0;
     let v = if double { 'd' } else { 's' };
     match ((op >> 16) & 0xF, top) {
@@ -1068,9 +1058,9 @@ fn vfp_extension(out: &mut String, w: &Writer, op: u32, double: bool, rd: u32, r
             if !double && (w.cache.borrow().as_ref().is_some_and(|cache| cache.contains_key(&rm) || cache.contains_key(&rd))) {
                 let m = vfp_operand(out, w, false, rm, 16);
                 let operation = match (second, top) {
-                    (false, true) => "fabs",
-                    (true, false) => "fneg",
-                    _ => "fmov",
+                    (false, true) => M::Fabs,
+                    (true, false) => M::Fneg,
+                    _ => M::Fmov,
                 };
                 match vfp_result(w, false, rd) {
                     Some(d) => emit!(out, "\t{operation} {d}, {m}"),
@@ -1081,7 +1071,7 @@ fn vfp_extension(out: &mut String, w: &Writer, op: u32, double: bool, rd: u32, r
                 }
                 return Some(true);
             }
-            let change = |out: &mut String, register: &str| match (second, top) {
+            let change = |out: &mut Out, register: Reg| match (second, top) {
                 (false, true) => emit!(out, "\tand {register}, {register}, #0x7fffffff"),
                 (true, false) => emit!(out, "\teor {register}, {register}, #0x80000000"),
                 _ => {}
@@ -1090,12 +1080,12 @@ fn vfp_extension(out: &mut String, w: &Writer, op: u32, double: bool, rd: u32, r
                 w.doubles.set(true);
                 let (d, m) = (2 * (rd & 15), 2 * (rm & 15));
                 emit!(out, "\tldp w16, w17, [x24, #{}]", 4 * m);
-                change(out, "w17");
+                change(out, reg(17));
                 emit!(out, "\tstp w16, w17, [x24, #{}]", 4 * d);
             } else {
-                word_load(out, w, rm, "w16");
-                change(out, "w16");
-                word_store(out, w, rd, "w16");
+                word_load(out, w, rm, reg(16));
+                change(out, reg(16));
+                word_store(out, w, rd, reg(16));
             }
         }
         // vcmp against a register or zero, the result in fpscr's top bits
@@ -1132,15 +1122,15 @@ fn vfp_extension(out: &mut String, w: &Writer, op: u32, double: bool, rd: u32, r
         }
         // vcvt from an integer, bit 7 set for signed
         (0b1000, _) => {
-            word_load(out, w, sreg(op & 0xF, op & (1 << 5) != 0), "w16");
-            emit!(out, "\t{} {v}19, w16", if top { "scvtf" } else { "ucvtf" });
+            word_load(out, w, sreg(op & 0xF, op & (1 << 5) != 0), reg(16));
+            emit!(out, "\t{} {v}19, w16", if top { M::Scvtf } else { M::Ucvtf });
             vfp_store(out, w, double, rd, 19);
         }
         // vcvt to an integer rounding toward zero, saturating, NaN to 0
         (0b1100 | 0b1101, true) => {
             vfp_load(out, w, double, rm, 16);
-            emit!(out, "\t{} w16, {v}16", if (op >> 16) & 1 != 0 { "fcvtzs" } else { "fcvtzu" });
-            word_store(out, w, sreg((op >> 12) & 0xF, op & (1 << 22) != 0), "w16");
+            emit!(out, "\t{} w16, {v}16", if (op >> 16) & 1 != 0 { M::Fcvtzs } else { M::Fcvtzu });
+            word_store(out, w, sreg((op >> 12) & 0xF, op & (1 << 22) != 0), reg(16));
         }
         _ => return None,
     }
@@ -1149,7 +1139,7 @@ fn vfp_extension(out: &mut String, w: &Writer, op: u32, double: bool, rd: u32, r
 
 /// vmrs, and the moves between a core register and a single. vmsr, which
 /// changes how later VFP code runs, is the C's.
-fn vfp_transfer(out: &mut String, w: &Writer, op: u32) -> Option<bool> {
+fn vfp_transfer(out: &mut Out, w: &Writer, op: u32) -> Option<bool> {
     let load = op & (1 << 20) != 0;
     let rt = (op >> 12) & 0xF;
     match (op >> 21) & 7 {
@@ -1166,9 +1156,9 @@ fn vfp_transfer(out: &mut String, w: &Writer, op: u32) -> Option<bool> {
         0 if rt != 15 => {
             let sn = sreg((op >> 16) & 0xF, op & (1 << 7) != 0);
             if load {
-                word_load(out, w, sn, &format!("w{rt}"));
+                word_load(out, w, sn, reg(rt));
             } else {
-                word_store(out, w, sn, &format!("w{rt}"));
+                word_store(out, w, sn, reg(rt));
             }
             Some(true)
         }
@@ -1178,7 +1168,7 @@ fn vfp_transfer(out: &mut String, w: &Writer, op: u32) -> Option<bool> {
 
 /// vldr, vstr, vldm and vstm, and the moves between two core registers and
 /// a double or two singles, w17 walking up from the first address.
-fn vfp_load_store(out: &mut String, w: &Writer, a: u32, op: u32) -> Option<bool> {
+fn vfp_load_store(out: &mut Out, w: &Writer, a: u32, op: u32) -> Option<bool> {
     let coprocessor = (op >> 8) & 0xF;
     if coprocessor != 10 && coprocessor != 11 {
         return None;
@@ -1200,9 +1190,9 @@ fn vfp_load_store(out: &mut String, w: &Writer, a: u32, op: u32) -> Option<bool>
         };
         for (single, core) in [(low, rt), (high, rt2)] {
             if load {
-                word_load(out, w, single, &format!("w{core}"));
+                word_load(out, w, single, reg(core));
             } else {
-                word_store(out, w, single, &format!("w{core}"));
+                word_store(out, w, single, reg(core));
             }
         }
         return Some(true);
@@ -1225,10 +1215,10 @@ fn vfp_load_store(out: &mut String, w: &Writer, a: u32, op: u32) -> Option<bool>
         op & 0xFF
     };
     let base = if rn == 15 {
-        guest(out, w, "w15", a + 8);
-        "w15".to_owned()
+        guest(out, w, reg(15), a + 8);
+        reg(15)
     } else {
-        format!("w{rn}")
+        reg(rn)
     };
     // each address from the base, which the transfers leave as it is: a
     // double's two words as one, a cached single straight to its register
@@ -1240,14 +1230,14 @@ fn vfp_load_store(out: &mut String, w: &Writer, a: u32, op: u32) -> Option<bool>
     for i in 0..count.max(1) {
         let at = from + (i * if double { 8 } else { 4 }) as i32;
         let address = match at {
-            0 => base.clone(),
+            0 => base,
             1.. => {
                 emit!(out, "\tadd w17, {base}, #{at}");
-                "w17".to_owned()
+                reg(17)
             }
             _ => {
                 emit!(out, "\tsub w17, {base}, #{}", -at);
-                "w17".to_owned()
+                reg(17)
             }
         };
         // as one unless the block keeps either single in a register
@@ -1266,10 +1256,10 @@ fn vfp_load_store(out: &mut String, w: &Writer, a: u32, op: u32) -> Option<bool>
         let words = if double { vec![(pair[0], pair_singles(first + i)[0]), (pair[1], pair_singles(first + i)[1])] } else { vec![(w.cached((first + i) & 31, load), (first + i) & 31)] };
         for (j, (host, single)) in words.into_iter().enumerate() {
             let address = if j == 0 {
-                address.clone()
+                address
             } else {
                 emit!(out, "\tadd w22, {address}, #4");
-                "w22".to_owned()
+                reg(22)
             };
             match (load, host) {
                 (true, Some(host)) => emit!(out, "\tldr s{host}, [x20, {address}, uxtw]"),
@@ -1286,7 +1276,7 @@ fn vfp_load_store(out: &mut String, w: &Writer, a: u32, op: u32) -> Option<bool>
         }
     }
     if writeback {
-        emit!(out, "\t{} w{rn}, w{rn}, #{offset}", if up { "add" } else { "sub" });
+        emit!(out, "\t{} w{rn}, w{rn}, #{offset}", if up { M::Add } else { M::Sub });
     }
     Some(true)
 }
@@ -1298,10 +1288,10 @@ fn pair_singles(double: u32) -> [u32; 2] {
 
 /// bx and blx through a register: bx lr returns, any other bx jumps, and
 /// blx calls whatever the host has there.
-fn branch_exchange(out: &mut String, w: &Writer, a: u32, op: u32) -> Option<bool> {
+fn branch_exchange(out: &mut Out, w: &Writer, a: u32, op: u32) -> Option<bool> {
     let rm = op & 0xF;
     if rm == 15 {
-        guest(out, w, "w22", a + 8);
+        guest(out, w, reg(22), a + 8);
     } else {
         emit!(out, "\tmov w22, w{rm}");
     }
@@ -1310,7 +1300,7 @@ fn branch_exchange(out: &mut String, w: &Writer, a: u32, op: u32) -> Option<bool
     }
     if (op >> 4) & 0xF == 0b0011 {
         let next = a + 4;
-        guest(out, w, "w14", next);
+        guest(out, w, reg(14), next);
         emit!(out, "\tpn_flush");
         emit!(out, "\tand w16, w22, #1");
         emit!(out, "\tstrb w16, [x19, #{THUMB}]");
@@ -1336,11 +1326,11 @@ fn branch_exchange(out: &mut String, w: &Writer, a: u32, op: u32) -> Option<bool
 /// is: the translated function there, if there is one, called the way
 /// another calls it, its way in kept beside the call once found, anything
 /// else through the host.
-fn call_cached(out: &mut String, w: &Writer, next: u32) -> Option<bool> {
+fn call_cached(out: &mut Out, w: &Writer, next: u32) -> Option<bool> {
     let (slow, over, back, other, done) = (w.local(), w.local(), w.local(), w.local(), w.local());
-    let cache = format!(".Lk{:08X}_{}", w.entry, w.made.get());
+    let cache = Label::CallCache(w.entry, w.made.get());
     w.spill(out);
-    guest(out, w, "w14", next);
+    guest(out, w, reg(14), next);
     emit!(out, "{TEST_MARK}tbnz w22, #0, {slow}");
     emit!(out, "\tadrp x16, {cache}");
     emit!(out, "\tadd x16, x16, :lo12:{cache}");
@@ -1355,17 +1345,12 @@ fn call_cached(out: &mut String, w: &Writer, next: u32) -> Option<bool> {
     w.stale.set(true);
     emit!(out, "\tcbz x26, {back}");
     emit!(out, "\tsub w28, w28, #1");
-    guest(out, w, "w17", next);
+    guest(out, w, reg(17), next);
     emit!(out, "\tsub w16, w22, w17");
     emit!(out, "\tcbnz w16, {other}");
-    let mut cold = String::new();
+    let mut cold = out.like();
     // empty, an odd address no call here goes to
-    emit!(cold, "\t.pushsection .data");
-    emit!(cold, "\t.p2align 3");
-    emit!(cold, "{cache}:");
-    emit!(cold, "\t.word 1, 0");
-    emit!(cold, "\t.quad 0");
-    emit!(cold, "\t.popsection");
+    cold.cache(cache);
     emit!(cold, "{over}:");
     emit!(cold, "\tsub w28, w28, #1");
     emit!(cold, "\tpn_flush");
@@ -1396,14 +1381,14 @@ fn call_cached(out: &mut String, w: &Writer, next: u32) -> Option<bool> {
     call_out(&mut cold, w, Callee::Lookup);
     returned(&mut cold, w, next);
     emit!(cold, "\tb {done}");
-    w.cold.borrow_mut().push_str(&cold);
+    w.cold.borrow_mut().append(&cold);
     emit!(out, "{done}:");
     w.fill(out);
     Some(true)
 }
 
 /// mrs of the cpsr: the flags, q and ge over system mode.
-fn mrs(out: &mut String, op: u32) -> Option<bool> {
+fn mrs(out: &mut Out, op: u32) -> Option<bool> {
     let rd = (op >> 12) & 0xF;
     if rd == 15 {
         return None;
@@ -1419,7 +1404,7 @@ fn mrs(out: &mut String, op: u32) -> Option<bool> {
     Some(true)
 }
 
-fn clz(out: &mut String, op: u32) -> Option<bool> {
+fn clz(out: &mut Out, op: u32) -> Option<bool> {
     let (rd, rm) = ((op >> 12) & 0xF, op & 0xF);
     if rd == 15 || rm == 15 {
         return None;
@@ -1430,14 +1415,14 @@ fn clz(out: &mut String, op: u32) -> Option<bool> {
 
 /// smulxy, smulwy and smlalxy, those that leave q alone: a half of a
 /// register its bottom or top sixteen bits, sign extended.
-fn halfword_multiply(out: &mut String, op: u32) -> Option<bool> {
+fn halfword_multiply(out: &mut Out, op: u32) -> Option<bool> {
     let (rd, rn, rs, rm) = ((op >> 16) & 0xF, (op >> 12) & 0xF, (op >> 8) & 0xF, op & 0xF);
     let (x, y) = (op & (1 << 5) != 0, op & (1 << 6) != 0);
     let kind = (op >> 21) & 3;
     if [rd, rs, rm].contains(&15) || kind == 0b10 && (rn == 15 || rn == rd) {
         return None;
     }
-    let half = |out: &mut String, to: &str, from: u32, top: bool| {
+    let half = |out: &mut Out, to: Reg, from: u32, top: bool| {
         if top {
             emit!(out, "	asr {to}, w{from}, #16");
         } else {
@@ -1446,19 +1431,19 @@ fn halfword_multiply(out: &mut String, op: u32) -> Option<bool> {
     };
     match kind {
         0b11 => {
-            half(out, "w16", rm, x);
-            half(out, "w17", rs, y);
+            half(out, reg(16), rm, x);
+            half(out, reg(17), rs, y);
             emit!(out, "	mul w{rd}, w16, w17");
         }
         0b01 if x => {
-            half(out, "w17", rs, y);
+            half(out, reg(17), rs, y);
             emit!(out, "	smull x16, w{rm}, w17");
             emit!(out, "	lsr x16, x16, #16");
             emit!(out, "	mov w{rd}, w16");
         }
         0b10 => {
-            half(out, "w16", rm, x);
-            half(out, "w17", rs, y);
+            half(out, reg(16), rm, x);
+            half(out, reg(17), rs, y);
             emit!(out, "	smull x16, w16, w17");
             emit!(out, "	orr x17, x{rn}, x{rd}, lsl #32");
             emit!(out, "	add x16, x16, x17");
@@ -1471,7 +1456,7 @@ fn halfword_multiply(out: &mut String, op: u32) -> Option<bool> {
 }
 
 /// mul and mla, which set N and Z alone.
-fn multiply(out: &mut String, op: u32) -> Option<bool> {
+fn multiply(out: &mut Out, op: u32) -> Option<bool> {
     let (rd, rn, rs, rm) = ((op >> 16) & 0xF, (op >> 12) & 0xF, (op >> 8) & 0xF, op & 0xF);
     let accumulate = op & (1 << 21) != 0;
     if [rd, rs, rm].contains(&15) || accumulate && rn == 15 {
@@ -1483,13 +1468,13 @@ fn multiply(out: &mut String, op: u32) -> Option<bool> {
         emit!(out, "\tmul w{rd}, w{rm}, w{rs}");
     }
     if op & (1 << 20) != 0 {
-        logical_flags(out, &format!("w{rd}"), Carry::Kept);
+        logical_flags(out, reg(rd), Carry::Kept);
     }
     Some(true)
 }
 
 /// umull, umlal, smull, smlal and umaal, hi written last.
-fn multiply_long(out: &mut String, op: u32) -> Option<bool> {
+fn multiply_long(out: &mut Out, op: u32) -> Option<bool> {
     let (hi, lo, rs, rm) = ((op >> 16) & 0xF, (op >> 12) & 0xF, (op >> 8) & 0xF, op & 0xF);
     if [hi, lo, rs, rm].contains(&15) {
         return None;
@@ -1505,7 +1490,7 @@ fn multiply_long(out: &mut String, op: u32) -> Option<bool> {
         0b110 => emit!(out, "\tsmull x16, w{rm}, w{rs}"),
         _ => {
             emit!(out, "\torr x23, x{lo}, x{hi}, lsl #32");
-            let op = if kind == 0b101 { "umaddl" } else { "smaddl" };
+            let op = if kind == 0b101 { M::Umaddl } else { M::Smaddl };
             emit!(out, "\t{op} x16, w{rm}, w{rs}, x23");
         }
     }
@@ -1513,7 +1498,7 @@ fn multiply_long(out: &mut String, op: u32) -> Option<bool> {
     emit!(out, "\tmov w{lo}, w16");
     emit!(out, "\tmov w{hi}, w17");
     if kind != 0b010 && op & (1 << 20) != 0 {
-        logical_flags(out, "x16", Carry::Kept);
+        logical_flags(out, wide(16), Carry::Kept);
     }
     Some(true)
 }
@@ -1527,11 +1512,11 @@ enum Carry {
 }
 
 /// the second operand into w16, and when carry the shifter's carry out.
-fn shifter_operand(out: &mut String, w: &Writer, a: u32, op: u32, carry: bool) -> Option<Carry> {
+fn shifter_operand(out: &mut Out, w: &Writer, a: u32, op: u32, carry: bool) -> Option<Carry> {
     if op & (1 << 25) != 0 {
         let rotate = ((op >> 8) & 0xF) * 2;
         let value = (op & 0xFF).rotate_right(rotate);
-        constant(out, "w16", value);
+        constant(out, reg(16), value);
         return Some(if rotate == 0 { Carry::Kept } else { Carry::Constant(value >> 31) });
     }
     if op & (1 << 4) != 0 {
@@ -1545,7 +1530,7 @@ fn shifter_operand(out: &mut String, w: &Writer, a: u32, op: u32, carry: bool) -
         if kind != 0 || amount != 0 {
             return None;
         }
-        guest(out, w, "w16", a + 8);
+        guest(out, w, reg(16), a + 8);
         return Some(Carry::Kept);
     }
     if rm == 15 {
@@ -1561,14 +1546,14 @@ fn shifter_operand(out: &mut String, w: &Writer, a: u32, op: u32, carry: bool) -
             (_, 0) => return None,
             (_, n) => (m.rotate_right(n), Some((m >> (n - 1)) & 1)),
         };
-        constant(out, "w16", value);
+        constant(out, reg(16), value);
         return Some(match carry_out {
             None => Carry::Kept,
             Some(bit) => Carry::Constant(bit),
         });
     }
-    let m = format!("w{rm}");
-    let bit = |out: &mut String, at: u32| {
+    let m = reg(rm);
+    let bit = |out: &mut Out, at: u32| {
         if carry {
             emit!(out, "\tubfx w17, {m}, #{at}, #1");
         }
@@ -1615,12 +1600,12 @@ fn shifter_operand(out: &mut String, w: &Writer, a: u32, op: u32, carry: bool) -
 /// a shift by the bottom byte of a register, as shift_lsl and the others in
 /// recomp.h: none keeps the value and the carry, 32 and past shift it all out,
 /// ror goes round. picked by branches, which leave NZCV as it is.
-fn register_shift(out: &mut String, w: &Writer, op: u32, carry: bool) -> Option<Carry> {
+fn register_shift(out: &mut Out, w: &Writer, op: u32, carry: bool) -> Option<Carry> {
     let (rm, rs, kind) = (op & 0xF, (op >> 8) & 0xF, (op >> 5) & 3);
     if rm == 15 || rs == 15 {
         return None;
     }
-    let m = format!("w{rm}");
+    let m = reg(rm);
     let (small, big, done) = (w.local(), w.local(), w.local());
     if carry {
         emit!(out, "\tcset w17, hs");
@@ -1645,7 +1630,7 @@ fn register_shift(out: &mut String, w: &Writer, op: u32, carry: bool) -> Option<
     } else {
         emit!(out, "\tsub w22, w15, #32");
         emit!(out, "\ttbz w22, #31, {big}");
-        let shift = ["lsl", "lsr", "asr"][kind as usize];
+        let shift = [M::Lsl, M::Lsr, M::Asr][kind as usize];
         emit!(out, "\t{shift} w16, {m}, w15");
         if carry {
             if kind == 0 {
@@ -1687,7 +1672,7 @@ fn register_shift(out: &mut String, w: &Writer, op: u32, carry: bool) -> Option<
 
 /// N and Z from the result in register, C from carry and V as it was, as
 /// the logical ops set them.
-fn logical_flags(out: &mut String, register: &str, carry: Carry) {
+fn logical_flags(out: &mut Out, register: Reg, carry: Carry) {
     emit!(out, "\tmrs x23, nzcv");
     match carry {
         Carry::Kept => emit!(out, "\tand w23, w23, #0x30000000"),
@@ -1728,15 +1713,15 @@ fn bitmask(value: u32) -> bool {
 
 /// the second operand as AArch64 takes it straight, an immediate or a
 /// register shifted by a constant, when the operation has such a form.
-fn direct_operand(op: u32, opcode: u32) -> Option<String> {
+fn direct_operand(op: u32, opcode: u32) -> Option<Second> {
     let arithmetic = matches!(opcode, 2 | 4 | 10 | 11);
     let logical = matches!(opcode, 0 | 1 | 8 | 9 | 12);
     if op & (1 << 25) != 0 {
         let value = (op & 0xFF).rotate_right(((op >> 8) & 0xF) * 2);
         return match () {
-            _ if arithmetic && value <= 4095 => Some(format!("#{value}")),
-            _ if arithmetic && value & 0xFFF == 0 && value >> 12 <= 4095 => Some(format!("#{}, lsl #12", value >> 12)),
-            _ if logical && bitmask(value) => Some(format!("#0x{value:x}")),
+            _ if arithmetic && value <= 4095 => Some(Second::Value(value)),
+            _ if arithmetic && value & 0xFFF == 0 && value >> 12 <= 4095 => Some(Second::High(value >> 12)),
+            _ if logical && bitmask(value) => Some(Second::Mask(value)),
             _ => None,
         };
     }
@@ -1744,21 +1729,21 @@ fn direct_operand(op: u32, opcode: u32) -> Option<String> {
     if op & (1 << 4) != 0 || rm == 15 {
         return None;
     }
-    let m = format!("w{rm}");
+    let m = reg(rm);
     let shifted = arithmetic || logical || opcode == 14;
     match ((op >> 5) & 3, (op >> 7) & 0x1F) {
-        (0, 0) => Some(m),
-        (0, n) if shifted => Some(format!("{m}, lsl #{n}")),
-        (1, n) if shifted && n > 0 => Some(format!("{m}, lsr #{n}")),
-        (2, n) if shifted && n > 0 => Some(format!("{m}, asr #{n}")),
-        (3, n) if (logical || opcode == 14) && n > 0 => Some(format!("{m}, ror #{n}")),
+        (0, 0) => Some(Second::Register(m)),
+        (0, n) if shifted => Some(Second::Shifted(m, M::Lsl, n)),
+        (1, n) if shifted && n > 0 => Some(Second::Shifted(m, M::Lsr, n)),
+        (2, n) if shifted && n > 0 => Some(Second::Shifted(m, M::Asr, n)),
+        (3, n) if (logical || opcode == 14) && n > 0 => Some(Second::Shifted(m, M::Ror, n)),
         _ => None,
     }
 }
 
 /// the shifter's carry for an operand direct_operand takes, into w17 when
 /// it comes from the register.
-fn direct_carry(out: &mut String, op: u32) -> Carry {
+fn direct_carry(out: &mut Out, op: u32) -> Carry {
     if op & (1 << 25) != 0 {
         let rotate = ((op >> 8) & 0xF) * 2;
         return if rotate == 0 { Carry::Kept } else { Carry::Constant((op & 0xFF).rotate_right(rotate) >> 31) };
@@ -1773,7 +1758,7 @@ fn direct_carry(out: &mut String, op: u32) -> Carry {
 }
 
 /// mov and mvn of an operand AArch64 takes straight, into d.
-fn direct_move(out: &mut String, op: u32, d: &str, invert: bool) -> bool {
+fn direct_move(out: &mut Out, op: u32, d: Reg, invert: bool) -> bool {
     if op & (1 << 25) != 0 {
         let value = (op & 0xFF).rotate_right(((op >> 8) & 0xF) * 2);
         constant(out, d, if invert { !value } else { value });
@@ -1783,13 +1768,13 @@ fn direct_move(out: &mut String, op: u32, d: &str, invert: bool) -> bool {
     if op & (1 << 4) != 0 || rm == 15 {
         return false;
     }
-    let m = format!("w{rm}");
+    let m = reg(rm);
     let shift = match ((op >> 5) & 3, (op >> 7) & 0x1F) {
         (0, 0) => None,
-        (0, n) => Some(("lsl", n)),
-        (1, n) if n > 0 => Some(("lsr", n)),
-        (2, n) if n > 0 => Some(("asr", n)),
-        (3, n) if n > 0 => Some(("ror", n)),
+        (0, n) => Some((M::Lsl, n)),
+        (1, n) if n > 0 => Some((M::Lsr, n)),
+        (2, n) if n > 0 => Some((M::Asr, n)),
+        (3, n) if n > 0 => Some((M::Ror, n)),
         _ => return false,
     };
     match (shift, invert) {
@@ -1801,7 +1786,7 @@ fn direct_move(out: &mut String, op: u32, d: &str, invert: bool) -> bool {
     true
 }
 
-fn data_processing(out: &mut String, w: &Writer, a: u32, op: u32) -> Option<bool> {
+fn data_processing(out: &mut Out, w: &Writer, a: u32, op: u32) -> Option<bool> {
     let opcode = (op >> 21) & 0xF;
     let set_flags = op & (1 << 20) != 0;
     let rn = (op >> 16) & 0xF;
@@ -1815,44 +1800,41 @@ fn data_processing(out: &mut String, w: &Writer, a: u32, op: u32) -> Option<bool
     if op & (1 << 25) == 0 && op & (1 << 4) != 0 && rn == 15 && !matches!(opcode, 13 | 15) {
         return None;
     }
-    let d = if compare || rd == 15 { "w22".to_owned() } else { format!("w{rd}") };
+    let d = if compare || rd == 15 { reg(22) } else { reg(rd) };
     let direct = if matches!(opcode, 13 | 15) { None } else { direct_operand(op, opcode) };
     // the carry from the register before the result can overwrite it
     let mut carry = Carry::Kept;
     let moved = matches!(opcode, 13 | 15) && {
-        let mut text = String::new();
+        let mark = out.mark();
         if set_flags {
-            carry = direct_carry(&mut text, op);
+            carry = direct_carry(out, op);
         }
-        let done = direct_move(&mut text, op, &d, opcode == 15);
-        if done {
-            out.push_str(&text);
+        let done = direct_move(out, op, d, opcode == 15);
+        if !done {
+            out.truncate(mark);
         }
         done
     };
-    let second = match &direct {
+    let b = match direct {
         Some(operand) => {
             if set_flags && logical {
                 carry = direct_carry(out, op);
             }
-            operand.clone()
+            operand
         }
-        None if moved => String::new(),
+        None if moved => Second::Value(0),
         None => {
             carry = shifter_operand(out, w, a, op, set_flags && logical)?;
-            "w16".to_owned()
+            Second::Register(reg(16))
         }
     };
-    let first = if matches!(opcode, 13 | 15) {
-        String::new()
-    } else if rn == 15 {
-        guest(out, w, "w15", a + 8);
-        "w15".to_owned()
+    let first = if rn == 15 && !matches!(opcode, 13 | 15) {
+        guest(out, w, reg(15), a + 8);
+        reg(15)
     } else {
-        format!("w{rn}")
+        reg(rn)
     };
     let s = if set_flags { "s" } else { "" };
-    let b = second;
     match opcode {
         0 | 8 => emit!(out, "\tand {d}, {first}, {b}"),
         1 | 9 => emit!(out, "\teor {d}, {first}, {b}"),
@@ -1871,7 +1853,7 @@ fn data_processing(out: &mut String, w: &Writer, a: u32, op: u32) -> Option<bool
         _ => emit!(out, "\tmvn {d}, {b}"),
     }
     if set_flags && logical {
-        logical_flags(out, &d, carry);
+        logical_flags(out, d, carry);
     }
     if compare || rd != 15 {
         return Some(true);
@@ -1887,7 +1869,7 @@ fn data_processing(out: &mut String, w: &Writer, a: u32, op: u32) -> Option<bool
 }
 
 /// ldr, str, ldrb and strb.
-fn single_transfer(out: &mut String, w: &Writer, a: u32, op: u32) -> Option<bool> {
+fn single_transfer(out: &mut Out, w: &Writer, a: u32, op: u32) -> Option<bool> {
     let rn = (op >> 16) & 0xF;
     let rd = (op >> 12) & 0xF;
     let pre = op & (1 << 24) != 0;
@@ -1901,23 +1883,23 @@ fn single_transfer(out: &mut String, w: &Writer, a: u32, op: u32) -> Option<bool
     }
     // ldr pc, [sp], 4 is a pop, any other load of pc a jump
     let pop = rn == 13 && !pre && up && !register_offset && op & 0xFFF == 4;
-    let sign = if up { "add" } else { "sub" };
+    let sign = if up { M::Add } else { M::Sub };
     // a literal's address is known
     let literal = rn == 15 && !register_offset && pre;
     let base = if literal {
         let offset = op & 0xFFF;
-        guest(out, w, "w17", if up { (a + 8).wrapping_add(offset) } else { (a + 8).wrapping_sub(offset) });
-        "w17".to_owned()
+        guest(out, w, reg(17), if up { (a + 8).wrapping_add(offset) } else { (a + 8).wrapping_sub(offset) });
+        reg(17)
     } else if rn == 15 {
-        guest(out, w, "w15", a + 8);
-        "w15".to_owned()
+        guest(out, w, reg(15), a + 8);
+        reg(15)
     } else {
-        format!("w{rn}")
+        reg(rn)
     };
     // no offset and no writeback, the base itself
     let plain = !register_offset && op & 0xFFF == 0 && !writeback;
     if register_offset {
-        let m = format!("w{}", op & 0xF);
+        let m = reg(op & 0xF);
         match ((op >> 5) & 3, (op >> 7) & 0x1F) {
             (0, n) => emit!(out, "\t{sign} w17, {base}, {m}, lsl #{n}"),
             (1, 0) => emit!(out, "\tmov w17, {base}"),
@@ -1937,11 +1919,11 @@ fn single_transfer(out: &mut String, w: &Writer, a: u32, op: u32) -> Option<bool
     } else if !literal && !plain {
         emit!(out, "\t{sign} w17, {base}, #{}", op & 0xFFF);
     }
-    let address = if pre && !plain { "w17" } else { base.as_str() };
+    let address = if pre && !plain { reg(17) } else { base };
     let suffix = if byte { "b" } else { "" };
     if load {
         // straight into rd, which a writeback of the same register gives way to
-        let into = if rd == 15 { "w22".to_owned() } else { format!("w{rd}") };
+        let into = if rd == 15 { reg(22) } else { reg(rd) };
         emit!(out, "\tldr{suffix} {into}, [x20, {address}, uxtw]");
         if writeback && rn != rd {
             emit!(out, "\tmov w{rn}, w17");
@@ -1957,10 +1939,10 @@ fn single_transfer(out: &mut String, w: &Writer, a: u32, op: u32) -> Option<bool
     } else {
         // storing r15 stores the address plus 12
         let value = if rd == 15 {
-            guest(out, w, "w16", a + 12);
-            "w16".to_owned()
+            guest(out, w, reg(16), a + 12);
+            reg(16)
         } else {
-            format!("w{rd}")
+            reg(rd)
         };
         emit!(out, "\tstr{suffix} {value}, [x20, {address}, uxtw]");
         if writeback {
@@ -1971,7 +1953,7 @@ fn single_transfer(out: &mut String, w: &Writer, a: u32, op: u32) -> Option<bool
 }
 
 /// ldrh, strh, ldrsb, ldrsh, ldrd and strd.
-fn extra_transfer(out: &mut String, w: &Writer, a: u32, op: u32) -> Option<bool> {
+fn extra_transfer(out: &mut Out, w: &Writer, a: u32, op: u32) -> Option<bool> {
     let rn = (op >> 16) & 0xF;
     let rd = (op >> 12) & 0xF;
     let pre = op & (1 << 24) != 0;
@@ -1987,40 +1969,40 @@ fn extra_transfer(out: &mut String, w: &Writer, a: u32, op: u32) -> Option<bool>
     // loops have them: one ldp or stp from the base's host address
     if pair && op & (1 << 22) != 0 && pre && !writeback && op & (1 << 23) != 0 && immediate.is_multiple_of(4) && immediate <= 252 {
         let base = if rn == 15 {
-            guest(out, w, "w15", a + 8);
-            "w15".to_owned()
+            guest(out, w, reg(15), a + 8);
+            reg(15)
         } else {
-            format!("w{rn}")
+            reg(rn)
         };
         emit!(out, "	add x22, x20, {base}, uxtw");
-        emit!(out, "	{} w{rd}, w{}, [x22, #{immediate}]", if kind == 2 { "ldp" } else { "stp" }, rd + 1);
+        emit!(out, "	{} w{rd}, w{}, [x22, #{immediate}]", if kind == 2 { M::Ldp } else { M::Stp }, rd + 1);
         return Some(true);
     }
     let offset = if op & (1 << 22) != 0 {
-        format!("#{immediate}")
+        Second::Value(immediate)
     } else if op & 0xF == 15 {
-        guest(out, w, "w16", a + 8);
-        "w16".to_owned()
+        guest(out, w, reg(16), a + 8);
+        Second::Register(reg(16))
     } else {
-        format!("w{}", op & 0xF)
+        Second::Register(reg(op & 0xF))
     };
     let base = if rn == 15 {
-        guest(out, w, "w15", a + 8);
-        "w15".to_owned()
+        guest(out, w, reg(15), a + 8);
+        reg(15)
     } else {
-        format!("w{rn}")
+        reg(rn)
     };
-    let sign = if op & (1 << 23) != 0 { "add" } else { "sub" };
+    let sign = if op & (1 << 23) != 0 { M::Add } else { M::Sub };
     emit!(out, "\t{sign} w17, {base}, {offset}");
-    let address = if pre { "w17" } else { base.as_str() };
-    let back = |out: &mut String| {
+    let address = if pre { reg(17) } else { base };
+    let back = |out: &mut Out| {
         if writeback {
             emit!(out, "\tmov w{rn}, w17");
         }
     };
     match (kind, load) {
         (1, true) | (2, true) | (3, true) => {
-            let read = ["", "ldrh", "ldrsb", "ldrsh"][kind as usize];
+            let read = [M::Ldrh, M::Ldrsb, M::Ldrsh][kind as usize - 1];
             // the loaded value wins over a writeback of the same register
             if writeback && rn == rd {
                 emit!(out, "\t{read} w16, [x20, {address}, uxtw]");
@@ -2034,10 +2016,10 @@ fn extra_transfer(out: &mut String, w: &Writer, a: u32, op: u32) -> Option<bool>
         (1, false) => {
             // a halfword of r15 stores the address plus 8
             let value = if rd == 15 {
-                guest(out, w, "w16", a + 8);
-                "w16".to_owned()
+                guest(out, w, reg(16), a + 8);
+                reg(16)
             } else {
-                format!("w{rd}")
+                reg(rd)
             };
             emit!(out, "\tstrh {value}, [x20, {address}, uxtw]");
             back(out);
@@ -2065,7 +2047,7 @@ fn extra_transfer(out: &mut String, w: &Writer, a: u32, op: u32) -> Option<bool>
 }
 
 /// ldm and stm, w17 walking up from the lowest address, w23 the base after.
-fn block_transfer(out: &mut String, w: &Writer, a: u32, op: u32) -> Option<bool> {
+fn block_transfer(out: &mut Out, w: &Writer, a: u32, op: u32) -> Option<bool> {
     let rn = (op >> 16) & 0xF;
     let pre = op & (1 << 24) != 0;
     let up = op & (1 << 23) != 0;
@@ -2076,8 +2058,8 @@ fn block_transfer(out: &mut String, w: &Writer, a: u32, op: u32) -> Option<bool>
         return None;
     }
     let span = list.count_ones() * 4;
-    let base = format!("w{rn}");
-    let sign = if up { "add" } else { "sub" };
+    let base = reg(rn);
+    let sign = if up { M::Add } else { M::Sub };
     // the words in pairs from the lowest one's host address: the same but
     // for a list running past the top of the guest's memory, which no code
     // does. a base not in the list takes its new value first, which a push
@@ -2131,17 +2113,17 @@ fn block_transfer(out: &mut String, w: &Writer, a: u32, op: u32) -> Option<bool>
             return Some(false);
         }
     } else {
-        let values: Vec<String> = registers
+        let values: Vec<Reg> = registers
             .iter()
             .map(|&register| {
                 if register == 15 {
-                    guest(out, w, "w16", a + 12);
-                    "w16".to_owned()
+                    guest(out, w, reg(16), a + 12);
+                    reg(16)
                 } else if register == rn && writeback && list & ((1 << rn) - 1) != 0 {
                     // the base when it is not the lowest register stores its new value
-                    "w23".to_owned()
+                    reg(23)
                 } else {
-                    format!("w{register}")
+                    reg(register)
                 }
             })
             .collect();
@@ -2161,7 +2143,7 @@ fn block_transfer(out: &mut String, w: &Writer, a: u32, op: u32) -> Option<bool>
 
 /// a function's blocks, each as its assembly or None for one the C runs,
 /// with how many instructions it holds.
-fn blocks(program: &Program, w: &Writer, function: &Function) -> Vec<(u32, usize, Option<String>, bool)> {
+fn blocks(program: &Program, w: &Writer, function: &Function) -> Vec<(u32, usize, Option<Out>, bool)> {
     let instructions = &function.instructions;
     let mut blocks = Vec::new();
     let mut i = instructions.iter().position(|a| w.labels.contains(a)).unwrap_or(instructions.len());
@@ -2178,7 +2160,7 @@ fn blocks(program: &Program, w: &Writer, function: &Function) -> Vec<(u32, usize
 /// a block's assembly: written once to see which singles it uses, then
 /// again with them kept in host registers when it works on no doubles and
 /// they fit, read at its start and written back on every way out.
-fn block(program: &Program, w: &Writer, instructions: &[u32], run: usize) -> Option<String> {
+fn block(program: &Program, w: &Writer, instructions: &[u32], run: usize) -> Option<Out> {
     *w.cache.borrow_mut() = None;
     w.used.borrow_mut().clear();
     w.written.borrow_mut().clear();
@@ -2187,7 +2169,7 @@ fn block(program: &Program, w: &Writer, instructions: &[u32], run: usize) -> Opt
     w.so_far.borrow_mut().clear();
     w.doubles.set(false);
     // the cold code of a writing thrown away goes too
-    let mark = w.cold.borrow().len();
+    let mark = w.cold.borrow().mark();
     let Some(plain) = block_text(program, w, instructions, run) else {
         w.cold.borrow_mut().truncate(mark);
         return None;
@@ -2202,29 +2184,28 @@ fn block(program: &Program, w: &Writer, instructions: &[u32], run: usize) -> Opt
     *w.cache.borrow_mut() = Some(used.iter().map(|&(single, _)| single).zip(CACHE).collect());
     w.cold.borrow_mut().truncate(mark);
     let cached = block_text(program, w, instructions, run);
-    let mut text = String::new();
+    let mut text = plain.like();
     w.fill_but(&mut text, &w.first_written.borrow().clone());
     *w.cache.borrow_mut() = None;
     let Some(cached) = cached else {
         w.cold.borrow_mut().truncate(mark);
         return None;
     };
-    text.push_str(&cached);
+    text.append(&cached);
     Some(text)
 }
 
-fn block_text(program: &Program, w: &Writer, instructions: &[u32], run: usize) -> Option<String> {
-    let mut body = String::new();
+fn block_text(program: &Program, w: &Writer, instructions: &[u32], run: usize) -> Option<Out> {
+    let mut body = w.cold.borrow().like();
     w.vector.set(false);
     let mut falls = false;
     for (j, &address) in instructions[..run].iter().enumerate() {
         let op = program.text.read32(address).unwrap_or(0);
-        let (asm, continues) = lower(w, address, op)?;
-        body.push_str(&asm);
+        let continues = lower(&mut body, w, address, op)?;
         let next = address + 4;
         falls = continues && instructions.get(j + 1) == Some(&next);
         if continues && !falls {
-            guest(&mut body, w, "w22", next);
+            guest(&mut body, w, reg(22), next);
             dispatch(&mut body, w);
         }
     }
@@ -2237,11 +2218,11 @@ fn block_text(program: &Program, w: &Writer, instructions: &[u32], run: usize) -
 
 /// how many of the function's instructions are in blocks the translator
 /// takes, none when its entry's block isn't one.
-pub fn coverage(program: &Program, entry: u32, function: &Function, labels: &BTreeSet<u32>, functions: &BTreeMap<u32, String>, prefix: &str) -> usize {
+pub fn coverage(program: &Program, entry: u32, function: &Function, labels: &BTreeSet<u32>, functions: &BTreeMap<u32, String>, unit: u32) -> usize {
     if function.mode != Mode::Arm {
         return 0;
     }
-    let w = Writer::new(entry, labels, functions, String::new(), prefix);
+    let w = Writer::new(entry, labels, functions, Label::Out, unit, Out::text());
     let blocks = blocks(program, &w, function);
     if !blocks.iter().any(|(start, _, text, _)| *start == entry && text.is_some()) {
         return 0;
@@ -2251,18 +2232,18 @@ pub fn coverage(program: &Program, entry: u32, function: &Function, labels: &BTr
 
 /// what keeps the translator off each block it doesn't take: the kind of
 /// its first instruction it can't, with how many instructions the block holds.
-pub fn refusals(program: &Program, entry: u32, function: &Function, labels: &BTreeSet<u32>, functions: &BTreeMap<u32, String>, prefix: &str) -> Vec<(&'static str, usize)> {
+pub fn refusals(program: &Program, entry: u32, function: &Function, labels: &BTreeSet<u32>, functions: &BTreeMap<u32, String>, unit: u32) -> Vec<(&'static str, usize)> {
     if function.mode != Mode::Arm {
         return vec![("thumb", function.instructions.len())];
     }
-    let w = Writer::new(entry, labels, functions, String::new(), prefix);
+    let w = Writer::new(entry, labels, functions, Label::Out, unit, Out::text());
     let instructions = &function.instructions;
     blocks(program, &w, function)
         .into_iter()
         .filter(|(_, _, text, _)| text.is_none())
         .map(|(start, run, ..)| {
             let at = instructions.iter().position(|&a| a == start).unwrap_or(0);
-            let refused = instructions[at..at + run].iter().map(|&a| program.text.read32(a).unwrap_or(0)).find(|&op| lower(&w, start, op).is_none());
+            let refused = instructions[at..at + run].iter().map(|&a| program.text.read32(a).unwrap_or(0)).find(|&op| lower(&mut Out::text(), &w, start, op).is_none());
             (refused.map_or("other", kind), run)
         })
         .collect()
@@ -2300,8 +2281,8 @@ fn kind(op: u32) -> &'static str {
 
 /// whether the function is worth translating: ARM code whose entry the
 /// translator takes, with half its instructions or more.
-pub fn worth(program: &Program, entry: u32, function: &Function, labels: &BTreeSet<u32>, functions: &BTreeMap<u32, String>, prefix: &str) -> bool {
-    let translated = coverage(program, entry, function, labels, functions, prefix);
+pub fn worth(program: &Program, entry: u32, function: &Function, labels: &BTreeSet<u32>, functions: &BTreeMap<u32, String>, unit: u32) -> bool {
+    let translated = coverage(program, entry, function, labels, functions, unit);
     // short of the 1 MiB conditional branches reach to the stubs past the end
     translated > 0 && translated * 2 >= function.instructions.len() && function.instructions.len() <= 8_000
 }
@@ -2309,15 +2290,16 @@ pub fn worth(program: &Program, entry: u32, function: &Function, labels: &BTreeS
 /// the function's assembly, entered at its entry as the C is, the C named
 /// c_name running it from anywhere it doesn't take: the blocks it does take, by
 /// their start, and whether it hands over to the C at a label of its own.
-pub fn write(out: &mut String, program: &Program, entry: u32, function: &Function, labels: &BTreeSet<u32>, functions: &BTreeMap<u32, String>, c_name: &str, prefix: &str) -> (Vec<u32>, bool) {
-    let w = Writer::new(entry, labels, functions, c_name.to_owned(), prefix);
-    let name = name(prefix, entry);
+pub fn write(out: &mut Out, program: &Program, entry: u32, function: &Function, labels: &BTreeSet<u32>, functions: &BTreeMap<u32, String>, c_name: Label, unit: u32) -> (Vec<u32>, bool) {
+    let w = Writer::new(entry, labels, functions, c_name, unit, out.like());
+    let name = Label::Name { u: unit, at: entry };
+    let begun = out.mark();
     let elsewhere = w.local();
     emit!(out, "\t.globl {name}");
     emit!(out, "\t.hidden {name}");
     emit!(out, "\t.type {name}, %function");
     emit!(out, "\t.p2align 4");
-    let inner = format!("{prefix}b_{entry:08X}");
+    let inner = Label::Inner { u: unit, at: entry };
     if !w.relative {
         // the function's other ways in, for the host to take it out by, see
         // live.rs
@@ -2332,11 +2314,12 @@ pub fn write(out: &mut String, program: &Program, entry: u32, function: &Functio
     emit!(out, "\tldr w16, [x0, #{R15}]");
     emit!(out, "\tldrb w17, [x0, #{THUMB}]");
     if w.relative {
-        emit!(out, "\tadrp x1, {prefix}base");
-        emit!(out, "\tldr w1, [x1, :lo12:{prefix}base]");
+        let base = Label::Base(unit);
+        emit!(out, "\tadrp x1, {base}");
+        emit!(out, "\tldr w1, [x1, :lo12:{base}]");
         emit!(out, "\tsub w16, w16, w1");
     }
-    constant(out, "w15", entry);
+    constant(out, reg(15), entry);
     emit!(out, "\tcmp w16, w15");
     emit!(out, "\tccmp w17, #0, #0, eq");
     emit!(out, "\tb.ne {elsewhere}");
@@ -2354,7 +2337,7 @@ pub fn write(out: &mut String, program: &Program, entry: u32, function: &Functio
     emit!(out, "\tb {}", w.block(entry));
     // the way the code runs on falls through, what it seldom does in stubs
     // past the end
-    let (mut body, mut stubs) = (String::new(), String::new());
+    let (mut body, mut stubs) = (out.like(), out.like());
     let mut translated = Vec::new();
     for (start, run, text, vector) in blocks(program, &w, function) {
         emit!(body, "{}:", w.block(start));
@@ -2369,28 +2352,28 @@ pub fn write(out: &mut String, program: &Program, entry: u32, function: &Functio
                     emit!(body, "\tand w16, w16, #0x{FPSCR_LEN:x}");
                     emit!(body, "\tcbnz w16, {short}");
                     emit!(stubs, "{short}:");
-                    fallback(&mut stubs, &w, start);
+                    fallback(&mut stubs, &w, start, if c_name == Label::Out { Label::Short } else { c_name });
                 }
                 if run < 4096 {
                     emit!(body, "\tsub w21, w21, #{run}");
                 } else {
-                    constant(&mut body, "w16", run as u32);
+                    constant(&mut body, reg(16), run as u32);
                     emit!(body, "\tsub w21, w21, w16");
                 }
                 emit!(body, "{TEST_MARK}tbnz w21, #31, {out_of_budget}");
-                body.push_str(&text);
+                body.append(&text);
                 emit!(stubs, "{out_of_budget}:");
-                guest(&mut stubs, &w, "w22", start);
-                constant(&mut stubs, "w23", run as u32);
+                guest(&mut stubs, &w, reg(22), start);
+                constant(&mut stubs, reg(23), run as u32);
                 emit!(stubs, "\tb pn_budget_sub");
             }
-            None => fallback(&mut body, &w, start),
+            None => fallback(&mut body, &w, start, c_name),
         }
     }
     // past the last instruction is wherever it goes on to, then what the
     // code seldom does
     let mut tail = stubs;
-    tail.push_str(&w.cold.borrow());
+    tail.append(&w.cold.borrow());
     emit!(tail, "{elsewhere}:");
     let c = w.local();
     if translated.len() > 1 {
@@ -2453,38 +2436,45 @@ pub fn write(out: &mut String, program: &Program, entry: u32, function: &Functio
         emit!(tail, "{}:", w.stub(4));
         tree(&mut tail, &w, &translated);
         for &start in &translated {
-            emit!(tail, ".Lh{entry:08X}_{start:08X}:");
+            emit!(tail, "{}:", Label::Hit(entry, start));
             emit!(tail, "\tadr x15, {}", w.block(start));
             emit!(tail, "\tret");
         }
     }
     // tbz and tbnz reach 32 KiB: past that, round a b
-    let near = instructions(&body) + instructions(&tail) < NEAR;
+    let near = body.weight() + tail.weight() < NEAR;
+    let (body, tail) = match (body, tail) {
+        (Out::Text(body), Out::Text(tail)) => (body, tail),
+        (body, tail) => {
+            out.append(&body);
+            out.append(&tail);
+            out.settle(begun, near);
+            return (translated, w.needs_c.get());
+        }
+    };
     for line in body.lines().chain(tail.lines()) {
         match line.strip_prefix(TEST_MARK) {
-            Some(test) if near => emit!(out, "\t{test}"),
+            Some(test) if near => out.line(format_args!("\t{test}")),
             Some(test) => {
                 let (op, rest) = test.split_once(' ').expect("a test and its operands");
                 let (operands, label) = rest.rsplit_once(", ").expect("a label");
                 let on = w.local();
-                emit!(out, "\t{} {operands}, {on}", if op == "tbz" { "tbnz" } else { "tbz" });
-                emit!(out, "\tb {label}");
-                emit!(out, "{on}:");
+                out.line(format_args!("\t{} {operands}, {on}\n\tb {label}\n{on}:", if op == "tbz" { "tbnz" } else { "tbz" }));
             }
-            None => emit!(out, "{line}"),
+            None => out.line(format_args!("{line}")),
         }
     }
-    emit!(out, "\t.size {name}, .-{name}\n");
+    out.line(format_args!("\t.size {name}, .-{name}\n"));
     (translated, w.needs_c.get())
 }
 
 /// a search for the block at the guest address in w16 among starts, in
 /// order, w17 scratch, the block's address in x15 or 0 as it returns.
-fn tree(out: &mut String, w: &Writer, starts: &[u32]) {
-    let hit = |start: u32| format!(".Lh{:08X}_{start:08X}", w.entry);
+fn tree(out: &mut Out, w: &Writer, starts: &[u32]) {
+    let hit = |start: u32| Label::Hit(w.entry, start);
     if starts.len() <= 3 {
         for &start in starts {
-            constant(out, "w17", start);
+            constant(out, reg(17), start);
             emit!(out, "\tcmp w16, w17");
             emit!(out, "\tb.eq {}", hit(start));
         }
@@ -2494,7 +2484,7 @@ fn tree(out: &mut String, w: &Writer, starts: &[u32]) {
     }
     let middle = starts.len() / 2;
     let higher = w.local();
-    constant(out, "w17", starts[middle]);
+    constant(out, reg(17), starts[middle]);
     emit!(out, "\tcmp w16, w17");
     emit!(out, "\tb.eq {}", hit(starts[middle]));
     emit!(out, "\tb.hi {higher}");
@@ -2510,7 +2500,7 @@ const TEST_MARK: &str = "#test ";
 const NEAR: usize = 7000;
 /// about how many instructions assembly holds, the macros counted as their
 /// longest.
-fn instructions(text: &str) -> usize {
+pub(super) fn instructions(text: &str) -> usize {
     text.lines()
         .filter(|line| (line.starts_with('\t') && !line.starts_with("\t.")) || line.starts_with(TEST_MARK))
         .map(|line| if line.starts_with("\tpn_") { 10 } else { 1 })
@@ -3180,7 +3170,7 @@ mod tests {
             moved_translated += hybrid.iter().filter(|(name, _)| name.ends_with(".S")).map(|(_, text)| text.matches("pn_module, 1").count()).sum::<usize>();
             for (&entry, function) in &analysis.functions {
                 let names: BTreeMap<u32, String> = analysis.functions.keys().map(|&e| (e, format!("f_{e:08X}"))).collect();
-                covered += coverage(&program, entry, function, &function.labels, &names, "");
+                covered += coverage(&program, entry, function, &function.labels, &names, 0);
                 total += function.instructions.len();
             }
             let expected = run(&root.join(format!("{seed}-c")), &plain, 60, entry);

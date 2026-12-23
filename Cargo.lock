@@ -2708,12 +2708,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "recomp-emit"
+version = "0.7.2"
+
+[[package]]
 name = "recomp3ds"
 version = "0.7.2"
 dependencies = [
  "aes",
  "miniz_oxide 0.8.9",
  "recomp-abi",
+ "recomp-emit",
  "ruzstd",
  "zakuro-cpu",
  "zakuro-fs",

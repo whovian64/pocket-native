@@ -1,0 +1,10 @@
+[package]
+name = "recomp-emit"
+version.workspace = true
+edition = "2021"
+rust-version = "1.88"
+license = "MIT"
+description = "emit!, a line of AArch64 assembly as text or as machine code"
+
+[lib]
+proc-macro = true

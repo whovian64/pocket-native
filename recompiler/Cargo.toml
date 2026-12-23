@@ -18,6 +18,7 @@ verify = ["host", "dep:zakuro-cpu"]
 
 [dependencies]
 recomp-abi = { path = "abi", default-features = false }
+recomp-emit = { path = "emit" }
 ruzstd = "0.8"
 miniz_oxide = "0.8"
 zakuro-fs.workspace = true

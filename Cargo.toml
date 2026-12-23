@@ -8,6 +8,7 @@ members = [
     "engine/core",
     "recompiler",
     "recompiler/abi",
+    "recompiler/emit",
     "frontend",
     "android",
     "kit",
