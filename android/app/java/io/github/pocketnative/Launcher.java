@@ -3668,6 +3668,9 @@ public final class Launcher extends Activity {
         page.addView(choice("Touch controls", "Buttons and a circle pad on the screen. They hide while a gamepad is used.",
                 new String[] {"On", "Off"}, "false".equals(setting("touch_controls", "true")) ? 1 : 0, true,
                 which -> putSetting("touch_controls", which == 0 ? "true" : "false")));
+        String[] solid = {"10%", "20%", "40%", "60%", "80%", "100%"};
+        page.addView(choice("Controls opacity", "How solid the on-screen buttons look.", solid, indexOf(solid, setting("touch_solid", "20") + "%"), true,
+                which -> putSetting("touch_solid", solid[which].replace("%", ""))));
         page.addView(help("To move and size them, Edit touch controls is in the menu in game, the Menu button or Back, for the way the phone is held then."));
         page.addView(button(KEYBOARD, v -> showSettings(KEYBOARD)), across());
         page.addView(heading("Graphics"));
@@ -4063,7 +4066,8 @@ public final class Launcher extends Activity {
     }
 
     /**
-     * the last played game's logs, this run's and the one before, with why
+     * the last played game's logs, this run's and the one before, its shader
+     * list and the code its build missed, with why
      * Android ended the app's processes lately, into Downloads as
      * pocket-native-logs.txt, to send from there.
      */
@@ -4084,12 +4088,18 @@ public final class Launcher extends Activity {
                     }
                 }
             }
-            for (String name : new String[] {"panic.txt", "log.prev.txt", "log.txt", "child-log.txt"}) {
-                File file = last == null ? null : new File(last, name);
-                if (file == null || !file.isFile()) {
+            List<File> kept = new ArrayList<>();
+            if (last != null) {
+                for (String name : new String[] {"panic.txt", "log.prev.txt", "log.txt", "child-log.txt", "shaders.txt"}) {
+                    kept.add(new File(last, name));
+                }
+                kept.add(new File(Folders.game(last.getParentFile().getParentFile(), last.getName()), "title.hints"));
+            }
+            for (File file : kept) {
+                if (!file.isFile()) {
                     continue;
                 }
-                text.append("\n== ").append(last.getName()).append('/').append(name).append('\n');
+                text.append("\n== ").append(last.getName()).append('/').append(file.getName()).append('\n');
                 // the end of a long one, where a crash is
                 try (RandomAccessFile in = new RandomAccessFile(file, "r")) {
                     long start = Math.max(0, in.length() - (1 << 20));

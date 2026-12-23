@@ -95,8 +95,10 @@ enum Field {
     ReverseTiltX,
     ReverseTiltY,
     TouchControls,
+    TouchSolid,
     EditControls,
     EditLayout,
+    SaveReport,
     Resume,
     StateSlot,
     SaveState,
@@ -277,7 +279,7 @@ impl Page {
 impl Field {
     /// picked with A rather than changed with left and right.
     fn action(self) -> bool {
-        matches!(self, Field::Resume | Field::SaveState | Field::LoadState | Field::Reset | Field::Quit | Field::Restart | Field::Compatible | Field::Defaults | Field::Back | Field::EditControls | Field::EditLayout | Field::BuiltIn(_) | Field::Filter(_) | Field::AboveFilters | Field::NoFilters | Field::SetDefault | Field::Name | Field::Open(_) | Field::Unmap | Field::Import | Field::NoCheats | Field::Shortcut(_) | Field::Unbind | Field::Add | Field::Adding(_) | Field::NotCode(_) | Field::Save | Field::Edit | Field::ImportDriver | Field::WirelessStatus | Field::Peer(_) | Field::AddPeer | Field::Identity | Field::Found(_) | Field::NoPlayers | Field::Favorite(_) | Field::Blocked(_) | Field::Player | Field::Invite | Field::Favorited | Field::Kick | Field::Block | Field::Session(_) | Field::NoSessions | Field::NoRom | Field::Joining | Field::Leave | Field::RoomAddress | Field::RoomPassword | Field::RoomStatus)
+        matches!(self, Field::Resume | Field::SaveState | Field::LoadState | Field::Reset | Field::Quit | Field::Restart | Field::SaveReport | Field::Compatible | Field::Defaults | Field::Back | Field::EditControls | Field::EditLayout | Field::BuiltIn(_) | Field::Filter(_) | Field::AboveFilters | Field::NoFilters | Field::SetDefault | Field::Name | Field::Open(_) | Field::Unmap | Field::Import | Field::NoCheats | Field::Shortcut(_) | Field::Unbind | Field::Add | Field::Adding(_) | Field::NotCode(_) | Field::Save | Field::Edit | Field::ImportDriver | Field::WirelessStatus | Field::Peer(_) | Field::AddPeer | Field::Identity | Field::Found(_) | Field::NoPlayers | Field::Favorite(_) | Field::Blocked(_) | Field::Player | Field::Invite | Field::Favorited | Field::Kick | Field::Block | Field::Session(_) | Field::NoSessions | Field::NoRom | Field::Joining | Field::Leave | Field::RoomAddress | Field::RoomPassword | Field::RoomStatus)
     }
 }
 
@@ -292,6 +294,8 @@ pub enum Action {
     LoadState,
     Reset,
     Quit,
+    /// what a bug report needs, in one file.
+    SaveReport,
     /// the touch controls to move and size.
     EditControls,
     EditLayout,
@@ -388,6 +392,9 @@ const LIVE_CODE_HELP: &str = "Applies when the game restarts. Runs faster after 
 fn useful(field: Field, settings: &Settings) -> bool {
     match field {
         Field::TouchControls | Field::EditControls => crate::input::shared().is_some(),
+        Field::TouchSolid => crate::input::shared().is_some() && settings.touch_controls,
+        // the app copies its logs out itself
+        Field::SaveReport => !cfg!(target_os = "android"),
         Field::Stretch => zakuro_gpu::second_window() || zakuro_gpu::stacked(),
         Field::SmallCorner | Field::SmallSize | Field::SmallSolid => settings.screens.layout == Layout::Overlay,
         Field::EditLayout => settings.screens.layout == Layout::Custom,
@@ -484,7 +491,7 @@ fn every(page: Page, profile: &Profile, settings: &Settings) -> Vec<(&'static st
             back,
         ],
         Page::Device => vec![
-            ("Touch", vec![Field::TouchControls, Field::EditControls, Field::TouchSpeed, Field::Cursor]),
+            ("Touch", vec![Field::TouchControls, Field::TouchSolid, Field::EditControls, Field::TouchSpeed, Field::Cursor]),
             ("Console", vec![Field::PlayCoins]),
             ("Graphics", vec![Field::Renderer, Field::GpuDriver, Field::ImportDriver]),
             back,
@@ -542,7 +549,7 @@ fn every(page: Page, profile: &Profile, settings: &Settings) -> Vec<(&'static st
         Page::Game => vec![("Options", (0..profile.options.len()).map(Field::Option).collect()), ("", vec![Field::Amiibo, Field::Open(Page::Cheats), Field::Open(Page::Mods), Field::Back])],
         Page::Advanced => vec![
             ("", [Page::Hacks, Page::Graphics, Page::Cpu, Page::Loading, Page::System].map(Field::Open).to_vec()),
-            ("", vec![Field::Restart, Field::Compatible, Field::Defaults, Field::Back]),
+            ("", vec![Field::Restart, Field::Compatible, Field::Defaults, Field::SaveReport, Field::Back]),
         ],
         Page::Hacks => vec![(restart, toggles(1..=11)), back],
         Page::Graphics => vec![(restart, [toggles(12..=18), vec![Field::Toggle(31)], toggles(19..=22), vec![Field::Toggle(28), Field::Toggle(33), Field::Toggle(37), Field::Toggle(39)]].concat()), back],
@@ -730,6 +737,7 @@ fn label(field: Field, settings: &Settings, game: &GameSettings, profile: &Profi
         Field::ReverseTiltX => ("Reverse tilt X", if settings.reverse_tilt_x { "On" } else { "Off" }.into()),
         Field::ReverseTiltY => ("Reverse tilt Y", if settings.reverse_tilt_y { "On" } else { "Off" }.into()),
         Field::TouchControls => ("Touch controls", if settings.touch_controls { "On" } else { "Off" }.into()),
+        Field::TouchSolid => ("Controls opacity", format!("{}%", settings.touch_solid)),
         Field::EditControls => ("Edit touch controls", "→".into()),
         Field::EditLayout => ("Edit layout", "→".into()),
         Field::BuiltIn(index) => {
@@ -851,6 +859,7 @@ fn label(field: Field, settings: &Settings, game: &GameSettings, profile: &Profi
             ("Import driver", value.into())
         }
         Field::Restart => ("Restart game", String::new()),
+        Field::SaveReport => ("Save report", String::new()),
         Field::Compatible => {
             let now = Advanced::of(game, profile);
             ("Most compatible", if now.clone().compatible() == now { "On".into() } else { String::new() })
@@ -963,6 +972,7 @@ fn change(field: Field, by: isize, settings: &mut Settings, game: &mut GameSetti
         Field::SetDefault => (game.screens, settings.default_screens) = (None, Some(settings.screens.clone())),
         Field::SmallCorner => settings.screens.small_corner = step(&Corner::ALL, settings.screens.small_corner, by),
         Field::SmallSize => settings.screens.small_size = step(&[20, 25, 30, 35, 40, 45, 50], settings.screens.small_size, by),
+        Field::TouchSolid => settings.touch_solid = step(&[10, 20, 40, 60, 80, 100], settings.touch_solid, by),
         Field::SmallSolid => settings.screens.small_solid = step(&[25, 50, 75, 100], settings.screens.small_solid, by),
         Field::Stretch => {
             let at = Stretch::ALL.iter().position(|&stretch| stretch == settings.stretched).unwrap_or(0) as isize;
@@ -1062,7 +1072,7 @@ fn change(field: Field, by: isize, settings: &mut Settings, game: &mut GameSetti
         }
         Field::NoCheats | Field::NoMods | Field::Add | Field::Adding(_) | Field::NotCode(_) | Field::Save | Field::Edit | Field::ImportDriver | Field::WirelessStatus | Field::Peer(_) | Field::AddPeer | Field::RoomAddress | Field::RoomPassword | Field::RoomStatus => {}
         Field::Found(_) | Field::NoPlayers | Field::Favorite(_) | Field::Blocked(_) | Field::Player | Field::Invite | Field::Kick | Field::Session(_) | Field::NoSessions | Field::NoRom | Field::Joining | Field::Leave | Field::Accept => {}
-        Field::Resume | Field::StateSlot | Field::SaveState | Field::LoadState | Field::Reset | Field::Quit | Field::Restart | Field::Back | Field::EditControls | Field::EditLayout | Field::AboveFilters | Field::NoFilters | Field::Name | Field::Open(_) | Field::Layer | Field::Shortcut(_) => {}
+        Field::Resume | Field::StateSlot | Field::SaveState | Field::LoadState | Field::Reset | Field::Quit | Field::Restart | Field::SaveReport | Field::Back | Field::EditControls | Field::EditLayout | Field::AboveFilters | Field::NoFilters | Field::Name | Field::Open(_) | Field::Layer | Field::Shortcut(_) => {}
     }
     settings.keep_screens(game);
 }
@@ -1097,6 +1107,7 @@ fn help(field: Field, profile: &Profile) -> &str {
         Field::ReverseTiltX => "Inverts left-right tilt (L2 + right stick, or the Tilt pad).",
         Field::ReverseTiltY => "Inverts up-down tilt (L2 + right stick, or the Tilt pad).",
         Field::TouchControls => "On-screen buttons. Hidden while a gamepad is in use.",
+        Field::TouchSolid => "How solid the on-screen buttons look.",
         Field::EditLayout => "Move and resize both screens.",
         Field::BuiltIn(0) => "No filter.",
         Field::BuiltIn(1) => "The lines between a handheld screen's pixels.",
@@ -1154,6 +1165,7 @@ fn help(field: Field, profile: &Profile) -> &str {
         Field::GpuDriver => "Vulkan driver to use. Needs a restart.",
         Field::ImportDriver => "Pick a driver .zip or .so file.",
         Field::Restart => "Restart the game to apply settings that need it.",
+        Field::SaveReport => "Saves what a bug report needs to report.txt in the Pocket Native folder.",
         Field::Compatible => "Turns off all speed hacks, then restart. If it helps, turn them back on one by one.",
         Field::Defaults => "Resets this game's advanced settings and frame skipping. Frame cap and power stay.",
         Field::Back => "Previous page.",
@@ -1573,6 +1585,7 @@ impl Menu {
                 Action::Redraw
             }
             Field::Reset | Field::Restart => Action::Reset,
+            Field::SaveReport => Action::SaveReport,
             Field::SaveState => Action::SaveState,
             Field::LoadState => Action::LoadState,
             Field::Name => Action::EditName,
@@ -2185,7 +2198,7 @@ mod tests {
         let settings = [
             Field::Layout, Field::Aspect, Field::Widescreen, Field::Resolution, Field::Smooth, Field::OwnScreens, Field::SetDefault, Field::SmallCorner, Field::SmallSize, Field::SmallSolid, Field::EditLayout, Field::Stretch, Field::Interpolate, Field::ShowFps, Field::ShowClock, Field::ShowBuilding, Field::ShowSaving, Field::Rotation,
             Field::FrameCap, Field::FastForward, Field::Power, Field::FrameSkip, Field::TouchSpeed, Field::Cursor, Field::Buttons, Field::LeftStick, Field::Dpad, Field::RightStick, Field::ReverseTiltX, Field::ReverseTiltY,
-            Field::TouchControls, Field::EditControls, Field::Language, Field::Region, Field::Name, Field::PlayCoins, Field::Wireless, Field::WirelessStatus, Field::Port, Field::AddPeer, Field::Identity, Field::Room, Field::Amiibo, Field::Renderer, Field::GpuDriver, Field::ImportDriver, Field::Resume, Field::StateSlot, Field::SaveState, Field::LoadState, Field::Reset, Field::Quit, Field::Restart, Field::Compatible, Field::Defaults, Field::Unmap,
+            Field::TouchControls, Field::TouchSolid, Field::EditControls, Field::SaveReport, Field::Language, Field::Region, Field::Name, Field::PlayCoins, Field::Wireless, Field::WirelessStatus, Field::Port, Field::AddPeer, Field::Identity, Field::Room, Field::Amiibo, Field::Renderer, Field::GpuDriver, Field::ImportDriver, Field::Resume, Field::StateSlot, Field::SaveState, Field::LoadState, Field::Reset, Field::Quit, Field::Restart, Field::Compatible, Field::Defaults, Field::Unmap,
         ];
         for setting in settings {
             assert_eq!(fields.iter().filter(|&&field| field == setting).count(), 1, "{setting:?}");

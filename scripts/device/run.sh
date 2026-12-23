@@ -107,6 +107,8 @@ if ! cmp -s "$dir/pocket-native.sha256" "$root/config/engine.sha256"; then
 fi
 cd "$game"
 while true; do
+    # the run before, a crash's log is asked for after the next start
+    [ -s "$data/log.txt" ] && mv -f "$data/log.txt" "$data/log.prev.txt"
     printf %s "${bad:+$bad$'\n'}" > "$data/log.txt"
     "$dir/pocket-native" "$rom" >> "$data/log.txt" 2>&1
     status=$?

@@ -167,6 +167,8 @@ pub struct Controls {
     around: Option<((u32, u32), [Option<[i32; 4]>; 2])>,
     /// the keys, circle pad and C-stick the overlay last drawn shows held.
     drawn: Option<(Vec<u16>, [Option<(i8, i8)>; 3], Arc<Overlay>)>,
+    /// how solid they are drawn, in percent.
+    solid: u32,
     grips: HashMap<i32, Grip>,
     custom: Custom,
     editing: Option<Editing>,
@@ -353,6 +355,13 @@ impl Controls {
         held
     }
 
+    /// how solid the controls are drawn from now on, in percent.
+    pub fn solid(&mut self, percent: u32) {
+        if std::mem::replace(&mut self.solid, percent) != percent {
+            self.drawn = None;
+        }
+    }
+
     /// the controls drawn over the whole layout, the ones held lit, the
     /// same overlay again while nothing changed.
     pub fn overlay(&mut self, font: &Font, held: &Held) -> Arc<Overlay> {
@@ -382,6 +391,8 @@ impl Controls {
     }
 
     fn draw(&self, canvas: &mut Canvas, lit: impl Fn(&Control) -> bool, held: &Held) {
+        let shade = |on| shade(on, self.solid);
+        let label = |canvas: &mut Canvas, face, name: &str, at| label(canvas, face, name, at, if self.solid >= DARK_LABELS { [24; 3] } else { [255; 3] });
         for control in &self.placed {
             let ([x, y], r) = (control.at, control.radius);
             let on = lit(control);
@@ -407,7 +418,7 @@ impl Controls {
                     canvas.fill([x - arm, y - arm, x + arm, y + arm], shade(on));
                 }
                 Kind::Stick | Kind::CStick | Kind::Tilt => {
-                    canvas.disc([x, y], r, rgba([255, 255, 255], 35));
+                    canvas.disc([x, y], r, rgba([255, 255, 255], alpha(35, self.solid)));
                     let (across, down) = match control.kind {
                         Kind::Stick => held.stick,
                         Kind::CStick => held.c_stick,
@@ -614,7 +625,7 @@ impl Controls {
         let tools = self.tools(font);
         for &(name, [x, y], half) in &tools {
             canvas.fill([x - half, y - 0.6 * u, x + half, y + 0.6 * u], rgba(TOOL, 230));
-            label(&mut canvas, BIG, name, [x, y]);
+            label(&mut canvas, BIG, name, [x, y], [255; 3]);
         }
         let hint = match picked {
             _ if adding => "Add a control",
@@ -622,7 +633,7 @@ impl Controls {
             None => "Tap a control to edit it.",
         };
         if let Some((_, [_, y], _)) = tools.first().filter(|_| !dragging) {
-            label(&mut canvas, SMALL, hint, [w as f32 / 2.0, y - 1.2 * u]);
+            label(&mut canvas, SMALL, hint, [w as f32 / 2.0, y - 1.2 * u], [255; 3]);
         }
         finish(canvas)
     }
@@ -631,15 +642,29 @@ impl Controls {
 /// the editor's blue.
 const TOOL: [u8; 3] = [47, 111, 224];
 
-fn shade(on: bool) -> [u8; 4] {
-    rgba([255, 255, 255], if on { 130 } else { 50 })
+/// white letters are lost on buttons this solid.
+const DARK_LABELS: u32 = 40;
+
+/// an alpha as it is at the usual 20 percent, at the one set.
+fn alpha(usual: u32, solid: u32) -> u8 {
+    (usual * solid.max(10) / 20).min(255) as u8
+}
+
+/// a button, lit while it is held: whiter, or gray where white is what the
+/// others are.
+fn shade(on: bool, solid: u32) -> [u8; 4] {
+    match on {
+        false => rgba([255; 3], alpha(50, solid)),
+        true if solid > DARK_LABELS => rgba([140; 3], alpha(50, solid)),
+        true => rgba([255; 3], alpha(130, solid)),
+    }
 }
 
 /// text centred on a point.
-fn label(canvas: &mut Canvas, face: usize, name: &str, [x, y]: [f32; 2]) {
+fn label(canvas: &mut Canvas, face: usize, name: &str, [x, y]: [f32; 2], color: [u8; 3]) {
     let width = canvas.measure(face, name);
     let top = y - canvas.ascent(face) * 0.6;
-    canvas.text(face, name, x - width / 2.0, top, rgba([255, 255, 255], 220), false);
+    canvas.text(face, name, x - width / 2.0, top, rgba(color, 220), false);
 }
 
 fn finish(canvas: Canvas) -> Arc<Overlay> {
@@ -669,6 +694,17 @@ mod tests {
 
     /// controls added, moved, sized, split and removed one by one, the
     /// layout the other way up left alone, and all of it back on Cancel
+    #[test]
+    fn the_usual_opacity_is_the_look_there_always_was() {
+        let usual = crate::settings::Settings::default().touch_solid;
+        assert_eq!([shade(false, usual), shade(true, usual)], [rgba([255; 3], 50), rgba([255; 3], 130)]);
+        assert_eq!(alpha(35, usual), 35);
+        assert!(usual < DARK_LABELS);
+        for solid in [10, 20, 40, 60, 80, 100] {
+            assert_ne!(shade(false, solid), shade(true, solid));
+        }
+    }
+
     #[test]
     fn the_player_adds_moves_sizes_and_removes_controls() {
         let font = Font::load();

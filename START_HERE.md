@@ -496,16 +496,18 @@ on the [Discord](https://discord.gg/fZ7Q9hmWCd), and say:
 - the Pocket Native version, from the top of the menu
 - what happened, and where in the game
 
-and attach the game's `log.txt`:
+and attach the game's log:
 
-- **Linux handheld:** `Pocket Native/saves/<title id>/log.txt`
-  on the card
+- **Linux handheld:** in the game's menu, **Advanced settings > Save report**
+  makes a `report.txt` in the `Pocket Native` folder on the card, with
+  the last run's log too. If the game doesn't start, send
+  `Pocket Native/saves/<title id>/log.txt`.
 - **Android:** **Settings > Games and storage > Copy game logs to
   Downloads** makes a
   `pocket-native-logs.txt` in Downloads, with the last run's log too.
 
-Copy it off right after the problem, the next start of that game
-replaces it. For a build problem, send `pocket-native-kit-log.txt` from
+Do it soon after the problem, only that game's last two runs are
+kept. For a build problem, send `pocket-native-kit-log.txt` from
 the kit's build folder, or the app's `build.log`.
 
 A game that works is worth an issue too, it goes on the

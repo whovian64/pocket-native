@@ -363,6 +363,8 @@ pub struct Settings {
     /// buttons and sticks drawn over the screens, for a touch screen with
     /// no gamepad.
     pub touch_controls: bool,
+    /// how solid they are, in percent.
+    pub touch_solid: u32,
     /// the owner's name games are told.
     pub name: String,
     /// local play with other devices on the network.
@@ -437,6 +439,7 @@ impl Default for Settings {
             mapping: BTreeMap::new(),
             shortcuts: BTreeMap::new(),
             touch_controls: cfg!(target_os = "android"),
+            touch_solid: 20,
             name: "Player".into(),
             local_wireless: false,
             wireless_peers: Vec::new(),
@@ -1087,6 +1090,28 @@ pub fn told(path: &Path) -> (bool, bool) {
     (file.contains_key("language"), file.contains_key("region"))
 }
 
+/// the player's own, no log's business.
+const PERSONAL: [&str; 8] = ["name", "wireless_peers", "favorites", "blocked", "wireless_mac", "room_address", "room_password", "default_screens"];
+
+/// what is set another way than usual, for the log.
+fn unusual<T: Serialize>(now: &T, usual: &T) -> Vec<String> {
+    let table = |value: &T| toml::Table::try_from(value).unwrap_or_default();
+    let usual = table(usual);
+    let changed = table(now).into_iter().filter(|(key, value)| usual.get(key) != Some(value) && !PERSONAL.contains(&key.as_str()));
+    changed.map(|(key, value)| format!("{key} = {value}")).collect()
+}
+
+/// a line for the log with every setting that isn't as it comes: a report
+/// that comes down to one is told by it.
+pub fn changed(settings: &Settings, game: &GameSettings, profile: &crate::profile::Profile) -> String {
+    let screens = unusual(&settings.screens, &Screens::default());
+    let plain = Settings { screens: Screens::default(), ..settings.clone() };
+    let (now, usual) = (Advanced::of(game, profile), Advanced::of(&GameSettings::default(), profile));
+    let advanced = if now == usual.clone().compatible() { vec!["Most compatible".to_owned()] } else { unusual(&now, &usual) };
+    let all = [unusual(&plain, &Settings::default()), screens, advanced].concat();
+    if all.is_empty() { "no settings changed".to_owned() } else { format!("settings changed: {}", all.join(", ")) }
+}
+
 pub fn save<T: Serialize>(path: &Path, value: &T) {
     let written = toml::to_string(value)
         .map_err(|error| error.to_string())
@@ -1320,5 +1345,27 @@ mod tests {
         let game: GameSettings = toml::from_str("frame_cap = 20\n").unwrap();
         assert_eq!(game.frame_cap(&Settings::default()), 20);
         assert_eq!(Settings::default().fast_forward, 2);
+    }
+
+    /// the log tells what is changed, and never who plays or with whom.
+    #[test]
+    fn the_log_tells_what_is_changed_but_not_who_plays() {
+        let profile = crate::profile::Profile::default();
+        let (mut settings, mut game) = (Settings::default(), GameSettings::default());
+        assert_eq!(changed(&settings, &game, &profile), "no settings changed");
+        settings.name = "Secret".into();
+        settings.wireless_peers = vec!["192.168.1.20".into()];
+        settings.wireless_mac = Some("40:F4:07:12:34:56".into());
+        settings.room_address = "secret.example".into();
+        settings.room_password = "secret".into();
+        settings.favorites = vec![Player { id: "40:F4:07:12:34:56".into(), name: "Secret".into(), ..Default::default() }];
+        settings.blocked = settings.favorites.clone();
+        assert_eq!(changed(&settings, &game, &profile), "no settings changed");
+        settings.interpolation = true;
+        settings.screens.small_size = 40;
+        game.advanced = Some(Advanced { cull: !Advanced::default().cull, ..Advanced::default() });
+        assert_eq!(changed(&settings, &game, &profile), format!("settings changed: interpolation = true, small_size = 40, cull = {}", !Advanced::default().cull));
+        game.advanced = Some(Advanced::default().compatible());
+        assert!(changed(&settings, &game, &profile).ends_with("small_size = 40, Most compatible"));
     }
 }

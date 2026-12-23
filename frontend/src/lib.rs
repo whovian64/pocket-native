@@ -42,6 +42,7 @@ mod probe;
 mod profile;
 mod profiler;
 mod readahead;
+mod report;
 mod settings;
 pub use settings::drew_vulkan;
 mod sound;
@@ -396,6 +397,7 @@ pub fn run(mut args: Vec<String>) {
     let title_id = system.title.as_ref().map_or(0, |title| title.program_id());
     let title = if download_play { DOWNLOAD_PLAY_NAME.to_owned() } else { game_name(&profile, title_id) };
     log::info!("Pocket Native {}, {title}, {} options", env!("CARGO_PKG_VERSION"), profile.options.len());
+    log::info!("{}", settings::changed(&settings, &game, &profile));
     let base_drops = std::env::var("ZAKURO_DROP_DRAWS").unwrap_or_default();
     apply_options(&mut system, &game, &profile, &base_drops);
     let mut probe = probing.then(|| probe::Probe::new(title_id, args.get(1).and_then(|frames| frames.parse().ok()).unwrap_or(3600)));
@@ -723,6 +725,7 @@ pub fn run(mut args: Vec<String>) {
             }
             None => fingers.first().map(|&(_, x, y)| (x, y)),
         };
+        controls.solid(settings.touch_solid);
         let controls_overlay = on_screen.as_ref().map(|held| controls.overlay(&font, held));
         tick += 1;
         input::stick_keys(&mut keys, &held, &axes, &settings);
@@ -954,6 +957,16 @@ pub fn run(mut args: Vec<String>) {
                 Action::Reset => {
                     exit_code = RESET;
                     break;
+                }
+                Action::SaveReport => {
+                    menu.say(match report::save(&folders, &id, &data) {
+                        Ok(()) => "Saved report.txt",
+                        Err(error) => {
+                            log::warn!("could not save report.txt, {error}");
+                            "Could not save the report"
+                        }
+                    });
+                    menu_drawn = false;
                 }
                 Action::EditControls => {
                     settings::save(&settings_path, &settings);
