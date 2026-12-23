@@ -449,6 +449,9 @@ pub(super) fn key_registers() -> impl Iterator<Item = usize> {
 /// those reading a drawing in place, how its depth goes, and its lighting
 /// as the uniform block packs it.
 pub(super) fn fragment_constants(r: &[u32], enabled: u32, split: u32, sources: [bool; 3], depth_flags: u32, writes_depth: bool, lighting: Option<&[u32]>) -> ([u32; FRAGMENT_CONSTANTS], Vec<u32>) {
+    // lists from before the units nothing reads were left out have them on
+    let units = crate::tev::TexEnv::read(r).units(r);
+    let (enabled, split, sources) = (enabled & units, split & units, std::array::from_fn::<_, 3, _>(|unit| sources[unit] && units >> unit & 1 != 0));
     let mut constants = [0u32; FRAGMENT_CONSTANTS];
     for (i, base) in STAGE_REGISTERS.into_iter().enumerate() {
         constants[i] = r[base] & 0x0FFF_0FFF;

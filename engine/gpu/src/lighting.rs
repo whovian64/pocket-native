@@ -33,6 +33,13 @@ pub(crate) const SHAPE_REGISTERS: [usize; 17] = {
     registers
 };
 
+/// the texture units the lighting reads, its bump map's and its shadow's.
+pub(crate) fn units(registers: &[u32]) -> u32 {
+    let config0 = registers[REG_CONFIG0];
+    let bump = if config0 >> 28 & 3 != 0 { 1 << (config0 >> 22 & 3) } else { 0 };
+    bump | (config0 & 1) << (config0 >> 24 & 3)
+}
+
 /// the tables, the specular distributions, fresnel, the reflections and a
 /// spotlight and a distance attenuation for each light.
 const DISTRIBUTION0: usize = 0;

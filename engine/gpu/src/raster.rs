@@ -517,6 +517,8 @@ fn rasterize<M: GpuMemory>(registers: &[u32], memory: &mut M, resources: &mut Re
     // channel's bit in GPUREG_DEPTH_COLOR_MASK.
     let color_writable = registers[REG_COLOR_BUFFER_WRITE] != 0;
     let color_mask = registers[REG_DEPTH_COLOR_MASK] >> 8;
+    let tex_env = crate::tev::TexEnv::read(registers);
+    let units = tex_env.units(registers);
     // a texture can be a buffer the GPU drew into, guest memory has to have
     // it before it is read
     // one the GPU still holds it copies there
@@ -528,7 +530,7 @@ fn rasterize<M: GpuMemory>(registers: &[u32], memory: &mut M, resources: &mut Re
     let packs = false;
     #[cfg(feature = "gles")]
     if let Some(hardware) = resources.hardware.as_mut() {
-        for (unit, drawn) in drawn.iter_mut().enumerate() {
+        for (unit, drawn) in drawn.iter_mut().enumerate().filter(|&(unit, _)| units >> unit & 1 != 0) {
             // a cube map's faces are read from memory, the GPU's drawings there written back
             let cube = unit == 0 && registers[TEXTURE_UNIT_BASES[0] + 2] >> 28 & 7 == 1;
             *drawn = drawn_texture(registers, memory, unit).filter(|texture| !cube && hardware.holds(texture));
@@ -547,8 +549,7 @@ fn rasterize<M: GpuMemory>(registers: &[u32], memory: &mut M, resources: &mut Re
         }
     }
     let textures: [Option<BoundTexture>; 3] =
-        std::array::from_fn(|unit| bind_texture(registers, memory, &mut resources.textures, unit, drawn[unit], packs));
-    let tex_env = crate::tev::TexEnv::read(registers);
+        std::array::from_fn(|unit| if units >> unit & 1 != 0 { bind_texture(registers, memory, &mut resources.textures, unit, drawn[unit], packs) } else { None });
     let state = DrawState {
         target: ColorTarget {
             addr: target_addr,

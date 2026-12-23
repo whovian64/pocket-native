@@ -105,6 +105,10 @@ pub struct TexEnv {
     update_color: [bool; 4],
     update_alpha: [bool; 4],
     buffer_color: [f32; 4],
+    /// the texture units any stage reads, a bit each, and whether one reads
+    /// the colors fragment lighting produces.
+    textures: u32,
+    lit: bool,
 }
 
 impl Stage {
@@ -180,13 +184,18 @@ impl TexEnv {
         // bits 8-11 say which of stages 0-3 write their color into the
         // buffer, bits 12-15 their alpha.
         let update = registers[REG_UPDATE_BUFFER];
-        TexEnv {
+        let mut env = TexEnv {
             stages,
             passthrough: stages.map(|stage| stage.is_passthrough()),
             update_color: std::array::from_fn(|i| update & (0x100 << i) != 0),
             update_alpha: std::array::from_fn(|i| update & (0x1000 << i) != 0),
             buffer_color: unpack(registers[REG_BUFFER_COLOR]),
-        }
+            textures: 0,
+            lit: false,
+        };
+        env.textures = (0..3).filter(|&unit| env.reads(|&source| source == Source::Texture(unit))).map(|unit| 1 << unit).sum();
+        env.lit = env.reads(|source| matches!(source, Source::PrimaryFragmentColor | Source::SecondaryFragmentColor));
+        env
     }
 
     /// If every active combiner stage evaluates purely from registers/constants
@@ -231,13 +240,23 @@ impl TexEnv {
     /// whether any stage reads the colors fragment lighting produces, when
     /// none does there is no point in working them out.
     pub fn reads_lighting(&self) -> bool {
-        let lit = |source: &Source| matches!(source, Source::PrimaryFragmentColor | Source::SecondaryFragmentColor);
+        self.lit
+    }
+
+    fn reads(&self, what: impl Fn(&Source) -> bool) -> bool {
         self.stages.iter().zip(self.passthrough).any(|(stage, passthrough)| {
             !passthrough
-                && (stage.color_sources[..stage.color_op.inputs()].iter().any(lit)
+                && (stage.color_sources[..stage.color_op.inputs()].iter().any(&what)
                     || (stage.color_op != Operation::Dot3Rgba
-                        && stage.alpha_sources[..stage.alpha_op.inputs()].iter().any(lit)))
+                        && stage.alpha_sources[..stage.alpha_op.inputs()].iter().any(&what)))
         })
+    }
+
+    /// the texture units a stage reads, or the lighting one does, a bit each.
+    /// games leave others on: Monster Hunter 4 Ultimate in four of five
+    /// draws, Kingdom Hearts 3D the very picture it draws to.
+    pub fn units(&self, registers: &[u32]) -> u32 {
+        self.textures | if self.lit { crate::lighting::units(registers) } else { 0 }
     }
 
     /// runs every stage for one fragment.
@@ -422,6 +441,21 @@ mod tests {
         assert!((out[1] - 0.25).abs() < 1e-5, "green was {}", out[1]);
         assert!((out[2] - 0.0).abs() < 1e-5, "blue was {}", out[2]);
         assert!((out[3] - 0.5).abs() < 1e-5, "alpha was {}", out[3]);
+    }
+
+    #[test]
+    fn only_the_units_something_reads_count() {
+        let mut registers = modulate_registers();
+        // texture 1 as the first stage's third source, which modulate leaves
+        registers[STAGE_REGISTERS[0]] |= 0x0400_0400;
+        assert_eq!(TexEnv::read(&registers).units(&registers), 1);
+        registers[STAGE_REGISTERS[0] + 2] = 0x0004_0001;
+        assert_eq!(TexEnv::read(&registers).units(&registers), 0b11);
+        // the lighting's bump map from unit 2, once a stage reads the lighting
+        registers[0x1C3] = 1 << 28 | 2 << 22;
+        assert_eq!(TexEnv::read(&registers).units(&registers), 0b11);
+        registers[STAGE_REGISTERS[1]] = 0x000F_0001;
+        assert_eq!(TexEnv::read(&registers).units(&registers), 0b111);
     }
 
     /// a stage set to Replace from the vertex color has to leave it
