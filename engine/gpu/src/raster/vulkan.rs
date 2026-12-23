@@ -474,12 +474,23 @@ impl Device {
             let fence = self.device.create_fence(&vk::FenceCreateInfo::default(), None).map_err(vk_error("create a fence"))?;
             let commands = [command];
             let submit = [vk::SubmitInfo::default().command_buffers(&commands)];
-            let waited = self.device.queue_submit(self.queue, &submit, fence).and_then(|_| self.device.wait_for_fences(&[fence], true, u64::MAX));
+            let waited = self.device.queue_submit(self.queue, &submit, fence).and_then(|_| self.finish(fence));
             self.device.destroy_fence(fence, None);
             self.device.free_command_buffers(self.pool, &commands);
             waited.map_err(vk_error("run commands"))?;
             Ok(result)
         }
+    }
+
+    /// waits until the GPU is done with what has the fence.
+    pub(crate) fn finish(&self, fence: vk::Fence) -> Result<(), vk::Result> {
+        let mut result = Ok(());
+        crate::wait_for_gpu(|most| {
+            // SAFETY: the fence is the caller's, submitted before
+            result = unsafe { self.device.wait_for_fences(&[fence], true, most) };
+            result != Err(vk::Result::TIMEOUT)
+        });
+        result
     }
 
     /// a colour image for GL, its memory made by `allocate` for the image:

@@ -863,7 +863,7 @@ impl Ring {
                         gl.delete_sync(old);
                     }
                     if let Some(fence) = fences[next].take() {
-                        while gl.client_wait_sync(fence, glow::SYNC_FLUSH_COMMANDS_BIT, 100_000_000) == glow::TIMEOUT_EXPIRED {}
+                        crate::wait_for_gpu(|most| gl.client_wait_sync(fence, glow::SYNC_FLUSH_COMMANDS_BIT, most as i32) != glow::TIMEOUT_EXPIRED);
                         gl.delete_sync(fence);
                     }
                 }

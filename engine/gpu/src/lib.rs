@@ -321,6 +321,32 @@ pub(crate) fn fast() -> bool {
     })
 }
 
+/// a wait for the GPU, tried again for up to a second at a time until over.
+/// a GPU that hangs is said after 5 seconds, and closes the game after 20:
+/// waited for without end, only the power button got out of it. time the
+/// system held the whole program still doesn't count.
+#[cfg(feature = "gles")]
+pub(crate) fn wait_for_gpu(mut over: impl FnMut(u64) -> bool) {
+    let (mut waited, mut said) = (0.0, false);
+    loop {
+        let start = std::time::Instant::now();
+        if over(1_000_000_000) {
+            return;
+        }
+        waited += start.elapsed().as_secs_f32().min(1.0);
+        if waited > 5.0 && !said {
+            log::error!("the GPU hasn't answered for 5 seconds");
+            said = true;
+        }
+        if waited > 20.0 {
+            log::error!("the GPU hangs, the game is closed");
+            log::logger().flush();
+            // SAFETY: nothing of the driver's is run at the exit, which would wait for the GPU too
+            unsafe { libc::_exit(70) }
+        }
+    }
+}
+
 /// whether a switch is set in the environment, noted in the log the first
 /// time it is read set.
 pub(crate) fn switch(variable: &str, what: &str) -> bool {

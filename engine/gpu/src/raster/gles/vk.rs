@@ -429,7 +429,7 @@ impl Recorder {
                     if serial > until {
                         break;
                     }
-                    device.device.wait_for_fences(&[fence], true, u64::MAX).map_err(vk_error("wait for the GPU"))?;
+                    device.finish(fence).map_err(vk_error("wait for the GPU"))?;
                 }
                 device.device.destroy_fence(fence, None);
                 device.device.reset_command_buffer(command, vk::CommandBufferResetFlags::empty()).map_err(vk_error("reset a command buffer"))?;
