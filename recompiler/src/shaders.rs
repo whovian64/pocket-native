@@ -288,9 +288,7 @@ fn walk(title: &Title, dir: &DirEntry, path: String, file: &mut dyn FnMut(&[u8],
         if entry.data_size > LARGEST {
             continue;
         }
-        if let Some(data) = title.read_romfs(&entry, 0, entry.data_size as usize) {
-            visit(&data, &format!("{path}/{}", entry.name), file, 0);
-        }
+        title.with_romfs(&entry, |data| visit(data, &format!("{path}/{}", entry.name), file, 0));
     }
     for (_, sub) in romfs.subdirs(dir) {
         let name = format!("{path}/{}", sub.name);

@@ -6,7 +6,7 @@
 use std::fmt;
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
 /// offsets and sizes in NCSD and NCCH headers count these.
@@ -241,6 +241,7 @@ fn cia_executable(header: &[u8], mut read: impl FnMut(u64, usize) -> Result<Vec<
 
 /// a game's executable partition.
 pub struct Title {
+    path: PathBuf,
     file: Mutex<File>,
     program_id: u64,
     pub exheader: ExHeader,
@@ -337,7 +338,7 @@ impl Title {
             .ok_or(Error("the ExeFS has no .code".into()))?;
 
         let romfs = if has_romfs { read_romfs(&mut file, romfs_offset, read).ok() } else { None };
-        Ok(Title { file: Mutex::new(file), program_id, exheader, code, patched: None, mod_modules: Vec::new(), romfs })
+        Ok(Title { path: path.to_owned(), file: Mutex::new(file), program_id, exheader, code, patched: None, mod_modules: Vec::new(), romfs })
     }
 
     pub fn program_id(&self) -> u64 {
@@ -391,6 +392,18 @@ impl Title {
         let romfs = self.romfs.as_ref()?;
         let len = len.min(file.data_size.saturating_sub(offset) as usize);
         self.read(romfs.data + file.data_offset + offset, len).ok()
+    }
+
+    /// calls with with a whole RomFS file, a big one mapped rather than
+    /// read: Omega Ruby has one of a gigabyte, more than a handheld has free.
+    pub fn with_romfs(&self, file: &FileEntry, with: impl FnOnce(&[u8])) {
+        const BIG: u64 = 32 << 20;
+        if file.data_size < BIG {
+            return self.read_romfs(file, 0, file.data_size as usize).as_deref().map_or((), with);
+        }
+        let (Some(romfs), Ok(image)) = (&self.romfs, zakuro_fs::RomImage::open(&self.path)) else { return };
+        let start = (romfs.data + file.data_offset) as usize;
+        image.data().get(start..start.saturating_add(file.data_size as usize)).map_or((), with)
     }
 }
 
