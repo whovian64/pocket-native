@@ -8,6 +8,7 @@ use std::time::{Duration, Instant};
 
 use crate::discover::{self, Analysis, Mode, Program, Source};
 use crate::overrides::{self, Override};
+use crate::parts::{self, Parts};
 use crate::rom::Title;
 use crate::{abi, codegen, compile};
 
@@ -49,6 +50,11 @@ pub struct Generated {
     pub dir: PathBuf,
     /// the files to compile, names inside dir.
     pub sources: Vec<String>,
+    /// what each function and file in them was made from.
+    pub parts: Parts,
+    /// how many functions are in the files, and the share of the whole
+    /// compile they and the files take.
+    pub changed: (usize, f64),
 }
 
 /// writes the title at rom as C in the dir pick chooses, the overrides with
@@ -60,6 +66,22 @@ pub fn generate(
     mods: Option<&abi::folders::Folders>,
     titles: Option<&Path>,
     update: Option<&Path>,
+    events: &(dyn Fn(Event) + Sync),
+) -> Result<Generated, String> {
+    generate_since(rom, pick, overrides, mods, titles, update, None, events)
+}
+
+/// generate, with only what isn't in the parts of a library built before,
+/// for its objects to be linked with.
+#[allow(clippy::too_many_arguments)]
+pub fn generate_since(
+    rom: &Path,
+    pick: impl FnOnce(&Title) -> PathBuf,
+    overrides: Option<&Path>,
+    mods: Option<&abi::folders::Folders>,
+    titles: Option<&Path>,
+    update: Option<&Path>,
+    since: Option<&Parts>,
     events: &(dyn Fn(Event) + Sync),
 ) -> Result<Generated, String> {
     let mut title = Title::load(rom).map_err(|error| format!("could not load {}, {error}", rom.display()))?;
@@ -114,7 +136,25 @@ pub fn generate(
         .enumerate()
         .map(|(i, ((name, program), analysis))| codegen::Unit { module: (i > 0).then_some(name.as_str()), program, analysis })
         .collect();
-    let mut generated = codegen::generate(&units, &replaced);
+    let flags = compile::flags();
+    let (header, assembly) = (parts::Header::new(&format!("{flags};\n{}", abi::HEADER)), parts::hash(format!("{flags}{}", codegen::a64::around()).as_bytes()));
+    let mut made = Parts::default();
+    // assembling takes a twentieth of the time a byte that compiling does
+    let (mut functions, mut cost, mut whole_cost) = (0, 0, 0);
+    let mut keep = |name: &str, text: &str| {
+        let assembled = codegen::a64::named(name);
+        let hash = if assembled { parts::hash(text.as_bytes()) ^ assembly } else { header.hash(text) };
+        let changed = since.is_none_or(|parts| parts.functions.get(name) != Some(&hash));
+        made.functions.insert(name.to_owned(), hash);
+        let took = if assembled { text.len() / 20 } else { text.len() };
+        whole_cost += took;
+        if changed {
+            functions += 1;
+            cost += took;
+        }
+        changed
+    };
+    let mut generated = codegen::generate_some(&units, &replaced, codegen::a64_wanted(), &mut keep);
     // an engine from before code mods would run the code on the game's own
     if patch.is_some() {
         for (_, source) in generated.iter_mut() {
@@ -162,7 +202,23 @@ pub fn generate(
     }
     let bytes = generated.iter().map(|(_, contents)| contents.len()).sum();
     events(Event::Generated { files: generated.len(), bytes, overrides: replaced.len() });
-    Ok(Generated { title, dir, sources })
+    // the files compiled whole, an override with overrides.h where it calls
+    // what it replaces
+    let given = generated.iter().find(|(name, _)| name == "overrides.h").map_or("", |(_, contents)| contents.as_str());
+    for source in sources.iter().filter(|source| parts::whole(source)) {
+        let text = std::fs::read_to_string(dir.join(source)).map_err(|error| format!("could not read {source}, {error}"))?;
+        let calls = source.starts_with("hand/") && (text.contains("ORIGINAL") || text.contains("original_"));
+        made.files.insert(source.clone(), header.hash(&if calls { text + given } else { text }));
+    }
+    if let Some(since) = since {
+        sources.retain(|source| !parts::whole(source) || since.files.get(source) != made.files.get(source));
+        // and the code files nothing went into
+        if functions == 0 {
+            sources.retain(|source| parts::whole(source));
+        }
+    }
+    made.write_made(&dir)?;
+    Ok(Generated { title, dir, sources, parts: made, changed: (functions, cost as f64 / whole_cost.max(1) as f64) })
 }
 
 /// puts the game's code mods and code cheats on into the title's code,

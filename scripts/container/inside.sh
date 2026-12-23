@@ -137,6 +137,10 @@ if [ -z "${PN_GAME_ONLY:-}" ]; then
     chmod +x "$engine/run" "$engine/migrate" "$engine/power" "$engine/3ds" "$engine/pocket-native"
 fi
 aarch64-linux-gnu-strip -o "$folder/title.so" "/work/recomp/$id/$id.so"
+# gcc's objects aren't kept for an update on the handheld, and an earlier
+# build's aren't this one's
+rm -rf "$folder/parts"
+sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -1 > "$folder/built.txt"
 cp /work/shared_font.bin "$folder/sysdata/shared_font.bin"
 # Mii heads, experimental: the console's Mii parts from the kit's folder, a
 # game that carries them (Animal Crossing: New Leaf does) or Nintendo's

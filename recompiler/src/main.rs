@@ -28,6 +28,7 @@ usage, 3dsrecomp analyze <rom>
        3dsrecomp child <.3ds> <work dir> [--keys <aes_keys.txt>]
        3dsrecomp kit <rom> <out> [--kit <dir>] [--work <dir>] [--keys <aes_keys.txt>] [--precache] [--game-only] [--extras <file>] [--prepare | --finish]
        3dsrecomp migrate <out>
+       3dsrecomp update <Pocket Native folder> <title id>... [--titles <dir>]
        3dsrecomp extras <rom>...
        3dsrecomp take <rom> <title id> <out> [--work <dir>] [--keys <aes_keys.txt>] [--extras <file>]
 
@@ -44,7 +45,8 @@ title list, which holds no game data. kit puts Pocket Native together
 for the handhelds in out around the game, as the container's build does,
 from the kit's files in the kit dir, the current one when none is given,
 after migrate, which moves a Pocket Native folder in out from before 0.7.0
-into the folders of now.";
+into the folders of now. update builds a game in a Pocket Native folder
+again where it is, on the handheld, compiling only what changed.";
 
 /// what the options on the command line ask for.
 #[derive(Default)]
@@ -134,6 +136,16 @@ fn main() {
                 }
             }
         }
+        ["update", root, ref ids @ ..] if !ids.is_empty() => {
+            let folders = recomp3ds::abi::folders::Folders::new(Path::new(root));
+            let titles = options.titles.clone().unwrap_or_else(|| folders.engine().join("titles"));
+            for id in ids {
+                if let Err(error) = recomp3ds::update::update(&folders, id, &titles, &print_each) {
+                    println!("== failed {error}");
+                    exit(1);
+                }
+            }
+        }
         ["migrate", out] => kit::migrate(Path::new(out), &|line| println!("{line}")),
         ["take", rom, id, out] => {
             let picked = picked(&options);
@@ -216,6 +228,14 @@ fn build(path: &str, given: Option<&Path>, options: &Options) {
     if let Err(error) = build::build(Path::new(path), &build_options, &print_event) {
         eprintln!("{error}");
         exit(1);
+    }
+}
+
+/// print_event with every file, for the handheld's own screen.
+fn print_each(event: Event) {
+    match event {
+        Event::Compiled { done, total } => println!("compiled {done} of {total}"),
+        event => print_event(event),
     }
 }
 

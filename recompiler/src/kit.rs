@@ -5,15 +5,19 @@
 
 use std::path::{Path, PathBuf};
 
-use crate::abi::folders::{self, Folders, DOWNLOAD_PLAY};
+use crate::abi::folders::{self, Folders, DOWNLOAD_PLAY, MANAGE, TOOLS};
 use crate::build::{self, Event};
 use crate::decrypt::{self, Keys};
+use crate::parts::{self, Parts};
 use zakuro_fs::extras::{self as beside, Extra, Kind};
 
 /// where the system font and the Mii placeholder come from, Azahar's
 /// open-source archives as C headers.
 const FONT_URL: &str = "https://raw.githubusercontent.com/azahar-emu/azahar/c9e1e946a0b5d30a58ae14dee83c1f203a49622d/externals/open_source_archives/include/shared_font.app.romfs.h";
 const MII_URL: &str = "https://raw.githubusercontent.com/azahar-emu/azahar/c9e1e946a0b5d30a58ae14dee83c1f203a49622d/externals/open_source_archives/include/mii.app.romfs.h";
+
+/// the version a game was built with, in its folder.
+pub const BUILT: &str = "built.txt";
 
 pub struct Kit<'a> {
     pub rom: &'a Path,
@@ -306,41 +310,7 @@ pub fn finish(kit: &Kit, prepared: &Prepared, events: &(dyn Fn(Event) + Sync)) -
     let engine = root.engine();
     let games = root.game(id);
 
-    say("== finding the game's shaders".to_owned());
-    // the title's own list first, with what the handheld built while it
-    // played, then every other title's, whose lines count for the shaders
-    // this one shares
-    let titles = kit.kit.join("titles");
-    let mut lists = Vec::new();
-    if kit.precache {
-        let mut own = titles.join(&id).join("shaders.txt");
-        let played = root.saves(id).join("shaders.txt");
-        let learned = kit.work.join(format!("played-{id}.txt"));
-        let _ = std::fs::remove_file(&learned);
-        let learning = played.is_file().then(|| std::panic::catch_unwind(|| crate::precache::learn_into(&game, &played, &learned)));
-        if let Some(Ok(Ok(summary))) = learning {
-            say(summary);
-            copy(&learned, &top.join("shaders to share").join(format!("{id}.txt")))?;
-            let text = std::fs::read_to_string(&learned).unwrap_or_default();
-            let ours = std::fs::read_to_string(&own).unwrap_or_default();
-            let mut lines: Vec<&str> = text.lines().skip(1).chain(ours.lines().skip(1)).collect();
-            lines.sort_unstable();
-            lines.dedup();
-            own = kit.work.join(format!("own-{id}.txt"));
-            let header = text.lines().next().unwrap_or_default();
-            std::fs::write(&own, std::iter::once(header).chain(lines).map(|line| format!("{line}\n")).collect::<String>()).map_err(|e| at(&own, e))?;
-        }
-        lists.push(own);
-        let others = std::fs::read_dir(&titles).into_iter().flatten().flatten().map(|entry| entry.path().join("shaders.txt"));
-        lists.extend(others.filter(|list| list.is_file() && *list != titles.join(&id).join("shaders.txt")));
-    }
-    let vertex = kit.work.join("vertex");
-    let _ = std::fs::remove_dir_all(&vertex);
-    let lists: Vec<&Path> = lists.iter().map(PathBuf::as_path).collect();
-    let found = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| crate::shaders::extract(&game, Some(&vertex), kit.precache.then_some(lists.as_slice()), &say)));
-    if !matches!(found, Ok(Ok(()))) {
-        say("== none found, they get built as the game needs them".to_owned());
-    }
+    let vertex = shaders(game, id, &kit.kit.join("titles"), &root, kit.work, kit.precache, &say)?;
 
     let font = kit.work.join("shared_font.bin");
     if !font.is_file() {
@@ -362,10 +332,12 @@ pub fn finish(kit: &Kit, prepared: &Prepared, events: &(dyn Fn(Event) + Sync)) -
         if sum.is_file() {
             copy(&sum, &engine.join("pocket-native.sha256"))?;
         }
-        let drivers = kit.kit.join("bin").join("aarch64").join("drivers");
-        if drivers.is_dir() {
-            let _ = std::fs::remove_dir_all(engine.join("drivers"));
-            copy_tree(&drivers, &engine.join("drivers"))?;
+        for name in ["drivers", TOOLS] {
+            let from = kit.kit.join("bin").join("aarch64").join(name);
+            if from.is_dir() {
+                let _ = std::fs::remove_dir_all(engine.join(name));
+                copy_tree(&from, &engine.join(name))?;
+            }
         }
         for script in ["run", "migrate", "power", "3ds"] {
             copy(&kit.kit.join("scripts").join("device").join(format!("{script}.sh")), &engine.join(script))?;
@@ -400,6 +372,9 @@ pub fn finish(kit: &Kit, prepared: &Prepared, events: &(dyn Fn(Event) + Sync)) -
     let shown = root.download_play();
     std::fs::create_dir_all(&shown).and_then(|()| std::fs::write(shown.join("name.txt"), "Download Play\n")).map_err(|e| at(&shown, e))?;
     let mut launchers = vec![("Download Play".to_owned(), DOWNLOAD_PLAY.to_owned())];
+    if engine.join(TOOLS).is_dir() {
+        launchers.push(("Manage Games".to_owned(), MANAGE.to_owned()));
+    }
     if !folders::is_child(id) {
         launchers.insert(0, (named, id.clone()));
     }
@@ -466,8 +441,70 @@ pub fn finish(kit: &Kit, prepared: &Prepared, events: &(dyn Fn(Event) + Sync)) -
     let _ = std::fs::remove_dir_all(kit.work.join("update"));
     let kept = games.join("vertex");
     let _ = std::fs::remove_dir_all(&kept);
+    keep_shaders(&vertex, &kept)?;
+    // the version for a handheld to say whether there is a newer one, and
+    // what the library is linked from, for it to compile only what changes
+    std::fs::write(games.join(BUILT), concat!(env!("CARGO_PKG_VERSION"), "\n")).map_err(|e| at(&games, e))?;
+    let parts = games.join("parts");
+    let _ = std::fs::remove_dir_all(&parts);
+    if let Some(mut made) = Parts::made(&prepared.dir).filter(|_| !kit.game_only) {
+        made.packs = vec![made.next_pack()];
+        made.library = parts::hash(&std::fs::read(games.join("title.so")).map_err(|e| at(&games, e))?);
+        parts::pack(&prepared.dir, &prepared.sources, &parts.join(&made.packs[0]))?;
+        made.save(&parts)?;
+    }
+    let _ = std::fs::remove_dir_all(kit.work.join("zig-cache"));
+    // the game's sources, objects and unstripped library, never read again:
+    // 2.2 GB of them for smash
+    let _ = std::fs::remove_dir_all(kit.work.join("recomp").join(id));
+    Ok(())
+}
+
+/// the game's shaders found and the list of those to build before it
+/// starts, in a folder of work.
+pub fn shaders(game: &Path, id: &str, titles: &Path, root: &Folders, work: &Path, precache: bool, say: &(dyn Fn(String) + Sync)) -> Result<PathBuf, String> {
+    let at = |path: &Path, error: std::io::Error| format!("{}, {error}", path.display());
+    say("== finding the game's shaders".to_owned());
+    // the title's own list first, with what the handheld built while it
+    // played, then every other title's, whose lines count for the shaders
+    // this one shares
+    let mut lists = Vec::new();
+    if precache {
+        let mut own = titles.join(&id).join("shaders.txt");
+        let played = root.saves(id).join("shaders.txt");
+        let learned = work.join(format!("played-{id}.txt"));
+        let _ = std::fs::remove_file(&learned);
+        let learning = played.is_file().then(|| std::panic::catch_unwind(|| crate::precache::learn_into(&game, &played, &learned)));
+        if let Some(Ok(Ok(summary))) = learning {
+            say(summary);
+            copy(&learned, &root.root().join("shaders to share").join(format!("{id}.txt")))?;
+            let text = std::fs::read_to_string(&learned).unwrap_or_default();
+            let ours = std::fs::read_to_string(&own).unwrap_or_default();
+            let mut lines: Vec<&str> = text.lines().skip(1).chain(ours.lines().skip(1)).collect();
+            lines.sort_unstable();
+            lines.dedup();
+            own = work.join(format!("own-{id}.txt"));
+            let header = text.lines().next().unwrap_or_default();
+            std::fs::write(&own, std::iter::once(header).chain(lines).map(|line| format!("{line}\n")).collect::<String>()).map_err(|e| at(&own, e))?;
+        }
+        lists.push(own);
+        let others = std::fs::read_dir(&titles).into_iter().flatten().flatten().map(|entry| entry.path().join("shaders.txt"));
+        lists.extend(others.filter(|list| list.is_file() && *list != titles.join(&id).join("shaders.txt")));
+    }
+    let vertex = work.join("vertex");
+    let _ = std::fs::remove_dir_all(&vertex);
+    let lists: Vec<&Path> = lists.iter().map(PathBuf::as_path).collect();
+    let found = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| crate::shaders::extract(&game, Some(&vertex), precache.then_some(lists.as_slice()), &say)));
+    if !matches!(found, Ok(Ok(()))) {
+        say("== none found, they get built as the game needs them".to_owned());
+    }
+    Ok(vertex)
+}
+
+/// what the engine takes of the shaders found, put in kept, a new folder.
+pub fn keep_shaders(vertex: &Path, kept: &Path) -> Result<(), String> {
     if vertex.join("vertex.txt").is_file() {
-        for entry in std::fs::read_dir(&vertex).map_err(|e| at(&vertex, e))?.flatten() {
+        for entry in std::fs::read_dir(vertex).map_err(|e| format!("{}, {e}", vertex.display()))?.flatten() {
             let name = entry.file_name();
             let name = name.to_string_lossy();
             if name == "vertex.txt" || name == "precache.txt" || name.ends_with(".pica") {
@@ -475,10 +512,6 @@ pub fn finish(kit: &Kit, prepared: &Prepared, events: &(dyn Fn(Event) + Sync)) -
             }
         }
     }
-    let _ = std::fs::remove_dir_all(kit.work.join("zig-cache"));
-    // the game's sources, objects and unstripped library, never read again:
-    // 2.2 GB of them for smash
-    let _ = std::fs::remove_dir_all(kit.work.join("recomp").join(id));
     Ok(())
 }
 

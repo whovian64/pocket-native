@@ -178,6 +178,16 @@ recomp_taken_out:
 \t.size recomp_taken_out, .-recomp_taken_out
 ";
 
+/// all there is around the functions in a file of them, which each goes by.
+pub fn around() -> String {
+    format!("{PRELUDE}{TAKEN_OUT}")
+}
+
+/// whether name is of a function's assembly, not its C.
+pub fn named(name: &str) -> bool {
+    name.rsplit_once('_').is_some_and(|(kind, _)| kind == "a" || kind.ends_with("_a"))
+}
+
 /// the name of a function's assembly.
 pub fn name(prefix: &str, entry: u32) -> String {
     format!("{prefix}a_{entry:08X}")

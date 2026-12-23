@@ -164,12 +164,25 @@ pub struct Unit<'a> {
 /// contents. the overrides take the place of the functions they replace,
 /// which overrides.h lets them still call.
 pub fn generate(units: &[Unit], overrides: &[Override]) -> Vec<(String, String)> {
-    generate_with(units, overrides, std::env::var_os("RECOMP_A64").is_some_and(|value| value == "1"))
+    generate_with(units, overrides, a64_wanted())
+}
+
+/// whether RECOMP_A64 asks for the assembly.
+pub fn a64_wanted() -> bool {
+    std::env::var_os("RECOMP_A64").is_some_and(|value| value == "1")
 }
 
 /// generate, with the executable's ARM functions also written as AArch64
 /// assembly where a64 is set, see a64.rs.
 pub fn generate_with(units: &[Unit], overrides: &[Override], a64: bool) -> Vec<(String, String)> {
+    generate_some(units, overrides, a64, &mut |_, _| true)
+}
+
+/// generate_with, with only the functions keep takes, asked with each one's
+/// name and text, in the code files: an update's, whose others a library
+/// has already. a module's C goes in whole when any of it does, one of its
+/// functions may be part of another.
+pub fn generate_some(units: &[Unit], overrides: &[Override], a64: bool, keep: &mut dyn FnMut(&str, &str) -> bool) -> Vec<(String, String)> {
     let mut files = vec![("recomp.h".to_owned(), HEADER.to_owned())];
     let mut assembly: Vec<String> = Vec::new();
     let mut assembled = None;
@@ -306,6 +319,9 @@ pub fn generate_with(units: &[Unit], overrides: &[Override], a64: bool) -> Vec<(
             }
         }
         let mut starts: BTreeMap<u32, BTreeSet<u32>> = BTreeMap::new();
+        // where the module's C begins, for none of it to go in
+        let begins = unit.module.is_some().then(|| (sources.len(), source.clone(), apart.clone(), included.clone(), size));
+        let mut kept_module = false;
         for (&entry, function) in &functions {
             if source.is_empty() {
                 source.push_str("#include \"recomp.h\"\n#ifdef RECOMP_FASTMEM\n#undef RECOMP_VIEW\n#define RECOMP_VIEW(ctx) view\n#endif\n");
@@ -320,12 +336,6 @@ pub fn generate_with(units: &[Unit], overrides: &[Override], a64: bool) -> Vec<(
             let c_name = name(&prefix, entry, false);
             let mut c = true;
             if translated.contains(&entry) {
-                // a file for each unit: its local labels go by address
-                if assembly.last().is_none_or(|_| written >= FILE_SIZE) || assembled != Some(index) {
-                    assembly.push(a64::prelude(relative));
-                    assembled = Some(index);
-                    written = 0;
-                }
                 let mut text = String::new();
                 let (taken, needs_c) = a64::write(&mut text, unit.program, entry, resumable, &resumable.labels, &names, &c_name, &prefix);
                 let taken: BTreeSet<u32> = taken.into_iter().collect();
@@ -335,22 +345,41 @@ pub fn generate_with(units: &[Unit], overrides: &[Override], a64: bool) -> Vec<(
                     text = text.replace(&format!("\tb {c_name}\n"), "\tb recomp_out\n").replace(&format!("\t.long {c_name} - .\n"), "\t.long 0\n");
                     c = false;
                 }
-                assembly.last_mut().expect("a file to write into").push_str(&text);
                 starts.insert(entry, taken);
-                written += function.instructions.len();
+                if keep(&a64::name(&prefix, entry), &text) {
+                    // a file for each unit: its local labels go by address
+                    if assembly.last().is_none_or(|_| written >= FILE_SIZE) || assembled != Some(index) {
+                        assembly.push(a64::prelude(relative));
+                        assembled = Some(index);
+                        written = 0;
+                    }
+                    assembly.last_mut().expect("a file to write into").push_str(&text);
+                    written += function.instructions.len();
+                }
             }
             if c {
-                if unit.module.is_none() {
-                    emit!(apart, "RECOMP_APART void {}(Context *ctx);", name(&prefix, entry, function.mode == Mode::Thumb));
+                let mut text = String::new();
+                write_function(&mut text, unit.program, &scope, entry, resumable);
+                let c_name = name(&prefix, entry, function.mode == Mode::Thumb);
+                let taken = keep(&c_name, &text);
+                kept_module |= taken;
+                if taken || unit.module.is_some() {
+                    if unit.module.is_none() {
+                        emit!(apart, "RECOMP_APART void {c_name}(Context *ctx);");
+                    }
+                    source.push_str(&text);
+                    size += function.instructions.len();
                 }
-                write_function(&mut source, unit.program, &scope, entry, resumable);
-                size += function.instructions.len();
             }
             if size >= FILE_SIZE {
                 sources.push(std::mem::take(&mut source).replacen(APART, &std::mem::take(&mut apart), 1));
                 included.clear();
                 size = 0;
             }
+        }
+        if let Some((files, text, declared, headers, before)) = begins.filter(|_| !kept_module) {
+            sources.truncate(files);
+            (source, apart, included, size) = (text, declared, headers, before);
         }
 
         // every label the host can resume at, preferring the function that

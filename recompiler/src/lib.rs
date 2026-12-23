@@ -29,12 +29,15 @@ pub mod image;
 pub mod kit;
 pub mod migrate;
 pub mod overrides;
+pub mod parts;
 pub mod phone;
 pub mod port;
 pub mod precache;
 pub mod rom;
 pub mod shaders;
+pub mod swap;
 pub mod thumb;
+pub mod update;
 #[cfg(feature = "verify")]
 pub mod verify;
 

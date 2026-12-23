@@ -1,0 +1,141 @@
+//! putting a file or a folder in the place of another on a card, whose
+//! file system keeps no journal: the old one is there whole till the new one
+//! is, whenever the power goes.
+
+use std::path::{Path, PathBuf};
+
+fn beside(path: &Path, ending: &str) -> PathBuf {
+    let mut name = path.file_name().unwrap_or_default().to_owned();
+    name.push(ending);
+    path.with_file_name(name)
+}
+
+/// where the old one waits till the new one is in its place.
+pub fn old(path: &Path) -> PathBuf {
+    beside(path, ".old")
+}
+
+fn remove(path: &Path) -> std::io::Result<()> {
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) if meta.is_dir() => std::fs::remove_dir_all(path),
+        Ok(_) => std::fs::remove_file(path),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error),
+    }
+}
+
+/// written out to the card, a folder's files with it.
+fn sync(path: &Path) -> std::io::Result<()> {
+    if path.is_dir() {
+        for entry in std::fs::read_dir(path)? {
+            sync(&entry?.path())?;
+        }
+    }
+    // a folder opens for its names on Linux alone
+    match std::fs::File::open(path).and_then(|file| file.sync_all()) {
+        Err(_) if path.is_dir() => Ok(()),
+        done => done,
+    }
+}
+
+/// puts made in the place of path, beside it on the same card.
+pub fn put(made: &Path, path: &Path) -> Result<(), String> {
+    let at = |path: &Path, error: std::io::Error| format!("{}, {error}", path.display());
+    let folder = path.parent().unwrap_or(Path::new("."));
+    recover(path)?;
+    sync(made).map_err(|e| at(made, e))?;
+    let old = old(path);
+    if path.exists() {
+        std::fs::rename(path, &old).map_err(|e| at(path, e))?;
+        sync_names(folder);
+    }
+    if let Err(error) = std::fs::rename(made, path) {
+        let _ = std::fs::rename(&old, path);
+        return Err(at(made, error));
+    }
+    sync_names(folder);
+    let _ = remove(&old);
+    Ok(())
+}
+
+/// a file as the card has it, read again once written out: one that isn't
+/// what was written never takes another's place.
+pub fn checked(path: &Path) -> Result<Vec<u8>, String> {
+    let at = |error: std::io::Error| format!("{}, {error}", path.display());
+    let written = std::fs::read(path).map_err(at)?;
+    let file = std::fs::File::open(path).map_err(at)?;
+    file.sync_all().map_err(at)?;
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::fd::AsRawFd;
+        unsafe extern "C" {
+            fn posix_fadvise(fd: i32, offset: i64, len: i64, advice: i32) -> i32;
+        }
+        // SAFETY: a plain call on an open file, POSIX_FADV_DONTNEED
+        unsafe { posix_fadvise(file.as_raw_fd(), 0, 0, 4) };
+    }
+    if std::fs::read(path).map_err(at)? != written {
+        return Err(format!("{} didn't come back from the card as it was written", path.display()));
+    }
+    Ok(written)
+}
+
+fn sync_names(folder: &Path) {
+    let _ = std::fs::File::open(folder).and_then(|file| file.sync_all());
+}
+
+/// what a put cut short left: the old one back where there is no new one,
+/// else gone. engine/run does the first for a game's library too.
+pub fn recover(path: &Path) -> Result<(), String> {
+    let old = old(path);
+    if !old.exists() {
+        return Ok(());
+    }
+    let done = if path.exists() { remove(&old) } else { std::fs::rename(&old, path) };
+    done.map_err(|error| format!("{}, {error}", old.display()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// wherever the power goes, the one in its place after is the whole old
+    /// one or the whole new one.
+    #[test]
+    fn a_swap_cut_short_leaves_the_old_or_the_new() {
+        let dir = std::env::temp_dir().join(format!("pn-swap-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let (file, made) = (dir.join("title.so"), dir.join("title.so.new"));
+        let write = |path: &Path, text: &str| std::fs::write(path, text).unwrap();
+        let read = || std::fs::read_to_string(&file).unwrap();
+        // the first there is
+        write(&made, "one");
+        put(&made, &file).unwrap();
+        assert_eq!((read().as_str(), made.exists(), old(&file).exists()), ("one", false, false));
+        // cut short after the old one moved
+        write(&made, "two");
+        std::fs::rename(&file, old(&file)).unwrap();
+        recover(&file).unwrap();
+        assert_eq!(read(), "one");
+        // cut short after the new one is in
+        std::fs::rename(&file, old(&file)).unwrap();
+        std::fs::rename(&made, &file).unwrap();
+        recover(&file).unwrap();
+        assert_eq!((read().as_str(), old(&file).exists()), ("two", false));
+        // one not there to put in leaves the old one
+        assert!(put(&made, &file).is_err());
+        assert_eq!((read().as_str(), old(&file).exists()), ("two", false));
+
+        // and folders
+        let (folder, made) = (dir.join("vertex"), dir.join("vertex.new"));
+        for (dir, text) in [(&folder, "old"), (&made, "new")] {
+            std::fs::create_dir_all(dir).unwrap();
+            write(&dir.join("vertex.txt"), text);
+        }
+        put(&made, &folder).unwrap();
+        assert_eq!(std::fs::read_to_string(folder.join("vertex.txt")).unwrap(), "new");
+        assert!(!old(&folder).exists() && !made.exists());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+}

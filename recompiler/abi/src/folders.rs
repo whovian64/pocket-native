@@ -6,6 +6,7 @@
 //! ```text
 //! <root>/engine/                      the program, run, migrate, power, 3ds, titles/, the licences
 //! <root>/games/<id>/                  a game's build: title.so, title.hints, vertex/, sysdata/, name.txt, icon.png, banner.*
+//! <root>/games/<id>/parts/            what title.so is linked from, for an update on the handheld
 //! <root>/games/download-play/<id>/    Download Play's children, built the same
 //! <root>/roms/<id>.3ds                the game decrypted and trimmed, a child's too
 //! <root>/saves/<id>/                  its saves, settings, log.txt, shaders.txt: never written by a build
@@ -33,6 +34,12 @@ pub const FILTERS: &str = "filters";
 pub const CONFIG: &str = "config";
 /// Download Play's folder among the games, its children built in it.
 pub const DOWNLOAD_PLAY: &str = "download-play";
+/// what the launcher of the screen that updates and removes games asks
+/// engine/run for in place of a game.
+pub const MANAGE: &str = "manage";
+/// the engine's folder of what an update is built with: 3dsrecomp, llvm and
+/// its include.
+pub const TOOLS: &str = "tools";
 /// the folder the kit puts together in its output folder, the root.
 pub const FOLDER: &str = "Pocket Native";
 

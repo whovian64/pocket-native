@@ -27,9 +27,22 @@ fn for_windows() -> bool {
     target().map_or(cfg!(windows), |target| target.contains("windows"))
 }
 
+/// what every file is compiled with that its code depends on.
+pub fn flags() -> String {
+    let extra = std::env::var("RECOMP_CFLAGS").unwrap_or_default();
+    let ours = extra.split_whitespace().filter(|flag| flag.starts_with("-DRECOMP"));
+    FLAGS.iter().chain(UNIX_FLAGS).copied().chain(ours).collect::<Vec<_>>().join(" ")
+}
+
 /// whether the compiler is clang, or zig, whose cc is clang with lld.
 fn clang(compiler: &str) -> bool {
-    compiler.contains("clang") || zig(compiler)
+    compiler.contains("clang") || zig(compiler) || llvm(compiler)
+}
+
+/// LLVM's tools as one program, which a card's file system, without links,
+/// has under one name: the tool comes first.
+fn llvm(program: &str) -> bool {
+    Path::new(program).file_name().is_some_and(|name| name == "llvm")
 }
 
 fn zig(compiler: &str) -> bool {
@@ -57,6 +70,8 @@ fn compiler_command(compiler: &str) -> Command {
     let mut command = program(compiler);
     if zig(compiler) {
         command.args(["cc", "-fno-sanitize=all", "-g0"]);
+    } else if llvm(compiler) {
+        command.arg("clang");
     }
     if let Some(target) = target().filter(|_| clang(compiler)) {
         command.arg(format!("--target={target}"));
@@ -73,7 +88,7 @@ pub type Say<'a> = &'a (dyn Fn(String) + Sync);
 
 /// whether a program runs, asked for its version.
 fn runs(program: &str) -> bool {
-    self::program(program).arg(if zig(program) { "version" } else { "--version" }).stdout(Stdio::null()).stderr(Stdio::null()).status().is_ok_and(|s| s.success())
+    self::program(program).args(if zig(program) { &["version"][..] } else if llvm(program) { &["clang", "--version"][..] } else { &["--version"][..] }).stdout(Stdio::null()).stderr(Stdio::null()).status().is_ok_and(|s| s.success())
 }
 
 /// the first of the tools that runs, or the one named in variable.
@@ -467,7 +482,19 @@ fn assemble_far(compiler: &str, assembly: &Path, object: &Path) -> bool {
 /// links objects into a shared library. on Windows gcc's runtime goes in
 /// with it, so the DLL needs no other DLL beside it.
 pub fn shared(objects: &[PathBuf], library: &Path) -> Result<(), String> {
+    linked(link_command(objects, library))
+}
+
+/// links objects into a shared library, stripped, the first of them to have
+/// a function giving it: an update's go before those they take the place of.
+pub fn shared_over(objects: &[PathBuf], library: &Path) -> Result<(), String> {
     let mut command = link_command(objects, library);
+    let alone = std::env::var_os("RECOMP_LD").is_some_and(|ld| !ld.is_empty());
+    command.args(if alone { &["-z", "muldefs", "-s"][..] } else { &["-Wl,-z,muldefs", "-s"] });
+    linked(command)
+}
+
+fn linked(mut command: Command) -> Result<(), String> {
     let first = command.output();
     if first.as_ref().is_ok_and(|output| output.status.success()) {
         return Ok(());
@@ -495,7 +522,10 @@ pub fn shared(objects: &[PathBuf], library: &Path) -> Result<(), String> {
 fn link_command(objects: &[PathBuf], library: &Path) -> Command {
     let objects = &linker_objects(objects, library);
     if let Some(ld) = std::env::var_os("RECOMP_LD").filter(|ld| !ld.is_empty()) {
-        let mut command = program(ld);
+        let mut command = program(&ld);
+        if llvm(&ld.to_string_lossy()) {
+            command.arg("ld.lld");
+        }
         command.args(["-shared", "--eh-frame-hdr", "--no-undefined", "-o"]).arg(library).args(objects);
         return command;
     }

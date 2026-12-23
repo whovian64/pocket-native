@@ -1,5 +1,6 @@
 #!/bin/bash
-# engine/run <title id> [rom]: plays a game Pocket Native was built with, from the
+# engine/run <title id> [rom]: plays a game Pocket Native was built with, or with
+# manage in place of one shows the games to update and remove, from the
 # launcher scripts/build.sh puts in the Pocket Native folder this engine
 # folder is in, or from engine/3ds with the ROM it was given. EmulationStation
 # waits, stopped, while the game runs, and the game starts again when its
@@ -10,7 +11,7 @@ root="$(dirname "$dir")"
 # a card from before 0.7.0, its pocket-native folder in this one or beside it
 bash "$dir/migrate" "$root"
 # a copy over USB leaves them not executable (ROCKNIX)
-chmod +x "$dir/pocket-native" "$dir/power" "$dir/3ds" 2>/dev/null
+chmod +x "$dir/pocket-native" "$dir/power" "$dir/3ds" "$dir/tools/3dsrecomp" "$dir/tools/llvm" 2>/dev/null
 
 # a game's build folder, a Download Play child's in Download Play's
 folder() {
@@ -25,7 +26,10 @@ rom="${2:-$root/roms/$1.3ds}"
 # Download Play's folder has no game of its own, its children are in it
 [ "$1" != download-play ] || rom="$game"
 data="$root/saves/$1"
+[ "$1" != manage ] || { game="$dir" rom=--manage data="$root/config/manage"; }
 mkdir -p "$data" "$root/config"
+# an update the power went out on as it put the new build in place
+[ -f "$game/title.so" ] || [ ! -f "$game/title.so.old" ] || mv "$game/title.so.old" "$game/title.so"
 
 # launchers an earlier build named by the title id, beside the one named as the
 # game: the ports list would have it twice. Only one as we wrote it goes
