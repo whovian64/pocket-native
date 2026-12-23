@@ -11,7 +11,9 @@ use std::path::{Path, PathBuf};
 
 const FORMAT: &str = "pocket native parts 1";
 /// the list, in the folder and, not packed, in a build's own.
-const LIST: &str = "list";
+pub const LIST: &str = "list";
+/// how the error of a pack that doesn't read as one ends.
+pub const DAMAGED: &str = "is damaged";
 pub const MADE: &str = "parts.txt";
 
 /// the files that hold what there is one of in a library: the newest alone
@@ -131,6 +133,7 @@ pub fn pack(dir: &Path, sources: &[String], to: &Path) -> Result<(), String> {
 /// which its files compiled whole join, and where each went.
 fn unpack(pack: &Path, dir: &Path, without: &mut BTreeSet<String>) -> Result<Vec<PathBuf>, String> {
     let at = |error: std::io::Error| format!("{}, {error}", pack.display());
+    let damaged = || format!("{} {DAMAGED}", pack.display());
     let mut from = std::io::BufReader::new(std::fs::File::open(pack).map_err(at)?);
     let mut objects = Vec::new();
     loop {
@@ -140,12 +143,11 @@ fn unpack(pack: &Path, dir: &Path, without: &mut BTreeSet<String>) -> Result<Vec
             Err(error) if error.kind() == std::io::ErrorKind::UnexpectedEof => return Ok(objects),
             Err(error) => return Err(at(error)),
         }
-        let damaged = || format!("{} is damaged", pack.display());
         let mut name = vec![0u8; (u32::from_le_bytes(word) as usize).min(4096)];
-        from.read_exact(&mut name).map_err(at)?;
+        from.read_exact(&mut name).map_err(|_| damaged())?;
         let source = String::from_utf8(name).map_err(|_| damaged())?;
         let mut size = [0u8; 8];
-        from.read_exact(&mut size).map_err(at)?;
+        from.read_exact(&mut size).map_err(|_| damaged())?;
         let size = u64::from_le_bytes(size);
         if without.contains(&source) {
             std::io::copy(&mut from.by_ref().take(size), &mut std::io::sink()).map_err(at)?;
@@ -397,6 +399,11 @@ mod tests {
         assert_eq!(read(&parts, &["code000.c", "hand/x.c"]), ["new code", "old code", "old entries"]);
         // a table the library no longer has
         assert_eq!(read(&Parts::default(), &["hand/x.c"]), ["new code", "old code"]);
+
+        // one cut short is told from a full card
+        let pack = kept.join("001.pack");
+        std::fs::write(&pack, &std::fs::read(&pack).unwrap()[..20]).unwrap();
+        assert!(objects(&kept, &parts, &parts, &[], &dir.join("link")).unwrap_err().ends_with(DAMAGED));
 
         // a pack that is gone leaves no parts to go by
         std::fs::remove_file(kept.join("001.pack")).unwrap();

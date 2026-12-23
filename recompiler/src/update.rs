@@ -24,7 +24,7 @@ pub fn recover(game: &Path) -> Result<(), String> {
     for name in ["title.so", "vertex", "parts"] {
         swap::recover(&game.join(name))?;
     }
-    swap::recover(&game.join("parts").join("list"))
+    swap::recover(&game.join("parts").join(parts::LIST))
 }
 
 /// builds the game id with this version, its titles in titles.
@@ -36,6 +36,8 @@ pub fn update(folders: &Folders, id: &str, titles: &Path, events: &(dyn Fn(Event
     if !rom.is_file() {
         return Err(format!("no ROM at roms/{id}.3ds"));
     }
+    // short of memory it goes, with its compilers, before the player's system
+    let _ = std::fs::write("/proc/self/oom_score_adj", "1000");
     compile::check()?;
     say(format!("== {id} {}", std::fs::read_to_string(game.join("name.txt")).unwrap_or_default().trim()));
     // what a build of another game left, this one's kept for it to go on
@@ -74,7 +76,16 @@ pub fn update(folders: &Folders, id: &str, titles: &Path, events: &(dyn Fn(Event
         let link = work.join("link");
         let mut parts = made.parts;
         if let Some(before) = &before {
-            objects.extend(parts::objects(&kept, before, &parts, &made.sources, &link)?);
+            match parts::objects(&kept, before, &parts, &made.sources, &link) {
+                Ok(kept) => objects.extend(kept),
+                // without its list all of the game is built, once
+                Err(error) if error.ends_with(parts::DAMAGED) => {
+                    say(error);
+                    std::fs::remove_file(kept.join(parts::LIST)).map_err(|e| format!("{}, {e}", kept.display()))?;
+                    return update(folders, id, titles, events);
+                }
+                Err(error) => return Err(error),
+            }
             parts.packs = before.packs.clone();
         }
         let linked = work.join("title.so");
