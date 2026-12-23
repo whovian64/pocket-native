@@ -107,11 +107,17 @@ in an `[advanced]` table, with the names and defaults below. The game
 starts with them until the player changes its advanced settings in the
 menu.
 
+This is a last resort. A title ID is one region of one game, so the other
+regions, and other games with the same problem, are left with it. A fix in
+the engine that goes by what the game does, or a patch or built-in that
+goes by its code (both below), helps all of them.
+
 ```toml
 [advanced]
 skip_bottom = true        # bottom screen skipping
 skip_right_eye = true     # the right eye's picture left out, 3D being off
 frame_skip = 3            # most frames skipped in a row, 0 to 3
+dynamic_resolution = true # drawn smaller while the GPU can't keep up
 shown_only = true         # frames the frame cap hides left undrawn
 fast = true               # speed hacks, which the next ten need
 quick_checks = true       # surfaces checked against memory from a few spots
@@ -152,12 +158,29 @@ Only the ones that differ from these need to be listed. A game's
 `saves/<title id>/log.txt` lists every switch it ran with that is off its default,
 on lines starting with `switch:`.
 
-## Overrides
+## Patches
 
-`titles/<title id>/overrides/` holds C functions that replace the
-recompiled code at an address, for fixes and faster versions of hot
-functions. The build passes them to the recompiler. See
+`titles/patches.txt` has the patches that come with Pocket Native, such as
+"60 fps". Each line finds its place in any game by a hash of the code
+there, so every region and version that has the code gets the patch:
+
+```
+<name> = <words>:<hash> +<offset>:<old word>:<new word> on:<words>:<hash>
+```
+
+A patch is offered in every game it fits. An `on:` part is code of a game it
+was tested in, and turns it on from that game's first start.
+
+## Built-ins
+
+`recompiler/src/builtins/` has the library functions many games share, such
+as `memcpy`, written again in C to run faster. The recompiler uses one
+wherever a game's code is the same as the words in its first comment
+(`halves` for Thumb code). A built-in has to take as many instructions as
+the original, or the game's timing changes.
+
+To try one on a single game first, write it as an override. See
 [recompiler/docs/overrides.md](../recompiler/docs/overrides.md).
 
-Overrides must be your own code. Never put the game's own code or data in
-this repository: no copied instructions, tables, textures or text.
+Both must be your own work. Never put the game's own code or data in this
+repository: no copied functions, tables, textures or text.

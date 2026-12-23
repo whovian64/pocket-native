@@ -83,10 +83,8 @@ if [ -s "$folder/title.hints" ]; then
     cp "$folder/title.hints" "$hints"
     echo "== with $(wc -l < "$hints") places the handheld interpreted"
 fi
-overrides=()
-[ -d "titles/$id/overrides" ] && overrides=(--overrides "titles/$id/overrides")
 # the game's code mods and code cheats on go into its code
-RECOMP_CFLAGS=-DRECOMP_FASTMEM RECOMP_A64=1 CC=aarch64-linux-gnu-gcc-8 "$CARGO_TARGET_DIR/release/3dsrecomp" build "$game" "/work/recomp/$id" "${overrides[@]}" --mods "$top" --titles titles ${update:+--update "$update"}
+RECOMP_CFLAGS=-DRECOMP_FASTMEM RECOMP_A64=1 CC=aarch64-linux-gnu-gcc-8 "$CARGO_TARGET_DIR/release/3dsrecomp" build "$game" "/work/recomp/$id" --mods "$top" --titles titles ${update:+--update "$update"}
 
 echo "== finding the game's shaders"
 rm -rf /work/vertex

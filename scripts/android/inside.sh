@@ -7,7 +7,7 @@ out="$1" keystore="$2" package="${3:-io.github.pocketnative}"
 cd /src
 cargo build --release --locked --target aarch64-linux-android -p pocket-native-android
 "$NDK_BIN/llvm-strip" -o /work/libpocketnative.so "$CARGO_TARGET_DIR/aarch64-linux-android/release/libpocketnative.so"
-# the titles: profiles, and the overrides and shader lists a game built
+# the titles: profiles, and the shader lists a game built
 # on the phone takes
 rm -rf /work/assets && mkdir -p /work/assets
 cp -r titles /work/assets/

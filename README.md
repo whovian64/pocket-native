@@ -450,7 +450,7 @@ is tried again in Docker Desktop, if it's running.
 | `frontend/` | The `pocket-native` program: panel, input, sound, menu, probe, Download Play (`download_play.rs`), mods, cheats and filters |
 | `android/` | The Android app: its Java (`app/java`, the launcher's pages in `Launcher.java`, the game in `Game.java`), pictures and manifest (`app/`), and its native side (`src/`), the build on the phone included |
 | `kit/` | The kit's window |
-| `titles/<title id>/` | Per-game profiles, shader lists and hand-written code overrides |
+| `titles/` | Per-game profiles and shader lists, and the patches found by a game's code (`patches.txt`) |
 | `scripts/` | The kit's build scripts (`build.sh`, `build.ps1`, `container/`), the scripts that build the APK (`android/`) and what runs on the handheld (`device/`, `migrate.sh` moving a card from before 0.7.0) |
 | `tools/` | Build helpers: title IDs, `.cia` and `.3ds` decryption, the system font, licenses |
 

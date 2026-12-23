@@ -46,8 +46,8 @@ pub fn load(path: &Path) -> Result<Vec<File>, String> {
 }
 
 /// the runtime's own routines, the same in many titles, each C that
-/// overrides ADDRESS with the routine's words in a comment. in a module
-/// ADDRESS becomes where the routine is loaded.
+/// overrides ADDRESS with the routine's words in a comment, a Thumb one's
+/// halves. in a module ADDRESS becomes where the routine is loaded.
 const BUILTINS: &[(&str, &str)] = &[
     ("memcpy_w", include_str!("builtins/memcpy_w.c")),
     ("memcpy", include_str!("builtins/memcpy.c")),
@@ -82,18 +82,32 @@ const BUILTINS: &[(&str, &str)] = &[
             include_str!("builtins/yaz0.c")
         ),
     ),
+    ("memcmp", include_str!("builtins/memcmp.c")),
+    ("vec_ctor", include_str!("builtins/vec_ctor.c")),
+    (
+        "vec_ctor_v4",
+        concat!(
+            "/* halves: B5FF B081 001C 0017 000E D007 9D01 E002 0028 47B0 19ED 0020 1E64 D2F9 9801 B005 BDF0 */\n",
+            include_str!("builtins/vec_ctor.c")
+        ),
+    ),
 ];
 
-/// the words a builtin's source gives, each with the bits that have to
-/// match, a ? for a digit that may be anything.
-fn words(source: &str) -> Vec<(u32, u32)> {
-    let start = source.find("words:").map_or(source.len(), |at| at + 6);
-    let end = start + source[start..].find("*/").unwrap_or(0);
+/// the words a builtin's source gives, or its halves for a Thumb one, each
+/// with the bits that have to match, a ? for a digit that may be anything,
+/// and whether it is Thumb.
+fn words(source: &str) -> (Vec<(u32, u32)>, bool) {
+    let comment = source.split("*/").next().unwrap_or("");
+    let (thumb, list) = match comment.split_once("halves:") {
+        Some((_, list)) => (true, list),
+        None => (false, comment.split_once("words:").map_or("", |(_, list)| list)),
+    };
     let hex = |word: String| u32::from_str_radix(&word, 16).expect("a word");
-    source[start..end]
+    let words = list
         .split_whitespace()
         .map(|word| (hex(word.replace('?', "0")), hex(word.chars().map(|c| if c == '?' { '0' } else { 'F' }).collect())))
-        .collect()
+        .collect();
+    (words, thumb)
 }
 
 /// the builtins for wherever the executable's or a module's code has their
@@ -107,11 +121,13 @@ pub fn builtins(programs: &[(String, crate::discover::Program)], files: &[File])
         }
         let text = &program.text;
         let words: Vec<u32> = text.bytes.chunks_exact(4).map(|word| u32::from_le_bytes(word.try_into().unwrap())).collect();
+        let halves: Vec<u32> = text.bytes.chunks_exact(2).map(|half| u16::from_le_bytes([half[0], half[1]]) as u32).collect();
         for (name, source) in BUILTINS {
-            let signature = self::words(source);
-            for (i, window) in words.windows(signature.len()).enumerate() {
-                let address = text.base + 4 * i as u32;
-                let overridden = |o: &Override| o.module.as_deref() == module && o.address & !1 == address;
+            let (signature, thumb) = self::words(source);
+            let (code, size) = if thumb { (&halves, 2) } else { (&words, 4) };
+            for (i, window) in code.windows(signature.len()).enumerate() {
+                let address = text.base + size * i as u32 | thumb as u32;
+                let overridden = |o: &Override| o.module.as_deref() == module && (o.address ^ address) & !1 == 0;
                 let matches = window.iter().zip(&signature).all(|(&word, &(value, mask))| word & mask == value);
                 if !matches || files.iter().flat_map(|file| &file.overrides).any(overridden) {
                     continue;
@@ -284,9 +300,14 @@ mod tests {
     #[test]
     fn builtins_are_found_by_their_words() {
         let mut bytes = vec![0; 8];
-        for (_, source) in BUILTINS {
-            assert!(words(source).len() > 8);
-            bytes.extend(words(source).iter().flat_map(|(word, _)| word.to_le_bytes()));
+        let mut at = Vec::new();
+        for (name, source) in BUILTINS {
+            let (words, thumb) = words(source);
+            assert!(words.len() > 8);
+            // the Thumb ones at any half
+            bytes.resize(bytes.len().next_multiple_of(4) + if thumb { 2 } else { 0 }, 0);
+            at.push((*name, bytes.len() as u32 | thumb as u32));
+            bytes.extend(words.iter().flat_map(|(word, _)| word.to_le_bytes()[..if thumb { 2 } else { 4 }].to_vec()));
         }
         let program = |base| crate::discover::Program {
             text: crate::image::Segment { base, bytes: bytes.clone() },
@@ -296,8 +317,9 @@ mod tests {
         let programs = [("executable".to_owned(), program(0x0010_0000)), ("DllField".to_owned(), program(0x0000_0180))];
         let found = builtins(&programs, &[]).unwrap();
         assert_eq!(found.len(), 2 * BUILTINS.len());
-        assert_eq!(found[0].overrides[0].address, 0x0010_0008);
-        assert_eq!(found[1].overrides[0].address, 0x0010_0008 + 4 * words(BUILTINS[0].1).len() as u32);
+        for (file, (name, at)) in found.iter().zip(&at) {
+            assert_eq!(file.overrides[0].address, 0x0010_0000 + at, "{name}");
+        }
         let module = &found[BUILTINS.len()];
         assert_eq!(module.overrides[0].module.as_deref(), Some("DllField"));
         assert_eq!(module.overrides[0].address, 0x0188);
