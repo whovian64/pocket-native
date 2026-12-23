@@ -12,18 +12,18 @@ use zakuro_core::services::dlp::{Download, Session};
 use zakuro_core::wireless::{mac_string, parse_mac, Found, Mac};
 use crate::settings::{defaults, Advanced, Aspect, Buttons, Corner, Crashed, Cursor, Dpad, GameSettings, Invert, Key, Layout, Power, Renderer, RightStick, RoomMode, Rotation, Settings, Speed, Stick, Stretch, Widescreen, CRASHED_NOTE};
 
-const PANEL: [u8; 3] = [13, 20, 32];
-const EDGE: [u8; 3] = [40, 110, 210];
-const HEADER: [u8; 3] = [18, 40, 76];
-const HIGHLIGHT: [u8; 3] = [24, 64, 124];
-const TEXT: [u8; 3] = [230, 238, 248];
-const DIM: [u8; 3] = [130, 152, 182];
-const ACCENT: [u8; 3] = [90, 170, 255];
-const WARNING: [u8; 3] = [255, 196, 90];
+pub const PANEL: [u8; 3] = [13, 20, 32];
+pub const EDGE: [u8; 3] = [40, 110, 210];
+pub const HEADER: [u8; 3] = [18, 40, 76];
+pub const HIGHLIGHT: [u8; 3] = [24, 64, 124];
+pub const TEXT: [u8; 3] = [230, 238, 248];
+pub const DIM: [u8; 3] = [130, 152, 182];
+pub const ACCENT: [u8; 3] = [90, 170, 255];
+pub const WARNING: [u8; 3] = [255, 196, 90];
 /// the face sizes in the font, the list's and the small one.
-const BIG: usize = 0;
-const SMALL: usize = 1;
-const ROW: f32 = 19.0;
+pub const BIG: usize = 0;
+pub const SMALL: usize = 1;
+pub const ROW: f32 = 19.0;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Field {
@@ -1268,7 +1268,7 @@ pub fn next_layout(settings: &mut Settings) -> &'static str {
 }
 
 /// text cut short with "..." to be no wider than width.
-fn shortened(canvas: &Canvas, face: usize, text: &str, width: f32) -> String {
+pub fn shortened(canvas: &Canvas, face: usize, text: &str, width: f32) -> String {
     let mut text = text.to_owned();
     if canvas.measure(face, &text) <= width {
         return text;
@@ -1280,7 +1280,7 @@ fn shortened(canvas: &Canvas, face: usize, text: &str, width: f32) -> String {
 }
 
 /// text broken into lines no wider than width.
-fn wrap(canvas: &Canvas, face: usize, text: &str, width: f32) -> Vec<String> {
+pub fn wrap(canvas: &Canvas, face: usize, text: &str, width: f32) -> Vec<String> {
     let mut lines: Vec<String> = Vec::new();
     for word in text.split_whitespace() {
         match lines.last_mut() {
@@ -1932,23 +1932,34 @@ impl Menu {
 /// the screen a start shows while it builds the shaders the game's list
 /// and the kit's precache list hold, how many of how many and about how
 /// long is left, before the game itself.
-pub fn preparing(canvas: &mut Canvas, (width, height): (u32, u32), done: usize, total: usize, remaining: Option<std::time::Duration>) {
+pub fn preparing(canvas: &mut Canvas, size: (u32, u32), done: usize, total: usize, remaining: Option<std::time::Duration>) {
+    let lines = [&counted(done, total, remaining), "Only on first launch, or when the game needs new ones", "Press B to skip, the rest build while you play"];
+    progress(canvas, size, "Preparing shaders", done as f32 / total.max(1) as f32, lines);
+}
+
+/// how many of how many, and the time left once known.
+pub fn counted(done: usize, total: usize, remaining: Option<std::time::Duration>) -> String {
+    match remaining.map(|time| time.as_secs()) {
+        Some(seconds @ 60..) => format!("{done} of {total}, about {} min left", seconds.div_ceil(60)),
+        Some(seconds) => format!("{done} of {total}, about {} s left", seconds.max(1)),
+        None => format!("{done} of {total}"),
+    }
+}
+
+/// a screen with a bar as far as part of 1, and lines under it, the last a
+/// button's.
+pub fn progress(canvas: &mut Canvas, (width, height): (u32, u32), title: &str, part: f32, lines: [&str; 3]) {
     let (width, height) = (width as f32, height as f32);
     let centred = |canvas: &mut Canvas, size: usize, text: &str, y: f32, color: [u8; 3]| canvas.text(size, text, (width - canvas.measure(size, text)) / 2.0, y, rgba(color, 255), false);
     let [logo_width, logo_height] = Canvas::logo_size();
     canvas.logo(((width - logo_width) / 2.0).round(), height / 2.0 - 52.0 - logo_height, rgba(TEXT, 255));
-    centred(canvas, BIG, "Preparing shaders", height / 2.0 - 40.0, TEXT);
+    centred(canvas, BIG, title, height / 2.0 - 40.0, TEXT);
     let (left, right, top) = (width * 0.2, width * 0.8, height / 2.0);
     canvas.fill([left, top, right, top + 10.0], rgba([32, 48, 72], 255));
-    canvas.fill([left, top, left + (right - left) * done as f32 / total.max(1) as f32, top + 10.0], rgba(TEXT, 255));
-    let count = match remaining.map(|time| time.as_secs()) {
-        Some(seconds @ 60..) => format!("{done} of {total}, about {} min left", seconds.div_ceil(60)),
-        Some(seconds) => format!("{done} of {total}, about {} s left", seconds.max(1)),
-        None => format!("{done} of {total}"),
-    };
-    centred(canvas, SMALL, &count, top + 22.0, DIM);
-    centred(canvas, SMALL, "Only on first launch, or when the game needs new ones", top + 44.0, DIM);
-    centred(canvas, SMALL, "Press B to skip, the rest build while you play", top + 80.0, TEXT);
+    canvas.fill([left, top, left + (right - left) * part, top + 10.0], rgba(TEXT, 255));
+    for (line, (down, color)) in lines.into_iter().zip([(22.0, DIM), (44.0, DIM), (80.0, TEXT)]) {
+        centred(canvas, SMALL, line, top + down, color);
+    }
 }
 
 /// what the bottom corners show while the game runs: the frame rate and the
@@ -2044,16 +2055,25 @@ impl Status {
     }
 }
 
-/// the battery's percentage, from whichever power supply is the battery:
-/// battery on the R36S, named another way on others, Knulli's among them.
-fn battery() -> Option<i64> {
-    static CAPACITY: std::sync::OnceLock<Option<std::path::PathBuf>> = std::sync::OnceLock::new();
-    let capacity = CAPACITY.get_or_init(|| {
+/// a file of whichever power supply is the battery: battery on the R36S,
+/// named another way on others, Knulli's among them.
+fn of_battery(file: &str) -> Option<String> {
+    static BATTERY: std::sync::OnceLock<Option<std::path::PathBuf>> = std::sync::OnceLock::new();
+    let battery = BATTERY.get_or_init(|| {
         let supplies = std::fs::read_dir("/sys/class/power_supply").ok()?;
-        let battery = supplies.flatten().map(|supply| supply.path()).find(|supply| std::fs::read_to_string(supply.join("type")).is_ok_and(|kind| kind.trim() == "Battery"))?;
-        Some(battery.join("capacity"))
+        supplies.flatten().map(|supply| supply.path()).find(|supply| std::fs::read_to_string(supply.join("type")).is_ok_and(|kind| kind.trim() == "Battery"))
     });
-    std::fs::read_to_string(capacity.as_ref()?).ok()?.trim().parse().ok()
+    Some(std::fs::read_to_string(battery.as_ref()?.join(file)).ok()?.trim().to_owned())
+}
+
+/// the battery's percentage.
+fn battery() -> Option<i64> {
+    of_battery("capacity")?.parse().ok()
+}
+
+/// the battery's percentage while nothing charges it.
+pub fn draining() -> Option<i64> {
+    battery().filter(|_| of_battery("status").is_some_and(|status| status == "Discharging"))
 }
 
 /// a save state's time, as "Dec 16 11:52 AM".

@@ -28,9 +28,13 @@ mod download_play;
 mod filters;
 mod font;
 mod hint;
+#[cfg(target_os = "linux")]
+mod installed;
 pub mod input;
 mod keyboard;
 mod layout;
+#[cfg(target_os = "linux")]
+mod manage;
 mod menu;
 mod mods;
 mod pacing;
@@ -475,6 +479,12 @@ pub fn run(mut args: Vec<String>) {
     amiibo::load(&folders);
 
     let font = Font::load();
+    #[cfg(target_os = "linux")]
+    if path == "--manage" {
+        manage::run(&mut system, &font, &settings, &pad, folders);
+        system.stop_gpu();
+        std::process::exit(0);
+    }
     let mut menu = Menu::default();
     let mut joined: Option<zakuro_core::services::dlp::Session> = None;
     // a game not here, the host's copy asked for or coming

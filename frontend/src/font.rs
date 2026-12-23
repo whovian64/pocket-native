@@ -93,6 +93,7 @@ pub struct Canvas<'a> {
     discs: OverlayMesh,
     text: OverlayMesh,
     logo: Option<OverlayMesh>,
+    pictures: Vec<(OverlayTexture, OverlayMesh)>,
 }
 
 fn quad(mesh: &mut OverlayMesh, [left, top, right, bottom]: [f32; 4], [u0, v0, u1, v1]: [f32; 4], color: [u8; 4]) {
@@ -112,7 +113,7 @@ pub fn rgba([r, g, b]: [u8; 3], alpha: u8) -> [u8; 4] {
 impl<'a> Canvas<'a> {
     pub fn new(font: &'a Font, (width, height): (u32, u32)) -> Canvas<'a> {
         let mesh = |texture| OverlayMesh { texture, clip: [0, 0, width, height], vertices: Vec::new(), indices: Vec::new() };
-        Canvas { font, boxes: mesh(WHITE), discs: mesh(DISC), text: mesh(ATLAS), logo: None }
+        Canvas { font, boxes: mesh(WHITE), discs: mesh(DISC), text: mesh(ATLAS), logo: None, pictures: Vec::new() }
     }
 
     pub fn measure(&self, face: usize, text: &str) -> f32 {
@@ -171,6 +172,15 @@ impl<'a> Canvas<'a> {
         quad(mesh, [x, y, x + width, y + height], [0.0, 0.0, 1.0, 1.0], color);
     }
 
+    /// an RGBA picture of the size given over the area, id its own among the
+    /// pictures drawn.
+    pub fn picture(&mut self, id: u64, size: [u32; 2], pixels: &[u8], area: [f32; 4]) {
+        let id = LOGO_ID + 1 + id;
+        let mut mesh = OverlayMesh { texture: id, clip: self.boxes.clip, vertices: Vec::new(), indices: Vec::new() };
+        quad(&mut mesh, area, [0.0, 0.0, 1.0, 1.0], [255; 4]);
+        self.pictures.push((OverlayTexture { id, offset: None, size, pixels: pixels.to_vec(), linear: false }, mesh));
+    }
+
     pub fn finish(self) -> Overlay {
         let mut textures = vec![
             OverlayTexture { id: WHITE, offset: None, size: [1, 1], pixels: vec![255; 4], linear: false },
@@ -182,6 +192,10 @@ impl<'a> Canvas<'a> {
             let [width, height] = Canvas::logo_size().map(|side| side as u32);
             textures.push(OverlayTexture { id: LOGO_ID, offset: None, size: [width, height], pixels: LOGO[4..].iter().flat_map(|&alpha| [alpha; 4]).collect(), linear: false });
             meshes.push(logo);
+        }
+        for (texture, mesh) in self.pictures {
+            textures.push(texture);
+            meshes.push(mesh);
         }
         Overlay { textures, meshes, free: Vec::new(), whole: false, bottom: false }
     }
