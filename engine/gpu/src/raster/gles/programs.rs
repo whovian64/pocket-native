@@ -49,7 +49,11 @@ fn saved_program(path: &std::path::Path) -> Option<Vec<u8>> {
 /// shaders leave the old ones' behind, and a handheld's cache is on the
 /// storage its system is on.
 pub(super) fn trim_cache() {
-    let Some(dir) = cache_dir().map(|dir| dir.join("gles")) else { return };
+    #[cfg(feature = "vulkan")]
+    let spirv = super::vk::spirv_dir().filter(|_| super::vulkan()).map(std::path::Path::to_path_buf);
+    #[cfg(not(feature = "vulkan"))]
+    let spirv = None;
+    let Some(dir) = spirv.or_else(|| Some(cache_dir()?.join("gles"))) else { return };
     let room = std::ffi::CString::new(dir.as_os_str().as_encoded_bytes()).map_or(u64::MAX, |path| {
         // SAFETY: a path with its end and a place for the answer
         unsafe {
@@ -466,9 +470,15 @@ fn stage_path(stage: u32, source: &str) -> Option<std::path::PathBuf> {
     program_cache_path(RENDERER_NAME.get()?, if stage == glow::VERTEX_SHADER { "separable vertex" } else { "separable fragment" }, source)
 }
 
+/// where a program's two stages are saved, each by itself.
+pub(super) fn stage_paths(vertex: &str, fragment: &str) -> Vec<std::path::PathBuf> {
+    [(glow::VERTEX_SHADER, &*meeting(vertex, fragment)), (glow::FRAGMENT_SHADER, fragment)].into_iter().filter_map(|(stage, source)| stage_path(stage, source)).collect()
+}
+
 /// whether both of a program's stages are saved, to load rather than build.
 pub(super) fn stages_saved(vertex: &str, fragment: &str) -> bool {
-    [(glow::VERTEX_SHADER, &*meeting(vertex, fragment)), (glow::FRAGMENT_SHADER, fragment)].into_iter().all(|(stage, source)| stage_path(stage, source).is_some_and(|path| packed::holds(&path)))
+    let paths = stage_paths(vertex, fragment);
+    !paths.is_empty() && paths.iter().all(|path| packed::holds(path))
 }
 
 /// a stage of a separable program, built or loaded once and kept.
@@ -810,12 +820,11 @@ pub(super) fn keep_shader(gl: &glow::Context, stage: u32, source: &str, shader: 
     }
 }
 
-/// the stages a long list left this thread with, once it's through: Mesa has
+/// the stages a long list left this thread with, or all of them: Mesa has
 /// about 1 MB for each, hundreds of them for the rest of the run
-fn let_go_of_shaders(gl: &glow::Context) {
-    let many = SHADERS.with(|shaders| shaders.borrow().len() > 64);
-    // a whole list built before the game, too
-    if many || !PLAYING.load(std::sync::atomic::Ordering::Relaxed) {
+fn let_go_of_shaders(gl: &glow::Context, all: bool) {
+    let kept = SHADERS.with(|shaders| shaders.borrow().len());
+    if kept > 64 || all && kept > 0 {
         // SAFETY: the context is current on this thread, none of them is
         // attached to a program
         SHADERS.with(|shaders| shaders.borrow_mut().drain().for_each(|(_, shader)| unsafe { gl.delete_shader(shader) }));
@@ -1047,9 +1056,11 @@ impl Queue {
         }
     }
 
-    /// the next job, waiting for one, or none once closed.
-    pub(super) fn take(&self) -> Option<Compile> {
+    /// the next job, waiting for one, or none once closed. idle is called
+    /// after a second without one.
+    pub(super) fn take(&self, idle: impl Fn()) -> Option<Compile> {
         let mut jobs = self.jobs.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut told = false;
         loop {
             if let Some(job) = jobs.0.pop_front().or_else(|| jobs.1.pop_front()) {
                 return Some(job);
@@ -1057,7 +1068,18 @@ impl Queue {
             if jobs.2 {
                 return None;
             }
-            jobs = self.ready.wait(jobs).unwrap_or_else(|poisoned| poisoned.into_inner());
+            if told {
+                jobs = self.ready.wait(jobs).unwrap_or_else(|poisoned| poisoned.into_inner());
+                continue;
+            }
+            let waited;
+            (jobs, waited) = self.ready.wait_timeout(jobs, std::time::Duration::from_secs(1)).unwrap_or_else(|poisoned| poisoned.into_inner());
+            if waited.timed_out() && jobs.0.is_empty() && jobs.1.is_empty() && !jobs.2 {
+                told = true;
+                drop(jobs);
+                idle();
+                jobs = self.jobs.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+            }
         }
     }
 
@@ -1133,8 +1155,9 @@ impl Compiler {
                     }
                     let _ = ready.send(true);
                     // one job at a time off the shared queue, the lock let go
-                    // before the build
-                    while let Some(job) = received.take() {
+                    // before the build. each thread has stages of its own to
+                    // let go of, a whole list built before the game all
+                    while let Some(job) = received.take(|| let_go_of_shaders(&gl, !PLAYING.load(std::sync::atomic::Ordering::Relaxed))) {
                         // a skip leaves the start's builds, its loads go on
                         let result = if job.saved && job.load {
                             Err(SAVED.to_owned())
@@ -1155,9 +1178,7 @@ impl Compiler {
                         };
                         if !job.load {
                             trim_heap();
-                            if BUILDING.fetch_sub(1, std::sync::atomic::Ordering::Relaxed) == 1 {
-                                let_go_of_shaders(&gl);
-                            }
+                            BUILDING.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
                         }
                         if job.key.0[29] != 0 {
                             BUILDING_STAND_INS.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
@@ -1166,6 +1187,7 @@ impl Compiler {
                             break;
                         }
                     }
+                    let_go_of_shaders(&gl, true);
                 });
             if let Ok(spawned) = spawned {
                 threads.push(spawned);
@@ -1202,7 +1224,7 @@ impl Compiler {
             let spawned = thread::Builder::new().name(format!("vk-compiler{index}")).spawn(move || {
                 // SAFETY: lowers the priority of this thread alone
                 unsafe { libc::setpriority(libc::PRIO_PROCESS, 0, 10) };
-                while let Some(job) = received.take() {
+                while let Some(job) = received.take(|| ()) {
                     let result = if job.preload && SKIP.load(std::sync::atomic::Ordering::Relaxed) {
                         Err(SKIPPED.to_owned())
                     } else {

@@ -41,7 +41,7 @@ fn is_loose(path: &Path) -> bool {
     path.extension().is_some_and(|kind| kind == "bin" || kind == "refused")
 }
 
-fn name_of(path: &Path) -> Option<u64> {
+pub(super) fn name_of(path: &Path) -> Option<u64> {
     Some(fnv(&[path.file_name()?.to_str()?]))
 }
 
@@ -139,6 +139,27 @@ pub(super) fn holds(path: &Path) -> bool {
     let (Some(name), Some(pack)) = (name_of(path), pack(path)) else { return false };
     let pack = lock(&pack);
     pack.entries.contains_key(&name) || pack.loose && path.exists()
+}
+
+/// notes in path which of these names its folder has saved, for
+/// `still_holds` at the next start: trim lets them go, and one the driver
+/// turned down never was.
+pub(super) fn note_held(path: &Path, names: &rustc_hash::FxHashSet<u64>) -> std::io::Result<()> {
+    let held: Vec<u8> = pack(path).map_or(Vec::new(), |pack| {
+        let pack = lock(&pack);
+        names.iter().filter(|name| pack.entries.contains_key(name)).flat_map(|name| name.to_le_bytes()).collect()
+    });
+    std::fs::write(path, held)
+}
+
+/// whether all that was noted there is still saved, no when nothing was.
+pub(super) fn still_holds(path: &Path) -> bool {
+    if !path.exists() {
+        return false;
+    }
+    let (Ok(names), Some(pack)) = (std::fs::read(path), pack(path)) else { return false };
+    let pack = lock(&pack);
+    names.as_chunks::<8>().0.iter().all(|name| pack.entries.contains_key(&u64::from_le_bytes(*name)))
 }
 
 /// the files saved one by one into the pack, a few at a time beside the game
@@ -287,10 +308,17 @@ mod tests {
         let left = || (0..8).filter(|&n| holds(&path(n))).collect::<Vec<_>>();
         trim(&dir, |_| 800);
         assert_eq!(left().len(), 8);
+        // two lists', the second with one the driver turned down
+        let [recent, old] = [[0, 1], [6, 9]].map(|names| names.iter().filter_map(|&n| name_of(&path(n))).collect());
+        assert!(!still_holds(&dir.join("recent.precached")));
+        note_held(&dir.join("recent.precached"), &recent).unwrap();
+        note_held(&dir.join("old.precached"), &old).unwrap();
+        assert!(still_holds(&dir.join("recent.precached")) && still_holds(&dir.join("old.precached")));
         // one loaded counts as used now
         assert_eq!(read(&path(7)).unwrap(), [7; 100]);
         trim(&dir, |_| 400);
         assert_eq!(left(), [0, 1, 7]);
+        assert!(still_holds(&dir.join("recent.precached")) && !still_holds(&dir.join("old.precached")));
         assert_eq!(read(&path(1)).unwrap(), [1; 100]);
         assert_eq!(Pack::open(&dir).unwrap().entries.len(), 3);
         let _ = std::fs::remove_dir_all(dir.clone());

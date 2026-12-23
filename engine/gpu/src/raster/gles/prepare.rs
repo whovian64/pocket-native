@@ -262,19 +262,23 @@ impl Gles {
         if text.lines().next() != Some("pocket-native precache 1") || vertices.lines().next() != Some("pocket-native vertex 1") {
             return;
         }
-        // built at an earlier start, its programs saved: the manifest has
-        // those the game used, the rest load as it needs them. only by this
-        // version, with the settings that change the shaders' text and,
-        // through Vulkan, its driver, as what OpenGL built is no use there
+        // built at an earlier start, its programs still saved: the manifest
+        // has those the game used, the rest load as it needs them. only by
+        // this version, with the settings that change the shaders' text or
+        // how they're built and, through Vulkan, its driver, as what OpenGL
+        // built is no use there
         #[cfg(feature = "vulkan")]
         let driver = if vulkan() { self.worker.run_keeping(|| vk(|vk| vk.shaders_for())) } else { String::new() };
         #[cfg(not(feature = "vulkan"))]
         let driver = "";
         let wide = crate::shader::glsl::WIDE.load(std::sync::atomic::Ordering::Relaxed);
         let [half, plain] = [crate::speedup::HALF, crate::speedup::PLAIN_MATH].map(crate::fast_with);
-        let stamp = program_cache_path(&format!("{} {} {wide} {half} {plain} {driver}", self.name, env!("CARGO_PKG_VERSION")), "precache", &text).map(|path| path.with_extension("precached"));
+        let stamp = program_cache_path(&format!("{} {} {wide} {half} {plain} {} {driver}", self.name, env!("CARGO_PKG_VERSION"), separable()), "precache", &text).map(|path| path.with_extension("precached"));
+        // beside what it says is saved
+        #[cfg(feature = "vulkan")]
+        let stamp = if vulkan() { stamp.and_then(|path| Some(vk::spirv_dir()?.join(path.file_name()?))) } else { stamp };
         let mut precache = Precache::new(dir, &text, &vertices, stamp);
-        if precache.stamp.as_ref().is_some_and(|path| path.exists()) {
+        if precache.stamp.as_deref().is_some_and(packed::still_holds) {
             log::info!("the precache list was built at an earlier start, its shaders load as the game needs them");
             if !separable() {
                 return;
@@ -319,7 +323,10 @@ impl Gles {
             for (key, program) in warming {
                 this.programs.remove(&key);
                 this.program_used.remove(&program);
-                this.fingerprints.1.remove(&program);
+                let fingerprint = this.fingerprints.1.remove(&program);
+                if let Some(path) = fingerprint.filter(|_| made == programs.len()).and_then(vk::warmed_path) {
+                    packed::write(&path, b"1");
+                }
                 this.spirv_ready.insert(key);
             }
             this.fragment = None;
@@ -422,6 +429,12 @@ impl Gles {
                     }
                     self.precached.insert(key, rest);
                 }
+                // the driver built it for a list before this one
+                Err(error) if error == SAVED => {
+                    precache.count += 1;
+                    fewer();
+                    self.precached.insert(key, rest);
+                }
                 Err(error) => log::warn!("could not prepare a shader from {}, {error}", precache.dir.join("precache.txt").display()),
             }
         }
@@ -434,7 +447,7 @@ impl Gles {
         if queue {
             self.precache_stamp = precache.stamp;
         } else if let Some(path) = precache.stamp {
-            let _ = path.parent().map_or(Ok(()), std::fs::create_dir_all).and_then(|()| std::fs::write(&path, ""));
+            let _ = packed::note_held(&path, &std::mem::take(&mut self.precache_saved));
         }
     }
 

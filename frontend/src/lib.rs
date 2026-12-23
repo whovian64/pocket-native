@@ -308,8 +308,9 @@ pub fn run(mut args: Vec<String>) {
         settings.name = "Player".into();
     }
     settings.show_screens_of(&mut game);
-    // on any display, the programs the start prepares made able to widen
-    if settings.widescreen == Widescreen::On {
+    // on any display, the programs the start prepares made able to widen: a
+    // phone started upright and then on its side built them all again
+    if settings.widescreen == Widescreen::On || cfg!(target_os = "android") {
         zakuro_gpu::may_widen();
     }
     // the menu's rotation over ZAKURO_PANEL_ROTATE, before the panel starts

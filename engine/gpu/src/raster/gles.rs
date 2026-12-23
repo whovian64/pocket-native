@@ -3286,6 +3286,8 @@ pub struct Gles {
     /// where to note the list built once its programs are, beside their
     /// saved copies, which a cleared cache takes with them.
     precache_stamp: Option<std::path::PathBuf>,
+    /// the names the list's programs are saved by
+    precache_saved: rustc_hash::FxHashSet<u64>,
     /// the list's lines still to hand out, a few each time the screens go up.
     precache: Option<Precache>,
     /// a hash of the manifest's line of each program a start prepared,
@@ -3339,7 +3341,7 @@ impl Gles {
         // SAFETY: on the GL thread, every object is made from its context
         unsafe {
             let name = format!("{} ({})", gl.get_parameter_string(glow::RENDERER), gl.get_parameter_string(glow::VERSION));
-            if RENDERER_NAME.set(name.clone()).is_ok() && !vulkan() {
+            if RENDERER_NAME.set(name.clone()).is_ok() {
                 // once the game has started and loaded what it has
                 let _ = std::thread::Builder::new().name("saved programs".into()).spawn(|| {
                     std::thread::sleep(std::time::Duration::from_secs(60));
@@ -3493,6 +3495,7 @@ impl Gles {
                 noted: Default::default(),
                 precached: HashMap::new(),
                 precache_stamp: None,
+                precache_saved: Default::default(),
                 precache: None,
                 lines: Default::default(),
                 #[cfg(feature = "vulkan")]
@@ -5528,6 +5531,13 @@ impl Gles {
             }
             return Err("the driver crashed on its program before".to_owned());
         }
+        #[cfg(feature = "vulkan")]
+        if let Some(path) = vk::warmed_path(fingerprint).filter(|_| vulkan() && self.precaching) {
+            self.precache_saved.extend(packed::name_of(&path));
+            if packed::holds(&path) {
+                return Err(SAVED.to_owned());
+            }
+        }
         let cached = if vulkan() { None } else { program_cache_path(&self.name, &compiled, &fragment) };
         if let Some(inputs) = inputs {
             self.inputs.insert(key.clone(), inputs());
@@ -5541,7 +5551,11 @@ impl Gles {
         if !wait && !self.spirv_ready.contains(&key) {
             if let Some(compiler) = self.compiler.as_mut() {
                 compiler.pending.insert(key.clone());
-                let load = if separable() { programs::stages_saved(&compiled, &fragment) } else { cached.as_deref().is_some_and(packed::holds) };
+                let saved: Vec<_> = if separable() { programs::stage_paths(&compiled, &fragment) } else { cached.iter().cloned().collect() };
+                let load = !saved.is_empty() && saved.iter().all(|path| packed::holds(path));
+                if self.precaching {
+                    self.precache_saved.extend(saved.iter().filter_map(|path| packed::name_of(path)));
+                }
                 if load {
                     self.loads.insert(key.clone());
                 } else {
@@ -5787,7 +5801,7 @@ impl Gles {
         let warming = false;
         if !warming && self.compiler.as_ref().is_some_and(|compiler| compiler.pending.is_empty()) {
             if let Some(path) = self.precache_stamp.take() {
-                if let Err(error) = path.parent().map_or(Ok(()), std::fs::create_dir_all).and_then(|()| std::fs::write(&path, "")) {
+                if let Err(error) = packed::note_held(&path, &std::mem::take(&mut self.precache_saved)) {
                     log::warn!("could not note the precache list built in {}, {error}", path.display());
                 }
             }
@@ -9737,8 +9751,21 @@ mod tests {
         assert_eq!(order, ["draw 1", "draw 2", "stand-in 1", "stand-in 2", "stand-in 3"]);
         // closed, a waiting thread is let go and nothing more is taken
         queue.close();
-        assert!(queue.take().is_none());
+        assert!(queue.take(|| ()).is_none());
         assert!(queue.send(job("late", false)).is_err());
+    }
+
+    #[test]
+    fn a_compiler_thread_without_jobs_is_told_once() {
+        let queue = Queue::new();
+        let told = std::sync::atomic::AtomicUsize::new(0);
+        std::thread::scope(|scope| {
+            let taker = scope.spawn(|| queue.take(|| _ = told.fetch_add(1, std::sync::atomic::Ordering::Relaxed)).is_none());
+            std::thread::sleep(std::time::Duration::from_millis(2300));
+            queue.close();
+            assert!(taker.join().unwrap());
+        });
+        assert_eq!(told.into_inner(), 1);
     }
 
     #[test]

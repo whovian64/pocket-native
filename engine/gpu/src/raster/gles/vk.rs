@@ -960,7 +960,7 @@ const TRANSLATOR: u64 = {
 };
 
 /// the saved modules' folder, those of other translations let go of once
-fn spirv_dir() -> Option<&'static std::path::Path> {
+pub(super) fn spirv_dir() -> Option<&'static std::path::Path> {
     static DIR: std::sync::OnceLock<Option<std::path::PathBuf>> = std::sync::OnceLock::new();
     DIR.get_or_init(|| {
         let parent = programs::cache_dir()?.join("spirv");
@@ -976,6 +976,15 @@ fn spirv_dir() -> Option<&'static std::path::Path> {
         Some(dir)
     })
     .as_deref()
+}
+
+/// the driver's name, hashed.
+static DRIVER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// where it's noted that the driver has built a program's shaders, for a list
+/// that changed not to have it build them all again.
+pub(super) fn warmed_path(fingerprint: u64) -> Option<std::path::PathBuf> {
+    Some(spirv_dir()?.join(format!("{:016x}.warm", fingerprint ^ DRIVER.load(std::sync::atomic::Ordering::Relaxed))))
 }
 
 fn saved_spirv(path: &std::path::Path) -> Option<Vec<u32>> {
@@ -2535,7 +2544,9 @@ void main() {
     /// what shaders prepared here are good for: this driver, and what
     /// translates them
     pub(super) fn shaders_for(&self) -> String {
-        format!("{} {} {TRANSLATOR:x}", self.device.name, self.device.driver)
+        let driver = format!("{} {} {TRANSLATOR:x}", self.device.name, self.device.driver);
+        DRIVER.store(fnv(&[&driver]), std::sync::atomic::Ordering::Relaxed);
+        driver
     }
 
     /// the compiler threads' side of this device
