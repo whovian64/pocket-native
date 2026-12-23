@@ -1937,6 +1937,8 @@ public final class Launcher extends Activity {
     }
     private final List<CheckBox> romChecks = new ArrayList<>();
     private LinearLayout romList, progressBox;
+    /** how long the builds are at it. */
+    private android.widget.Chronometer buildTime;
     private TextView folderLabel, keysLabel, currentLabel, totalLabel, noteLabel, failuresLabel, listHelp;
     /** the list shows the games built already, to build again, not a folder's. */
     private boolean updating;
@@ -2058,9 +2060,14 @@ public final class Launcher extends Activity {
         currentBar = bar();
         totalLabel = text("", 16, Color.WHITE);
         totalBar = bar();
+        buildTime = new android.widget.Chronometer(this);
+        buildTime.setTextSize(13);
+        buildTime.setTextColor(0xFF999999);
+        buildTime.setFormat("Time: %s");
+        buildTime.setVisibility(View.GONE);
         noteLabel = text("", 13, 0xFF999999);
         failuresLabel = text("", 14, 0xFFE07070);
-        for (View view : new View[] {currentLabel, currentBar, totalLabel, totalBar, noteLabel, failuresLabel}) {
+        for (View view : new View[] {currentLabel, currentBar, totalLabel, totalBar, buildTime, noteLabel, failuresLabel}) {
             progressBox.addView(view);
         }
         page.addView(progressBox);
@@ -2340,6 +2347,9 @@ public final class Launcher extends Activity {
         failuresLabel.setText("");
         progressBox.setVisibility(View.VISIBLE);
         currentLabel.setText("Starting...");
+        buildTime.setVisibility(View.VISIBLE);
+        buildTime.setBase(android.os.SystemClock.elapsedRealtime());
+        buildTime.start();
         currentBar.setIndeterminate(true);
         totalLabel.setText(names.size() > 1 ? "All " + names.size() + " games" : "");
         totalBar.setVisibility(names.size() > 1 ? View.VISIBLE : View.GONE);
@@ -2375,6 +2385,7 @@ public final class Launcher extends Activity {
                 takeBuiltQuietly();
             } else if (code == FINISHED) {
                 building = false;
+                buildTime.stop();
                 folderButton.setEnabled(true);
                 int built = data.getInt("built");
                 currentBar.setIndeterminate(false);

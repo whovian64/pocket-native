@@ -93,6 +93,8 @@ public final class Builder extends Service {
                 .setContentTitle("Building games")
                 .setContentIntent(open)
                 .setOngoing(true)
+                .setShowWhen(true)
+                .setUsesChronometer(true)
                 .setOnlyAlertOnce(true);
         startForeground(SHOWN, shown.build(), ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC);
         String keys = intent.getStringExtra("keys");
@@ -154,7 +156,7 @@ public final class Builder extends Service {
             shareLog(new File(games, "build.log"));
             String title = built == count ? (count == 1 ? "Built " + name : "Built all " + count + " games") : "Built " + built + " of " + count + " games";
             String words = failed.length() == 0 ? "Open Pocket Native to play" : failed + "The build's log is pocket-native-build.log in Downloads.";
-            shown.setOngoing(false).setProgress(0, 0, false).setSmallIcon(android.R.drawable.stat_sys_download_done)
+            shown.setOngoing(false).setUsesChronometer(false).setWhen(System.currentTimeMillis()).setProgress(0, 0, false).setSmallIcon(android.R.drawable.stat_sys_download_done)
                     .setContentTitle(title).setContentText(words).setStyle(new Notification.BigTextStyle().bigText(words));
             stopForeground(STOP_FOREGROUND_DETACH);
             manager.notify(SHOWN, shown.build());
@@ -519,7 +521,8 @@ public final class Builder extends Service {
     }
 
     synchronized void compiled(int done, int total) {
-        show("Compiling, " + done + " of " + total + " files", done, total);
+        // the longest files are started first and are done last
+        show("Compiling, " + done + " of " + total + " files" + (done < total && done * 10 >= total * 9 ? ". The last files take longest." : ""), done, total);
     }
 
     private void show(String text, int done, int total) {

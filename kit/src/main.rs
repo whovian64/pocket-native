@@ -503,10 +503,10 @@ fn progress(ui: &mut egui::Ui, job: &Job, show_log: &mut bool) {
         Kind::Update => "Updating Pocket Native",
     };
     let state = match job.finished {
-        None => what.to_owned(),
+        None => format!("{what}, {}", job.time()),
         Some(true) => match job.kind {
             Kind::Update => "Updated. Copy the Pocket Native folder onto your card again.".into(),
-            _ => "Done. Copy the Pocket Native folder onto your handheld's card.".into(),
+            _ => format!("Done in {}. Copy the Pocket Native folder onto your handheld's card.", job.time()),
         },
         Some(false) => "Stopped with an error, the log below says where.".into(),
     };
@@ -516,6 +516,7 @@ fn progress(ui: &mut egui::Ui, job: &Job, show_log: &mut bool) {
         ui.horizontal(|ui| {
             ui.add_sized([280.0, 18.0], egui::Label::new(if game.name.is_empty() { &game.id } else { &game.name }).truncate());
             ui.add(egui::ProgressBar::new(jobs::stage_fraction(&game.stage)).desired_width(220.0).text(jobs::stage_text(&game.stage)));
+            ui.label(egui::RichText::new(jobs::stage_hint(&game.stage)).weak());
         });
     }
     ui.toggle_value(show_log, "Show the log");
