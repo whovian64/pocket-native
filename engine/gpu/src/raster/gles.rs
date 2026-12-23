@@ -2899,20 +2899,40 @@ fn mergeable(a: &DrawJob, b: &DrawJob) -> bool {
     else {
         return false;
     };
-    a.occlusion.is_none()
-        && b.occlusion.is_none()
-        && b.tables.is_none()
-        && *count > 0
+    *count > 0
         && *other_count > 0
-        && (a.framebuffer, a.program, a.depth_range.0.to_bits(), a.depth_range.1.to_bits(), a.scissor, a.color_mask, a.blend, a.depth, a.depth_mask, a.stencil)
-            == (b.framebuffer, b.program, b.depth_range.0.to_bits(), b.depth_range.1.to_bits(), b.scissor, b.color_mask, b.blend, b.depth, b.depth_mask, b.stencil)
-        && (a.bound, a.cube, a.vertex_array, a.shaded_array, a.targets, a.sources, a.shadow) == (b.bound, b.cube, b.vertex_array, b.shaded_array, b.targets, b.sources, b.shadow)
         && (viewport, cull) == (other_viewport, other_cull)
-        // the uniforms by their hashes alone, as the GL thread takes them
-        && a.uniforms_hash == b.uniforms_hash
         && uniforms_hash == other_hash
         && arrays.len() == other_arrays.len()
         && slots == other_slots
+        && alike(a, b)
+}
+
+/// whether two draws differ in nothing but what they draw.
+fn alike(a: &DrawJob, b: &DrawJob) -> bool {
+    a.occlusion.is_none()
+        && b.occlusion.is_none()
+        && b.tables.is_none()
+        && (a.framebuffer, a.program, a.depth_range.0.to_bits(), a.depth_range.1.to_bits(), a.scissor, a.color_mask, a.blend, a.depth, a.depth_mask, a.stencil)
+            == (b.framebuffer, b.program, b.depth_range.0.to_bits(), b.depth_range.1.to_bits(), b.scissor, b.color_mask, b.blend, b.depth, b.depth_mask, b.stencil)
+        && (a.bound, a.cube, a.vertex_array, a.shaded_array, a.targets, a.sources, a.shadow) == (b.bound, b.cube, b.vertex_array, b.shaded_array, b.targets, b.sources, b.shadow)
+        // the uniforms by their hashes alone, as the GL thread takes them
+        && a.uniforms_hash == b.uniforms_hash
+}
+
+/// triangles shaded on the CPU added to the draw before them, where that is
+/// alike: Monster Hunter 4 Ultimate draws what a geometry shader makes of
+/// one vertex at a time, hundreds a frame. given back where it can't be.
+fn join(held: &mut [Held], item: Held) -> Option<Held> {
+    let (Some(Held::Draw(last, _)), Held::Draw(draw, _)) = (held.last_mut(), &item) else { return Some(item) };
+    let joins = last.stand_in == 0 && draw.stand_in == 0 && alike(last, draw);
+    let (Submit::Triangles { viewport, vertices, count }, Submit::Triangles { viewport: next_viewport, vertices: next, count: more }) = (&mut last.geometry, &draw.geometry) else { return Some(item) };
+    if !joins || viewport != next_viewport || vertices.len() + next.len() > MERGED_BYTES {
+        return Some(item);
+    }
+    vertices.extend_from_slice(next);
+    *count += more;
+    None
 }
 
 /// runs of draws alike made one on Mali, whose drivers take the longest over
@@ -3184,6 +3204,7 @@ impl Worker {
         if held.capacity() == 0 {
             *held = DRAWN.take(16);
         }
+        let Some(item) = join(&mut held, item) else { return };
         held.push(item);
         // a run of draws merged into one goes whole, up to a point
         let running = || matches!(&held[held.len() - 2..], [Held::Draw(last, _), Held::Draw(next, _)] if mergeable(last, next));
