@@ -267,6 +267,9 @@ fn numbered(text: &str) -> bool {
 }
 
 fn extension(name: &str) -> Option<u32> {
+    if let Some(name) = name.strip_suffix(" #2") {
+        return extension(name).map(|option| option | 8);
+    }
     ["uxtb", "uxth", "uxtw", "uxtx", "sxtb", "sxth", "sxtw", "sxtx"].iter().position(|&extension| extension == name).map(|at| at as u32)
 }
 

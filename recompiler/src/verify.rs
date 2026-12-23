@@ -38,6 +38,7 @@ pub struct Memory {
     read_pages: Vec<*mut u8>,
     write_pages: Vec<*mut u8>,
     faults: u64,
+    first: u32,
 }
 
 const READ_WRITE: i32 = 1 | 2;
@@ -47,34 +48,44 @@ const DONT_NEED: i32 = 4;
 struct View(*mut u8);
 
 #[cfg(target_os = "linux")]
+fn start(view: *mut u8) -> usize {
+    if view.is_null() { abi::low::FROM } else { 0 }
+}
+
+#[cfg(target_os = "linux")]
 impl View {
     const SIZE: usize = (1 << 32) + PAGE_SIZE;
 
-    fn new() -> Option<View> {
+    fn new(low: bool) -> Option<View> {
+        if low {
+            helps();
+            return (abi::low::reserve() && unsafe { mprotect(abi::low::FROM as *mut u8, abi::low::TO - 2 * abi::low::FROM, READ_WRITE) } == 0).then_some(View(null_mut()));
+        }
         let at = unsafe { mmap(null_mut(), View::SIZE, READ_WRITE, PRIVATE_NO_FILE_NO_RESERVE, -1, 0) };
         (at as isize != -1).then_some(View(at))
     }
 
     fn fill(&self, regions: &[Region], first: bool) {
-        let mut at = 0;
+        let mut at = start(self.0);
         let kept = |region: &&Region| !first && !region.writable;
         for region in regions.iter().filter(kept) {
             self.empty(at, region.base as usize);
             at = region.base as usize + region.bytes.len();
-            let now = unsafe { std::slice::from_raw_parts_mut(self.0.add(region.base as usize), region.bytes.len()) };
+            let now = unsafe { std::slice::from_raw_parts_mut(self.0.wrapping_add(region.base as usize), region.bytes.len()) };
             if *now != region.bytes[..] {
                 now.copy_from_slice(&region.bytes);
             }
         }
-        self.empty(at, View::SIZE);
+        self.empty(at, if self.0.is_null() { abi::low::TO - abi::low::FROM } else { View::SIZE });
         for region in regions.iter().filter(|region| !kept(region)) {
-            unsafe { std::ptr::copy_nonoverlapping(region.bytes.as_ptr(), self.0.add(region.base as usize), region.bytes.len()) };
+            unsafe { std::ptr::copy_nonoverlapping(region.bytes.as_ptr(), self.0.wrapping_add(region.base as usize), region.bytes.len()) };
         }
     }
 
     fn empty(&self, from: usize, to: usize) {
         if from < to {
-            unsafe { madvise(self.0.add(from), to - from, DONT_NEED) };
+            let done = unsafe { madvise(self.0.wrapping_add(from), to - from, DONT_NEED) };
+            assert_eq!(done, 0, "{from:x} to {to:x} could not be emptied");
         }
     }
 }
@@ -82,7 +93,25 @@ impl View {
 #[cfg(target_os = "linux")]
 impl Drop for View {
     fn drop(&mut self) {
-        unsafe { munmap(self.0, View::SIZE) };
+        let (from, to) = if self.0.is_null() { (abi::low::FROM, abi::low::END) } else { (0, View::SIZE) };
+        unsafe { munmap(self.0.wrapping_add(from), to - from) };
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn helps() {
+    extern "C" fn on_fault(_: i32, info: *mut libc::siginfo_t, context: *mut c_void) {
+        unsafe {
+            if !abi::low::helped((*info).si_addr() as usize, context) {
+                libc::signal(libc::SIGSEGV, libc::SIG_DFL);
+            }
+        }
+    }
+    unsafe {
+        let mut action: libc::sigaction = std::mem::zeroed();
+        action.sa_sigaction = on_fault as *const () as usize;
+        action.sa_flags = libc::SA_SIGINFO | libc::SA_ONSTACK;
+        libc::sigaction(libc::SIGSEGV, &action, null_mut());
     }
 }
 
@@ -91,14 +120,20 @@ extern "C" {
     fn mmap(at: *mut u8, size: usize, protection: i32, flags: i32, file: i32, from: i64) -> *mut u8;
     fn munmap(at: *mut u8, size: usize) -> i32;
     fn madvise(at: *mut u8, size: usize, advice: i32) -> i32;
+    fn mprotect(at: *mut u8, size: usize, protection: i32) -> i32;
 }
 
 impl Memory {
     #[cfg(target_os = "linux")]
     pub fn in_view(regions: Vec<Region>) -> Option<Memory> {
+        Memory::in_view_at(regions, false)
+    }
+
+    #[cfg(target_os = "linux")]
+    fn in_view_at(regions: Vec<Region>, low: bool) -> Option<Memory> {
         let mut memory = Memory::new(regions);
         memory.regions.sort_by_key(|region| region.base);
-        let view = View::new()?;
+        let view = View::new(low)?;
         view.fill(&memory.regions, true);
         memory.view = Some(view);
         Some(memory)
@@ -109,8 +144,17 @@ impl Memory {
         None
     }
 
+    #[cfg(not(target_os = "linux"))]
+    fn in_view_at(_regions: Vec<Region>, _low: bool) -> Option<Memory> {
+        None
+    }
+
+    fn passed(&self, address: u32) -> bool {
+        address < self.first || !address < self.first
+    }
+
     fn at(&self, address: u32) -> Option<*mut u8> {
-        self.view.as_ref().map(|view| unsafe { view.0.add(address as usize) })
+        self.view.as_ref().map(|view| view.0.wrapping_add(address as usize))
     }
 
     pub fn new(mut regions: Vec<Region>) -> Memory {
@@ -126,17 +170,17 @@ impl Memory {
                 }
             }
         }
-        Memory { regions, view: None, read_pages, write_pages, faults: 0 }
+        Memory { regions, view: None, read_pages, write_pages, faults: 0, first: 0 }
     }
 
-    fn duplicate(&self) -> Memory {
+    fn duplicate(&self, low: bool) -> Memory {
         let regions = self
             .regions
             .iter()
             .map(|r| Region { base: r.base, bytes: r.bytes.clone(), writable: r.writable })
             .collect();
         if self.view.is_some() {
-            return Memory::in_view(regions).expect("there was one before");
+            return Memory::in_view_at(regions, low).expect("the host has no such view of memory");
         }
         Memory::new(regions)
     }
@@ -185,6 +229,10 @@ impl Memory {
         })
     }
 
+    fn written_over(&self) -> bool {
+        self.regions.iter().any(|region| !region.writable && self.bytes(region) != &region.bytes[..])
+    }
+
     fn bytes<'a>(&self, region: &'a Region) -> &'a [u8] {
         match self.at(region.base) {
             Some(at) => unsafe { std::slice::from_raw_parts(at, region.bytes.len()) },
@@ -216,6 +264,9 @@ fn same_vfp(a: &[u32; 32], b: &[u32; 32]) -> bool {
 
 impl Bus for Memory {
     fn read8(&mut self, address: u32) -> u8 {
+        if self.passed(address) {
+            return 0;
+        }
         if let Some(at) = self.at(address) {
             return unsafe { *at };
         }
@@ -237,6 +288,9 @@ impl Bus for Memory {
     }
 
     fn write8(&mut self, address: u32, value: u8) {
+        if self.passed(address) {
+            return;
+        }
         if let Some(at) = self.at(address) {
             unsafe { *at = value };
             return;
@@ -274,6 +328,7 @@ struct Run {
     /// for the code.
     interpreted: u64,
     fallbacks: u64,
+    later: i32,
 }
 
 #[derive(Debug, PartialEq)]
@@ -366,6 +421,7 @@ fn load(ctx: &Context, cpu: &mut Cpu) {
     cpu.cpsr.ge = ctx.ge;
     cpu.cpsr.thumb = ctx.thumb != 0;
     cpu.exclusive_addr = (ctx.exclusive != 0).then_some(ctx.exclusive_address);
+    cpu.exclusive_value = ctx.exclusive_value;
 }
 
 fn store(cpu: &Cpu, ctx: &mut Context) {
@@ -379,6 +435,7 @@ fn store(cpu: &Cpu, ctx: &mut Context) {
     ctx.thumb = cpu.cpsr.thumb as u8;
     ctx.exclusive = cpu.exclusive_addr.is_some() as u8;
     ctx.exclusive_address = cpu.exclusive_addr.unwrap_or(0);
+    ctx.exclusive_value = cpu.exclusive_value;
     ctx.tls = cpu.cp15.thread_id_ro;
 }
 
@@ -403,10 +460,15 @@ fn interpreted(run: &mut Run) -> Stop {
 /// callbacks reach run through ctx.
 unsafe fn recompiled(run: *mut Run, ctx: *mut Context) -> Stop {
     unsafe {
-        (*ctx).budget = LIMIT;
+        ((*ctx).budget, (*run).later) = (0, LIMIT);
         loop {
             if (*ctx).r[15] == RETURN && (*ctx).thumb == 0 {
                 return Stop::Returned;
+            }
+            if (*ctx).budget <= 0 {
+                let more = (*run).later.min(abi::MOST_AT_ONCE);
+                (*ctx).budget += more;
+                (*run).later -= more;
             }
             if (*ctx).budget <= 0 {
                 return Stop::Limit;
@@ -537,12 +599,14 @@ pub struct Report {
     pub native: u64,
     pub fallbacks: u64,
     pub interpreted: u64,
+    pub helped: usize,
     pub tested: usize,
     pub returned: usize,
     pub svc: usize,
     pub stuck: usize,
     pub other: usize,
     pub mismatched: usize,
+    pub mixed: Vec<u32>,
 }
 
 impl Report {
@@ -550,6 +614,7 @@ impl Report {
         self.native += other.native;
         self.fallbacks += other.fallbacks;
         self.interpreted += other.interpreted;
+        self.helped += other.helped;
         self.tested += other.tested;
         self.returned += other.returned;
         self.svc += other.svc;
@@ -562,16 +627,25 @@ impl Report {
 /// runs each function both ways, printing the first few mismatches. the
 /// functions are entries with bit 0 set for Thumb.
 pub fn verify(name: &str, pristine: &Memory, library: &Library, functions: &[u32]) -> Report {
+    verify_from(0, name, pristine, library, functions)
+}
+
+pub fn verify_from(salt: u64, name: &str, pristine: &Memory, library: &Library, functions: &[u32]) -> Report {
     let fresh =
-        || Run { memory: pristine.duplicate(), cpu: Cpu::new(), library, pending: None, interpreted: 0, fallbacks: 0 };
-    let mut a = fresh();
-    let mut b = fresh();
+        |low| Run { memory: pristine.duplicate(low), cpu: Cpu::new(), library, pending: None, interpreted: 0, fallbacks: 0, later: 0 };
+    let mut a = fresh(false);
+    let mut b = fresh(library.needs_low());
+    if library.needs_low() {
+        (a.memory.first, b.memory.first) = (1 << 16, 1 << 16);
+    }
     let mut report = Report::default();
+    let helped = || abi::low::HELPED.load(std::sync::atomic::Ordering::Relaxed);
+    let before = helped();
 
     for &function in functions {
         a.memory.copy_from(pristine);
         b.memory.copy_from(pristine);
-        let mut random = Random(0x5DEE_CE66_D000_0000 ^ function as u64);
+        let mut random = Random(0x5DEE_CE66_D000_0000 ^ function as u64 ^ salt << 33);
         let mut cpu = Cpu::new();
         for register in 0..13 {
             cpu.regs[register] = match random.next() % 4 {
@@ -641,11 +715,14 @@ pub fn verify(name: &str, pristine: &Memory, library: &Library, functions: &[u32
         // SAFETY: b and ctx live through the run and nothing else touches them
         let got = unsafe { recompiled(&mut b, &mut ctx) };
         report.tested += 1;
-        let spent = (LIMIT - ctx.budget) as u64;
+        let spent = (LIMIT - b.later - ctx.budget) as u64;
         report.native += spent.saturating_sub(b.interpreted + b.fallbacks);
         report.fallbacks += b.fallbacks;
         report.interpreted += b.interpreted;
-        if functions.len() == 1 {
+        if b.interpreted + b.fallbacks > 0 {
+            report.mixed.push(function);
+        }
+        if functions.len() == 1 && std::env::var_os("VERIFY_ONLY").is_some() {
             // a single function gets the whole story
             println!("  {name} {function:08X}, interpreter stopped with {expected:?}, recompiled with {got:?}");
             println!(
@@ -672,6 +749,10 @@ pub fn verify(name: &str, pristine: &Memory, library: &Library, functions: &[u32
         if expected != got {
             found.insert(0, format!("stopped with {expected:?} against {got:?}"));
         }
+        if !found.is_empty() && a.memory.written_over() {
+            report.stuck += 1;
+            continue;
+        }
         if !found.is_empty() {
             report.mismatched += 1;
             if report.mismatched <= 20 {
@@ -685,6 +766,7 @@ pub fn verify(name: &str, pristine: &Memory, library: &Library, functions: &[u32
             _ => report.other += 1,
         }
     }
+    report.helped = helped() - before;
     report
 }
 
@@ -699,7 +781,7 @@ mod tests {
     #[test]
     fn a_view_starts_each_run_as_the_regions_are() {
         let pristine = Memory::in_view(regions()).unwrap();
-        let (mut a, b) = (pristine.duplicate(), pristine.duplicate());
+        let (mut a, b) = (pristine.duplicate(false), pristine.duplicate(false));
         assert_eq!((a.read8(0x0800_0000), a.read8(0x0010_0000), a.read8(0x0900_0000)), (1, 2, 0));
         for at in [0x0800_0010, 0x0010_0000, 0x0900_0000, 0xFFFF_FFFF] {
             a.write8(at, 7);

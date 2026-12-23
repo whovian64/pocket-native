@@ -28,9 +28,9 @@ macro_rules! mnemonics {
 mnemonics! {
     Adc Adcs Add Adds Adr Adrp And Ands Asr B Bfi Bfm Bfxil Bic Bics Bl Blr Br Cbnz Cbz Ccmn Ccmp Clz Cmn Cmp Csel Cset
     Csetm Csinc Csinv Csneg Eon Eor Extr Fabs Fadd Fcmp Fcmpe Fcsel Fcvt Fcvtns Fcvtnu Fcvtzs Fcvtzu Fdiv Fmadd Fmax
-    Fmaxnm Fmin Fminnm Fmov Fmsub Fmul Fneg Fnmadd Fnmsub Fnmul Fsqrt Fsub Ldp Ldr Ldrb Ldrh Ldrsb Ldrsh Ldrsw Lsl Lsr
+    Fmaxnm Fmin Fminnm Fmov Fmsub Fmul Fneg Fnmadd Fnmsub Fnmul Fsqrt Fsub Ldaxr Ldaxrb Ldaxrh Ldp Ldr Ldrb Ldrh Ldrsb Ldrsh Ldrsw Lsl Lsr
     Madd Mneg Mov Movk Movz Mrs Msr Msub Mul Mvn Neg Orn Orr Rbit Ret Rev Rev16 Ror Sbc Sbcs Sbfm Sbfiz Sbfx Scvtf Sdiv
-    Shadd Shsub Smaddl Smsubl Smull Sqadd Sqsub Sqxtn Sqxtun Stp Str Strb Strh Sub Subs Sxtb Sxth Sxtw Tbnz Tbz Tst Ubfm
+    Shadd Shsub Smaddl Smsubl Smull Sqadd Sqsub Sqxtn Sqxtun Stlxr Stlxrb Stlxrh Stp Str Strb Strh Sub Subs Sxtb Sxth Sxtw Tbnz Tbz Tst Ubfm
     Ubfiz Ubfx Ucvtf Udiv Uhadd Uhsub Umaddl Umsubl Umull Uqadd Uqsub Uqxtn Uxtb Uxth
 }
 
@@ -122,6 +122,7 @@ pub enum Label {
     Name { u: u32, at: u32 },
     Inner { u: u32, at: u32 },
     C { u: u32, at: u32 },
+    Way { u: u32, at: u32 },
     Base(u32),
     FlushSub,
     ReloadSub,
@@ -130,10 +131,24 @@ pub enum Label {
     Out,
     Short,
     A64Find,
-    Away { u: u32, at: u32 },
-    TakenOut,
-    Kept(u32),
-    Data(u32),
+    Shared(u32, Sub),
+    Table(u32),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum Sub {
+    Enter,
+    Back,
+    BackToLink,
+    Go,
+    Call,
+    Svc,
+    Over,
+    OverThere,
+    Away,
+    Written,
+    Leave,
+    Store(u32),
 }
 
 pub fn prefix(u: u32) -> String {
@@ -160,10 +175,10 @@ impl fmt::Display for Label {
             Label::Out => f.write_str("recomp_out"),
             Label::Short => f.write_str("recomp_short"),
             Label::A64Find => f.write_str("recomp_a64_find"),
-            Label::Away { u, at } => write!(f, "{}o_{at:08X}", prefix(u)),
-            Label::TakenOut => f.write_str("recomp_taken_out"),
-            Label::Kept(n) => write!(f, ".Lkept{n}"),
-            Label::Data(at) => write!(f, ".Ldata{at}"),
+            Label::Way { u, at } => write!(f, "{}c_{at:08X}", prefix(u)),
+            Label::Shared(u, Sub::Store(size)) => write!(f, "{}Store{size}", prefix(u)),
+            Label::Shared(u, which) => write!(f, "{}{which:?}", prefix(u)),
+            Label::Table(u) => write!(f, "{}table", prefix(u)),
         }
     }
 }
@@ -363,9 +378,8 @@ pub struct Code {
     pub labels: Vec<(Label, u32)>,
     pub refs: Vec<(u32, Reach, Label)>,
     tests: Vec<u32>,
-    pub caches: Vec<Label>,
     weight: usize,
-    module: bool,
+    pub module: bool,
     pub failed: Option<M>,
 }
 
@@ -376,7 +390,6 @@ pub struct Mark {
     labels: usize,
     refs: usize,
     tests: usize,
-    caches: usize,
     weight: usize,
 }
 
@@ -390,24 +403,22 @@ impl Out {
         Out::Text(String::new())
     }
 
-    pub fn chunk(module: bool) -> Out {
-        let mut out = Out::Code(Code { module, ..Code::default() });
-        for (label, inline) in [(Label::FlushSub, Macro::FlushInline), (Label::ReloadSub, Macro::ReloadInline)] {
-            out.label(label);
-            out.expand(inline);
-            emit!(out, "\tret");
+    pub fn code_of(module: bool) -> Out {
+        Out::Code(Code { module, ..Code::default() })
+    }
+
+    pub fn word(&mut self, value: u32) {
+        match self {
+            Out::Text(_) => self.line(format_args!("\t.long {value}")),
+            Out::Code(code) => code.words.push(value),
         }
-        out.label(Label::BudgetSub);
-        emit!(out, "\tadd w21, w21, w23");
-        out.expand(Macro::Flush);
-        emit!(out, "\tstr w22, [x19, #60]");
-        emit!(out, "\tmov w16, #2");
-        emit!(out, "\tstr w16, [x19, #76]");
-        out.label(Label::LeaveSub);
-        out.expand(Macro::Leave);
-        emit!(out, "\tret");
-        out.settle(Mark::default(), true);
-        out
+    }
+
+    pub fn mark_number(&self) -> u32 {
+        match self {
+            Out::Text(text) => text.len() as u32,
+            Out::Code(code) => code.words.len() as u32,
+        }
     }
 
     pub fn like(&self) -> Out {
@@ -445,7 +456,7 @@ impl Out {
     pub fn mark(&self) -> Mark {
         match self {
             Out::Text(text) => Mark { text: text.len(), ..Mark::default() },
-            Out::Code(code) => Mark { text: 0, words: code.words.len(), labels: code.labels.len(), refs: code.refs.len(), tests: code.tests.len(), caches: code.caches.len(), weight: code.weight },
+            Out::Code(code) => Mark { text: 0, words: code.words.len(), labels: code.labels.len(), refs: code.refs.len(), tests: code.tests.len(), weight: code.weight },
         }
     }
 
@@ -457,7 +468,6 @@ impl Out {
                 code.labels.truncate(mark.labels);
                 code.refs.truncate(mark.refs);
                 code.tests.truncate(mark.tests);
-                code.caches.truncate(mark.caches);
                 code.weight = mark.weight;
             }
         }
@@ -470,10 +480,8 @@ impl Out {
                 let from = code.words.len() as u32;
                 code.words.extend_from_slice(&other.words);
                 code.labels.extend(other.labels.iter().map(|&(label, at)| (label, from + at)));
-                let kept = code.caches.len() as u32;
-                code.refs.extend(other.refs.iter().map(|&(at, reach, label)| (from + at, reach, if let Label::Kept(n) = label { Label::Kept(kept + n) } else { label })));
+                code.refs.extend(other.refs.iter().map(|&(at, reach, label)| (from + at, reach, label)));
                 code.tests.extend(other.tests.iter().map(|at| from + at));
-                code.caches.extend_from_slice(&other.caches);
                 code.weight += other.weight;
                 code.failed = code.failed.or(other.failed);
             }
@@ -524,7 +532,7 @@ impl Out {
     pub fn cache(&mut self, label: Label) {
         match self {
             Out::Text(_) => self.line(format_args!("\t.pushsection .data\n\t.p2align 3\n{label}:\n\t.word 1, 0\n\t.quad 0\n\t.popsection")),
-            Out::Code(code) => code.caches.push(label),
+            Out::Code(_) => unreachable!("a piece's jumps go through its table"),
         }
     }
 
@@ -592,16 +600,12 @@ impl Out {
             tests.sort_unstable();
             code.spread(mark, &tests);
         }
-        let find = Names::new(&code.labels[mark.labels..], code.caches[mark.caches..].iter().copied().enumerate().map(|(i, label)| (label, (mark.caches + i) as u32)));
+        let find = Names::new(&code.labels[mark.labels..]);
         let mut kept = mark.refs;
         for i in mark.refs..code.refs.len() {
             let (at, reach, label) = code.refs[i];
             match find.at(label) {
-                Some(n) if matches!(label, Label::Cache(..)) => {
-                    code.refs[kept] = (at, reach, Label::Kept(n));
-                    kept += 1;
-                }
-                Some(to) if reach == Reach::Word || !matches!(label, Label::Name { .. } | Label::Inner { .. }) => match led(code.words[at as usize], reach, to as i64 - at as i64) {
+                Some(to) if reach == Reach::Word || !matches!(label, Label::Inner { .. } | Label::Way { .. }) => match led(code.words[at as usize], reach, to as i64 - at as i64) {
                     Some(word) => code.words[at as usize] = word,
                     None => code.failed = code.failed.or(Some(M::B)),
                 },
@@ -656,9 +660,9 @@ struct Names {
 }
 
 impl Names {
-    fn new(labels: &[(Label, u32)], more: impl Iterator<Item = (Label, u32)>) -> Names {
+    fn new(labels: &[(Label, u32)]) -> Names {
         let mut names = Names { locals: Vec::new(), stubs: [u32::MAX; 5], others: Vec::with_capacity(labels.len()) };
-        for (label, at) in labels.iter().copied().chain(more) {
+        for (label, at) in labels.iter().copied() {
             match label {
                 Label::Local(_, n) => {
                     if names.locals.len() <= n as usize {
@@ -964,6 +968,12 @@ fn encode(mnemonic: M, ops: &[Op; 5]) -> Option<u32> {
             }
             kind | [2, 3, 1][mode as usize] << 23 | is(Ldp) << 22 | ((offset >> scale) as u32 & 0x7F) << 15 | b << 10 | base << 5 | a
         }
+        (Ldaxr | Ldaxrb | Ldaxrh, [R { n, x, .. }, Mem { base, offset: 0, mode: 0 }, ..]) => {
+            0x085F_FC00 | (if mnemonic == Ldaxr { 2 + x as u32 } else { is(Ldaxrh) }) << 30 | base << 5 | n
+        }
+        (Stlxr | Stlxrb | Stlxrh, [R { n: done, .. }, R { n, x, .. }, Mem { base, offset: 0, mode: 0 }, ..]) => {
+            0x0800_FC00 | (if mnemonic == Stlxr { 2 + x as u32 } else { is(Stlxrh) }) << 30 | done << 16 | base << 5 | n
+        }
         (Ldr | Str | Ldrb | Strb | Ldrh | Strh | Ldrsb | Ldrsh | Ldrsw, [data, address, ..]) => {
             let load = !matches!(mnemonic, Str | Strb | Strh) as u32;
             let (n, size, operation) = match (data, mnemonic) {
@@ -979,7 +989,7 @@ fn encode(mnemonic: M, ops: &[Op; 5]) -> Option<u32> {
             match address {
                 Mem { base, offset, mode: 0 } if offset >= 0 && offset & ((1 << size) - 1) == 0 && offset >> size < 4096 => operation | 0x0100_0000 | ((offset >> size) as u32) << 10 | base << 5 | n,
                 Mem { base, offset, mode } if (-256..256).contains(&offset) => operation | (offset as u32 & 0x1FF) << 12 | [0, 3, 1][mode as usize] << 10 | base << 5 | n,
-                Index { base, index, option } => operation | 0x0020_0800 | index << 16 | option << 13 | base << 5 | n,
+                Index { base, index, option } => operation | 0x0020_0800 | index << 16 | (option & 7) << 13 | (option >> 3) << 12 | base << 5 | n,
                 _ => return None,
             }
         }
@@ -990,13 +1000,6 @@ fn encode(mnemonic: M, ops: &[Op; 5]) -> Option<u32> {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    fn text_of(object: &[u8]) -> Vec<u32> {
-        let long = |at: usize| u64::from_le_bytes(object[at..at + 8].try_into().unwrap()) as usize;
-        let half = |at: usize| u16::from_le_bytes([object[at], object[at + 1]]) as usize;
-        let Some(at) = (0..half(0x3C)).map(|i| long(0x28) + i * half(0x3A)).find(|&at| long(at + 8) & 4 != 0 && long(at + 32) != 0) else { return Vec::new() };
-        object[long(at + 24)..][..long(at + 32)].chunks_exact(4).map(|word| u32::from_le_bytes(word.try_into().unwrap())).collect()
-    }
     use std::process::{Command, Stdio};
 
     struct Random(u64);
@@ -1104,6 +1107,11 @@ mod tests {
                 let size = r.below(3);
                 [float(r, size), float(r, size + 1), Nil, Nil, Nil]
             }
+            Ldaxr | Ldaxrb | Ldaxrh => [Op::R { n: r.below(31), x: x && mnemonic == Ldaxr, sp: false }, Op::Mem { base, offset: 0, mode: 0 }, Nil, Nil, Nil],
+            Stlxr | Stlxrb | Stlxrh => {
+                let done = (0..31).find(|&n| n != base).unwrap();
+                [Op::R { n: done, x: false, sp: false }, Op::R { n: 30, x: x && mnemonic == Stlxr, sp: false }, Op::Mem { base, offset: 0, mode: 0 }, Nil, Nil]
+            }
             Ldp | Stp => {
                 let (kind, scale) = (r.below(2), 2 + x as i64);
                 let first = r.below(31);
@@ -1128,7 +1136,7 @@ mod tests {
                     0 => Op::Mem { base, offset: (r.below(4096) as i64) << scale, mode: 0 },
                     1 => Op::Mem { base, offset: r.below(512) as i64 - 256, mode: 1 + r.below(2) },
                     2 => Op::Mem { base, offset: -(r.below(256) as i64), mode: 0 },
-                    _ => Op::Index { base, index: r.below(32), option: [2, 6][r.below(2) as usize] },
+                    _ => Op::Index { base, index: r.below(32), option: [2, 6][r.below(2) as usize] | if scale == 2 && !float { 8 * r.below(2) } else { 0 } },
                 };
                 [data, address, Nil, Nil, Nil]
             }
@@ -1153,7 +1161,7 @@ mod tests {
                 let base = general(base, true, true);
                 [format!("[{base}, #{offset}]"), format!("[{base}, #{offset}]!"), format!("[{base}], #{offset}")][mode as usize].clone()
             }
-            Op::Index { base, index, option } => format!("[{}, {}, {}]", general(base, true, true), general(index, false, false), EXTENSIONS[option as usize]),
+            Op::Index { base, index, option } => format!("[{}, {}, {}{}]", general(base, true, true), general(index, false, false), EXTENSIONS[option as usize & 7], if option & 8 != 0 { " #2" } else { "" }),
             Op::Shift { kind, amount } => format!("{} #{amount}", ["lsl", "lsr", "asr", "ror"][kind as usize]),
             Op::Extend { option, amount } => format!("{} #{amount}", EXTENSIONS[option as usize]),
             Op::When(condition) => condition.to_string(),
@@ -1198,7 +1206,7 @@ mod tests {
         };
         let complaints = assemble(&lines);
         assert!(complaints.is_empty(), "{}", complaints.lines().take(20).collect::<Vec<_>>().join("\n"));
-        let theirs = text_of(&std::fs::read(&object).unwrap());
+        let theirs = crate::codegen::bare::text_of(&std::fs::read(&object).unwrap());
         assert_eq!(theirs.len(), words.len());
         let wrong: Vec<_> = words.iter().zip(&theirs).filter(|((ours, _), theirs)| ours != *theirs).collect();
         assert!(wrong.is_empty(), "{} wrong, {:08X?}", wrong.len(), &wrong[..wrong.len().min(10)]);

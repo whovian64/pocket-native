@@ -2717,6 +2717,7 @@ name = "recomp3ds"
 version = "0.7.2"
 dependencies = [
  "aes",
+ "libc",
  "miniz_oxide 0.8.9",
  "recomp-abi",
  "recomp-emit",

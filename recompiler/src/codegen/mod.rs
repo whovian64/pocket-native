@@ -6,6 +6,7 @@
 //! out to the host, which picks up again from r15.
 
 pub mod a64;
+pub mod bare;
 mod arm;
 mod thumb;
 mod vfp;
@@ -356,7 +357,7 @@ pub fn generate_some(units: &[Unit], overrides: &[Override], a64: bool, keep: &m
                 let resumable = &resumed[&entry];
                 let assembled = translated.contains(&entry).then(|| {
                     let (mut text, c_name) = (Out::text(), name(&prefix, entry, false));
-                    let (taken, needs_c) = a64::write(&mut text, unit.program, entry, resumable, &resumable.labels, &names, Label::C { u, at: entry }, u);
+                    let (taken, needs_c) = a64::write(&mut text, unit.program, entry, resumable, &resumable.labels, a64::Callees::Named(&names), Label::C { u, at: entry }, u);
                     let mut text = text.into_text();
                     let taken: BTreeSet<u32> = taken.into_iter().collect();
                     // every block taken, the C would only hand on what isn't

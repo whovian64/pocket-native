@@ -39,6 +39,10 @@ pub enum Mode {
 }
 
 impl Mode {
+    pub fn named(self, address: u32) -> u32 {
+        address | (self == Mode::Thumb) as u32
+    }
+
     fn other(self) -> Mode {
         match self {
             Mode::Arm => Mode::Thumb,
@@ -74,6 +78,7 @@ pub struct Analysis {
     pub svc_sites: usize,
     /// paths abandoned because they ran into something that cannot be code.
     pub dead_ends: usize,
+    instructions: usize,
 }
 
 impl Analysis {
@@ -127,29 +132,11 @@ struct Discovery<'a> {
     /// goes on through when they read as its instructions: Thumb read out
     /// of ARM code by mistake loads them from the middle of it.
     thumb_literals: BTreeSet<u32>,
+    owners: Option<Owners>,
 }
 
 pub fn analyze(program: &Program) -> Analysis {
-    let mut discovery = Discovery {
-        text: &program.text,
-        slots: program.slots.as_ref(),
-        analysis: Analysis {
-            functions: BTreeMap::new(),
-            map: vec![Byte::Unknown; program.text.bytes.len()],
-            indirect_sites: 0,
-            jump_tables: 0,
-            svc_sites: 0,
-            dead_ends: 0,
-        },
-        queue: VecDeque::new(),
-        guesses: VecDeque::new(),
-        pushes: BTreeMap::new(),
-        thumb_literals: BTreeSet::new(),
-    };
-    // where relocations say the code holds data, it cannot be code
-    for &slot in program.slots.iter().flatten() {
-        discovery.mark(slot, 4, Byte::Literal);
-    }
+    let mut discovery = Discovery::new(program);
     for &(address, source) in &program.seeds {
         discovery.code_pointer(address, source);
     }
@@ -196,15 +183,237 @@ pub fn analyze(program: &Program) -> Analysis {
     // function's nearly all run always: a big one like that is left to the
     // interpreter.
     let text = discovery.text;
-    discovery.analysis.functions.retain(|_, function| {
-        let guessed = matches!(function.source, Source::Call | Source::Pointer | Source::Scan);
-        let always = function.instructions.iter().filter(|&&address| text.read32(address).is_some_and(|word| word >> 28 == 0xE)).count();
-        !(guessed && function.mode == Mode::Arm && function.instructions.len() >= 4000 && always * 10 < function.instructions.len() * 6)
-    });
+    discovery.analysis.functions.retain(|_, function| !misread(text, function));
     discovery.analysis
 }
 
-impl Discovery<'_> {
+pub(crate) fn decode(text: &Segment, address: u32, mode: Mode) -> Option<(Instruction, u32)> {
+    match mode {
+        Mode::Arm => Some((arm::decode(text.read32(address)?, address), 4)),
+        Mode::Thumb => {
+            let halfword = text.read16(address)?;
+            Some(thumb::decode(halfword, text.read16(address + 2), address))
+        }
+    }
+}
+
+fn misread(text: &Segment, function: &Function) -> bool {
+    let guessed = matches!(function.source, Source::Call | Source::Pointer | Source::Scan);
+    if !guessed || function.mode != Mode::Arm || function.instructions.len() < 4000 {
+        return false;
+    }
+    let always = function.instructions.iter().filter(|&&address| text.read32(address).is_some_and(|word| word >> 28 == 0xE)).count();
+    always * 10 < function.instructions.len() * 6
+}
+
+#[derive(Default)]
+pub struct Places {
+    base: u32,
+    bits: Vec<u64>,
+}
+
+impl Places {
+    pub fn new(text: &Segment) -> Places {
+        Places { base: text.base, bits: vec![0; text.bytes.len() / 64 + 1] }
+    }
+
+    fn at(&self, address: u32) -> (usize, u64) {
+        let place = address.wrapping_sub(self.base) as usize;
+        (place / 64, 1 << (place % 64))
+    }
+
+    pub fn has(&self, address: u32) -> bool {
+        let (word, bit) = self.at(address);
+        self.bits.get(word).is_some_and(|bits| bits & bit != 0)
+    }
+
+    pub fn put(&mut self, address: u32) {
+        let (word, bit) = self.at(address);
+        if let Some(bits) = self.bits.get_mut(word) {
+            *bits |= bit;
+        }
+    }
+}
+
+struct Owners {
+    arm: Vec<u32>,
+    thumb: Vec<u32>,
+    labels: Places,
+    called: Places,
+}
+
+impl Owners {
+    fn of(&mut self, text: &Segment, address: u32, mode: Mode) -> &mut u32 {
+        let offset = (address - text.base) as usize;
+        match mode {
+            Mode::Arm => &mut self.arm[offset / 4],
+            Mode::Thumb => {
+                if self.thumb.is_empty() {
+                    self.thumb = vec![0; text.bytes.len() / 2 + 1];
+                }
+                &mut self.thumb[offset / 2]
+            }
+        }
+    }
+}
+
+pub struct Finder<'a> {
+    discovery: Discovery<'a>,
+    seeds: std::slice::Iter<'a, (u32, Source)>,
+    done: bool,
+}
+
+impl<'a> Finder<'a> {
+    pub fn new(program: &'a Program) -> Finder<'a> {
+        let text = &program.text;
+        let mut discovery = Discovery::new(program);
+        discovery.owners = Some(Owners { arm: vec![0; text.bytes.len() / 4 + 1], thumb: Vec::new(), labels: Places::new(text), called: Places::new(text) });
+        Finder { discovery, seeds: program.seeds.iter(), done: false }
+    }
+
+    pub fn at(&mut self, address: u32) -> Option<u32> {
+        let text = self.discovery.text;
+        let (address, mode) = if address & 1 == 0 { (address & !3, Mode::Arm) } else { (address & !1, Mode::Thumb) };
+        if !text.contains(address) {
+            return None;
+        }
+        let before = if mode == Mode::Arm { self.start_before(address) } else { address };
+        for start in [Some(before), Some(address), None] {
+            let owner = *self.discovery.owners.as_mut()?.of(text, address, mode);
+            if owner != 0 {
+                return Some(owner);
+            }
+            self.discovery.run_one(start?, mode, Source::Hint);
+        }
+        None
+    }
+
+    fn start_before(&self, address: u32) -> u32 {
+        let text = self.discovery.text;
+        let decoded = |at: u32| arm::decode(text.read32(at).unwrap_or(0), at);
+        let ends = |at: u32| {
+            let instruction = decoded(at);
+            instruction.condition == arm::ALWAYS && matches!(instruction.flow, Flow::Branch { link: false, .. } | Flow::BranchRegister { link: false, .. } | Flow::Return | Flow::IndirectJump | Flow::LoadPcLiteral { .. } | Flow::Undefined)
+        };
+        let mut start = address;
+        while start > text.base && address - start < 0x1000 && !ends(start - 4) {
+            start -= 4;
+        }
+        while start < address && decoded(start).condition != arm::ALWAYS {
+            start += 4;
+        }
+        start
+    }
+
+    pub fn look(&mut self, instructions: usize) -> bool {
+        let found = |discovery: &Discovery| discovery.analysis.instructions;
+        let until = found(&self.discovery) + instructions;
+        while !self.done && found(&self.discovery) < until {
+            if let Some((entry, mode, source)) = self.discovery.queue.pop_front() {
+                self.discovery.run_one(entry, mode, source);
+            } else if let Some(&(address, source)) = self.seeds.next() {
+                self.discovery.code_pointer(address, source);
+            } else if let Some((entry, mode, source)) = self.discovery.guesses.pop_front() {
+                self.discovery.run_one(entry, mode, source);
+            } else {
+                let starts = self.discovery.gap_starts();
+                self.done = starts.is_empty();
+                self.discovery.queue.extend(starts.into_iter().map(|(address, mode)| (address, mode, Source::Scan)));
+            }
+        }
+        !self.done
+    }
+
+    pub fn take(&mut self) -> BTreeMap<u32, Function> {
+        std::mem::take(&mut self.discovery.analysis.functions)
+    }
+
+    pub fn is_label(&self, address: u32) -> bool {
+        self.discovery.owners.as_ref().is_some_and(|owners| owners.labels.has(address))
+    }
+
+    pub fn is_called(&self, address: u32) -> bool {
+        self.discovery.owners.as_ref().is_some_and(|owners| owners.called.has(address))
+    }
+}
+
+impl<'a> Discovery<'a> {
+    fn new(program: &'a Program) -> Discovery<'a> {
+        let mut discovery = Discovery {
+            text: &program.text,
+            slots: program.slots.as_ref(),
+            analysis: Analysis {
+                functions: BTreeMap::new(),
+                map: vec![Byte::Unknown; program.text.bytes.len()],
+                indirect_sites: 0,
+                jump_tables: 0,
+                svc_sites: 0,
+                dead_ends: 0,
+                instructions: 0,
+            },
+            queue: VecDeque::new(),
+            guesses: VecDeque::new(),
+            pushes: BTreeMap::new(),
+            thumb_literals: BTreeSet::new(),
+            owners: None,
+        };
+        // where relocations say the code holds data, it cannot be code
+        for &slot in program.slots.iter().flatten() {
+            discovery.mark(slot, 4, Byte::Literal);
+        }
+        discovery
+    }
+
+    fn run_one(&mut self, entry: u32, mode: Mode, source: Source) {
+        let text = self.text;
+        let Some(owners) = &mut self.owners else { return };
+        let name = mode.named(entry);
+        owners.labels.put(name);
+        if source != Source::Hint && source != Source::Scan {
+            owners.called.put(name);
+        }
+        if *owners.of(text, entry, mode) != 0 {
+            return;
+        }
+        let (instructions, labels) = self.function_at(entry, mode);
+        let function = Function { source, mode, instructions, labels };
+        if function.instructions.is_empty() {
+            return;
+        }
+        self.analysis.instructions += function.instructions.len();
+        if misread(text, &function) {
+            for &address in &function.instructions {
+                if let Some(owners) = &mut self.owners {
+                    *owners.of(text, address, mode) = 0;
+                }
+            }
+            return;
+        }
+        self.analysis.functions.insert(name, function);
+    }
+
+    fn goes_on(&mut self, address: u32, entry: u32, mode: Mode, seen: &mut BTreeSet<u32>) -> bool {
+        let text = self.text;
+        let Some(owners) = &mut self.owners else { return seen.insert(address) };
+        let owner = owners.of(text, address, mode);
+        let name = mode.named(entry);
+        if *owner == 0 {
+            *owner = name;
+            return true;
+        }
+        if *owner != name {
+            owners.labels.put(mode.named(address));
+        }
+        false
+    }
+
+    fn let_go(&mut self, address: u32, mode: Mode) {
+        let text = self.text;
+        if let Some(owners) = &mut self.owners {
+            *owners.of(text, address, mode) = 0;
+        }
+    }
+
     fn run(&mut self) {
         while let Some((entry, mode, source)) = self.queue.pop_front().or_else(|| self.guesses.pop_front()) {
             if !self.analysis.functions.contains_key(&entry) {
@@ -226,7 +435,7 @@ impl Discovery<'_> {
     fn function_at(&mut self, entry: u32, mode: Mode) -> (Vec<u32>, BTreeSet<u32>) {
         let (instructions, mut labels) = self.explore(entry, mode);
         if let Some(&push) = self.pushes.get(&entry).filter(|push| instructions.binary_search(push).is_ok()) {
-            labels.insert(push);
+            self.label(push, mode, &mut labels);
         }
         (instructions, labels)
     }
@@ -248,6 +457,13 @@ impl Discovery<'_> {
         self.analysis.map[(address - self.text.base) as usize]
     }
 
+    fn is_known(&self, address: u32, mode: Mode) -> bool {
+        match &self.owners {
+            Some(owners) => owners.labels.has(mode.named(address)),
+            None => self.analysis.functions.contains_key(&address),
+        }
+    }
+
     /// likely ARM functions in the text nothing reached: the first word of each
     /// gap when it is an unconditional instruction, and every push of
     /// registers. Thumb only where a gap right after Thumb code pushes lr, or
@@ -256,8 +472,10 @@ impl Discovery<'_> {
     fn gap_starts(&mut self) -> Vec<(u32, Mode)> {
         let mut starts = Vec::new();
         let mut thumb_starts = BTreeSet::new();
-        let thumb: std::collections::HashSet<u32> =
-            self.analysis.functions.values().filter(|f| f.mode == Mode::Thumb).flat_map(|f| f.instructions.iter().copied()).collect();
+        let thumb: std::collections::HashSet<u32> = match &self.owners {
+            Some(owners) => owners.thumb.iter().enumerate().filter(|(_, &owner)| owner != 0).map(|(i, _)| self.text.base + 2 * i as u32).collect(),
+            None => self.analysis.functions.values().filter(|f| f.mode == Mode::Thumb).flat_map(|f| f.instructions.iter().copied()).collect(),
+        };
         for offset in (2..self.analysis.map.len()).step_by(2) {
             let address = self.text.base + offset as u32;
             if self.analysis.map[offset] == Byte::Unknown
@@ -267,7 +485,7 @@ impl Discovery<'_> {
                     let returned = thumb.contains(&(address - 2)) && self.text.read16(address - 2).is_some_and(|last| last & 0xFF00 == 0xBD00 || last == 0x4770);
                     halfword & 0xFF00 == 0xB500 || returned && halfword != 0 && halfword != 0x46C0
                 })
-                && !self.analysis.functions.contains_key(&address)
+                && !self.is_known(address, Mode::Thumb)
             {
                 thumb_starts.insert(address);
             }
@@ -277,7 +495,7 @@ impl Discovery<'_> {
         while let Some(word) = self.text.read32(address) {
             let offset = (address - self.text.base) as usize;
             let unknown = self.analysis.map[offset..offset + 4].iter().all(|&byte| byte == Byte::Unknown);
-            if unknown && !self.analysis.functions.contains_key(&address) {
+            if unknown && !self.is_known(address, Mode::Arm) {
                 let instruction = arm::decode(word, address);
                 let push = word & 0xFFFF_0000 == 0xE92D_0000 && word & 0xFFFF != 0 || word & 0xFFFF_0FFF == 0xE52D_0004;
                 let starts_gap = !in_gap && instruction.condition == arm::ALWAYS && instruction.flow != Flow::Undefined;
@@ -353,18 +571,11 @@ impl Discovery<'_> {
     }
 
     fn call(&mut self, target: u32, mode: Mode) {
+        if let Some(owners) = &mut self.owners {
+            owners.called.put(mode.named(target));
+        }
         if self.text.contains(target) && !self.analysis.functions.contains_key(&target) {
             self.queue.push_back((target, mode, Source::Call));
-        }
-    }
-
-    fn decode(&self, address: u32, mode: Mode) -> Option<(Instruction, u32)> {
-        match mode {
-            Mode::Arm => Some((arm::decode(self.text.read32(address)?, address), 4)),
-            Mode::Thumb => {
-                let halfword = self.text.read16(address)?;
-                Some(thumb::decode(halfword, self.text.read16(address + 2), address))
-            }
         }
     }
 
@@ -373,24 +584,26 @@ impl Discovery<'_> {
     fn explore(&mut self, entry: u32, mode: Mode) -> (Vec<u32>, BTreeSet<u32>) {
         let mut blocks = vec![entry];
         let mut seen = BTreeSet::new();
-        let mut code = BTreeSet::new();
+        let mut code = Vec::new();
         let mut labels = BTreeSet::new();
 
         while let Some(start) = blocks.pop() {
-            labels.insert(start);
+            self.label(start, mode, &mut labels);
             let mut address = start;
-            while self.text.contains(address) && seen.insert(address) {
+            while self.text.contains(address) && self.goes_on(address, entry, mode, &mut seen) {
                 if self.byte(address) == Byte::Literal && !(mode == Mode::Arm && self.thumb_literal_instruction(address)) {
                     // ran into a literal pool, the path is wrong or it ended
+                    self.let_go(address, mode);
                     break;
                 }
-                let Some((instruction, size)) = self.decode(address, mode) else { break };
+                let Some((instruction, size)) = decode(self.text, address, mode) else { break };
                 if instruction.flow == Flow::Undefined {
                     self.analysis.dead_ends += 1;
+                    self.let_go(address, mode);
                     break;
                 }
                 self.mark(address, size, Byte::Code);
-                code.insert(address);
+                code.push(address);
                 let conditional = instruction.is_conditional();
 
                 let returns = matches!(
@@ -402,7 +615,7 @@ impl Discovery<'_> {
                 );
                 if returns {
                     // execution comes back after a call or an svc
-                    labels.insert(address + size);
+                    self.label(address + size, mode, &mut labels);
                 }
                 match instruction.flow {
                     Flow::Branch { target, link: true } => self.call(target, mode),
@@ -482,8 +695,18 @@ impl Discovery<'_> {
                 address += size;
             }
         }
-        labels.retain(|label| code.contains(label));
-        (code.into_iter().collect(), labels)
+        code.sort_unstable();
+        labels.retain(|label| code.binary_search(label).is_ok());
+        (code, labels)
+    }
+
+    fn label(&mut self, address: u32, mode: Mode, labels: &mut BTreeSet<u32>) {
+        match &mut self.owners {
+            Some(owners) => owners.labels.put(mode.named(address)),
+            None => {
+                labels.insert(address);
+            }
+        }
     }
 
     /// the address a register was given pc relative in the few ARM
@@ -557,6 +780,25 @@ impl Discovery<'_> {
                     entry += 4;
                 }
                 _ => break,
+            }
+        }
+        if entry == address + 4 && self.owners.is_some() {
+            self.unrolled(address, blocks);
+        }
+    }
+
+    fn unrolled(&mut self, address: u32, blocks: &mut Vec<u32>) {
+        const LONGEST: u32 = 100;
+        let rm = self.text.read32(address).unwrap_or(0) & 0xF;
+        let threefold = 0x0080_0080 | rm << 16 | rm << 12 | rm;
+        let thirds = (1..=4).any(|back| self.text.read32(address - 4 * back).is_some_and(|word| word & 0x0FEF_FFFF == threefold));
+        blocks.push(address + 4);
+        for step in (0..LONGEST).step_by(if thirds { 3 } else { 1 }) {
+            let entry = address + 8 + 4 * step;
+            let plain = |at: u32| self.text.read32(at).is_some_and(|word| arm::decode(word, at).flow == Flow::Other);
+            blocks.push(entry);
+            if !(0..if thirds { 3 } else { 1 }).all(|word| plain(entry + 4 * word)) {
+                break;
             }
         }
     }
@@ -798,6 +1040,34 @@ mod tests {
         ]);
         assert!(analysis.functions[&BASE].labels.contains(&(BASE + 8)));
         assert_eq!(analysis.count(Byte::Code), 3 * 4);
+    }
+
+    #[test]
+    fn a_finder_has_each_instruction_once() {
+        let words = [
+            0xEB00_0002,
+            0xEB00_0003,
+            0xE12F_FF1E,
+            0x0000_0000,
+            0xE3A0_0001,
+            0xEA00_0001,
+            0xE3A0_0002,
+            0xE280_0001,
+            0xE280_0002,
+            0xE12F_FF1E,
+        ];
+        let program = program(&words);
+        for hot in [None, Some(BASE + 0x1C), Some(BASE + 0x24)] {
+            let mut finder = Finder::new(&program);
+            let home = hot.map(|hot| finder.at(hot).unwrap());
+            while finder.look(1) {}
+            let functions = finder.take();
+            let mut all: Vec<u32> = functions.values().flat_map(|function| function.instructions.clone()).collect();
+            all.sort_unstable();
+            assert_eq!(all, [0, 4, 8, 0x10, 0x14, 0x18, 0x1C, 0x20, 0x24].map(|offset| BASE + offset));
+            assert!(finder.is_label(BASE + 0x20) && !finder.is_called(BASE + 0x20) && finder.is_called(BASE + 0x18) && !finder.is_label(BASE + 0x24));
+            assert!(home.is_none_or(|home| functions[&home].instructions.contains(&hot.unwrap())));
+        }
     }
 
     #[test]
