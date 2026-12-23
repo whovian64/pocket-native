@@ -26,8 +26,8 @@ pub(super) fn add(title: &Title, found: &[Shbin], dir: &Path, lists: &[&Path], l
     joined_programs(found, dir, lists, &mut raw)?;
     let mut listed = HashSet::new();
     let mut ours: Option<HashSet<String>> = None;
-    // whether the title draws what its models have, as far as a run tells
-    let mut models = true;
+    // whether a run drew anything guessed by the title's models
+    let mut guessed = true;
     for (k, path) in lists.iter().enumerate() {
         let Some(text) = std::fs::read_to_string(path).ok().filter(|text| text.lines().next() == Some(TITLE_HEADER)) else { continue };
         // a line with no vertex program is the title's own alone
@@ -35,7 +35,8 @@ pub(super) fn add(title: &Title, found: &[Shbin], dir: &Path, lists: &[&Path], l
         let shared: Vec<(String, &str)> = text.lines().skip(1).filter_map(|line| line.split_once(' ')).filter_map(|(vertex, setup)| Some((numbered(vertex, own, &files, &raw)?, setup))).collect();
         if own {
             let played: Vec<String> = shared.iter().map(|(at, setup)| format!("{at} {setup}")).collect();
-            models = models_drawn(played.iter().map(String::as_str), lines.keys().map(String::as_str));
+            let models;
+            (guessed, models) = models_drawn(played.iter().map(String::as_str), lines.keys().map(String::as_str));
             if !models {
                 println!("the models' shaders left out, a run drew next to nothing with them");
                 lines.clear();
@@ -46,8 +47,8 @@ pub(super) fn add(title: &Title, found: &[Shbin], dir: &Path, lists: &[&Path], l
         let alike = own || shares_materials(ours.get_or_insert_with(|| lines.keys().filter_map(|line| line.split_once(' ')).map(|(_, setup)| material(setup)).collect()), shared.iter().map(|(_, setup)| *setup));
         let mut known = 0;
         for (at, setup) in shared {
-            // a guess by its files is as far off for it as its models were
-            if !models && !alike && !ours.as_ref().is_some_and(|ours| ours.contains(&material(setup))) {
+            // of 2,800 for such games not one was ever drawn
+            if !guessed && !alike && !ours.as_ref().is_some_and(|ours| ours.contains(&material(setup))) {
                 continue;
             }
             if let Some(line) = Some(format!("{at} {setup}")).filter(|line| listed.insert(line.clone())) {
@@ -71,10 +72,11 @@ pub(super) fn material(setup: &str) -> String {
     stages.iter().map(|&(_, field)| field).collect::<Vec<_>>().join(" ")
 }
 
-/// whether a title draws its models as their files have it, as far as what a
-/// run played tells: its code may have their materials with other vertex
-/// programs.
-pub(super) fn models_drawn<'a>(played: impl Iterator<Item = &'a str>, models: impl Iterator<Item = &'a str>) -> bool {
+/// whether what a run played was among what the models give, one in twenty at
+/// least, and whether the title draws its models as their files have it, its
+/// code may have their materials with other vertex programs. a run too short
+/// to tell says yes to both.
+pub(super) fn models_drawn<'a>(played: impl Iterator<Item = &'a str>, models: impl Iterator<Item = &'a str>) -> (bool, bool) {
     let drawn = |line: &'a str| {
         let (vertex, setup) = line.split_once(' ').filter(|&(vertex, _)| vertex != "0")?;
         Some((vertex.split(':').take(2).collect::<Vec<_>>(), material(setup)))
@@ -82,7 +84,8 @@ pub(super) fn models_drawn<'a>(played: impl Iterator<Item = &'a str>, models: im
     let [played, models]: [HashSet<_>; 2] = [played.filter_map(drawn).collect(), models.filter_map(drawn).collect()];
     let materials: HashSet<&String> = models.iter().map(|(_, material)| material).collect();
     let seen = played.iter().filter(|(_, material)| materials.contains(material)).count();
-    seen < 20 || played.intersection(&models).count() * 20 >= seen
+    let known = played.intersection(&models).count() * 20;
+    (played.len() < 20 || known >= played.len(), seen < 20 || known >= seen)
 }
 
 /// whether at least a quarter of another list's materials are among ours,

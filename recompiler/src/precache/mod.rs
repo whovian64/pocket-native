@@ -197,13 +197,14 @@ mod tests {
         let line = |n: usize, entry: &str| format!("3:{entry} 2001 c0={n:x} c8=1");
         let played: Vec<String> = (0..40).map(|n| line(n, "1c:s5")).collect();
         let drawn = |entry: &str| lists::models_drawn(played.iter().map(String::as_str), (0..40).map(|n| line(n, entry)).collect::<Vec<_>>().iter().map(String::as_str));
-        assert!(drawn("1c"));
+        assert_eq!(drawn("1c"), (true, true));
         // the same materials with another vertex program
-        assert!(!drawn("1d"));
-        assert!(lists::models_drawn(["3:1c 1 c0=1"].into_iter(), ["3:1d 1 c0=1"].into_iter()));
-        // a run that never got to them says nothing of the models
-        assert!(lists::models_drawn(played.iter().map(String::as_str), ["3:1d 1 c0=ff c8=1"].into_iter()));
-        assert!(lists::models_drawn(played.iter().map(String::as_str), std::iter::empty()));
+        assert_eq!(drawn("1d"), (false, false));
+        assert_eq!(lists::models_drawn(["3:1c 1 c0=1"].into_iter(), ["3:1d 1 c0=1"].into_iter()), (true, true));
+        // a run that never got to them says nothing of the models, but that
+        // they don't tell what it draws
+        assert_eq!(lists::models_drawn(played.iter().map(String::as_str), ["3:1d 1 c0=ff c8=1"].into_iter()), (false, true));
+        assert_eq!(lists::models_drawn(played.iter().map(String::as_str), std::iter::empty()), (false, true));
     }
 
     #[test]
