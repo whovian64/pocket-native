@@ -3,7 +3,9 @@
 # in the handhelds' build image (its old C library runs on most systems) and
 # Windows cross built with MinGW, each carrying the kit with the programs to
 # build games without a container, and those programs again as the assets
-# update.sh and update.ps1 fetch
+# update.sh and update.ps1 fetch. LLVM_PACK names llvm-18.1.8-linux.tar.zst,
+# which kit/build-llvm.sh linux makes, for games to be updated on a handheld,
+# without it Manage Games is left out
 set -euo pipefail
 out="$(realpath -m "${1:?usage: kit/build-release.sh <out dir>}")"
 repo="$(cd "$(dirname "$0")/.." && pwd)"
@@ -36,8 +38,18 @@ bash "$repo/kit/build-panvk.sh" "$work/panvk" >/dev/null
 mkdir -p "$work/bin/linux/aarch64/drivers" && cp -r "$work/panvk/out/panvk" "$work/bin/linux/aarch64/drivers/"
 cat "$work/panvk/out/panvk/LICENSES.txt" >> "$work/bin/linux/aarch64/THIRD_PARTY_LICENSES.txt"
 rm "$work/bin/linux/aarch64/drivers/panvk/LICENSES.txt"
+# what Manage Games updates games with
+if [ -n "${LLVM_PACK:-}" ]; then
+    tools="$work/bin/linux/aarch64/tools"
+    mkdir -p "$work/llvm" "$tools" && tar --zstd -xf "$LLVM_PACK" -C "$work/llvm"
+    run "$linux" sh -c 'cd /src && cargo build -q --release --locked --target aarch64-unknown-linux-gnu -p recomp3ds --bin 3dsrecomp &&
+        aarch64-linux-gnu-strip -o /work/bin/linux/aarch64/tools/3dsrecomp $CARGO_TARGET_DIR/aarch64-unknown-linux-gnu/release/3dsrecomp &&
+        python3 tools/third_party.py /work/bin/linux/aarch64/tools/LICENSES.txt recomp3ds aarch64-unknown-linux-gnu >/dev/null'
+    cp "$work/llvm/bin/llvm" "$tools/" && cp -r "$work/llvm/include" "$tools/"
+    cat "$work/llvm/"LICENSE-*.txt >> "$tools/LICENSES.txt"
+fi
 # engine/run checks the engine against it after a crash
-(cd "$work/bin/linux/aarch64" && sha256sum pocket-native drivers/*/*.so > pocket-native.sha256)
+(cd "$work/bin/linux/aarch64" && sha256sum pocket-native drivers/*/*.so $(ls tools/3dsrecomp tools/llvm 2>/dev/null) > pocket-native.sha256)
 cp -r "$work/bin/linux/aarch64/"* "$work/bin/windows/aarch64/"
 tar -czf "$out/pocket-native-bin-$version-linux.tar.gz" -C "$work/bin/linux" .
 rm -f "$out/pocket-native-bin-$version-windows.zip" && (cd "$work/bin/windows" && zip -qr "$out/pocket-native-bin-$version-windows.zip" .)
@@ -48,11 +60,21 @@ rm -rf "$work/handheld" && mkdir -p "$h"
 cp "$work/bin/linux/aarch64/pocket-native" "$work/bin/linux/aarch64/pocket-native.sha256" "$work/bin/linux/aarch64/THIRD_PARTY_LICENSES.txt" "$repo/LICENSE" "$repo/CREDITS.md" "$repo/assets/fonts/OFL.txt" "$h/"
 cp -r "$repo/titles" "$h/titles"
 cp -r "$work/bin/linux/aarch64/drivers" "$h/drivers"
+[ ! -d "$work/bin/linux/aarch64/tools" ] || cp -r "$work/bin/linux/aarch64/tools" "$h/tools"
 echo "$version" > "$h/VERSION"
 echo "Pocket Native $version (github.com/whovian64/pocket-native, MIT, its multiplayer code GPL-3.0-or-later, see LICENSE), commit $(git -C "$repo" rev-parse HEAD)" > "$h/SOURCE.txt"
 for script in run migrate power 3ds; do cp "$repo/scripts/device/$script.sh" "$h/$script"; done
 chmod 755 "$h/pocket-native" "$h/run" "$h/migrate" "$h/power" "$h/3ds"
-rm -f "$out/pocket-native-handheld-$version-aarch64.zip" && (cd "$work/handheld" && find engine | LC_ALL=C sort | zip -q -X -@ "$out/pocket-native-handheld-$version-aarch64.zip")
+# its launcher as the kit writes it, for a card that gets this alone
+if [ -d "$h/tools" ]; then
+    cat > "$work/handheld/Manage Games.sh" <<'END'
+#!/bin/bash
+d="$(dirname "$0")"; [ -f "$d/engine/run" ] || d="$d/Pocket Native"
+exec bash "$d/engine/run" manage
+END
+    chmod 755 "$work/handheld/Manage Games.sh"
+fi
+rm -f "$out/pocket-native-handheld-$version-aarch64.zip" && (cd "$work/handheld" && find * | LC_ALL=C sort | zip -q -X -@ "$out/pocket-native-handheld-$version-aarch64.zip")
 
 # for launchers from before 0.7.2 on a card filled over USB
 install -m 755 "$repo/scripts/device/fix.sh" "$out/Fix-Pocket-Native.sh"

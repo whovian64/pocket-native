@@ -1,7 +1,7 @@
 #!/bin/bash
-# kit/build-llvm.sh <out dir> [android] [wasi]: the C compiler for building
-# games where neither zig nor a container runs, on a phone and in a web
-# page. LLVM 18.1.8's clang and lld, the LLVM zig 0.13 has, AArch64 their
+# kit/build-llvm.sh <out dir> [android] [wasi] [linux]: the C compiler for building
+# games where neither zig nor a container runs, on a phone, in a web page
+# and, for updates, on a handheld. LLVM 18.1.8's clang and lld, the LLVM zig 0.13 has, AArch64 their
 # only target, as one program, llvm, that is clang, ld.lld or llvm-objcopy
 # by the name it runs under. Android's runs through the system's loader,
 # which runs a program an app downloaded when the app itself can't; the
@@ -67,10 +67,11 @@ pack() {
         cp "$out/build-host/lib/clang/18/include/"$header "$dir/include/"
     done
     for part in llvm clang lld; do cp "$src/$part/LICENSE.TXT" "$dir/LICENSE-$part.txt"; done
+    [ "$1" != linux ] || cp "$src/LICENSE-musl.txt" "$dir/"
     # the app's in zstd, a third smaller than a zip, the page's a zip
     local packed="$out/llvm-$version-$1.zip"
     rm -f "$packed"
-    if [ "$1" = android ]; then
+    if [ "$1" != wasi ] && [ "$1" != wasi-fast ]; then
         packed="$out/llvm-$version-$1.tar.zst"
         rm -f "$packed"
         tar -C "$dir" --sort=name --owner=0 --group=0 --numeric-owner --mode=a+rX,u+w,go-w --mtime=@0 --format=ustar -cf - . | zstd -q --ultra -22 --long=27 -o "$packed"
@@ -137,6 +138,38 @@ END
             -DLLVM_HOST_TRIPLE=wasm32-wasip1 -DLLVM_ENABLE_THREADS=OFF -DLLVM_ENABLE_PIC=OFF -DLLVM_BUILD_STATIC=ON >/dev/null
         ninja -C "$out/build-$target" -j "$jobs" llvm-driver
         pack "$target" "$(ls "$out/build-$target/bin/llvm.wasm" "$out/build-$target/bin/llvm" 2>/dev/null | head -1)" llvm.wasm
+        ;;
+    linux)
+        # one static program for any ARMv8 handheld, zig's musl and libc++ in
+        # it. small before fast, as an update compiles little and all of it is
+        # downloaded: no unwind tables, no objcopy, and of lld ELF's alone.
+        # linked by lld itself, zig's can't fold the functions that are the same
+        zig="${ZIG_DIR:?zig 0.13.0, as kit/build-panvk.sh takes it}/zig"
+        for tool in "cc:cc -target aarch64-linux-musl" "c++:c++ -target aarch64-linux-musl" "ar:ar" "ranlib:ranlib"; do
+            printf '#!/bin/bash\nexec "%s" %s "$@"\n' "$zig" "${tool#*:}" > "$out/zig-${tool%%:*}" && chmod +x "$out/zig-${tool%%:*}"
+        done
+        cat > "$out/linux.cmake" <<END
+set(CMAKE_SYSTEM_NAME Linux)
+set(CMAKE_SYSTEM_PROCESSOR aarch64)
+set(CMAKE_C_COMPILER $out/zig-cc)
+set(CMAKE_CXX_COMPILER $out/zig-c++)
+set(CMAKE_AR $out/zig-ar CACHE FILEPATH "")
+set(CMAKE_RANLIB $out/zig-ranlib CACHE FILEPATH "")
+set(CMAKE_FIND_ROOT_PATH_MODE_PROGRAM NEVER)
+set(CMAKE_FIND_ROOT_PATH_MODE_LIBRARY ONLY)
+set(CMAKE_FIND_ROOT_PATH_MODE_INCLUDE ONLY)
+set(CMAKE_EXE_LINKER_FLAGS "-static" CACHE STRING "")
+END
+        flags="-Xclang -tune-cpu -Xclang cortex-a55 -fno-unwind-tables -fno-asynchronous-unwind-tables -DLLD_ELF_ALONE"
+        cmake -B "$out/build-linux" "${common[@]}" "${cross[@]}" -DCMAKE_TOOLCHAIN_FILE="$out/linux.cmake" -DCMAKE_BUILD_TYPE=MinSizeRel \
+            -DLLVM_HOST_TRIPLE=aarch64-linux-musl -DLLVM_ENABLE_PIC=OFF -DLLVM_ENABLE_PLUGINS=OFF -DCLANG_PLUGIN_SUPPORT=OFF \
+            -DLLVM_TOOL_LLVM_OBJCOPY_BUILD=OFF -DLLVM_PARALLEL_LINK_JOBS=1 -DCMAKE_C_FLAGS="$flags" -DCMAKE_CXX_FLAGS="$flags" >/dev/null
+        ninja -C "$out/build-linux" -j "$jobs" llvm-driver
+        link=$(cd "$out/build-linux" && rm bin/llvm && ninja -v llvm-driver | grep -o "$out/zig-c++ .* -o bin/llvm .*" | sed 's/ && :$//')
+        link=$(cd "$out/build-linux" && rm bin/llvm && bash -c "$link --verbose-link" 2>&1 | grep -m1 '^ld.lld ')
+        (cd "$out/build-linux" && bash -c "${LLD:-ld.lld-18} ${link#ld.lld } --icf=all -s -o llvm.stripped")
+        cp "${zig%/zig}/lib/libc/musl/COPYRIGHT" "$src/LICENSE-musl.txt"
+        pack linux "$out/build-linux/llvm.stripped" llvm
         ;;
     *) echo "no such build: $target"; exit 2 ;;
     esac

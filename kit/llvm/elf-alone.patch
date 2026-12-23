@@ -1,0 +1,21 @@
+--- a/lld/include/lld/Common/Driver.h
++++ b/lld/include/lld/Common/Driver.h
+@@ -58,6 +58,11 @@
+ 
+ // An array which declares that all LLD drivers are linked in your executable.
+ // Must be used along with LLD_HAS_DRIVERS. See examples in LLD unittests.
++#ifdef LLD_ELF_ALONE
++// a handheld links for itself, the other systems' linkers are left out
++#define LLD_ALL_DRIVERS                                                        \
++  { {lld::Gnu, &lld::elf::link} }
++#else
+ #define LLD_ALL_DRIVERS                                                        \
+   {                                                                            \
+     {lld::WinLink, &lld::coff::link}, {lld::Gnu, &lld::elf::link},             \
+@@ -65,5 +70,6 @@
+       lld::Wasm, &lld::wasm::link                                              \
+     }                                                                          \
+   }
++#endif
+ 
+ #endif
