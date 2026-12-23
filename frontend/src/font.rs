@@ -120,6 +120,12 @@ impl<'a> Canvas<'a> {
         self.font.faces[face].width(text)
     }
 
+    /// whether the font has most of the text: a name only in Japanese has
+    /// nothing to see.
+    pub fn draws(&self, text: &str) -> bool {
+        text.chars().filter(|char| self.font.faces[0].glyphs.contains_key(char)).count() * 2 > text.chars().count()
+    }
+
     pub fn ascent(&self, face: usize) -> f32 {
         self.font.faces[face].ascent
     }

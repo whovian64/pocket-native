@@ -55,6 +55,9 @@ pub struct Generated {
     /// how many functions are in the files, and the share of the whole
     /// compile they and the files take.
     pub changed: (usize, f64),
+    /// the most branches in one of them the C compiler gets, whose memory
+    /// goes by their square.
+    pub branches: usize,
 }
 
 /// writes the title at rom as C in the dir pick chooses, the overrides with
@@ -140,7 +143,7 @@ pub fn generate_since(
     let (header, assembly) = (parts::Header::new(&format!("{flags};\n{}", abi::HEADER)), parts::hash(format!("{flags}{}", codegen::a64::around()).as_bytes()));
     let mut made = Parts::default();
     // assembling takes a twentieth of the time a byte that compiling does
-    let (mut functions, mut cost, mut whole_cost) = (0, 0, 0);
+    let (mut functions, mut cost, mut whole_cost, mut branches) = (0, 0, 0, 0);
     let mut keep = |name: &str, text: &str| {
         let assembled = codegen::a64::named(name);
         let hash = if assembled { parts::hash(text.as_bytes()) ^ assembly } else { header.hash(text) };
@@ -151,6 +154,9 @@ pub fn generate_since(
         if changed {
             functions += 1;
             cost += took;
+            if !assembled {
+                branches = branches.max(text.matches("goto ").count());
+            }
         }
         changed
     };
@@ -218,7 +224,7 @@ pub fn generate_since(
         }
     }
     made.write_made(&dir)?;
-    Ok(Generated { title, dir, sources, parts: made, changed: (functions, cost as f64 / whole_cost.max(1) as f64) })
+    Ok(Generated { title, dir, sources, parts: made, changed: (functions, cost as f64 / whole_cost.max(1) as f64), branches })
 }
 
 /// puts the game's code mods and code cheats on into the title's code,

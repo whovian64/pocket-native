@@ -146,6 +146,15 @@ fn main() {
                 }
             }
         }
+        // what update runs for its last step
+        ["update-shaders", root, id] => {
+            let folders = recomp3ds::abi::folders::Folders::new(Path::new(root));
+            let titles = options.titles.clone().unwrap_or_else(|| folders.engine().join("titles"));
+            if let Err(error) = recomp3ds::update::shaders(&folders, id, &titles, &print_each) {
+                println!("{error}");
+                exit(1);
+            }
+        }
         ["migrate", out] => kit::migrate(Path::new(out), &|line| println!("{line}")),
         ["take", rom, id, out] => {
             let picked = picked(&options);

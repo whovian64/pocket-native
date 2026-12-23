@@ -40,6 +40,8 @@ pub const MANAGE: &str = "manage";
 /// the engine's folder of what an update is built with: 3dsrecomp, llvm and
 /// its include.
 pub const TOOLS: &str = "tools";
+/// where an update on the handheld works, gone after it.
+pub const WORK: &str = ".build";
 /// the folder the kit puts together in its output folder, the root.
 pub const FOLDER: &str = "Pocket Native";
 

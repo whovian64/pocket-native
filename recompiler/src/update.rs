@@ -5,17 +5,19 @@
 //! goes on where it was.
 
 use std::path::Path;
+use std::process::Command;
 
-use crate::abi::folders::Folders;
+use crate::abi::folders::{Folders, WORK};
 use crate::build::{self, Event};
 use crate::parts::{self, Parts};
 use crate::{compile, kit, swap};
 
-/// the folder of the card a build works in, gone after it.
-pub const WORK: &str = ".build";
 /// the share of a whole build from which all of it is built anew: what the
 /// new functions take the place of stays in the library, unused.
 const MOST: f64 = 0.7;
+/// the branches of a function too big for a handheld's compiler: 2,060 took
+/// clang 362 MB and 7,505 took it 3.4 GB and two minutes of a fast PC.
+const BRANCHES: usize = 3000;
 
 /// what a build cut short left in a game's folder put right.
 pub fn recover(game: &Path) -> Result<(), String> {
@@ -54,6 +56,10 @@ pub fn update(folders: &Folders, id: &str, titles: &Path, events: &(dyn Fn(Event
         before = None;
         made = generate(None)?;
     }
+    if made.branches > BRANCHES {
+        let _ = std::fs::remove_dir_all(&work);
+        return Err("a function too big to compile here, update on a PC".to_owned());
+    }
     let whole = std::fs::read(&library).is_ok_and(|bytes| before.as_ref().is_some_and(|before| before.library == parts::hash(&bytes)));
     if whole && made.sources.is_empty() && before.as_ref().is_some_and(|before| before.files.len() == made.parts.files.len()) {
         say("the game's code is the same".to_owned());
@@ -89,20 +95,31 @@ pub fn update(folders: &Folders, id: &str, titles: &Path, events: &(dyn Fn(Event
         events(Event::Built { library: library.clone(), took: std::time::Duration::ZERO });
     }
 
-    // none listed where the kit was told to list none
-    let vertex = game.join("vertex");
-    let precache = std::fs::metadata(vertex.join("precache.txt")).map_or(true, |meta| meta.len() > 0);
-    let found = kit::shaders(&rom, id, titles, folders, &work, precache, &say)?;
-    let fresh = work.join("vertex.new");
-    let _ = std::fs::remove_dir_all(&fresh);
-    kit::keep_shaders(&found, &fresh)?;
-    if fresh.is_dir() {
-        swap::put(&fresh, &vertex)?;
+    // a program of its own: one game's files took a gigabyte, and killed for
+    // it the list there stays, with the new library
+    let shaders = std::env::current_exe().and_then(|own| Command::new(own).arg("update-shaders").arg(folders.root()).arg(id).arg("--titles").arg(titles).status());
+    if !shaders.is_ok_and(|status| status.success()) {
+        say("the shader list stays as it was".to_owned());
     }
     let stamp = work.join(kit::BUILT);
     std::fs::write(&stamp, concat!(env!("CARGO_PKG_VERSION"), "\n")).map_err(|e| format!("{}, {e}", stamp.display()))?;
     swap::put(&stamp, &game.join(kit::BUILT))?;
     let _ = std::fs::remove_dir_all(&work);
     say("== done".to_owned());
+    Ok(())
+}
+
+/// lists the game's shaders again with this version.
+pub fn shaders(folders: &Folders, id: &str, titles: &Path, events: &(dyn Fn(Event) + Sync)) -> Result<(), String> {
+    let (vertex, work) = (folders.game(id).join("vertex"), folders.root().join(WORK));
+    // none listed where the kit was told to list none
+    let precache = std::fs::metadata(vertex.join("precache.txt")).map_or(true, |meta| meta.len() > 0);
+    let found = kit::shaders(&folders.rom(id), id, titles, folders, &work, precache, &|text| events(Event::Note(text)))?;
+    let fresh = work.join("vertex.new");
+    let _ = std::fs::remove_dir_all(&fresh);
+    kit::keep_shaders(&found, &fresh)?;
+    if fresh.is_dir() {
+        swap::put(&fresh, &vertex)?;
+    }
     Ok(())
 }

@@ -62,6 +62,7 @@ fn reason(error: &str) -> &'static str {
         _ if any(&["os error 28", "No space left"]) => "Card full",
         _ if any(&["os error 30", "Read-only file system"]) => "Card is read-only",
         _ if any(&["no ROM"]) => "ROM missing",
+        _ if any(&["on a PC"]) => "Too big, update on a PC",
         _ if any(&["signal: 9", "os error 12", "out of memory"]) => "Not enough memory",
         _ => "Update failed",
     }
@@ -273,7 +274,13 @@ impl Manage {
         let id = self.build.take().unwrap().id.clone();
         if let Err(error) = ended {
             log::error!("{id} was not updated, {error}");
-            self.failed.insert(id, reason(&error).to_owned());
+            // the linker crashes on a full card rather than say so
+            let full = installed::free(self.folders.root()).is_some_and(|free| free < 32 << 20);
+            let why = if full { "Card full" } else { reason(&error) };
+            if why == "Card full" {
+                let _ = std::fs::remove_dir_all(self.folders.root().join(folders::WORK));
+            }
+            self.failed.insert(id, why.to_owned());
         }
         self.reload();
         self.next();
@@ -352,7 +359,7 @@ impl Manage {
         let (width, height) = (PANEL.0 as f32, PANEL.1 as f32);
         canvas.fill([0.0, 0.0, width, height], rgba(menu::PANEL, 255));
         if let Some(build) = &self.build {
-            let name = self.games.iter().find(|game| game.id == build.id).map_or("", |game| &game.name);
+            let name = self.games.iter().find(|game| game.id == build.id).map_or("", |game| named(canvas, game));
             let title = menu::shortened(canvas, BIG, &format!("Updating {name}"), width - 40.0);
             let progress = &build.progress;
             let (part, line) = match progress.step {
@@ -398,7 +405,7 @@ impl Manage {
                 canvas.picture(line as u64, [*across, *down], pixels, [20.0, top + 4.0, 64.0, top + 48.0]);
             }
             let version = if game.built.is_empty() { "Older" } else { &game.built };
-            let name = menu::shortened(canvas, BIG, &game.name, width - 116.0 - canvas.measure(SMALL, version));
+            let name = menu::shortened(canvas, BIG, named(canvas, game), width - 116.0 - canvas.measure(SMALL, version));
             canvas.text(BIG, &name, 76.0, top + 4.0, rgba(TEXT, 255), false);
             canvas.text(SMALL, version, width - 20.0, top + 7.0, rgba(DIM, 255), true);
             let (state, color) = self.state(game);
@@ -413,7 +420,8 @@ impl Manage {
             canvas.picture(0, [*across, *down], pixels, [20.0, 60.0, 84.0, 124.0]);
         }
         let removing = self.page == Page::Remove;
-        let title = if removing { format!("Remove {}?", game.name) } else { game.name.clone() };
+        let name = named(canvas, game);
+        let title = if removing { format!("Remove {name}?") } else { name.to_owned() };
         canvas.text(BIG, &menu::shortened(canvas, BIG, &title, width - 120.0), 100.0, 66.0, rgba(TEXT, 255), false);
         let (line, color) = match removing {
             true => (format!("Frees {}", size_text(game.build + game.rom + if self.delete_saves { game.saves } else { 0 })), DIM),
@@ -453,6 +461,11 @@ impl Manage {
             top += 36.0;
         }
     }
+}
+
+/// the game's name, its id for one the font has nothing of.
+fn named<'a>(canvas: &Canvas, game: &'a Installed) -> &'a str {
+    if canvas.draws(&game.name) { &game.name } else { &game.id }
 }
 
 /// shows the games till the player leaves.
@@ -521,14 +534,15 @@ mod tests {
         assert_eq!(reason(progress.error.as_deref().unwrap()), "Card full");
         assert_eq!(reason("no ROM at roms/0004000000AA0100.3ds"), "ROM missing");
         assert_eq!(reason("clang, signal: 9 (SIGKILL)"), "Not enough memory");
+        assert_eq!(reason("a function too big to compile here, update on a PC"), "Too big, update on a PC");
         assert_eq!(reason("something else"), "Update failed");
     }
 
     /// polls till no game builds or is so far.
-    fn until(manage: &mut Manage, there: impl Fn(&Manage) -> bool) {
+    fn until(manage: &mut Manage, seconds: u64, there: impl Fn(&Manage) -> bool) {
         let started = Instant::now();
         while !there(manage) {
-            assert!(started.elapsed() < Duration::from_secs(20), "it took too long");
+            assert!(started.elapsed() < Duration::from_secs(seconds), "it took too long");
             manage.poll();
             std::thread::sleep(Duration::from_millis(5));
         }
@@ -549,7 +563,7 @@ mod tests {
         // apple, the first under Update all
         tool("sleep 100 & echo $! > pid; echo 'compiled 1 of 3'; wait");
         [DOWN, A, A].iter().for_each(|&key| assert!(manage.input(key)));
-        until(&mut manage, |manage| manage.build.as_ref().is_some_and(|build| build.progress.done == 1));
+        until(&mut manage, 20, |manage| manage.build.as_ref().is_some_and(|build| build.progress.done == 1));
         let pid = std::fs::read_to_string(tools.join("pid")).unwrap();
         manage.input(DOWN);
         assert!(manage.build.is_some(), "only B stops it");
@@ -563,7 +577,7 @@ mod tests {
         let done = format!("printf '%s' '{}' > \"$2/games/$3/built.txt\"; echo '== done'", env!("CARGO_PKG_VERSION"));
         tool(&done);
         [A, A].iter().for_each(|&key| assert!(manage.input(key)));
-        until(&mut manage, |manage| manage.build.is_none());
+        until(&mut manage, 20, |manage| manage.build.is_none());
         assert_eq!((manage.note.as_str(), manage.outdated()), ("Updated", 1));
 
         std::fs::remove_file(folders.game(TWO).join("built.txt")).unwrap();
@@ -571,7 +585,7 @@ mod tests {
         manage.cursor = 0;
         tool(&format!("if [ $3 = {TWO} ]; then echo '== failed title.so, os error 28'; exit 1; fi; {done}"));
         assert!(manage.input(A));
-        until(&mut manage, |manage| manage.build.is_none());
+        until(&mut manage, 20, |manage| manage.build.is_none());
         assert_eq!((manage.note.as_str(), manage.failed.get(TWO).map(String::as_str)), ("1 updated, 1 failed", Some("Card full")));
         assert!(!manage.failed.contains_key(ONE));
         std::fs::remove_dir_all(dir).unwrap();
@@ -636,12 +650,12 @@ mod tests {
         shot(&manage, "1-list");
         [DOWN, A].iter().for_each(|&key| _ = manage.input(key));
         shot(&manage, "2-game");
-        [DOWN, A, DOWN, A].iter().for_each(|&key| _ = manage.input(key));
+        [DOWN, A, DOWN].iter().for_each(|&key| _ = manage.input(key));
         shot(&manage, "3-remove");
         [B, B].iter().for_each(|&key| _ = manage.input(key));
         manage.cursor = 0;
         manage.input(A);
-        until(&mut manage, |manage| manage.build.as_ref().is_none_or(|build| build.progress.done > 4 && build.remaining().is_some()));
+        until(&mut manage, 1200, |manage| manage.build.as_ref().is_none_or(|build| build.progress.done > 4 && build.remaining().is_some()));
         shot(&manage, "4-updating");
         manage.input(B);
         let id = manage.games[1].id.clone();

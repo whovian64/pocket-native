@@ -54,7 +54,7 @@ pub fn list(folders: &Folders) -> Vec<Installed> {
                 continue;
             }
             let text = |name: &str| std::fs::read_to_string(dir.join(name)).unwrap_or_default().trim().to_owned();
-            let name = Some(text("name.txt")).filter(|name| !name.is_empty()).unwrap_or_else(|| id.clone());
+            let name = Some(text("name.txt")).filter(|name| !name.is_empty()).or_else(|| zakuro_core::loader::name(folders.rom(&id))).unwrap_or_else(|| id.clone());
             let library = size(&dir.join("title.so")).max(1 << 20);
             // all of a game's C takes four or five times its library, an
             // update's little beside the objects it is linked from
