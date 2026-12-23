@@ -5,6 +5,7 @@ pub mod cheats;
 pub mod cro;
 pub mod dual;
 pub mod hints;
+mod newer;
 pub mod live;
 pub mod kernel;
 pub mod loader;
@@ -218,6 +219,7 @@ pub struct System {
     pub(crate) code: live::Code,
     /// where the title ran in the interpreter despite the library.
     pub hints: Option<hints::Hints>,
+    newer: Option<newer::Newer>,
     gpu_queue: Option<GpuQueue>,
     /// instructions the interpreter ran for want of recompiled code, and
     /// the ones recompiled code ran, to see how much the library covers.
@@ -313,6 +315,7 @@ impl System {
             profile: None,
             recompiled: None,
             hints: None,
+            newer: None,
             code: live::Code::default(),
             gpu_queue: None,
             interpreted_instructions: 0,
@@ -354,6 +357,7 @@ impl System {
     pub fn run_frame(&mut self) -> FrameOutcome {
         self.start_code();
         self.leave_changed_code();
+        self.take_up_newer();
         let _host = recompiled::HostFloatMode::keep();
         // HID samples its inputs on its own, whether or not anyone pressed
         // anything
@@ -582,6 +586,9 @@ impl System {
                 // past the start of the step when the code ran svcs in place
                 let (pc, thumb) = (self.cpu.regs[15], self.cpu.cpsr.thumb);
                 interpreted_at(pc | thumb as u32);
+                if let Some(newer) = &mut self.newer {
+                    newer.interpreted(pc | thumb as u32);
+                }
                 if let (Some(hints), Some(library)) = (&mut self.hints, &self.recompiled) {
                     let missing = || !library.has_code(pc | thumb as u32) && !library.taken_out(pc | thumb as u32);
                     if hints.interpreted(pc, thumb, missing) && self.hints_logged < 300 {

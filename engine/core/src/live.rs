@@ -275,7 +275,7 @@ impl System {
             log::warn!("what is translated is of other code than the title has now, with its code mods and cheats: the interpreter runs it till that is translated");
             self.recompiled = None;
         }
-        if let Some(path) = self.config.recompiled.as_ref().filter(|_| pieces) {
+        if let Some(path) = self.config.recompiled.as_ref().filter(|_| pieces || self.newer.is_some()) {
             let (path, patch) = (path.with_extension("code"), std::mem::take(&mut self.code.patch));
             zakuro_common::behind::write(move || {
                 let partial = path.with_extension("code.new");
@@ -285,6 +285,9 @@ impl System {
                 }
             });
         }
+        if let Some(newer) = &self.newer {
+            newer.starts_with(check);
+        }
     }
 
     pub(crate) fn code_changed(&mut self, range: Range<u32>) {
@@ -292,11 +295,12 @@ impl System {
     }
 
     pub(crate) fn leave_changed_code(&mut self) {
-        if !self.code.changed {
+        if !self.code.changed || self.newer.take().is_none() & self.recompiled.as_ref().is_none_or(|library| !library.in_pieces()) {
             return;
         }
-        let Some(library) = self.recompiled.take_if(|library| library.in_pieces()) else { return };
-        library.close();
+        if let Some(library) = self.recompiled.take_if(|library| library.in_pieces()) {
+            library.close();
+        }
         log::warn!("the title's code changed while it runs: the interpreter runs all of it till the title starts again");
     }
 

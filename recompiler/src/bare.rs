@@ -157,6 +157,10 @@ fn build_with(patch: &[u8], rom: &Path, library: &Path, options: &Options, say: 
     }
     let state = Mutex::new(State { work, waiting: Waiting::default(), failed: None });
     let done = Mutex::new(Done { pieces: kept.len(), ..Done::default() });
+    let hot = || -> Vec<u32> {
+        let text = std::fs::read_to_string(library.with_extension("hot")).unwrap_or_default();
+        text.lines().filter_map(|line| u32::from_str_radix(line, 16).ok()).chain(first.iter().copied()).collect()
+    };
     let finish = |done: &mut Done, waiting: Waiting| -> Result<(), String> {
         let began = Instant::now();
         let functions = waiting.piece.taken.len();
@@ -178,12 +182,13 @@ fn build_with(patch: &[u8], rom: &Path, library: &Path, options: &Options, say: 
             if made_of_it(library) != patch {
                 return Ok(());
             }
+            let wanted = hot();
             let (chunk, urgent) = {
                 let mut state = state.lock().unwrap();
                 if state.failed.is_some() {
                     return Ok(());
                 }
-                match spent.on(0, || state.work.next(&first, options.chunk)) {
+                match spent.on(0, || state.work.next(&wanted, options.chunk)) {
                     Next::Hot(chunk) => (chunk, true),
                     Next::Translate(chunk) => (chunk, false),
                     Next::Looking => continue,

@@ -408,10 +408,20 @@ fn store(cpu: &Cpu, ctx: &mut Context) {
 
 impl Library {
     /// a library 3dsrecomp built.
-    pub fn open(path: &Path) -> Result<Library, String> {
-        let code = recomp_abi::Library::open(path)?;
+    pub fn open(path: &Path, most: u64) -> Result<Library, String> {
+        let code = recomp_abi::Library::open_most(path, most)?;
         code.set_shared(crate::dual::enabled(1) || crate::dual::enabled(2));
         Ok(Library::new(code))
+    }
+
+    pub(crate) fn parts(&self) -> &[std::sync::Arc<recomp_abi::Library>] {
+        self.code.parts()
+    }
+
+    pub(crate) fn join(parts: Vec<std::sync::Arc<recomp_abi::Library>>) -> Library {
+        let code = recomp_abi::Library::join(parts);
+        code.set_shared(crate::dual::enabled(1) || crate::dual::enabled(2));
+        Library::new(code)
     }
 
     /// the code linked into the program.

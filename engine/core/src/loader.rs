@@ -78,7 +78,7 @@ pub fn load(path: impl AsRef<std::path::Path>, mut config: Config) -> Result<Sys
         Some(_) => None,
         None => open_library(&system, &title)?,
     };
-    let low = library.as_ref().is_some_and(|(library, _)| library.needs_low());
+    let low = library.as_ref().map_or_else(crate::newer::watches, |(library, _)| library.needs_low());
     system.memory = memory::Memory::with_view(system.config.new3ds, app_bytes, low).with_linear_base(linear_heap_base(system.config.new3ds));
     system.kernel = crate::kernel::Kernel::new(
         title.program_id(),
@@ -142,6 +142,10 @@ pub fn load(path: impl AsRef<std::path::Path>, mut config: Config) -> Result<Sys
         system.hints = Some(crate::hints::Hints::new(&path, text));
     }
 
+    if let Some(path) = &system.config.recompiled {
+        system.newer = crate::newer::Newer::watch(path, system.recompiled.as_deref());
+    }
+
     if system.config.hardware_renderer && system.config.software_draws {
         match system.gpu.enable_panel() {
             Ok(()) => log::info!("switch: drawing in software, the screens shown through OpenGL ES"),
@@ -181,7 +185,8 @@ pub fn empty(config: Config) -> System {
 fn open_library(system: &System, title: &Title) -> Result<Option<(crate::recompiled::Library, std::path::PathBuf)>, LoadError> {
     let Some(path) = system.config.recompiled.clone().or_else(|| installed(system, title)) else { return Ok(None) };
     let path = if path.is_dir() { path.join(recomp_abi::library_name(title.program_id())) } else { path };
-    match crate::recompiled::Library::open(&path) {
+    let most = if crate::newer::watches() { crate::newer::FIRST } else { u64::MAX };
+    match crate::recompiled::Library::open(&path, most) {
         Ok(library) => Ok(Some((library, path))),
         Err(error) if error.contains("of the interface") => {
             Err(LoadError::Library(format!("could not load {}, {error}", path.display())))
@@ -559,7 +564,7 @@ mod tests {
                 Next::Done => break,
             }
         }
-        let library = crate::recompiled::Library::open(&dir.join("game.so")).unwrap();
+        let library = crate::recompiled::Library::open(&dir.join("game.so"), u64::MAX).unwrap();
         system.memory.poke_bytes(MODULE, &module);
         system.cro.modules.push(crate::cro::Module { name: "test.cro".into(), base: MODULE, size: 0x1000, exports: Default::default(), indexed_exports: Vec::new(), segments: Vec::new(), auto_link: false });
         system.cro.placed.push(("test.cro".into(), MODULE));
@@ -666,6 +671,33 @@ mod tests {
         let mut system = start();
         assert_eq!(runs(&mut system), (2, 0x11));
         assert!(system.recompiled.is_some() && system.recompiled_instructions > 0 && !system.code.changed);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    #[test]
+    fn what_is_translated_beside_the_title_is_taken_up() {
+        if !with_switches("what_is_translated_beside_the_title_is_taken_up", &["ZAKURO_TAKE_UP"], 1) {
+            return;
+        }
+        let dir = folder("beside");
+        drop(going_round(&dir));
+        let mut system = load(dir.join("game.cxi"), Config { recompiled: Some(dir.join("game.so")), ..Config::default() }).unwrap();
+        system.change_code(true, |code| code[0x1C..0x20].copy_from_slice(&CHANGED.2)).unwrap();
+        assert_eq!((runs(&mut system), system.recompiled.is_none()), ((2, 0x11), true));
+        zakuro_common::behind::finish();
+        let options = recomp3ds::bare::Options { jobs: 1, chunk: 100, piece: 100 };
+        recomp3ds::bare::build(&dir.join("game.cxi"), &dir.join("game.so"), &options, &|_| ()).unwrap();
+        for _ in 0..500 {
+            if system.recompiled.is_some() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+            system.run_frame();
+        }
+        let ran = system.recompiled_instructions;
+        assert_eq!(runs(&mut system), (2, 0x11));
+        assert!(system.recompiled_instructions > ran && !system.code.changed);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
