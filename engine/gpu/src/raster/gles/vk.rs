@@ -994,10 +994,19 @@ fn saved_spirv(path: &std::path::Path) -> Option<Vec<u32>> {
 /// a stage's SPIR-V, saved by its key for the next time
 fn spirv(key: u64, stage: naga::ShaderStage, source: &str) -> Result<Vec<u32>, String> {
     let path = spirv_dir().map(|dir| dir.join(format!("{key:016x}.spv")));
+    kept_spirv(key, || vulkan::spirv(stage, &vulkan_glsl(source)))
+}
+
+/// the same for the renderer's own copies and fills, written for Vulkan
+fn helper_spirv(stage: naga::ShaderStage, source: &str) -> Result<Vec<u32>, String> {
+    kept_spirv(source_hash(&["helper", source]), || vulkan::spirv(stage, source))
+}
+
+fn kept_spirv(key: u64, make: impl FnOnce() -> Result<Vec<u32>, String>) -> Result<Vec<u32>, String> {
     if let Some(words) = path.as_deref().and_then(saved_spirv) {
         return Ok(words);
     }
-    let words = vulkan::spirv(stage, &vulkan_glsl(source))?;
+    let words = make()?;
     if let Some(path) = &path {
         packed::write(path, &words.iter().flat_map(|word| word.to_le_bytes()).collect::<Vec<u8>>());
     }
@@ -1611,7 +1620,7 @@ impl VkExec {
             self.compute_layout = Some(self.device.compute_layout()?);
         }
         let (glsl, constants) = vulkan_compute(source);
-        let module = self.device.module(&vulkan::spirv(naga::ShaderStage::Compute, &glsl)?)?;
+        let module = self.device.module(&helper_spirv(naga::ShaderStage::Compute, &glsl)?)?;
         let pipeline = match self.device.compute_pipeline(self.compute_layout.as_ref().expect("made above"), module) {
             Ok(pipeline) => pipeline,
             Err(error) => {
@@ -1636,14 +1645,14 @@ impl VkExec {
         let (vertex, pass) = match self.painter {
             Some(painter) => painter,
             None => {
-                let vertex = self.device.module(&vulkan::spirv(naga::ShaderStage::Vertex, PAINT_VERTEX_SOURCE)?)?;
+                let vertex = self.device.module(&helper_spirv(naga::ShaderStage::Vertex, PAINT_VERTEX_SOURCE)?)?;
                 let painter = (vertex, self.device.pass_loading(Some(vk::Format::R8G8B8A8_UNORM), None, [vk::AttachmentLoadOp::DONT_CARE; 2])?);
                 self.painter = Some(painter);
                 painter
             }
         };
         let (glsl, constants) = vulkan_compute(source);
-        let fragment = self.device.module(&vulkan::spirv(naga::ShaderStage::Fragment, &glsl)?)?;
+        let fragment = self.device.module(&helper_spirv(naga::ShaderStage::Fragment, &glsl)?)?;
         let layout = self.compute_layout.as_ref().ok_or("no compute layout")?;
         Ok(Paint { fragment, pipeline: self.device.paint_pipeline(layout, pass, vertex, fragment)?, constants })
     }
