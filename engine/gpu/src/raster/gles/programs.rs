@@ -35,8 +35,9 @@ pub(super) fn cache_dir() -> Option<std::path::PathBuf> {
     Some(dir.join("zakuro"))
 }
 
-pub(super) fn program_cache_path(renderer: &str, vertex: &str, fragment: &str) -> Option<std::path::PathBuf> {
-    Some(cache_dir()?.join("gles").join(format!("{:016x}.bin", source_hash(&[renderer, vertex, fragment]))))
+/// where a program is saved, by the hashes of its two texts.
+pub(super) fn program_cache_path(renderer: &str, texts: [u64; 2]) -> Option<std::path::PathBuf> {
+    Some(cache_dir()?.join("gles").join(format!("{:016x}.bin", hash_of(&[source_hash(&[renderer]), texts[0], texts[1]]))))
 }
 
 /// a program as the driver saved it
@@ -466,18 +467,18 @@ impl Drop for AtWork {
 }
 
 /// where a stage the driver built is saved.
-fn stage_path(stage: u32, source: &str) -> Option<std::path::PathBuf> {
-    program_cache_path(RENDERER_NAME.get()?, if stage == glow::VERTEX_SHADER { "separable vertex" } else { "separable fragment" }, source)
+fn stage_path(stage: u32, text: u64) -> Option<std::path::PathBuf> {
+    program_cache_path(RENDERER_NAME.get()?, [source_hash(&[if stage == glow::VERTEX_SHADER { "separable vertex" } else { "separable fragment" }]), text])
 }
 
 /// where a program's two stages are saved, each by itself.
-pub(super) fn stage_paths(vertex: &str, fragment: &str) -> Vec<std::path::PathBuf> {
-    [(glow::VERTEX_SHADER, &*meeting(vertex, fragment)), (glow::FRAGMENT_SHADER, fragment)].into_iter().filter_map(|(stage, source)| stage_path(stage, source)).collect()
+pub(super) fn stage_paths(halves: [u64; 2]) -> Vec<std::path::PathBuf> {
+    [glow::VERTEX_SHADER, glow::FRAGMENT_SHADER].into_iter().zip(halves).filter_map(|(stage, text)| stage_path(stage, text)).collect()
 }
 
 /// whether both of a program's stages are saved, to load rather than build.
 pub(super) fn stages_saved(vertex: &str, fragment: &str) -> bool {
-    let paths = stage_paths(vertex, fragment);
+    let paths = stage_paths(halves(vertex, fragment).0);
     !paths.is_empty() && paths.iter().all(|path| packed::holds(path))
 }
 
@@ -491,7 +492,7 @@ pub(super) fn stage_program(gl: &glow::Context, stage: u32, source: &str) -> Res
     let _compiling = compiler_lock();
     let _watched = Watched;
     let started = std::time::Instant::now();
-    let cached = stage_path(stage, source);
+    let cached = stage_path(stage, key.2);
     let refused = cached.as_ref().map(|path| path.with_extension("refused"));
     if refused.as_deref().and_then(packed::read).is_some() {
         return Err(REFUSED.to_owned());
@@ -566,15 +567,22 @@ pub(super) fn stage_program(gl: &glow::Context, stage: u32, source: &str) -> Res
 fn meeting<'a>(vertex: &'a str, fragment: &str) -> std::borrow::Cow<'a, str> {
     // among its first lines, or nowhere in tens of kilobytes
     if fragment.lines().take(8).any(|line| line == "precision mediump float;") {
-        vertex.replace("out vec4 out_color;", "out mediump vec4 out_color;").replace("out vec4 out_quaternion;", "out mediump vec4 out_quaternion;").into()
+        // each declared once, near the start of a long text
+        vertex.replacen("out vec4 out_color;", "out mediump vec4 out_color;", 1).replacen("out vec4 out_quaternion;", "out mediump vec4 out_quaternion;", 1).into()
     } else {
         vertex.into()
     }
 }
 
-/// a program's stages by their fingerprints.
-pub(super) fn halves(vertex: &str, fragment: &str) -> [u64; 2] {
-    [source_hash(&[&*meeting(vertex, fragment)]), source_hash(&[fragment])]
+/// a program's stages by their fingerprints, and its texts by theirs, which
+/// the vertex stage's differs from where it has to meet the fragment stage.
+pub(super) fn halves(vertex: &str, fragment: &str) -> ([u64; 2], [u64; 2]) {
+    let texts = [source_hash(&[vertex]), source_hash(&[fragment])];
+    let met = match meeting(vertex, fragment) {
+        std::borrow::Cow::Borrowed(_) => texts[0],
+        std::borrow::Cow::Owned(met) => source_hash(&[&met]),
+    };
+    ([met, texts[1]], texts)
 }
 
 /// a program of two stages that are both built, which takes the driver
@@ -606,7 +614,7 @@ pub(super) fn build_separable(gl: &glow::Context, vertex: &str, fragment: &str) 
         stage_program(gl, glow::VERTEX_SHADER, &meeting(vertex, fragment))?;
         // a stage whose last program the GL thread let go of meanwhile went
         // with it, and is loaded again
-        if let Some(program) = put_together(SHARE_GROUP.get(), halves(vertex, fragment)) {
+        if let Some(program) = put_together(SHARE_GROUP.get(), halves(vertex, fragment).0) {
             return Ok(program);
         }
     }

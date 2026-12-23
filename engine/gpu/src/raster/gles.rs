@@ -618,23 +618,28 @@ fn fnv(parts: &[&str]) -> u64 {
     hash
 }
 
-/// a shader's text hashed, eight bytes at a time as they are long and hashed
-/// again at each step from the draw to the saved program
+/// a shader's text hashed, eight bytes at a time as they are long, or
+/// several as [`hash_of`] theirs, so that each is gone over once
 fn source_hash(parts: &[&str]) -> u64 {
-    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
-    let mut mix = |word: u64| {
-        hash = (hash ^ word).wrapping_mul(0x9e37_79b9_7f4a_7c15);
-        hash ^= hash >> 32;
-    };
-    for part in parts {
-        let (words, rest) = part.as_bytes().as_chunks::<8>();
-        words.iter().for_each(|word| mix(u64::from_le_bytes(*word)));
+    if let [text] = parts {
+        let (words, rest) = text.as_bytes().as_chunks::<8>();
         let mut last = [0; 8];
         last[..rest.len()].copy_from_slice(rest);
-        mix(u64::from_le_bytes(last));
-        mix(part.len() as u64);
+        return hash_words(words.iter().map(|word| u64::from_le_bytes(*word)).chain([u64::from_le_bytes(last), text.len() as u64]));
     }
-    hash
+    hash_words(parts.iter().map(|part| source_hash(&[part])))
+}
+
+/// a program's hash from its stages', as source_hash has it of both.
+fn hash_of(hashes: &[u64]) -> u64 {
+    hash_words(hashes.iter().copied())
+}
+
+fn hash_words(words: impl Iterator<Item = u64>) -> u64 {
+    words.fold(0xcbf2_9ce4_8422_2325, |hash: u64, word| {
+        let hash = (hash ^ word).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+        hash ^ hash >> 32
+    })
 }
 
 fn format_index(format: ColorFormat) -> i32 {
@@ -5606,9 +5611,9 @@ impl Gles {
             }
         }
         let (compiled, fragment) = self.sources(&key)?;
-        let fingerprint = source_hash(&[&compiled, &fragment]);
-        let halves = programs::halves(&compiled, &fragment);
-        if [source_hash(&[&compiled]), halves[1], fingerprint, halves[0]].iter().any(|fingerprint| self.crashed.contains(fingerprint)) {
+        let (halves, texts) = programs::halves(&compiled, &fragment);
+        let fingerprint = hash_of(&texts);
+        if [texts[0], halves[1], fingerprint, halves[0]].iter().any(|fingerprint| self.crashed.contains(fingerprint)) {
             if super::first_time(&format!("crashed {fingerprint:x}")) {
                 log::warn!("the driver crashed on this program before, its draws go through the software paths:\n{compiled}\n{fragment}");
             }
@@ -5621,7 +5626,7 @@ impl Gles {
                 return Err(SAVED.to_owned());
             }
         }
-        let cached = if vulkan() { None } else { program_cache_path(&self.name, &compiled, &fragment) };
+        let cached = if vulkan() { None } else { program_cache_path(&self.name, texts) };
         if let Some(inputs) = inputs {
             self.inputs.insert(key.clone(), inputs());
         }
@@ -5634,7 +5639,7 @@ impl Gles {
         if !wait && !self.spirv_ready.contains(&key) {
             if let Some(compiler) = self.compiler.as_mut() {
                 compiler.pending.insert(key.clone());
-                let saved: Vec<_> = if separable() { programs::stage_paths(&compiled, &fragment) } else { cached.iter().cloned().collect() };
+                let saved: Vec<_> = if separable() { programs::stage_paths(halves) } else { cached.iter().cloned().collect() };
                 let load = !saved.is_empty() && saved.iter().all(|path| packed::holds(path));
                 if self.precaching {
                     self.precache_saved.extend(saved.iter().filter_map(|path| packed::name_of(path)));
@@ -5715,7 +5720,8 @@ impl Gles {
         }
         if !self.halves.contains_key(&key) {
             let (vertex, fragment) = self.sources(&key).ok()?;
-            self.halves.insert(key.clone(), (programs::halves(&vertex, &fragment), source_hash(&[&vertex, &fragment])));
+            let (halves, texts) = programs::halves(&vertex, &fragment);
+            self.halves.insert(key.clone(), (halves, hash_of(&texts)));
         }
         self.together(&key)
     }
