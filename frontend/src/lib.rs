@@ -1219,7 +1219,7 @@ pub fn run(mut args: Vec<String>) {
             }
         }
         system.skip_frames(skip, unshown, most_skipped);
-        system.frame_due = if fast.is_some() { None } else if paced { Some(next) } else { Some(Instant::now()) };
+        system.frame_due = if fast.is_some() { None } else if paced { Some(next) } else { system.realtime_gpu.then(Instant::now) };
         // FN or L3 held keeps every key from the game, as do the keys of a
         // combo that went off until they are let go
         let game_keys = hotkeys.for_game(&keys);

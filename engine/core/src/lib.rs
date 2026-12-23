@@ -449,15 +449,21 @@ impl System {
         if self.kernel.core == 0 && self.kernel.current_thread.is_none() && self.gpu_busy() {
             if !self.realtime_gpu {
                 let start = std::time::Instant::now();
-                if dual::any_active() {
+                let until = self.real_time(self.cpu.cycles).map(|now| now + GPU_LATE).filter(|_| !self.gpu_stalled());
+                let dual = dual::any_active();
+                if dual {
                     dual::release(self);
-                    self.wait_gpu_idle();
+                }
+                let done = self.wait_gpu_idle(until);
+                if dual {
                     dual::acquire(self);
                 }
-                self.wait_gpu();
                 GPU_IDLE_WAITED.fetch_add(start.elapsed().as_micros() as u64, Ordering::Relaxed);
-                self.kernel.reschedule_pending = true;
-                return StepOutcome::Ran;
+                if done {
+                    self.gpu_interrupts();
+                    self.kernel.reschedule_pending = true;
+                    return StepOutcome::Ran;
+                }
             }
             if self.gpu_interrupts() {
                 self.kernel.reschedule_pending = true;
@@ -1068,7 +1074,7 @@ impl System {
             log::warn!("no GPU thread, drawing on the CPU's, {error}");
             return;
         }
-        self.gpu_queue = Some(GpuQueue { jobs, pending: Arc::default(), done: Arc::default(), finished: Arc::default(), presents: Arc::default(), waiter: Arc::default() });
+        self.gpu_queue = Some(GpuQueue { jobs, pending: Arc::default(), done: Arc::default(), finished: Arc::default(), worked: Arc::default(), seen: (0, std::time::Instant::now()), presents: Arc::default(), waiter: Arc::default() });
     }
 
     /// does GPU work, on the GPU thread when there is one, then raises its
@@ -1085,7 +1091,7 @@ impl System {
         };
         let parts = Shared((&mut self.gpu as *mut Gpu, self.renderer.as_mut() as *mut dyn Renderer, &mut self.memory as *mut Memory));
         let interrupts = interrupts.to_vec();
-        let (pending, done, finished, waiter) = (queue.pending.clone(), queue.done.clone(), queue.finished.clone(), queue.waiter.clone());
+        let (pending, done, finished, worked, waiter) = (queue.pending.clone(), queue.done.clone(), queue.finished.clone(), queue.worked.clone(), queue.waiter.clone());
         pending.fetch_add(1, Ordering::AcqRel);
         let work = Shared(work);
         let job = move || {
@@ -1098,6 +1104,7 @@ impl System {
                 let mut guest = GuestMemory { linear_base, memory: &mut *memory };
                 (work.0)(&mut *gpu, &mut *renderer, &mut guest);
             }
+            worked.fetch_add(1, Ordering::Relaxed);
             if !interrupts.is_empty() {
                 done.lock().unwrap().extend(interrupts);
                 finished.fetch_add(1, Ordering::AcqRel);
@@ -1119,8 +1126,15 @@ impl System {
     /// waits for the GPU thread to finish everything given to it, so the
     /// GPU's state can be looked at, and raises what it finished.
     pub fn wait_gpu(&mut self) {
-        self.wait_gpu_idle();
+        self.wait_gpu_idle(None);
         self.gpu_interrupts();
+    }
+
+    /// when the console's time is due in real time, counted from when the
+    /// frame was, none when nothing holds it to real time.
+    fn real_time(&self, cycles: u64) -> Option<std::time::Instant> {
+        let ahead = (cycles - self.frame_began) as u128 * 1_000_000_000 / kernel::thread::CPU_CLOCK_HZ as u128;
+        Some(self.frame_due? + std::time::Duration::from_nanos(ahead as u64))
     }
 
     /// waits for GPU work with an interrupt to finish while the console's
@@ -1133,9 +1147,8 @@ impl System {
         if queue.pending.load(Ordering::Acquire) == 0 {
             return None;
         }
-        let (due, cycles) = (self.frame_due?, self.cpu.cycles);
-        let ahead = (cycles - self.frame_began) as u128 * 1_000_000_000 / kernel::thread::CPU_CLOCK_HZ as u128;
-        let until = due + std::time::Duration::from_nanos(ahead as u64);
+        let cycles = self.cpu.cycles;
+        let until = self.real_time(cycles)?;
         if std::time::Instant::now() >= until {
             return None;
         }
@@ -1152,13 +1165,28 @@ impl System {
         Some(if done() { cycles } else { target })
     }
 
-    fn wait_gpu_idle(&self) {
-        let Some(queue) = &self.gpu_queue else { return };
-        if queue.pending.load(Ordering::Acquire) > 0 {
+    /// waits for the GPU thread to be out of work, until then at the most:
+    /// whether it is.
+    fn wait_gpu_idle(&self, until: Option<std::time::Instant>) -> bool {
+        let Some(queue) = &self.gpu_queue else { return true };
+        let done = || queue.pending.load(Ordering::SeqCst) == 0;
+        if !done() {
             let start = std::time::Instant::now();
-            queue.waiter.wait(|| queue.pending.load(Ordering::SeqCst) == 0);
+            queue.waiter.wait_until(done, until);
             GPU_WAITED.fetch_add(start.elapsed().as_micros() as u64, Ordering::Relaxed);
         }
+        done()
+    }
+
+    /// whether the GPU thread has been at one piece of work for long: a
+    /// shader built or a card read, not a picture that takes its time.
+    fn gpu_stalled(&mut self) -> bool {
+        let Some(queue) = &mut self.gpu_queue else { return false };
+        let worked = queue.worked.load(Ordering::Relaxed);
+        if worked != queue.seen.0 {
+            queue.seen = (worked, std::time::Instant::now());
+        }
+        queue.seen.1.elapsed() > GPU_STALL
     }
 
     /// raises the interrupts of the GPU work that finished.
@@ -1750,6 +1778,16 @@ type GpuJob = Box<dyn FnOnce() + Send>;
 pub static GPU_WAITED: AtomicU64 = AtomicU64::new(0);
 /// the part of it with no thread of the title's able to run.
 pub static GPU_IDLE_WAITED: AtomicU64 = AtomicU64::new(0);
+
+/// how far behind real time a game waits for the GPU with its time stopped,
+/// which it makes every picture with. past that, more than skipping pictures
+/// makes up for, its time goes on as the console's would, and it stays at
+/// its speed with fewer.
+const GPU_LATE: std::time::Duration = std::time::Duration::from_millis(50);
+
+/// how long at one piece of the GPU's work is a stall, which the game waits
+/// out rather than playing on unseen.
+const GPU_STALL: std::time::Duration = std::time::Duration::from_millis(250);
 /// microseconds the CPU's thread waited for the last picture to go up.
 pub static PRESENT_WAITED: AtomicU64 = AtomicU64::new(0);
 
@@ -1780,6 +1818,9 @@ struct GpuQueue {
     pending: Arc<AtomicUsize>,
     done: Arc<std::sync::Mutex<Vec<services::gsp::InterruptId>>>,
     finished: Arc<AtomicUsize>,
+    /// how much it did, and since when it has been at the same.
+    worked: Arc<AtomicUsize>,
+    seen: (usize, std::time::Instant),
     presents: Arc<AtomicUsize>,
     waiter: Arc<Waiter>,
 }
@@ -1848,6 +1889,45 @@ mod tests {
         assert_eq!(system.kernel.current_thread, Some(waiter), "{}", system.kernel.describe_wait(waiter));
         assert!(matches!(system.kernel.thread(waiter).wait_result, Some(WaitResult::Signaled(0))));
         assert_eq!(mutex_state(system, handle), (Some(waiter), 1));
+    }
+
+    /// what the console's time did while every thread waits and the GPU
+    /// works for so many milliseconds, the frame due so many ago.
+    fn waited(work: u64, late: Option<u64>) -> (u64, bool) {
+        let mut system = System::new(Config::default());
+        system.enable_async_gpu();
+        // before that, a piece of work done
+        system.gpu_work(&[], |_, _, _| {});
+        system.wait_gpu();
+        assert!(!system.gpu_stalled());
+        system.gpu_work(&[], move |_, _, _| std::thread::sleep(std::time::Duration::from_millis(work)));
+        system.frame_due = late.map(|late| std::time::Instant::now() - std::time::Duration::from_millis(late));
+        let before = system.cpu.cycles;
+        let deadline = before + system.frame_cycles;
+        while system.cpu.cycles == before && system.gpu_busy() {
+            system.step(Some(deadline));
+        }
+        let went = system.cpu.cycles - before;
+        let busy = system.gpu_busy();
+        system.wait_gpu();
+        (went, busy)
+    }
+
+    /// time stands still for the GPU's work, but goes on for a game far
+    /// behind real time, unless the GPU stalled.
+    #[test]
+    fn a_game_far_behind_goes_on_while_the_gpu_works() {
+        assert_eq!(waited(30, None), (0, false));
+        assert_eq!(waited(30, Some(0)), (0, false));
+        let (went, busy) = waited(100, Some(200));
+        assert!(went > 0 && busy);
+        // on time still, and then not
+        let (went, busy) = waited(200, Some(0));
+        assert!(went > 0 && busy);
+        let mut system = System::new(Config::default());
+        system.enable_async_gpu();
+        system.gpu_queue.as_mut().unwrap().seen.1 = std::time::Instant::now() - GPU_STALL * 2;
+        assert!(system.gpu_stalled());
     }
 
     #[test]
