@@ -10,8 +10,6 @@ use crate::rom::{DirEntry, Title};
 /// start in it.
 pub struct Shbin {
     pub source: String,
-    /// from a command list, whose shader has the output map set there.
-    pub commands: bool,
     pub code: Vec<u32>,
     pub descriptors: Vec<u32>,
     pub entries: Vec<Entry>,
@@ -121,6 +119,29 @@ fn outmap(outputs: &[(u16, u16, u32)]) -> (u32, u32, [u32; 7]) {
         }
     }
     (mask, mask.count_ones(), map)
+}
+
+/// an output map as a run's lines have it: where the shader leaves each part
+/// of position, color, texture coordinates 0, 1 and 2, quaternion, view and
+/// texture coordinate 0's w, register times four plus component. none for a
+/// map with no position, which the engine makes up one for.
+pub fn semantics((mask, total, map): (u32, u32, [u32; 7])) -> Option<[u32; 24]> {
+    const ORDER: [u32; 22] = [0, 1, 2, 3, 8, 9, 10, 11, 12, 13, 14, 15, 22, 23, 4, 5, 6, 7, 18, 19, 20, 16];
+    let registers: Vec<u32> = (0..16).filter(|register| mask == 0 || mask >> register & 1 != 0).collect();
+    let mut out = [u32::MAX; 24];
+    // position's from the first where the map has none of it
+    (0..4).for_each(|k| out[k as usize] = registers[0] * 4 + k);
+    let mut positioned = false;
+    for (attribute, word) in map.iter().enumerate().take(total.min(7) as usize) {
+        for component in 0..4 {
+            let semantic = word >> (component * 8) & 0x1F;
+            if let Some(at) = ORDER.iter().position(|&known| known == semantic) {
+                out[at] = registers.get(attribute).map_or(u32::MAX - 1, |register| register * 4 + component);
+                positioned |= semantic < 4;
+            }
+        }
+    }
+    positioned.then_some(out)
 }
 
 /// the vertex shaders found, for the engine to build at a start: each
@@ -244,7 +265,7 @@ fn uploads(data: &[u8], source: &str, found: &mut Vec<Shbin>) {
             (Some(main), Some(mask), Some(total)) => vec![Entry { geometry: false, main: main & 0xFFFF, end: code.len() as u32, outmap: (*mask, *total, map) }],
             _ => Vec::new(),
         };
-        found.push(Shbin { source: source.to_owned(), commands: true, code, descriptors, entries });
+        found.push(Shbin { source: source.to_owned(), code, descriptors, entries });
     }
 }
 
@@ -379,7 +400,7 @@ pub(crate) fn dvlb(data: &[u8], source: &str) -> Option<Shbin> {
         let outputs: Vec<_> = (0..output_count.min(16)).filter_map(|o| Some((u16_at(data, outputs_at + o * 8)?, u16_at(data, outputs_at + o * 8 + 2)?, u32_at(data, outputs_at + o * 8 + 4)?))).collect();
         entries.push(Entry { geometry: *data.get(dvle + 6)? != 0, main: u32_at(data, dvle + 8)?, end: u32_at(data, dvle + 0xC)?, outmap: outmap(&outputs) });
     }
-    Some(Shbin { source: source.to_owned(), commands: false, code, descriptors, entries })
+    Some(Shbin { source: source.to_owned(), code, descriptors, entries })
 }
 
 /// LZ11 as Nintendo's tools pack it, None for what only starts like it.
@@ -736,7 +757,7 @@ mod tests {
 
     #[test]
     fn a_run_s_vertex_program_is_found_by_its_binary() {
-        let shbin = |code: Vec<u32>| Shbin { source: String::new(), commands: false, code, descriptors: vec![7], entries: Vec::new() };
+        let shbin = |code: Vec<u32>| Shbin { source: String::new(), code, descriptors: vec![7], entries: Vec::new() };
         let found = [shbin(vec![1, 2]), shbin(vec![1, 2, 3])];
         let dir = std::env::temp_dir().join(format!("pn-learn-{}", std::process::id()));
         std::fs::create_dir_all(dir.join("shaders.txt.vertex")).unwrap();
@@ -793,7 +814,7 @@ mod tests {
 
     #[test]
     fn a_program_joined_from_binaries_is_told_by_them() {
-        let shbin = |code: Vec<u32>, descriptors: Vec<u32>| Shbin { source: String::new(), commands: false, code, descriptors, entries: Vec::new() };
+        let shbin = |code: Vec<u32>, descriptors: Vec<u32>| Shbin { source: String::new(), code, descriptors, entries: Vec::new() };
         // a multiply-add, a move, a jump, an end
         let found = [shbin(vec![0x4C00_0001, 0x8800_0000], vec![9, 8]), shbin(vec![0xE000_0002, 0x4C00_0000, 0xB000_0000 | 1 << 10, 0x4C00_0001, 0x8800_0000], vec![7, 8, 6])];
         let (code, descriptors) = join(&[&found[0], &found[1]]).unwrap();
@@ -844,9 +865,11 @@ mod tests {
 
     #[test]
     fn a_run_s_switches_stay_with_its_lines() {
-        let shbin = |code: Vec<u32>| Shbin { source: String::new(), commands: false, code, descriptors: vec![7], entries: Vec::new() };
+        let shbin = |code: Vec<u32>| Shbin { source: String::new(), code, descriptors: vec![7], entries: Vec::new() };
         let mut found = [shbin(vec![1, 2]), shbin(vec![1, 2, 3])];
-        found[0].entries.push(Entry { geometry: false, main: 3, end: 2, outmap: outmap(&[]) });
+        found[0].entries.push(Entry { geometry: false, main: 3, end: 2, outmap: outmap(&[(0, 0, 0xF), (2, 1, 0x7)]) });
+        assert_eq!(semantics(found[0].entries[0].outmap).unwrap()[..9], [0, 1, 2, 3, 4, 5, 6, u32::MAX, u32::MAX]);
+        let listed = semantics(found[0].entries[0].outmap).unwrap().map(|at| format!("{at:x}")).join(":");
         let dir = std::env::temp_dir().join(format!("pn-learn-switches-{}", std::process::id()));
         std::fs::create_dir_all(dir.join("shaders.txt.vertex")).unwrap();
         let pica = |code: &[u32], descriptors: &[u32]| {
@@ -859,16 +882,18 @@ mod tests {
         std::fs::write(dir.join("shaders.txt.vertex").join("00000000000000ef.pica"), pica(&[11, 12, 13, 14, 15, 16, 17, 18, 19], &[21, 22, 23, 24])).unwrap();
         // by the binary in memory, by the one the title uploaded, by where
         // its words are, and one whose switches are no number
-        let uploaded = format!("12:3:{}:{:x}:s2", ["0"; 24].join(":"), found[0].key());
-        // one that starts where its binary lists no shader
+        let uploaded = format!("12:3:{listed}:{:x}:s2", found[0].key());
+        // one that starts where its binary lists no shader, and one drawn
+        // with an output map of the title's own
         let elsewhere = format!("12:4:{}:{:x}:s2", ["0"; 24].join(":"), found[0].key());
-        std::fs::write(dir.join("shaders.txt"), format!("zakuro-gles 5\nab:1c:0:1:s5 1 c0=a\n{uploaded} 1 c0=9\n{elsewhere} 1 c0=9\nef:4:5:6:s1F 3 c0=b\nab:1c:0:1:sz 1 c0=8\n")).unwrap();
+        let mapped = format!("12:3:{}:{:x}:s2", ["1"; 24].join(":"), found[0].key());
+        std::fs::write(dir.join("shaders.txt"), format!("zakuro-gles 5\nab:1c:0:1:s5 1 c0=a\n{uploaded} 1 c0=9\n{elsewhere} 1 c0=9\n{mapped} 1 c0=9\nef:4:5:6:s1F 3 c0=b\nab:1c:0:1:sz 1 c0=8\n")).unwrap();
         let file: Vec<u8> = [0u32, 0, 11, 12, 13, 14, 15, 16, 17, 18, 19, 99, 21, 22, 23, 24, 98].iter().flat_map(|w| w.to_le_bytes()).collect();
         let (lines, unknown) = crate::precache::learn(&|walk| walk(&file, "code"), &found, &dir.join("shaders.txt")).unwrap();
         let _ = std::fs::remove_dir_all(&dir);
         assert_eq!(unknown, 0);
         let raw = crate::precache::raw_key(&[11, 12, 13, 14, 15, 16, 17, 18, 19], &[21, 22, 23, 24]);
-        let mut expected = vec![format!("{:016x}:1c:s5 1 c0=a", found[1].key()), format!("{:016x}:3:s2 1 c0=9", found[0].key()), format!("{:016x}:4:{}:s2 1 c0=9", found[0].key(), ["0"; 24].join(":")), format!("r{raw:016x}@code@8+9@30+4:4:5:6:s1f 3 c0=b")];
+        let mut expected = vec![format!("{:016x}:1c:s5 1 c0=a", found[1].key()), format!("{:016x}:3:s2 1 c0=9", found[0].key()), format!("{:016x}:4:{}:s2 1 c0=9", found[0].key(), ["0"; 24].join(":")), format!("{:016x}:3:{}:s2 1 c0=9", found[0].key(), ["1"; 24].join(":")), format!("r{raw:016x}@code@8+9@30+4:4:5:6:s1f 3 c0=b")];
         expected.sort();
         assert_eq!(lines.into_iter().collect::<Vec<_>>(), expected);
     }
