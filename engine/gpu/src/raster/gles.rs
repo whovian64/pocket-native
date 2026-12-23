@@ -8509,11 +8509,12 @@ impl Gles {
                 return found;
             }
         }
-        // the precache list's, whole, from a program memory the title left
-        // more in than the kit's file has
-        if switches.is_some() && !self.precached.is_empty() {
+        // the same one, used whole, from a program memory with other words
+        // left after it: the list's or the manifest's, or drawn before
+        if switches.is_some() {
             let whole = self.vertex_stage(unit, semantics, None);
-            if whole.as_ref().is_ok_and(|hash| self.precached.keys().any(|key| key.3 == *hash)) {
+            let used = |hash: &u64| self.translated.iter().any(|((other, switches), found)| switches.is_none() && *other != program && *found == Some(*hash));
+            if whole.as_ref().is_ok_and(used) {
                 self.translated.insert((program, switches), self.translated[&(program, None)]);
                 return whole;
             }

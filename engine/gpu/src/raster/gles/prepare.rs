@@ -280,6 +280,14 @@ impl Gles {
         let mut precache = Precache::new(dir, &text, &vertices, stamp);
         if precache.stamp.as_deref().is_some_and(packed::still_holds) {
             log::info!("the precache list was built at an earlier start, its shaders load as the game needs them");
+            // the programs it has whole known, or its draws would build
+            // theirs for the on/off uniforms they have, past the saved ones
+            if !switches_kept() {
+                let started = std::time::Instant::now();
+                let whole: std::collections::BTreeSet<String> = precache.lines.iter().filter_map(|line| line.split_whitespace().next()).filter(|&at| at != "0" && !at.starts_with('=') && switched(at).is_some_and(|(_, switches)| switches.is_none())).map(str::to_owned).collect();
+                let known = whole.iter().filter(|at| self.precache_stage(&mut precache, at, false).is_some()).count();
+                log::info!("{known} vertex programs it has whole read in {:.0} ms", started.elapsed().as_secs_f64() * 1e3);
+            }
             if !separable() {
                 return;
             }
@@ -633,14 +641,18 @@ mod tests {
         };
         assert_ne!(more(20, 0).fingerprint(), units[1].fingerprint());
         assert!((0..4).all(|bools| gles.drawn_vertex_stage(&more(20, bools), semantics) == Ok(whole)));
-        // with nothing precached a variant, but whole for generic shaders
+        // and once every shader of the list is drawn with
         gles.precached.clear();
-        assert_ne!(gles.drawn_vertex_stage(&more(21, 1), semantics), Ok(whole));
+        assert_eq!(gles.drawn_vertex_stage(&more(21, 1), semantics), Ok(whole));
         gles.generic = true;
         assert_eq!(gles.drawn_vertex_stage(&more(22, 1), semantics), Ok(whole));
         gles.generic = false;
         assert_eq!(drawn(&mut gles, 2, 3), gles.translated[&(program(2), Some(3))].expect("translated"));
         let whole = gles.vertex_stage(&units[2], semantics, None).expect("translated");
         assert!((8..12).all(|bools| drawn(&mut gles, 2, bools) == whole));
+        // never seen whole, a variant
+        let whole = gles.translated[&(program(1), None)];
+        gles.translated.clear();
+        assert_ne!(gles.drawn_vertex_stage(&more(23, 1), semantics).ok(), whole);
     }
 }
