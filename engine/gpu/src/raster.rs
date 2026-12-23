@@ -458,10 +458,16 @@ fn rasterize<M: GpuMemory>(registers: &[u32], memory: &mut M, resources: &mut Re
     // a draw of a quad or two waits for its program, never left out
     #[cfg(feature = "gles")]
     let small = vertex_count <= SMALL_DRAW && small_draws_wait();
+    // a taller buffer than the screen is shown from some rows in
+    #[cfg(feature = "gles")]
+    let target_bytes = {
+        let (width, height) = buffer_size(registers);
+        width * height * ColorFormat::from_color_buffer((registers[REG_COLOR_BUFFER_FORMAT] >> 16) & 7).bytes_per_pixel() as u32
+    };
     #[cfg(feature = "gles")]
     let skippable = !stand_ins()
         && !small
-        && (viewport_height == 400.0 && resources.shown_top.contains(&target_addr)
+        && (viewport_height == 400.0 && resources.shown_top.iter().any(|&shown| shown != 0 && (target_addr..target_addr.saturating_add(target_bytes)).contains(&shown))
             || viewport_height == 320.0 && resources.redrawn_bottom.is_some_and(|(start, end)| start < target_addr.saturating_add(240 * 320 * 4) && target_addr < end));
     // the format sits in bits 16-18 of the register, not the low bits, the low
     // half holds how many bytes a pixel takes.
@@ -642,6 +648,7 @@ fn rasterize<M: GpuMemory>(registers: &[u32], memory: &mut M, resources: &mut Re
             };
             let mut draw = state.hardware(registers, host::Geometry::Shaded(&shading));
             draw.small = small;
+            draw.skippable = skippable;
             match hardware.draw(memory, &draw) {
                 Ok(()) => return (indices.len() / 3) as u32,
                 Err(_) if fetched.is_some() => return NOT_FETCHED,
