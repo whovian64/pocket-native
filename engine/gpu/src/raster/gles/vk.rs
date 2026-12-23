@@ -909,6 +909,7 @@ fn gl_format(device: &Device, internal: u32) -> Result<vk::Format, String> {
         glow::RGBA4 => vk::Format::R4G4B4A4_UNORM_PACK16,
         glow::R8 => vk::Format::R8_UNORM,
         glow::RG8 => vk::Format::R8G8_UNORM,
+        glow::COMPRESSED_RGB8_ETC2 => vk::Format::ETC2_R8G8B8_UNORM_BLOCK,
         _ => return Err(format!("no Vulkan format for GL's {internal:#x}")),
     })
 }
@@ -993,7 +994,6 @@ fn saved_spirv(path: &std::path::Path) -> Option<Vec<u32>> {
 
 /// a stage's SPIR-V, saved by its key for the next time
 fn spirv(key: u64, stage: naga::ShaderStage, source: &str) -> Result<Vec<u32>, String> {
-    let path = spirv_dir().map(|dir| dir.join(format!("{key:016x}.spv")));
     kept_spirv(key, || vulkan::spirv(stage, &vulkan_glsl(source)))
 }
 
@@ -1003,6 +1003,7 @@ fn helper_spirv(stage: naga::ShaderStage, source: &str) -> Result<Vec<u32>, Stri
 }
 
 fn kept_spirv(key: u64, make: impl FnOnce() -> Result<Vec<u32>, String>) -> Result<Vec<u32>, String> {
+    let path = spirv_dir().map(|dir| dir.join(format!("{key:016x}.spv")));
     if let Some(words) = path.as_deref().and_then(saved_spirv) {
         return Ok(words);
     }
@@ -1258,6 +1259,11 @@ impl VkExec {
         self.device.largest
     }
 
+    /// whether the GPU samples ETC1, a part of ETC2, itself.
+    pub(super) fn samples_etc1(&self) -> bool {
+        self.device.caps.etc2 && self.device.supports(vk::Format::ETC2_R8G8B8_UNORM_BLOCK, vk::FormatFeatureFlags::SAMPLED_IMAGE | vk::FormatFeatureFlags::SAMPLED_IMAGE_FILTER_LINEAR | vk::FormatFeatureFlags::TRANSFER_DST)
+    }
+
     pub(super) fn budget_mib(&self) -> Option<u64> {
         self.device.budget_mib()
     }
@@ -1435,7 +1441,8 @@ impl VkExec {
         let image = self.images.get(texture.0).ok_or("no such texture")?.image;
         self.flush_clears(|pending| pending == texture.0);
         self.recorder.end_pass(&self.device);
-        let (buffer, at) = match self.staging.push(&self.device, &mut self.recorder, bytes, 4) {
+        // to 8, a compressed block's size
+        let (buffer, at) = match self.staging.push(&self.device, &mut self.recorder, bytes, 8) {
             Ok(at) => (self.staging.buffer.buffer, at as u64),
             Err(_) => {
                 let staging = self.device.buffer(bytes.len().next_multiple_of(4) as u64, vk::BufferUsageFlags::TRANSFER_SRC)?;

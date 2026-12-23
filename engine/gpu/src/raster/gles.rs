@@ -3514,7 +3514,12 @@ impl Gles {
             if !vulkan() {
                 SHADOW_WRITES.store(extensions.contains("GL_OES_shader_image_atomic"), std::sync::atomic::Ordering::Relaxed);
             }
-            if !vulkan() && gl.supported_extensions().contains("GL_OES_compressed_ETC1_RGB8_texture") && !crate::switch("ZAKURO_NO_ETC1", "ETC1 textures decoded") {
+            let etc1 = match vulkan() {
+                #[cfg(feature = "vulkan")]
+                true => vk(|vk| vk.samples_etc1()),
+                _ => extensions.contains("GL_OES_compressed_ETC1_RGB8_texture"),
+            };
+            if etc1 && !crate::switch("ZAKURO_NO_ETC1", "ETC1 textures decoded") {
                 crate::raster::SAMPLES_ETC1.store(true, std::sync::atomic::Ordering::Relaxed);
                 let split = !crate::switch("ZAKURO_NO_ETC1A4", "ETC1A4 textures decoded");
                 crate::raster::SAMPLES_ETC1A4.store(split, std::sync::atomic::Ordering::Relaxed);
@@ -7563,6 +7568,27 @@ impl Gles {
             #[cfg(feature = "vulkan")]
             if vulkan() {
                 use glow::{GREEN, ONE, RED, ZERO};
+                if let Some((Packing::Etc1 | Packing::Etc1A4, blocks)) = &packed {
+                    let (width, height, levels) = (width as u32, height as u32, levels as u32);
+                    let (mut colors, mut alphas, mut at) = (Vec::new(), Vec::new(), 0);
+                    for level in 0..levels {
+                        let (width, height) = (width >> level, height >> level);
+                        colors.push((level, 0, width, height, at));
+                        at += (width * height / 2) as usize;
+                        if alpha.is_some() {
+                            alphas.push((level, 0, width, height, at));
+                            at += (width * height) as usize;
+                        }
+                    }
+                    let mut made = vk(|vk| vk.storage(texture, glow::COMPRESSED_RGB8_ETC2, (width, height), levels, false, None).and_then(|_| vk.upload_levels(texture, &blocks[..at], &colors)));
+                    if let Some(alpha) = alpha {
+                        made = made.and_then(|_| vk(|vk| vk.storage(alpha, glow::R8, (width, height), levels, false, None).and_then(|_| vk.upload_levels(alpha, &blocks[..at], &alphas))));
+                    }
+                    if let Err(error) = made {
+                        log::error!("Vulkan could not make a compressed texture, {error}");
+                    }
+                    return;
+                }
                 let (internal, swizzle, bytes_each, bytes) = match &packed {
                     Some((Packing::Rgb565, bytes)) => (glow::RGB565, None, 2, &bytes[..]),
                     Some((Packing::Rgba5551, bytes)) => (glow::RGB5_A1, None, 2, &bytes[..]),
@@ -7571,10 +7597,7 @@ impl Gles {
                     Some((Packing::Alpha, bytes)) => (glow::R8, Some([ZERO, ZERO, ZERO, RED]), 1, &bytes[..]),
                     Some((Packing::LuminanceAlpha, bytes)) => (glow::RG8, Some([RED, RED, RED, GREEN]), 2, &bytes[..]),
                     Some((Packing::Hilo, bytes)) => (glow::RG8, Some([ZERO, RED, GREEN, ONE]), 2, &bytes[..]),
-                    Some((Packing::Etc1 | Packing::Etc1A4, _)) => {
-                        log::error!("Vulkan has no ETC1 textures yet");
-                        return;
-                    }
+                    Some((Packing::Etc1 | Packing::Etc1A4, _)) => unreachable!(),
                     None => (glow::RGBA8, None, 4, texels.as_flattened()),
                 };
                 let (width, height, levels) = (width as u32, height as u32, levels as u32);

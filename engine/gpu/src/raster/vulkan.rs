@@ -14,6 +14,7 @@ pub(crate) struct Caps {
     pub(crate) pipeline_library: bool,
     pub(crate) fragment_stores: bool,
     pub(crate) logic_op: bool,
+    pub(crate) etc2: bool,
     pub(crate) clip_control: bool,
     /// vertices' whole numbers read as floats, which a driver need not do
     pub(crate) scaled: bool,
@@ -180,6 +181,7 @@ impl Device {
             pipeline_library: has(ash::ext::graphics_pipeline_library::NAME),
             fragment_stores: features.fragment_stores_and_atomics == vk::TRUE,
             logic_op: features.logic_op == vk::TRUE,
+            etc2: features.texture_compression_etc2 == vk::TRUE,
             scaled: std::env::var_os("ZAKURO_VK_UNSCALED").is_none()
                 && SCALED_FORMATS.into_iter().flatten().all(|format| unsafe { instance.get_physical_device_format_properties(physical, format) }.buffer_features.contains(vk::FormatFeatureFlags::VERTEX_BUFFER)),
             clip_control: has(ash::ext::depth_clip_control::NAME) && clip_features.depth_clip_control == vk::TRUE,
@@ -217,6 +219,7 @@ impl Device {
         let enabled = vk::PhysicalDeviceFeatures::default()
             .fragment_stores_and_atomics(caps.fragment_stores)
             .logic_op(caps.logic_op)
+            .texture_compression_etc2(caps.etc2)
             .depth_clamp(features.depth_clamp == vk::TRUE);
         let mut extensions = Vec::new();
         for (on, name) in [

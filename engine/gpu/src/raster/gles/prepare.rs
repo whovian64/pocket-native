@@ -77,7 +77,10 @@ fn setup<'a>(mut fields: impl Iterator<Item = &'a str>) -> Option<([u32; FRAGMEN
         crate::lighting::Lighting::read(&r)?.pack(&mut packed);
     }
     let (writes_depth, sources) = (flags & 1 << 16 != 0, std::array::from_fn(|unit| flags & 1 << (8 + unit) != 0));
-    let (constants, lighting) = fragment_constants(&r, flags & 7, flags >> 4 & 7, sources, flags >> 12 & 3, writes_depth, (flags & 1 << 17 != 0).then_some(&packed[..]));
+    // one with an alpha apart noted where the GPU sampled ETC1A4 itself, no
+    // draw's where it doesn't
+    let apart = if crate::raster::SAMPLES_ETC1A4.load(std::sync::atomic::Ordering::Relaxed) { flags >> 4 & 7 } else { 0 };
+    let (constants, lighting) = fragment_constants(&r, flags & 7, apart, sources, flags >> 12 & 3, writes_depth, (flags & 1 << 17 != 0).then_some(&packed[..]));
     Some((constants, writes_depth, lighting))
 }
 
