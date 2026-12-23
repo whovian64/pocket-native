@@ -88,6 +88,13 @@ pub fn may_widen() {
     shader::glsl::WIDE.store(true, std::sync::atomic::Ordering::Relaxed);
 }
 
+/// where the titles' shader lists are and the game's title id, before the
+/// panel starts.
+pub fn title_lists(titles: std::path::PathBuf, id: String) {
+    #[cfg(feature = "gles")]
+    let _ = raster::gles::TITLES.set((titles, id));
+}
+
 /// whether the game drew in perspective where widescreen widens yet, 3D.
 static PERSPECTIVE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 

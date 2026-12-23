@@ -258,7 +258,9 @@ impl Gles {
         let dir = list.parent().map(std::path::Path::to_path_buf).unwrap_or_default();
         let Ok(vertices) = std::fs::read_to_string(&list) else { return };
         // a game built without the list still has its vertex programs
-        let text = std::fs::read_to_string(dir.join("precache.txt")).ok().or_else(|| separable().then(|| "pocket-native precache 1\n".to_owned())).unwrap_or_default();
+        let listed = std::fs::read_to_string(dir.join("precache.txt")).ok();
+        let own = listed.is_some().then(lists::own);
+        let text = listed.or_else(|| separable().then(|| "pocket-native precache 1\n".to_owned())).unwrap_or_default();
         if text.lines().next() != Some("pocket-native precache 1") || vertices.lines().next() != Some("pocket-native vertex 1") {
             return;
         }
@@ -273,12 +275,23 @@ impl Gles {
         let driver = "";
         let wide = crate::shader::glsl::WIDE.load(std::sync::atomic::Ordering::Relaxed);
         let [half, plain] = [crate::speedup::HALF, crate::speedup::PLAIN_MATH].map(crate::fast_with);
-        let stamp = program_cache_path(&format!("{} {} {wide} {half} {plain} {} {driver}", self.name, env!("CARGO_PKG_VERSION"), separable()), "precache", &text).map(|path| path.with_extension("precached"));
+        let stamp = program_cache_path(&format!("{} {} {wide} {half} {plain} {} {driver}", self.name, env!("CARGO_PKG_VERSION"), separable()), "precache", &format!("{text}{}", own.as_deref().unwrap_or_default())).map(|path| path.with_extension("precached"));
         // beside what it says is saved
         #[cfg(feature = "vulkan")]
         let stamp = if vulkan() { stamp.and_then(|path| Some(vk::spirv_dir()?.join(path.file_name()?))) } else { stamp };
+        let built = stamp.as_deref().is_some_and(packed::still_holds);
+        // what the engine's lists know since the game was recompiled
+        let text = match own {
+            Some(own) if !(built && switches_kept()) => {
+                let started = std::time::Instant::now();
+                let newest = lists::newest(&text, &own, &dir);
+                log::info!("{} lines of the precache list, {} with the engine's own lists, in {:.0} ms", text.lines().count(), newest.lines().count(), started.elapsed().as_secs_f64() * 1e3);
+                newest
+            }
+            _ => text,
+        };
         let mut precache = Precache::new(dir, &text, &vertices, stamp);
-        if precache.stamp.as_deref().is_some_and(packed::still_holds) {
+        if built {
             log::info!("the precache list was built at an earlier start, its shaders load as the game needs them");
             // the programs it has whole known, or its draws would build
             // theirs for the on/off uniforms they have, past the saved ones

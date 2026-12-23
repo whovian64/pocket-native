@@ -29,6 +29,7 @@ use crate::{GpuMemory, Picture, ScreenRef};
 mod between;
 mod display;
 mod filter;
+mod lists;
 mod packed;
 mod prepare;
 mod programs;
@@ -36,6 +37,8 @@ mod sources;
 #[cfg(feature = "vulkan")]
 #[cfg_attr(not(test), allow(dead_code))]
 mod vk;
+
+pub(crate) use lists::TITLES;
 #[cfg(feature = "vulkan")]
 use vk::{vk, vulkan};
 

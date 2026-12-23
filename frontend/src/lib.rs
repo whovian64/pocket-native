@@ -276,6 +276,7 @@ pub fn run(mut args: Vec<String>) {
         }
     }
     let profile = profile::find(&profile::titles_dir(), title_id_of(&path)).unwrap_or_default();
+    zakuro_gpu::title_lists(profile::titles_dir(), format!("{:016X}", title_id_of(&path)));
     let advanced = Advanced::of(&game, &profile);
     advanced.export();
     let config_dir = settings::config_dir();
