@@ -151,9 +151,157 @@ impl Skipping {
     }
 }
 
+/// how many quarter steps under the set resolution to draw, by how long the
+/// GPU was at work: one more when it falls behind, one less once there is
+/// time for it or it was a while, longer each time that brings it straight
+/// back.
+pub struct Smaller {
+    pub steps: u32,
+    /// the game's time goes on while the GPU draws, so nothing is ever late
+    pub realtime: bool,
+    from: Option<(f64, u64)>,
+    late: u32,
+    /// half seconds in a row the GPU was held up in, and had time to spare
+    held: u32,
+    spare: u32,
+    changed: f64,
+    bigger: f64,
+    wait: f64,
+    /// how busy the GPU was at each size left for a smaller one
+    left: Vec<f64>,
+    /// the last change was to a smaller one
+    fell: bool,
+}
+
+impl Default for Smaller {
+    fn default() -> Self {
+        Smaller { steps: 0, realtime: false, from: None, late: 0, held: 0, spare: 0, changed: 0.0, bigger: f64::MIN, wait: Self::WAIT, left: Vec::new(), fell: false }
+    }
+}
+
+impl Smaller {
+    const WAIT: f64 = 30.0;
+
+    /// a frame done at so many seconds, late or not, with the GPU at work
+    /// for so many microseconds so far, the share of the time the game waits
+    /// on it, drawing at so many quarters. a game and a GPU that wait for
+    /// each other in turn run late with neither busy all the time.
+    pub fn frame(&mut self, now: f64, late: bool, busy: u64, waiting: f64, quarters: u32) {
+        let (start, before) = *self.from.get_or_insert((now, busy));
+        self.late += u32::from(late);
+        let passed = now - start;
+        if passed < 0.5 {
+            return;
+        }
+        let (load, late) = ((busy - before) as f64 / 1e6 / passed, self.late > 0);
+        (self.from, self.late) = (Some((now, busy)), 0);
+        // a pause, or a shader built
+        if passed > 1.0 {
+            return;
+        }
+        let bigger = ((quarters + 1) as f64 / quarters as f64).powi(2);
+        self.held = if late && (load >= 0.8 || load >= 0.45 && waiting >= 0.2) || load >= 0.96 && self.realtime { self.held + 1 } else { self.held.saturating_sub(1) };
+        self.spare = if !late && load * bigger <= self.left.last().map_or(0.8, |left| left * 0.9).min(0.8) { self.spare + 1 } else { 0 };
+        // the steps after the first come quicker, until it keeps up
+        let falling = self.fell && now < self.changed + 4.0;
+        if self.held >= if falling { 2 } else { 4 } && quarters > 4 {
+            self.wait = if now < self.bigger + 10.0 { (self.wait * 2.0).min(Self::WAIT * 8.0) } else { Self::WAIT };
+            self.left.push(load);
+            self.fell = true;
+            self.change(now, self.steps + 1);
+        } else if self.steps > 0 && (self.spare >= 8 && now >= self.changed + 8.0 || now >= self.changed + self.wait) {
+            self.bigger = now;
+            self.left.pop();
+            self.fell = false;
+            self.change(now, self.steps - 1);
+        }
+    }
+
+    /// starts over from the next frame: nothing measured so far counts.
+    pub fn forget(&mut self) {
+        (self.from, self.late, self.held, self.spare) = (None, 0, 0, 0);
+    }
+
+    fn change(&mut self, now: f64, steps: u32) {
+        (self.steps, self.changed) = (steps, now);
+        self.forget();
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// so many seconds at 60 frames each, the GPU's work for a picture at
+    /// 1x and what is left at any size given in milliseconds.
+    fn play(smaller: &mut Smaller, clock: &mut (f64, f64), seconds: u32, (each, fixed): (f64, f64)) {
+        for _ in 0..seconds * 60 {
+            let quarters = 7 - smaller.steps;
+            let work = (each * (quarters * quarters) as f64 / 16.0 + fixed) / 1000.0;
+            let took = work.max(1.0 / 60.0);
+            *clock = (clock.0 + took, clock.1 + work);
+            smaller.frame(clock.0, work > 1.0 / 60.0, (clock.1 * 1e6) as u64, 0.0, quarters);
+        }
+    }
+
+    #[test]
+    fn a_game_and_a_gpu_taking_turns_draw_smaller() {
+        // 13 ms of the game's own, then 5.5 ms a picture at 1x that it waits
+        // for: late at 1.75x with the GPU busy for under 60% of the time
+        let run = |waiting: f64| {
+            let (mut smaller, mut clock) = (Smaller::default(), (0.0, 0.0));
+            for _ in 0..600 {
+                let quarters = 7 - smaller.steps;
+                let work = 5.5 * (quarters * quarters) as f64 / 16.0 / 1000.0;
+                clock = (clock.0 + 0.013 + work, clock.1 + work);
+                smaller.frame(clock.0, 0.013 + work > 1.0 / 60.0, (clock.1 * 1e6) as u64, waiting, quarters);
+            }
+            smaller.steps
+        };
+        assert!(run(0.6) > 0);
+        // the game busy with its own work gains nothing by it
+        assert_eq!(run(0.05), 0);
+    }
+
+    #[test]
+    fn a_busy_gpu_draws_smaller_and_goes_back_up() {
+        let (mut smaller, mut clock) = (Smaller::default(), (0.0, 0.0));
+        play(&mut smaller, &mut clock, 60, (4.0, 1.0));
+        assert_eq!(smaller.steps, 0);
+        // 31 ms at 1.75x, 16.6 at 1.25x, which it settles at
+        play(&mut smaller, &mut clock, 10, (9.5, 1.5));
+        assert_eq!(smaller.steps, 2);
+        play(&mut smaller, &mut clock, 15, (9.5, 1.5));
+        assert_eq!(smaller.steps, 2);
+        // more than 1x takes: no smaller than that
+        play(&mut smaller, &mut clock, 20, (30.0, 1.0));
+        assert_eq!(smaller.steps, 3);
+        // light again, back at the set size within half a minute
+        play(&mut smaller, &mut clock, 30, (3.5, 1.0));
+        assert_eq!(smaller.steps, 0);
+        // a scene just too heavy tries less and less often
+        let mut changes = [0; 2];
+        for changes in &mut changes {
+            for _ in 0..200 {
+                let before = smaller.steps;
+                play(&mut smaller, &mut clock, 1, (5.6, 1.0));
+                *changes += u32::from(smaller.steps != before);
+            }
+        }
+        assert!(changes[1] < changes[0] && changes[1] <= 4, "{changes:?}");
+        // a pause counts for nothing
+        let steps = smaller.steps;
+        clock.0 += 100.0;
+        smaller.frame(clock.0, true, (clock.1 * 1e6) as u64, 0.0, 7 - steps);
+        assert_eq!(smaller.steps, steps);
+        // full to the brim and on time is as it should be, but for a game
+        // that is never late
+        for realtime in [false, true] {
+            let (mut smaller, mut clock) = (Smaller { realtime, ..Smaller::default() }, (0.0, 0.0));
+            play(&mut smaller, &mut clock, 10, (4.9, 1.4));
+            assert_eq!(smaller.steps, u32::from(realtime));
+        }
+    }
 
     #[test]
     fn a_game_goes_as_fast_as_the_cap_shows_its_pictures() {

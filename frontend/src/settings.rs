@@ -834,6 +834,8 @@ pub struct Advanced {
     pub unlock_frame_rate: bool,
     /// a game's own anti-aliasing not scaled up again past the resolution.
     pub aa_cap: bool,
+    /// drawn smaller than the resolution while the GPU can't keep up.
+    pub dynamic_resolution: bool,
 }
 
 impl Default for Advanced {
@@ -882,6 +884,7 @@ impl Default for Advanced {
             second_core: false,
             unlock_frame_rate: false,
             aa_cap: false,
+            dynamic_resolution: true,
         }
     }
 }

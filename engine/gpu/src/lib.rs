@@ -23,11 +23,25 @@ use format::ColorFormat;
 use registers::*;
 pub use overlay::{fitted, Overlay, OverlayMesh, OverlayTexture, OverlayVertex};
 pub use renderer::{DrawCall, Renderer, SoftwareRenderer};
-/// draw a quarter step under the set resolution, the GPU falling behind.
-static SMALLER: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// the quarter steps to draw under the set resolution, the GPU falling behind.
+static SMALLER: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 
-pub fn smaller(smaller: bool) {
-    SMALLER.store(smaller, std::sync::atomic::Ordering::Relaxed);
+pub fn smaller(steps: u32) {
+    SMALLER.store(steps, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// the quarters of the console's resolution drawn at, 0 before any are.
+static QUARTERS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+pub fn quarters() -> u32 {
+    QUARTERS.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// the microseconds the GPU was at work so far, 0 where nothing tells.
+static GPU_BUSY: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+pub fn gpu_busy() -> u64 {
+    GPU_BUSY.load(std::sync::atomic::Ordering::Relaxed)
 }
 
 /// the memory the host's GPU ever drew over, by 64 KiB, for the CPU's side
@@ -1378,7 +1392,7 @@ impl Gpu {
         }
         #[cfg(feature = "gles")]
         if let Some(hardware) = self.resources.hardware.as_mut() {
-            if let Err(error) = hardware.follow_scale(memory) {
+            if let Err(error) = hardware.follow_scale() {
                 log::error!("could not change the resolution, {error}");
             }
         }
@@ -2899,18 +2913,6 @@ mod tests {
     }
 
     #[test]
-    fn right_eye_misses_while_paused_do_not_count() {
-        let mut gpu = Gpu::new();
-        gpu.right_eye_seen = 195;
-        gpu.right_eye_off("a long run broke");
-        for _ in 0..5 {
-            gpu.right_eye_off("missed again while paused");
-        }
-        assert!(!gpu.right_eye_wrong, "nothing was skipped while paused");
-        assert_eq!(gpu.right_eye_short, 0);
-    }
-
-    #[test]
     fn a_right_eye_missed_now_and_then_is_missed_less_and_less() {
         let mut gpu = Gpu::new();
         // Cave Story 3D's, every 1,000 pictures or so
@@ -2930,6 +2932,18 @@ mod tests {
         gpu.right_eye_seen = gpu.right_eye_wait + 3600;
         gpu.right_eye_off("a scene change");
         assert_eq!(gpu.right_eye_wait, 4);
+    }
+
+    #[test]
+    fn right_eye_misses_while_paused_do_not_count() {
+        let mut gpu = Gpu::new();
+        gpu.right_eye_seen = 195;
+        gpu.right_eye_off("a long run broke");
+        for _ in 0..5 {
+            gpu.right_eye_off("missed again while paused");
+        }
+        assert!(!gpu.right_eye_wrong, "nothing was skipped while paused");
+        assert_eq!(gpu.right_eye_short, 0);
     }
 
     #[test]

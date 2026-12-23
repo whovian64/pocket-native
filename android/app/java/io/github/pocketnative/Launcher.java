@@ -1106,6 +1106,7 @@ public final class Launcher extends Activity {
         {"New 3DS third core", "third_core", "Off", "On", "A New 3DS game's third core on a core of its own. Helps with 6 or more cores, a bit slower on 4: try both."},
         {"3DS second core", "second_core", "Off", "On", "A game's second core on a core of its own. About even for most games in tests, a few may gain: try it on a slow one."},
         {"Cap AA upscaling", "aa_cap", "Off", "On", "Faster at 2x and up in games with built-in anti-aliasing. Edges look a bit rougher."},
+        {"Dynamic resolution", "dynamic_resolution", "Off", "On", "Lowers the resolution while the GPU can't keep up."},
     };
     private static final int FRAME_SKIP = -1, LANGUAGE = -2, REGION = -3;
     /** the groups the menu in game puts them in, by their place in TOGGLES. */
@@ -1113,7 +1114,7 @@ public final class Launcher extends Activity {
     private static final int[][] GROUPED = {
         {0, 29, 30, FRAME_SKIP},
         {1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11},
-        {12, 13, 14, 15, 16, 17, 18, 31, 19, 20, 21, 22, 28, 33, 36},
+        {12, 13, 14, 15, 16, 17, 18, 31, 19, 20, 21, 22, 28, 33, 36, 37},
         {23, 24, 34, 35},
         {25, 26, 27},
         {LANGUAGE, REGION, 32},
@@ -1136,7 +1137,7 @@ public final class Launcher extends Activity {
         }
         values.put("stand_ins", String.valueOf(strong));
         for (String key : new String[] {"skip_right_eye", "fast", "tile_copies", "gpu_clears", "gpu_arrays", "cull", "gpu_drawing", "gpu_vertices", "gpu_transfers",
-            "gpu_texture_copies", "in_place", "past_drawing", "etc1", "etc1a4", "draw_ranges", "gpu_thread", "recompiled", "prewarm", "read_ahead", "background_shaders"}) {
+            "gpu_texture_copies", "in_place", "past_drawing", "etc1", "etc1a4", "draw_ranges", "gpu_thread", "recompiled", "prewarm", "read_ahead", "background_shaders", "dynamic_resolution"}) {
             values.put(key, "true");
         }
         for (String key : new String[] {"shown_only", "generic_shaders", "generic_lighting", "realtime_gpu", "exact_events", "separable_shaders", "new3ds", "third_core", "second_core", "aa_cap"}) {

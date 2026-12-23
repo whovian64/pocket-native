@@ -123,6 +123,7 @@ enum Doomed {
     Pipeline(vk::Pipeline),
     Module(vk::ShaderModule),
     Sampler(vk::Sampler),
+    Semaphore(vk::Semaphore),
 }
 
 impl Doomed {
@@ -135,13 +136,64 @@ impl Doomed {
                 Doomed::Pipeline(pipeline) => device.device.destroy_pipeline(pipeline, None),
                 Doomed::Module(module) => device.device.destroy_shader_module(module, None),
                 Doomed::Sampler(sampler) => device.device.destroy_sampler(sampler, None),
+                Doomed::Semaphore(semaphore) => device.device.destroy_semaphore(semaphore, None),
             }
+        }
+    }
+}
+
+/// how long the GPU was at work, from when each submission reached it and
+/// when its sync file says it was done, the one before done by then.
+struct Clock {
+    semaphore: vk::Semaphore,
+    free: u64,
+}
+
+impl Clock {
+    fn now() -> u64 {
+        let mut now = libc::timespec { tv_sec: 0, tv_nsec: 0 };
+        // SAFETY: written to alone
+        unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut now) };
+        now.tv_sec as u64 * 1_000_000_000 + now.tv_nsec as u64
+    }
+
+    fn done(&mut self, (from, file): (u64, std::os::fd::OwnedFd)) {
+        #[repr(C)]
+        #[derive(Clone, Copy)]
+        struct Fence {
+            names: [u8; 64],
+            status: i32,
+            flags: u32,
+            at: u64,
+        }
+        #[repr(C)]
+        struct File {
+            name: [u8; 32],
+            status: i32,
+            flags: u32,
+            count: u32,
+            pad: u32,
+            fences: u64,
+        }
+        let mut fences = [Fence { names: [0; 64], status: 0, flags: 0, at: 0 }; 8];
+        let mut info = File { name: [0; 32], status: 0, flags: 0, count: fences.len() as u32, pad: 0, fences: fences.as_mut_ptr() as u64 };
+        // SAFETY: SYNC_IOC_FILE_INFO, which fills in as many fences as fit
+        if unsafe { libc::ioctl(std::os::fd::AsRawFd::as_raw_fd(&file), 0xC038_3E04u32 as _, &mut info) } != 0 {
+            return;
+        }
+        let at = fences.iter().take(info.count as usize).map(|fence| fence.at).max().unwrap_or(0);
+        if at > from {
+            crate::GPU_BUSY.fetch_add(at.saturating_sub(from.max(self.free)) / 1000, std::sync::atomic::Ordering::Relaxed);
+            self.free = self.free.max(at);
         }
     }
 }
 
 struct Recorder {
     pool: vk::CommandPool,
+    clock: Option<Clock>,
+    /// when each submission the clock times went out, and its sync file
+    timed: VecDeque<(u64, (u64, std::os::fd::OwnedFd))>,
     command: vk::CommandBuffer,
     serial: u64,
     done: u64,
@@ -295,7 +347,8 @@ impl Recorder {
     fn new(device: &Device) -> Result<Recorder, String> {
         let info = vk::CommandPoolCreateInfo::default().queue_family_index(device.family).flags(vk::CommandPoolCreateFlags::RESET_COMMAND_BUFFER);
         let pool = unsafe { device.device.create_command_pool(&info, None) }.map_err(vk_error("create a command pool"))?;
-        let mut recorder = Recorder { pool, command: vk::CommandBuffer::null(), serial: 1, done: 0, flying: VecDeque::new(), spare: Vec::new(), doomed: VecDeque::new(), pass: None, pass_area: vk::Rect2D::default(), pass_depth_ro: false, pass_promoted: None, pass_used_depth: false, pipeline: vk::Pipeline::null(), cache: Cache::default(), recorded: 0, stand_in: 0 };
+        let clock = if device.caps.sync_files { device.sync_semaphore().ok().map(|semaphore| Clock { semaphore, free: 0 }) } else { None };
+        let mut recorder = Recorder { pool, clock, timed: VecDeque::new(), command: vk::CommandBuffer::null(), serial: 1, done: 0, flying: VecDeque::new(), spare: Vec::new(), doomed: VecDeque::new(), pass: None, pass_area: vk::Rect2D::default(), pass_depth_ro: false, pass_promoted: None, pass_used_depth: false, pipeline: vk::Pipeline::null(), cache: Cache::default(), recorded: 0, stand_in: 0 };
         recorder.begin(device)?;
         Ok(recorder)
     }
@@ -341,13 +394,27 @@ impl Recorder {
         unsafe {
             device.device.end_command_buffer(self.command).map_err(vk_error("end a command buffer"))?;
             let fence = device.device.create_fence(&vk::FenceCreateInfo::default(), None).map_err(vk_error("create a fence"))?;
-            let (commands, waits, signals, stages) = ([self.command], wait.as_slice(), signal.as_slice(), [vk::PipelineStageFlags::TRANSFER]);
-            let submit = [vk::SubmitInfo::default().command_buffers(&commands).wait_semaphores(waits).wait_dst_stage_mask(&stages[..waits.len()]).signal_semaphores(signals)];
+            let signals: Vec<_> = signal.into_iter().chain(self.clock.as_ref().map(|clock| clock.semaphore)).collect();
+            let (commands, waits, stages, now) = ([self.command], wait.as_slice(), [vk::PipelineStageFlags::TRANSFER], Clock::now());
+            let submit = [vk::SubmitInfo::default().command_buffers(&commands).wait_semaphores(waits).wait_dst_stage_mask(&stages[..waits.len()]).signal_semaphores(&signals)];
             if let Err(error) = device.device.queue_submit(device.queue, &submit, fence) {
                 device.device.destroy_fence(fence, None);
                 return Err(vk_error("submit commands")(error));
             }
             self.flying.push_back((self.serial, fence, self.command));
+            if let Some(clock) = &self.clock {
+                match device.sync_file(clock.semaphore) {
+                    // SAFETY: exported just now, no one else's
+                    Ok(file) if file >= 0 => self.timed.push_back((self.serial, (now, std::os::fd::FromRawFd::from_raw_fd(file)))),
+                    Ok(_) => {}
+                    Err(error) => {
+                        log::warn!("the GPU's work goes untimed, {error}");
+                        let semaphore = clock.semaphore;
+                        self.doomed.push_back((self.serial, Doomed::Semaphore(semaphore)));
+                        self.clock = None;
+                    }
+                }
+            }
         }
         self.serial += 1;
         (self.recorded, self.stand_in) = (0, 0);
@@ -370,6 +437,9 @@ impl Recorder {
             self.spare.push(command);
             self.done = serial;
             self.flying.pop_front();
+            if let (Some(clock), Some((_, timed))) = (&mut self.clock, self.timed.pop_front_if(|(at, _)| *at <= serial)) {
+                clock.done(timed);
+            }
         }
         while self.doomed.front().is_some_and(|&(serial, _)| serial <= self.done) {
             if let Some((_, doomed)) = self.doomed.pop_front() {
@@ -3161,6 +3231,9 @@ impl Drop for VkExec {
             if let Some(layout) = self.compute_layout.take() {
                 device.device.destroy_pipeline_layout(layout.pipeline, None);
                 device.device.destroy_descriptor_set_layout(layout.set, None);
+            }
+            if let Some(clock) = self.recorder.clock.take() {
+                device.device.destroy_semaphore(clock.semaphore, None);
             }
             device.device.destroy_command_pool(self.recorder.pool, None);
             device.device.destroy_pipeline_layout(self.layout.pipeline, None);

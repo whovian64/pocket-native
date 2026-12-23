@@ -24,6 +24,8 @@ pub(crate) struct Caps {
     /// images in Android's hardware buffers, and semaphores whose signals
     /// go out and come in as sync files, which GL takes and gives through EGL
     pub(crate) buffers: bool,
+    /// semaphores whose signals go out as sync files, which say when
+    pub(crate) sync_files: bool,
     /// how much memory the driver would give this process
     pub(crate) budget: bool,
     /// VK_KHR_load_store_op_none or VK_EXT_load_store_op_none
@@ -161,6 +163,14 @@ impl Device {
         let mut clip_features = vk::PhysicalDeviceDepthClipControlFeaturesEXT::default();
         let mut features2 = vk::PhysicalDeviceFeatures2::default().push_next(&mut dynamic_features).push_next(&mut clip_features);
         unsafe { instance.get_physical_device_features2(physical, &mut features2) };
+        let sync = if has(ash::khr::external_semaphore_fd::NAME) {
+            let mut sync = vk::ExternalSemaphoreProperties::default();
+            let info = vk::PhysicalDeviceExternalSemaphoreInfo::default().handle_type(vk::ExternalSemaphoreHandleTypeFlags::SYNC_FD);
+            unsafe { instance.get_physical_device_external_semaphore_properties(physical, &info, &mut sync) };
+            sync.external_semaphore_features
+        } else {
+            vk::ExternalSemaphoreFeatureFlags::empty()
+        };
         let mut caps = Caps {
             d24s8,
             push_descriptor: has(ash::khr::push_descriptor::NAME),
@@ -175,12 +185,8 @@ impl Device {
             clip_control: has(ash::ext::depth_clip_control::NAME) && clip_features.depth_clip_control == vk::TRUE,
             share: has(ash::khr::external_memory_fd::NAME) && has(ash::khr::external_semaphore_fd::NAME),
             planes: has(ash::khr::external_memory_fd::NAME) && has(ash::ext::external_memory_dma_buf::NAME),
-            buffers: cfg!(target_os = "android") && has(ash::android::external_memory_android_hardware_buffer::NAME) && has(ash::khr::external_semaphore_fd::NAME) && {
-                let mut sync = vk::ExternalSemaphoreProperties::default();
-                let info = vk::PhysicalDeviceExternalSemaphoreInfo::default().handle_type(vk::ExternalSemaphoreHandleTypeFlags::SYNC_FD);
-                unsafe { instance.get_physical_device_external_semaphore_properties(physical, &info, &mut sync) };
-                sync.external_semaphore_features.contains(vk::ExternalSemaphoreFeatureFlags::EXPORTABLE | vk::ExternalSemaphoreFeatureFlags::IMPORTABLE)
-            },
+            buffers: cfg!(target_os = "android") && has(ash::android::external_memory_android_hardware_buffer::NAME) && sync.contains(vk::ExternalSemaphoreFeatureFlags::EXPORTABLE | vk::ExternalSemaphoreFeatureFlags::IMPORTABLE),
+            sync_files: sync.contains(vk::ExternalSemaphoreFeatureFlags::EXPORTABLE),
             budget: has(ash::ext::memory_budget::NAME),
             store_op_none: has(ash::khr::load_store_op_none::NAME) || has(ash::ext::load_store_op_none::NAME),
         };
@@ -219,7 +225,7 @@ impl Device {
             (caps.clip_control, ash::ext::depth_clip_control::NAME),
             (caps.share || caps.planes, ash::khr::external_memory_fd::NAME),
             (caps.planes, ash::ext::external_memory_dma_buf::NAME),
-            (caps.share || caps.buffers, ash::khr::external_semaphore_fd::NAME),
+            (caps.share || caps.sync_files, ash::khr::external_semaphore_fd::NAME),
             (caps.buffers, ash::android::external_memory_android_hardware_buffer::NAME),
             (caps.buffers && has(ash::ext::queue_family_foreign::NAME), ash::ext::queue_family_foreign::NAME),
             (caps.budget, ash::ext::memory_budget::NAME),
@@ -256,7 +262,7 @@ impl Device {
         let push = caps.push_descriptor.then(|| ash::khr::push_descriptor::Device::new(&instance, &device));
         let dynamic = caps.dynamic_state.then(|| ash::ext::extended_dynamic_state::Device::new(&instance, &device));
         let memory_fd = (caps.share || caps.planes).then(|| ash::khr::external_memory_fd::Device::new(&instance, &device));
-        let semaphore_fd = (caps.share || caps.buffers).then(|| ash::khr::external_semaphore_fd::Device::new(&instance, &device));
+        let semaphore_fd = (caps.share || caps.sync_files).then(|| ash::khr::external_semaphore_fd::Device::new(&instance, &device));
         // SAFETY: the driver gives it with this signature
         let index_range = unsafe { (instance.fp_v1_0().get_device_proc_addr)(device.handle(), c"vkCmdSetIndexRangePN".as_ptr()) }
             .map(|set| unsafe { std::mem::transmute::<unsafe extern "system" fn(), unsafe extern "system" fn(vk::CommandBuffer, u32, u32)>(set) });
@@ -611,7 +617,6 @@ impl Device {
 
     /// a semaphore whose signal goes out as a sync file, or which waits for
     /// one.
-    #[cfg(target_os = "android")]
     pub(crate) fn sync_semaphore(&self) -> Result<vk::Semaphore, String> {
         let mut export = vk::ExportSemaphoreCreateInfo::default().handle_types(vk::ExternalSemaphoreHandleTypeFlags::SYNC_FD);
         unsafe { self.device.create_semaphore(&vk::SemaphoreCreateInfo::default().push_next(&mut export), None) }.map_err(vk_error("create a semaphore"))
@@ -619,7 +624,6 @@ impl Device {
 
     /// the sync file of a signal submitted on the semaphore, -1 for one
     /// already signalled.
-    #[cfg(target_os = "android")]
     pub(crate) fn sync_file(&self, semaphore: vk::Semaphore) -> Result<i32, String> {
         let semaphore_fd = self.semaphore_fd.as_ref().ok_or("no external semaphores")?;
         let info = vk::SemaphoreGetFdInfoKHR::default().semaphore(semaphore).handle_type(vk::ExternalSemaphoreHandleTypeFlags::SYNC_FD);

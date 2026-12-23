@@ -3592,6 +3592,7 @@ impl Gles {
         let room = budget.or_else(|| memory_total_mib().map(|mib| mib / 4));
         self.quarters = asked.min(most_quarters(self.largest, room));
         self.set_quarters = self.quarters;
+        crate::QUARTERS.store(self.quarters, std::sync::atomic::Ordering::Relaxed);
         if self.quarters < asked {
             let memory = room.map_or(String::new(), |mib| format!(" and {mib} MiB of memory for them"));
             log::warn!("{}x is more than {} pixels a side{memory} take, drawing at {}x", asked as f32 / 4.0, self.largest, self.quarters / 4);
@@ -3985,16 +3986,14 @@ impl Gles {
         Ok(())
     }
 
-    /// a quarter step under the set resolution while smaller() asks for it.
-    pub(crate) fn follow_scale<M: GpuMemory>(&mut self, memory: &mut M) -> Result<(), String> {
-        let quarters = if crate::SMALLER.load(std::sync::atomic::Ordering::Relaxed) { (self.set_quarters - 1).max(4) } else { self.set_quarters };
+    /// as many quarter steps under the set resolution as smaller() asks for.
+    pub(crate) fn follow_scale(&mut self) -> Result<(), String> {
+        let quarters = self.set_quarters.saturating_sub(crate::SMALLER.load(std::sync::atomic::Ordering::Relaxed)).max(4);
         if quarters == self.quarters {
             return Ok(());
         }
+        crate::QUARTERS.store(quarters, std::sync::atomic::Ordering::Relaxed);
         log::info!("drawing at {}x from now on", quarters as f32 / 4.0);
-        if vulkan() {
-            return self.rescale(memory, quarters);
-        }
         self.resize_surfaces(quarters)
     }
 
@@ -4145,6 +4144,23 @@ impl Gles {
         let gl = self.gl;
         let worker = self.worker.clone();
         let made = worker.run(|| -> Result<Vec<glow::Texture>, String> {
+            #[cfg(feature = "vulkan")]
+            if vulkan() {
+                return vk(|vk| {
+                    let mut made = Vec::new();
+                    for (old, kind, from, to) in jobs {
+                        let internal = if matches!(kind, Kind::Color(_)) { glow::RGBA8 } else { glow::DEPTH24_STENCIL8 };
+                        let texture = vk.reserve_texture();
+                        made.push(texture);
+                        let resized = vk.storage(texture, internal, (to.0 as u32, to.1 as u32), 1, false, None).and_then(|()| vk.blit(old, texture, &[[0, 0, from.0, from.1, 0, 0, to.0, to.1]]));
+                        if let Err(error) = resized {
+                            made.into_iter().for_each(|texture| vk.delete_texture(texture));
+                            return Err(error);
+                        }
+                    }
+                    Ok(made)
+                });
+            }
             disturb();
             // SAFETY: on the GL thread after every draw into the surfaces,
             // each blit inside both textures
@@ -4203,12 +4219,14 @@ impl Gles {
 
     /// every surface written back and let go of, and from the next draw on
     /// drawn at quarters.
+    #[cfg(feature = "vulkan")]
     fn rescale<M: GpuMemory>(&mut self, memory: &mut M, quarters: u32) -> Result<(), String> {
         let all: Vec<usize> = (0..self.surfaces.len()).collect();
         self.let_go_of(memory, &all)?;
         self.aa_div.clear();
         self.aa_forbidden.clear();
         self.quarters = quarters;
+        crate::QUARTERS.store(quarters, std::sync::atomic::Ordering::Relaxed);
         Ok(())
     }
 
@@ -10184,6 +10202,54 @@ mod tests {
             }
         };
         check_color_copy(&mut gles);
+    }
+
+    #[test]
+    fn drawings_keep_their_pictures_drawn_smaller_and_bigger_again() {
+        let mut gles = match Gles::new() {
+            Ok(gles) => gles,
+            Err(error) => return eprintln!("no OpenGL ES here, skipped: {error}"),
+        };
+        (gles.quarters, gles.set_quarters) = (7, 7);
+        let mut memory = Flat(vec![0; 0x90000]);
+        // blocks of 8x8 one colour each, which any scale keeps
+        for (tile, bytes) in memory.0[..0x80000].chunks_exact_mut(256).enumerate() {
+            bytes.chunks_exact_mut(4).for_each(|pixel| pixel.copy_from_slice(&[(tile * 7) as u8, (tile * 13) as u8, (tile * 29) as u8, 0x80]));
+        }
+        let before = memory.0.clone();
+        let sizes = [(0x1000, Kind::Color(ColorFormat::Rgba8)), (0x41000, Kind::Depth(4))];
+        let drawn: Vec<usize> = sizes.iter().map(|&(addr, kind)| {
+            let index = gles.surface_rows(&mut memory, addr, (128, 256), kind, true, None).unwrap();
+            gles.surfaces[index].drew((0, 256));
+            index
+        }).collect();
+        for steps in [1, 3, 2, 0] {
+            crate::smaller(steps);
+            let followed = gles.follow_scale();
+            crate::smaller(0);
+            followed.unwrap();
+            assert_eq!((gles.quarters, crate::quarters()), (7 - steps, 7 - steps));
+            for &index in &drawn {
+                assert_eq!((gles.surfaces[index].qx, gles.surfaces[index].qy), (7 - steps, 7 - steps));
+            }
+        }
+        // the CPU sees them come back as they were
+        for (&index, (addr, _)) in drawn.iter().zip(sizes) {
+            memory.0[addr as usize..][..0x20000].fill(0);
+            gles.surfaces[index].shadow.fill(0);
+        }
+        gles.write_back(&mut memory, drawn).unwrap();
+        // GL smooths colours as it scales them, which the middle of a block shows nothing of
+        for (tile, (after, before)) in memory.0[0x1000..0x21000].chunks_exact(256).zip(before[0x1000..0x21000].chunks_exact(256)).enumerate() {
+            for middle in [15 * 4, 48 * 4] {
+                assert_eq!(after[middle..middle + 4], before[middle..middle + 4], "tile {tile}");
+            }
+        }
+        let worst = memory.0[0x41000..0x61000].chunks_exact(4).zip(before[0x41000..0x61000].chunks_exact(4)).map(|(a, b)| {
+            let depth = |x: &[u8]| u32::from_le_bytes([x[0], x[1], x[2], 0]);
+            if a[3] == b[3] { depth(a).abs_diff(depth(b)) } else { u32::MAX }
+        }).max();
+        assert!(worst <= Some(1), "depths off by {worst:?}");
     }
 
     #[test]

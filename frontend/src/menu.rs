@@ -154,7 +154,7 @@ const ON_OFF: [&str; 2] = ["Off", "On"];
 /// the advanced settings that turn on and off, see settings::Advanced: the
 /// name, the setting, what off and on show as, and the help under the list.
 #[allow(clippy::type_complexity)]
-const TOGGLES: [(&str, fn(&mut Advanced) -> &mut bool, [&str; 2], &str); 38] = [
+const TOGGLES: [(&str, fn(&mut Advanced) -> &mut bool, [&str; 2], &str); 39] = [
     ("Skip bottom screen", |a| &mut a.skip_bottom, ON_OFF, "Redraws the bottom screen less often when it's still. Turn off if it flickers or goes black."),
     ("Speed hacks", |a| &mut a.fast, ON_OFF, "Turns all speed hacks below on or off. Turn off first if a game looks wrong."),
     ("Quick surface checks", |a| &mut a.quick_checks, ON_OFF, "Checks fewer spots for changed images. Turn off if old images or garbage linger."),
@@ -193,6 +193,7 @@ const TOGGLES: [(&str, fn(&mut Advanced) -> &mut bool, [&str; 2], &str); 38] = [
     ("3DS second core", |a| &mut a.second_core, ON_OFF, "Runs the 3DS second core on its own thread. Worth trying on slow games."),
     ("Unlock frame rate", |a| &mut a.unlock_frame_rate, ON_OFF, "Lets the game draw up to the frame cap. Games that count frames run faster."),
     ("Cap AA upscaling", |a| &mut a.aa_cap, ON_OFF, "Faster at 2x and up in games with built-in anti-aliasing. Edges look a bit rougher."),
+    ("Dynamic resolution", |a| &mut a.dynamic_resolution, ON_OFF, "Lowers the resolution while the GPU can't keep up."),
 ];
 
 /// the paused page, the pages it opens and the pages those open.
@@ -478,7 +479,7 @@ fn every(page: Page, profile: &Profile, settings: &Settings) -> Vec<(&'static st
             ("Layout and filter", vec![Field::Layout, Field::SmallCorner, Field::SmallSize, Field::SmallSolid, Field::EditLayout, Field::Open(Page::Filters), Field::OwnScreens, Field::SetDefault]),
             ("Screens", vec![Field::Aspect, Field::Widescreen, Field::Resolution, Field::Smooth, Field::Stretch, Field::Interpolate, Field::Rotation]),
             ("Overlay", vec![Field::ShowFps, Field::ShowClock, Field::ShowBuilding, Field::ShowSaving]),
-            ("Speed", vec![Field::FrameCap, Field::Toggle(36), Field::Power, Field::Toggle(0), Field::Toggle(29), Field::Toggle(30), Field::FrameSkip, Field::FastForward]),
+            ("Speed", vec![Field::FrameCap, Field::Toggle(36), Field::Toggle(38), Field::Power, Field::Toggle(0), Field::Toggle(29), Field::Toggle(30), Field::FrameSkip, Field::FastForward]),
             back,
         ],
         Page::Device => vec![
@@ -2329,7 +2330,7 @@ mod tests {
     fn the_settings_page_keeps_this_games_own() {
         let (mut settings, mut game, profile) = (Settings { frame_cap: 20, power: Power::Saver, ..Settings::default() }, GameSettings::default(), Profile::default());
         let speed = every(Page::Settings, &profile, &Settings::default()).into_iter().find(|(section, _)| *section == "Speed").unwrap().1;
-        assert_eq!(speed, [Field::FrameCap, Field::Toggle(36), Field::Power, Field::Toggle(0), Field::Toggle(29), Field::Toggle(30), Field::FrameSkip, Field::FastForward]);
+        assert_eq!(speed, [Field::FrameCap, Field::Toggle(36), Field::Toggle(38), Field::Power, Field::Toggle(0), Field::Toggle(29), Field::Toggle(30), Field::FrameSkip, Field::FastForward]);
         assert_eq!(label(Field::FrameCap, &settings, &game, &profile).1, "20 fps");
         let before = settings.clone();
         let skip = Advanced::of(&game, &profile).skip_right_eye;

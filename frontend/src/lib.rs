@@ -68,7 +68,8 @@ const NEXT: i32 = 4;
 const DOWNLOAD_PLAY_NAME: &str = "Download Play";
 static DOWNLOAD_PLAY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 const PANEL: (u32, u32) = (640, 480);
-/// frames drawn a quarter step smaller before the set resolution is tried again.
+/// frames drawn a quarter step smaller before the set resolution is tried
+/// again, where nothing tells how long the GPU was at work.
 const SMALLER_FRAMES: u64 = 1800;
 
 /// takes up the game's options: the draws they leave out, on top of
@@ -542,6 +543,7 @@ pub fn run(mut args: Vec<String>) {
     let mut most_skipped = fixed_skip.unwrap_or(advanced.frame_skip);
     let mut shown_only = advanced.shown_only;
     let mut unlock = advanced.unlock_frame_rate;
+    let mut dynamic = advanced.dynamic_resolution;
     // a probe timing as a player plays leaves out the unshown frames too
     let as_played = !probing || std::env::var_os("ZAKURO_PROBE_NO_WATCH").is_some();
     let mut skipped = 0;
@@ -558,7 +560,8 @@ pub fn run(mut args: Vec<String>) {
     let mut last_skip = 0u64;
     // skips before counts_from (shader builds, a change just made) don't count
     let (mut smaller_at, mut bigger_at, mut smaller_for, mut counts_from) = (None::<u64>, 0u64, SMALLER_FRAMES, 300u64);
-    zakuro_gpu::smaller(false);
+    let (mut sized, played, mut worked_before) = (pacing::Smaller::default(), Instant::now(), 0u64);
+    zakuro_gpu::smaller(0);
     // fast forward, since when, and the sound kept of it; the frames run
     // in the second the fps counter counts, and how fast they went
     let mut fast: Option<(Instant, pacing::Skipping)> = None;
@@ -887,6 +890,10 @@ pub fn run(mut args: Vec<String>) {
                     apply_options(&mut system, &game, &profile, &base_drops);
                     let advanced = Advanced::of(&game, &profile);
                     (most_skipped, shown_only, unlock) = (fixed_skip.unwrap_or(advanced.frame_skip), advanced.shown_only, advanced.unlock_frame_rate);
+                    if std::mem::replace(&mut dynamic, advanced.dynamic_resolution) && !dynamic {
+                        (sized, smaller_at) = (pacing::Smaller::default(), None);
+                        zakuro_gpu::smaller(0);
+                    }
                     if pacing::rate(game.frame_cap(&settings), settings.interpolation) != rate {
                         rate = pacing::rate(game.frame_cap(&settings), settings.interpolation);
                         if let Some(Ok(code)) = system.title.as_ref().map(|title| title.code()) {
@@ -1175,16 +1182,30 @@ pub fn run(mut args: Vec<String>) {
         if skip {
             // two skips in two seconds waiting on the GPU: a quarter step smaller,
             // for longer each time going back up brings it straight back
-            if smaller_at.is_none() && probe.is_none() && frame_number >= counts_from && last_skip >= counts_from && frame_number < last_skip + 120 && gpu_share >= 0.2 {
+            if smaller_at.is_none() && zakuro_gpu::gpu_busy() == 0 && dynamic && probe.is_none() && frame_number >= counts_from && last_skip >= counts_from && frame_number < last_skip + 120 && gpu_share >= 0.2 {
                 smaller_for = if frame_number < bigger_at + 600 { (smaller_for * 2).min(SMALLER_FRAMES * 8) } else { SMALLER_FRAMES };
-                zakuro_gpu::smaller(true);
+                zakuro_gpu::smaller(1);
                 (smaller_at, counts_from) = (Some(frame_number), frame_number + 180);
             }
             last_skip = frame_number;
         }
         if smaller_at.is_some_and(|at| frame_number >= at + smaller_for) {
-            zakuro_gpu::smaller(false);
+            zakuro_gpu::smaller(0);
             (smaller_at, bigger_at, counts_from) = (None, frame_number, frame_number + 180);
+        }
+        let worked = zakuro_gpu::gpu_busy();
+        if worked > 0 && dynamic && probe.is_none() && zakuro_gpu::quarters() > 0 {
+            if frame_number < counts_from || fast.is_some() {
+                sized.forget();
+            } else {
+                let steps = sized.steps;
+                sized.realtime = system.realtime_gpu;
+                sized.frame(played.elapsed().as_secs_f64(), behind, worked, gpu_share, zakuro_gpu::quarters());
+                if sized.steps != steps {
+                    zakuro_gpu::smaller(sized.steps);
+                    counts_from = frame_number + 30;
+                }
+            }
         }
         // the pictures a second shown, and every how many frames one goes
         // up: going fast, as many as go by in a present's time
@@ -1334,8 +1355,11 @@ pub fn run(mut args: Vec<String>) {
             let speed = 300.0 / 60.0 / since.elapsed().as_secs_f64() * 100.0;
             let (transfers, top, bottom, shown) = (system.transfers(), system.top_pictures(), system.bottom_pictures(), system.shown());
             let (read_us, read_bytes) = zakuro_core::services::fs::rom_reads();
+            let worked = zakuro_gpu::gpu_busy();
+            let gpu = if worked > 0 { format!(", GPU at work {:.0}% at {}x", (worked - worked_before) as f64 / 1e4 / since.elapsed().as_secs_f64(), zakuro_gpu::quarters() as f64 / 4.0) } else { String::new() };
+            worked_before = worked;
             log::info!(
-                "speed {speed:.0}%, rendered {rendered} of 300 frames, {} transfers, {} top pictures, {} bottom, rom {}ms/{}KiB, {} shown, longest frame {longest:.0} ms, {}",
+                "speed {speed:.0}%, rendered {rendered} of 300 frames, {} transfers, {} top pictures, {} bottom, rom {}ms/{}KiB, {} shown, longest frame {longest:.0} ms, {}{gpu}",
                 transfers - counted_transfers,
                 top - counted_top,
                 bottom - counted_bottom,
