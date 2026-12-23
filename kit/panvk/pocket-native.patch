@@ -1,3 +1,58 @@
+diff --git a/src/panfrost/compiler/bifrost/bi_ra.c b/src/panfrost/compiler/bifrost/bi_ra.c
+index 7c1e566..e862c65 100644
+--- a/src/panfrost/compiler/bifrost/bi_ra.c
++++ b/src/panfrost/compiler/bifrost/bi_ra.c
+@@ -938,6 +938,10 @@ static bool bi_is_tied(const bi_instr *I);
+  * definition and no modifiers are taken, each into one collect. Operands with
+  * fixed registers (blend, coverage, tied staging) keep their moves.
+  *
++ * With several render targets every BLEND's vector is precoloured to R0-R3.
++ * Computed in place, one target's components would be written over another's,
++ * which LCRA cannot see between two precoloured nodes: those keep their moves.
++ *
+  * A coalesced vector is live from its first component's definition, which can
+  * cost a thread or force spilling: bi_register_allocate then starts over from a
+  * snapshot without coalescing.
+@@ -948,8 +952,21 @@ bi_coalesce_collects(bi_context *ctx, unsigned first_reg)
+    bi_instr **def = calloc(first_reg, sizeof(*def));
+    BITSET_WORD *skip = BITSET_CALLOC(first_reg);
+    bi_index *rename = calloc(first_reg, sizeof(*rename));
++   BITSET_WORD *blended = BITSET_CALLOC(first_reg);
++   unsigned blends = 0;
+    bool any = false;
+ 
++   bi_foreach_instr_global(ctx, I) {
++      if (I->op != BI_OPCODE_BLEND)
++         continue;
++
++      blends++;
++      bi_foreach_ssa_src(I, s) {
++         if (I->src[s].value < first_reg)
++            BITSET_SET(blended, I->src[s].value);
++      }
++   }
++
+    bi_foreach_instr_global(ctx, I) {
+       const bool fixed = I->op == BI_OPCODE_BLEND || I->op == BI_OPCODE_ATEST ||
+                          I->op == BI_OPCODE_ZS_EMIT || I->op == BI_OPCODE_PHI ||
+@@ -976,7 +993,8 @@ bi_coalesce_collects(bi_context *ctx, unsigned first_reg)
+ 
+    bi_foreach_instr_global(ctx, I) {
+       if (I->op != BI_OPCODE_COLLECT_I32 || I->nr_srcs < 2 ||
+-          I->dest[0].value >= first_reg || I->dest[0].memory)
++          I->dest[0].value >= first_reg || I->dest[0].memory ||
++          (blends > 1 && BITSET_TEST(blended, I->dest[0].value)))
+          continue;
+ 
+       bi_foreach_src(I, i) {
+@@ -1015,6 +1033,7 @@ bi_coalesce_collects(bi_context *ctx, unsigned first_reg)
+       }
+    }
+ 
++   free(blended);
+    free(rename);
+    free(skip);
+    free(def);
 diff --git a/src/panfrost/lib/kmod/kbase_kmod.c b/src/panfrost/lib/kmod/kbase_kmod.c
 index 35e3a7c..7281ba2 100644
 --- a/src/panfrost/lib/kmod/kbase_kmod.c
