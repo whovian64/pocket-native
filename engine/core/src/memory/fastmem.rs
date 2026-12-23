@@ -126,14 +126,11 @@ extern "C" fn on_fault(signal: libc::c_int, info: *mut libc::siginfo_t, context:
             let base = view.load(Ordering::Acquire);
             if base != 0 && (base..base + SPAN).contains(&address) {
                 let page = address & !0xFFF;
-                libc::mmap(
-                    page as *mut libc::c_void,
-                    0x1000,
-                    libc::PROT_READ | libc::PROT_WRITE,
-                    libc::MAP_PRIVATE | libc::MAP_ANONYMOUS | libc::MAP_FIXED,
-                    -1,
-                    0,
-                );
+                if libc::mprotect(page as *mut libc::c_void, 0x1000, libc::PROT_READ | libc::PROT_WRITE) != 0 {
+                    const NO_ROOM: &[u8] = b"no memory for a page of the title's that nothing is mapped at\n";
+                    libc::write(2, NO_ROOM.as_ptr().cast(), NO_ROOM.len());
+                    libc::abort();
+                }
                 if let Some(slot) = FAULTED.get(FAULTS.fetch_add(1, Ordering::Relaxed)) {
                     slot.store((page - base) as u32, Ordering::Relaxed);
                 }
@@ -174,6 +171,20 @@ mod tests {
         assert_eq!(unsafe { view.base().add(0x0EAB_CDEF).read_volatile() }, 0);
         let count = FAULTS.load(Ordering::Relaxed).min(FAULTED.len());
         assert!(FAULTED[..count].iter().any(|page| page.load(Ordering::Relaxed) == 0x0EAB_C000));
+    }
+
+    #[test]
+    fn a_page_mapped_since_the_fault_stays() {
+        let Some(view) = View::new() else { return };
+        let at = view.base().wrapping_add(0x0800_0000);
+        unsafe {
+            libc::mmap(at.cast(), 0x1000, libc::PROT_READ | libc::PROT_WRITE, libc::MAP_PRIVATE | libc::MAP_ANONYMOUS | libc::MAP_FIXED, -1, 0);
+            at.write_volatile(7);
+            let mut info: libc::siginfo_t = std::mem::zeroed();
+            (&raw mut info).cast::<usize>().add(2).write(at as usize);
+            on_fault(libc::SIGSEGV, &mut info, std::ptr::null_mut());
+            assert_eq!(at.read_volatile(), 7);
+        }
     }
 
     /// a title's addresses near the end of its own don't reach the host's
