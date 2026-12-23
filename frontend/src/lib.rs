@@ -325,6 +325,8 @@ pub fn run(mut args: Vec<String>) {
     if let Some(rotate) = rotate {
         std::env::set_var("ZAKURO_PANEL_ROTATE", rotate);
     }
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    quicker_amd_shaders();
     // the mods that are on, laid over the game's RomFS
     let mods = mods::Mods::load(&folders, title_id_of(&path));
     let (romfs_mods, exheader) = (mods.romfs(), zakuro_core::mods::exheader(&folders, title_id_of(&path)));
@@ -1669,6 +1671,22 @@ fn overlays(overlay: &Option<Arc<Overlay>>, controls: &Option<Arc<Overlay>>) -> 
 /// what a program around the frontend does with the exit code as a game
 /// ends, before the process does: an Android activity finishes with it.
 pub static BEFORE_EXIT: std::sync::OnceLock<fn(i32)> = std::sync::OnceLock::new();
+
+/// Mesa on an AMD GPU makes a shader's last form at its first draw, at every
+/// start, with LLVM a pause of a second in a new scene. its other compiler
+/// takes a tenth of that, asked for from Mesa 25 on: before, it left some
+/// chips without OpenGL. other drivers don't read this
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+fn quicker_amd_shaders() {
+    // SAFETY: the library OpenGL loads anyway, kept for that
+    let Ok(mesa) = (unsafe { libloading::Library::new("libEGL_mesa.so.0") }) else { return };
+    std::mem::forget(mesa);
+    let maps = std::fs::read_to_string("/proc/self/maps").unwrap_or_default();
+    let version = maps.split("/libgallium-").nth(1).and_then(|name| name.split('.').next()?.parse::<u32>().ok());
+    if version >= Some(25) && std::env::var_os("AMD_DEBUG").is_none() {
+        std::env::set_var("AMD_DEBUG", "useaco");
+    }
+}
 
 /// the folder of the Vulkan driver the next game may draw with, as the
 /// settings and switches have it, the defaults those where Turnip may draw
