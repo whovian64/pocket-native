@@ -5941,20 +5941,23 @@ impl Gles {
         let line = format!("{vertex} {inputs}");
         let path = manifest_path().filter(|_| new);
         let Some(path) = path else { return Some(fnv(&[&line])) };
-        let written = path.parent().map_or(Ok(()), std::fs::create_dir_all).and_then(|()| {
-            use std::io::Write;
-            let new = !path.exists();
-            std::fs::OpenOptions::new().create(true).append(true).open(&path).and_then(|mut file| {
-                if new {
-                    writeln!(file, "{MANIFEST_HEADER}")?;
-                }
-                writeln!(file, "{line}")
-            })
+        let hash = fnv(&[&line]);
+        zakuro_common::behind::write(move || {
+            let written = path.parent().map_or(Ok(()), std::fs::create_dir_all).and_then(|()| {
+                use std::io::Write;
+                let new = !path.exists();
+                std::fs::OpenOptions::new().create(true).append(true).open(&path).and_then(|mut file| {
+                    if new {
+                        writeln!(file, "{MANIFEST_HEADER}")?;
+                    }
+                    writeln!(file, "{line}")
+                })
+            });
+            if let Err(error) = written {
+                log::warn!("could not add a shader to {}, {error}", path.display());
+            }
         });
-        if let Err(error) = written {
-            log::warn!("could not add a shader to {}, {error}", path.display());
-        }
-        Some(fnv(&[&line]))
+        Some(hash)
     }
 
     fn framebuffer(&mut self, color: Option<usize>, depth: Option<usize>) -> Result<glow::Framebuffer, String> {
@@ -8721,7 +8724,7 @@ impl Gles {
                     let file = vertex_path(&path, program.0);
                     let bytes: Vec<u8> = unit.program.iter().chain(unit.descriptors.iter()).flat_map(|word| word.to_le_bytes()).collect();
                     if std::fs::metadata(&file).map(|meta| meta.len()).ok() != Some(bytes.len() as u64) {
-                        let _ = file.parent().map_or(Ok(()), std::fs::create_dir_all).and_then(|()| std::fs::write(&file, bytes));
+                        zakuro_common::behind::write(move || drop(file.parent().map_or(Ok(()), std::fs::create_dir_all).and_then(|()| std::fs::write(&file, bytes))));
                     }
                 }
                 Some(hash)
