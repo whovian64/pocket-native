@@ -8,6 +8,7 @@
 mod bch;
 mod cgfx;
 mod lists;
+mod same;
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::Path;
@@ -31,9 +32,10 @@ const DISABLE: [u32; 6] = [20, 21, 22, 16, 17, 19];
 /// the scene's fog, which the titles set from their own code.
 const FOG_MODES: [u32; 2] = [0, 5];
 const ETC1A4: u32 = 13;
-/// at most this many, the lists' first, then those the most materials share:
-/// a Mali-G31 takes about a third of a second a program the first time.
-const MOST: usize = 2000;
+/// at most this many shaders, the lists' first, then those the most materials
+/// share: hardly one further down is ever drawn, and a Mali-G31 takes about a
+/// third of a second a program the first time.
+const MOST: usize = 1000;
 
 /// a line's rank counts the materials that give it, one likely drawn that way
 /// more than any number of others.
@@ -68,11 +70,10 @@ pub fn write(title: &Title, found: &[Shbin], dir: &Path, lists: &[&Path]) -> std
     bch::lines(&seen, found, &mut lines);
     lists::add(title, found, dir, lists, &mut lines)?;
     fold(&mut lines);
-    let mut lines: Vec<(String, usize)> = lines.into_iter().collect();
+    let mut lines = once(lines);
     if lines.is_empty() {
         return Ok(0);
     }
-    lines.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
     // the title's own list whole, each of its lines was drawn
     let most = MOST.max(lines.iter().take_while(|&&(_, rank)| rank == usize::MAX).count());
     if lines.len() > most {
@@ -82,6 +83,27 @@ pub fn write(title: &Title, found: &[Shbin], dir: &Path, lists: &[&Path]) -> std
     std::fs::create_dir_all(dir)?;
     std::fs::write(dir.join("precache.txt"), std::iter::once(HEADER).chain(lines.iter().map(|(line, _)| line.as_str())).collect::<Vec<_>>().join("\n") + "\n")?;
     Ok(lines.len())
+}
+
+/// each shader's line that ranks highest, with the materials of its other
+/// lines, the most shared first.
+fn once(lines: HashMap<String, usize>) -> Vec<(String, usize)> {
+    let sorted = |mut lines: Vec<(String, usize)>| {
+        lines.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        lines
+    };
+    let (mut shaders, mut kept) = (HashMap::new(), Vec::<(String, usize)>::new());
+    for (line, rank) in sorted(lines.into_iter().collect()) {
+        let Some((vertex, setup)) = line.split_once(' ') else { continue };
+        let at = *shaders.entry((vertex.to_owned(), same::shader(setup))).or_insert(kept.len());
+        match kept.get_mut(at) {
+            // one of a list goes by the list alone
+            Some((_, most)) if *most < usize::MAX - 1 => *most += rank,
+            Some(_) => {}
+            None => kept.push((line, rank)),
+        }
+    }
+    sorted(kept)
 }
 
 /// gives the whole lines of a program the lists have with its on/off
@@ -169,6 +191,23 @@ mod tests {
         commands(&words, 0, 4, &mut regs).unwrap();
         assert_eq!(regs[&0x107], 0x1F41);
         assert_eq!(regs[&0x126], 0x0300_0000);
+    }
+
+    #[test]
+    fn a_shader_goes_in_once() {
+        let list = [
+            // a register only the blending reads, a table that is off, a light that isn't there
+            ("3:1c 20001 c0=a 101=76160000 113=f 107=f00 100=100 8f=1 1c4=10000 1d1=1", 5),
+            ("3:1c 20001 c0=a 101=76760000 113=f 107=f00 100=100 8f=1 1c4=10000 1d1=2", 4),
+            ("3:1c 20001 c0=a 101=76760000 113=f 107=f00 100=100 8f=1 1c4=10000 159=1", 3),
+            // the spotlight's input, another material and another program
+            ("3:1c 20001 c0=a 101=76760000 113=f 107=f00 100=100 8f=1 1c4=10000 1d1=100", 2),
+            ("3:1c 20001 c0=b 101=76760000 113=f 107=f00 100=100 8f=1 1c4=10000", 1),
+            ("4:1c 20001 c0=a 101=76760000 113=f 107=f00 100=100 8f=1 1c4=10000", usize::MAX),
+            ("4:1c 20001 c0=a 101=76760000 113=f 107=f00 100=100 8f=1 1c4=10000 1d1=1", 7),
+        ];
+        let lines = once(list.iter().map(|&(line, rank)| (line.to_owned(), rank)).collect());
+        assert_eq!(lines.iter().map(|(line, rank)| (line.as_str(), *rank)).collect::<Vec<_>>(), [(list[5].0, usize::MAX), (list[0].0, 12), list[3], list[4]]);
     }
 
     #[test]
