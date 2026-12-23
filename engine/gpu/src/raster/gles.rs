@@ -5649,7 +5649,7 @@ impl Gles {
     /// draws the same, else with the generic one, else its own vertex stage
     /// with that, asked for. the generic one takes a handheld's GPU many
     /// times as long, so a draw that may be left out is.
-    fn meanwhile(&mut self, constants: &[u32; FRAGMENT_CONSTANTS], writes_depth: bool, lighting: &[u32], vertex: u64, whole: Option<u64>, skippable: bool) -> Option<(glow::Program, bool)> {
+    fn meanwhile(&mut self, constants: &[u32; FRAGMENT_CONSTANTS], writes_depth: bool, lighting: &[u32], vertex: u64, whole: Option<u64>, skippable: bool, fills: u32) -> Option<(glow::Program, bool)> {
         let own = (*constants, writes_depth, lighting.to_vec(), vertex);
         let own_stage = |this: &mut Self| whole.and_then(|whole| this.ready((*constants, writes_depth, lighting.to_vec(), whole))).map(|program| (program, false));
         if let Some(program) = own_stage(self) {
@@ -5658,8 +5658,9 @@ impl Gles {
         if skippable {
             return None;
         }
-        // stand-ins cost as much as the wait by now
-        while self.stood_in.get(&own).is_some_and(|&pixels| pixels > STAND_IN_WORTH) && self.compiler.as_ref().is_some_and(|compiler| compiler.pending.contains(&own)) {
+        // stand-ins would cost as much as the wait with this draw's: a lit
+        // one over all of a screen hung the RG DS's GPU by itself
+        while self.stood_in.get(&own).map_or(0, |&pixels| pixels) + fills > STAND_IN_WORTH && self.compiler.as_ref().is_some_and(|compiler| compiler.pending.contains(&own)) {
             std::thread::sleep(std::time::Duration::from_millis(1));
             self.take_compiled(false);
             if let Some(program) = self.programs.get(&own).map(|&program| (program, false)).or_else(|| own_stage(self)) {
@@ -8144,7 +8145,9 @@ impl Gles {
                         Geometry::Shaded(shading) if !flip => self.whole_stage(shading.unit, shading.semantics).filter(|&whole| whole != vertex),
                         _ => None,
                     };
-                    self.meanwhile(&constants, writes_depth, &lighting, vertex, whole, draw.skippable)
+                    let [across, up] = [right - left, top - bottom].map(|length| self.up(length as u32) as i32);
+                    let fills = stand_in_pixels(&draw.geometry, [0, 0, across, up], (self.quarters * self.quarters) as f32 / 16.0, draw.lighting.is_some());
+                    self.meanwhile(&constants, writes_depth, &lighting, vertex, whole, draw.skippable, fills)
                 }).flatten() {
                     Some((program, stand_in)) => {
                         (exact, generic) = (false, stand_in);
