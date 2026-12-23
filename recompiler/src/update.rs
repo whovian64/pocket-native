@@ -7,7 +7,7 @@
 use std::path::Path;
 use std::process::Command;
 
-use crate::abi::folders::{Folders, WORK};
+use crate::abi::folders::{Folders, TOOLS, WORK};
 use crate::build::{self, Event};
 use crate::parts::{self, Parts};
 use crate::{compile, kit, swap};
@@ -52,9 +52,26 @@ pub fn recover(game: &Path) -> Result<(), String> {
     swap::recover(&game.join("parts").join(parts::LIST))
 }
 
+/// the compiler in its place, which a download has packed: a third the size.
+fn unpack(tools: &Path) -> Result<(), String> {
+    let (packed, made) = (tools.join("llvm.zst"), tools.join("llvm.new"));
+    let Ok(file) = std::fs::File::open(&packed) else { return Ok(()) };
+    let failed = |error: &dyn std::fmt::Display| format!("{}, {error}", packed.display());
+    let mut frame = ruzstd::decoding::StreamingDecoder::new(std::io::BufReader::new(file)).map_err(|e| failed(&e))?;
+    std::fs::File::create(&made).and_then(|mut out| std::io::copy(&mut frame, &mut out)).map_err(|e| failed(&e))?;
+    if frame.decoder.get_checksum_from_data() != frame.decoder.get_calculated_checksum() {
+        return Err(failed(&parts::DAMAGED));
+    }
+    #[cfg(unix)]
+    let _ = std::fs::set_permissions(&made, std::os::unix::fs::PermissionsExt::from_mode(0o755));
+    swap::put(&made, &tools.join("llvm"))?;
+    std::fs::remove_file(&packed).map_err(|e| failed(&e))
+}
+
 /// builds the game id with this version, its titles in titles.
 pub fn update(folders: &Folders, id: &str, titles: &Path, events: &(dyn Fn(Event) + Sync)) -> Result<(), String> {
     let _alone = alone(folders.root())?;
+    unpack(&folders.engine().join(TOOLS))?;
     if !built(folders, id, titles, events)? {
         // its parts are no use, and without their list all of it is built
         let list = folders.game(id).join("parts").join(parts::LIST);
@@ -185,6 +202,27 @@ mod tests {
         assert_eq!(most_branches(None), BRANCHES);
         assert_eq!(most_branches(Some(1_500_000)), BRANCHES);
         assert!((2000..2500).contains(&most_branches(Some(550_000))));
+    }
+
+    #[test]
+    fn the_compiler_unpacks_once_and_whole() {
+        let dir = std::env::temp_dir().join(format!("pn-tools-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let program: Vec<u8> = (0..300_000u32).flat_map(|i| (i / 7).to_le_bytes()).collect();
+        let packed = ruzstd::encoding::compress_to_vec(&program[..], ruzstd::encoding::CompressionLevel::Fastest);
+        let (llvm, zst) = (dir.join("llvm"), dir.join("llvm.zst"));
+        let mut wrong = packed.clone();
+        *wrong.last_mut().unwrap() ^= 1;
+        for bytes in [&packed[..packed.len() / 2], &wrong] {
+            std::fs::write(&zst, bytes).unwrap();
+            assert!(unpack(&dir).is_err() && !llvm.exists() && zst.exists());
+        }
+        std::fs::write(&zst, &packed).unwrap();
+        unpack(&dir).unwrap();
+        assert!(std::fs::read(&llvm).unwrap() == program && !zst.exists());
+        unpack(&dir).unwrap();
+        assert!(llvm.exists());
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

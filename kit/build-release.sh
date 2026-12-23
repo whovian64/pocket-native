@@ -49,7 +49,8 @@ if [ -n "${LLVM_PACK:-}" ]; then
     cat "$work/llvm/"LICENSE-*.txt >> "$tools/LICENSES.txt"
 fi
 # engine/run checks the engine against it after a crash
-(cd "$work/bin/linux/aarch64" && sha256sum pocket-native drivers/*/*.so $(ls tools/3dsrecomp tools/llvm 2>/dev/null) > pocket-native.sha256)
+(cd "$work/bin/linux/aarch64" && if [ -d tools ]; then zstd -q -19 -k tools/llvm; fi &&
+    sha256sum pocket-native drivers/*/*.so $(ls tools/3dsrecomp tools/llvm* 2>/dev/null) > pocket-native.sha256 && rm -f tools/llvm)
 cp -r "$work/bin/linux/aarch64/"* "$work/bin/windows/aarch64/"
 tar -czf "$out/pocket-native-bin-$version-linux.tar.gz" -C "$work/bin/linux" .
 rm -f "$out/pocket-native-bin-$version-windows.zip" && (cd "$work/bin/windows" && zip -qr "$out/pocket-native-bin-$version-windows.zip" .)
