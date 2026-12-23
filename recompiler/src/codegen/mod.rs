@@ -10,7 +10,7 @@ mod arm;
 mod thumb;
 mod vfp;
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fmt::Write;
 
 use crate::discover::{Analysis, Function, Mode, Program};
@@ -189,6 +189,24 @@ pub fn generate_with(units: &[Unit], overrides: &[Override], a64: bool) -> Vec<(
     generate_some(units, overrides, a64, &mut |_, _| true)
 }
 
+/// what f makes of each item, worked out on every core, in their order.
+fn each<T: Sync, R: Send>(items: &[T], f: impl Fn(&T) -> R + Sync) -> Vec<R> {
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let take = || {
+        let at = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        items.get(at).map(|item| (at, f(item)))
+    };
+    let work = || std::iter::from_fn(take).collect::<Vec<_>>();
+    let mut made = std::thread::scope(|scope| {
+        let others: Vec<_> = (1..std::thread::available_parallelism().map_or(1, |cores| cores.get())).map(|_| scope.spawn(work)).collect();
+        let mut made = work();
+        made.extend(others.into_iter().flat_map(|other| other.join().unwrap_or_else(|panic| std::panic::resume_unwind(panic))));
+        made
+    });
+    made.sort_unstable_by_key(|(at, _)| *at);
+    made.into_iter().map(|(_, made)| made).collect()
+}
+
 /// generate_with, with only the functions keep takes, asked with each one's
 /// name and text, in the code files: an update's, whose others a library
 /// has already. a module's C goes in whole when any of it does, one of its
@@ -262,30 +280,29 @@ pub fn generate_some(units: &[Unit], overrides: &[Override], a64: bool, keep: &m
         // once to see what goes to the interpreter, the code can stop after
         // any of those, and the host comes back in right after
         let relative = unit.module.is_some();
-        let mut resumed: BTreeMap<u32, Function> = BTreeMap::new();
-        for (&entry, function) in &functions {
+        let ordered: Vec<(u32, &Function)> = functions.iter().map(|(&entry, &function)| (entry, function)).collect();
+        let resumed = each(&ordered, |&(entry, function)| {
             let interpreted = std::cell::RefCell::new(Vec::new());
             let scope = Scope { labels: &function.labels, functions: &names, prefix: &prefix, relative, interpreted: &interpreted };
             write_function(&mut String::new(), unit.program, &scope, entry, function);
-            let mut resumable = (*function).clone();
+            let mut resumable = function.clone();
             for address in interpreted.take() {
                 let at = function.instructions.iter().position(|&a| a == address);
                 if let Some(&next) = at.and_then(|i| function.instructions.get(i + 1)) {
                     resumable.labels.insert(next);
                 }
             }
-            resumed.insert(entry, resumable);
-        }
+            (entry, resumable)
+        });
+        let resumed: BTreeMap<u32, Function> = resumed.into_iter().collect();
 
         // the executable's functions worth writing as assembly, which calls
         // and their entries go to from then on
         let translated: BTreeSet<u32> = if a64 {
-            functions
-                .keys()
-                .copied()
-                .filter(|&entry| names.get(&entry) == Some(&name(&prefix, entry, false)))
-                .filter(|entry| a64::worth(unit.program, *entry, &resumed[entry], &resumed[entry].labels, &names, &prefix))
-                .collect()
+            let worth = each(&ordered, |(entry, _)| {
+                names.get(entry) == Some(&name(&prefix, *entry, false)) && a64::worth(unit.program, *entry, &resumed[entry], &resumed[entry].labels, &names, &prefix)
+            });
+            ordered.iter().zip(worth).filter(|(_, worth)| *worth).map(|((entry, _), _)| *entry).collect()
         } else {
             BTreeSet::new()
         };
@@ -333,59 +350,70 @@ pub fn generate_some(units: &[Unit], overrides: &[Override], a64: bool, keep: &m
         // where the module's C begins, for none of it to go in
         let begins = unit.module.is_some().then(|| (sources.len(), source.clone(), apart.clone(), included.clone(), size));
         let mut kept_module = false;
-        for (&entry, function) in &functions {
-            if source.is_empty() {
-                source.push_str(BEGINS);
-                source.push_str(APART);
-            }
-            if included.insert(index) {
-                source.push_str(&include);
-            }
-            let interpreted = std::cell::RefCell::new(Vec::new());
-            let resumable = &resumed[&entry];
-            let scope = Scope { labels: &resumable.labels, functions: &names, prefix: &prefix, relative, interpreted: &interpreted };
-            let c_name = name(&prefix, entry, false);
-            let mut c = true;
-            if translated.contains(&entry) {
-                let mut text = String::new();
-                let (taken, needs_c) = a64::write(&mut text, unit.program, entry, resumable, &resumable.labels, &names, &c_name, &prefix);
-                let taken: BTreeSet<u32> = taken.into_iter().collect();
-                // every block taken, the C would only hand on what isn't
-                // its own: none of it, unless something calls it by name
-                if !needs_c && taken == resumable.labels && !names.values().any(|name| *name == c_name) && !kept.contains(&entry) {
-                    text = text.replace(&format!("\tb {c_name}\n"), "\tb recomp_out\n").replace(&format!("\t.long {c_name} - .\n"), "\t.long 0\n");
-                    c = false;
-                }
-                starts.insert(entry, taken);
-                if keep(&a64::name(&prefix, entry), &text) {
-                    // a file for each unit: its local labels go by address
-                    if assembly.last().is_none_or(|_| written >= FILE_SIZE) || assembled != Some(index) {
-                        assembly.push(a64::prelude(relative));
-                        assembled = Some(index);
-                        written = 0;
+        let called: HashSet<&str> = names.values().map(String::as_str).collect();
+        // some at a time, for the memory their text takes
+        for some in ordered.chunks(1 << 10) {
+            let texts = each(some, |&(entry, _)| {
+                let resumable = &resumed[&entry];
+                let assembled = translated.contains(&entry).then(|| {
+                    let (mut text, c_name) = (String::new(), name(&prefix, entry, false));
+                    let (taken, needs_c) = a64::write(&mut text, unit.program, entry, resumable, &resumable.labels, &names, &c_name, &prefix);
+                    let taken: BTreeSet<u32> = taken.into_iter().collect();
+                    // every block taken, the C would only hand on what isn't
+                    // its own: none of it, unless something calls it by name
+                    let c = needs_c || taken != resumable.labels || called.contains(c_name.as_str()) || kept.contains(&entry);
+                    if !c {
+                        text = text.replace(&format!("\tb {c_name}\n"), "\tb recomp_out\n").replace(&format!("\t.long {c_name} - .\n"), "\t.long 0\n");
                     }
-                    assembly.last_mut().expect("a file to write into").push_str(&text);
-                    written += function.instructions.len();
+                    (text, taken, c)
+                });
+                let c = assembled.as_ref().is_none_or(|(_, _, c)| *c).then(|| {
+                    let interpreted = std::cell::RefCell::new(Vec::new());
+                    let scope = Scope { labels: &resumable.labels, functions: &names, prefix: &prefix, relative, interpreted: &interpreted };
+                    let mut text = String::new();
+                    write_function(&mut text, unit.program, &scope, entry, resumable);
+                    text
+                });
+                (assembled, c)
+            });
+            for (&(entry, function), (assembled_text, c)) in some.iter().zip(texts) {
+                if source.is_empty() {
+                    source.push_str(BEGINS);
+                    source.push_str(APART);
                 }
-            }
-            if c {
-                let mut text = String::new();
-                write_function(&mut text, unit.program, &scope, entry, resumable);
-                let c_name = name(&prefix, entry, function.mode == Mode::Thumb);
-                let taken = keep(&c_name, &text);
-                kept_module |= taken;
-                if taken || unit.module.is_some() {
-                    if unit.module.is_none() {
-                        apart.push_str(&declared(&c_name));
+                if included.insert(index) {
+                    source.push_str(&include);
+                }
+                if let Some((text, taken, _)) = assembled_text {
+                    starts.insert(entry, taken);
+                    if keep(&a64::name(&prefix, entry), &text) {
+                        // a file for each unit: its local labels go by address
+                        if assembly.last().is_none_or(|_| written >= FILE_SIZE) || assembled != Some(index) {
+                            assembly.push(a64::prelude(relative));
+                            assembled = Some(index);
+                            written = 0;
+                        }
+                        assembly.last_mut().expect("a file to write into").push_str(&text);
+                        written += function.instructions.len();
                     }
-                    source.push_str(&text);
-                    size += function.instructions.len();
                 }
-            }
-            if size >= FILE_SIZE {
-                sources.push(std::mem::take(&mut source).replacen(APART, &std::mem::take(&mut apart), 1));
-                included.clear();
-                size = 0;
+                if let Some(text) = c {
+                    let c_name = name(&prefix, entry, function.mode == Mode::Thumb);
+                    let taken = keep(&c_name, &text);
+                    kept_module |= taken;
+                    if taken || unit.module.is_some() {
+                        if unit.module.is_none() {
+                            apart.push_str(&declared(&c_name));
+                        }
+                        source.push_str(&text);
+                        size += function.instructions.len();
+                    }
+                }
+                if size >= FILE_SIZE {
+                    sources.push(std::mem::take(&mut source).replacen(APART, &std::mem::take(&mut apart), 1));
+                    included.clear();
+                    size = 0;
+                }
             }
         }
         if let Some((files, text, declared, headers, before)) = begins.filter(|_| !kept_module) {
