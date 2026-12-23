@@ -963,6 +963,9 @@ pub fn extract(rom: &std::path::Path, dir: Option<&std::path::Path>, precache: O
                 Ok(Err(error)) => say(format!("could not write the precache list, the shaders get built as the game needs them: {error}")),
                 Err(_) => say("could not work out the shaders to precache, they get built as the game needs them".to_owned()),
             }
+        } else {
+            // empty, for the engine to leave its own lists out too
+            let _ = std::fs::write(dir.join("precache.txt"), "pocket-native precache 1\n");
         }
     }
     say(format!("{} shader binaries, {} shaders", found.len(), found.iter().map(|s| s.entries.len()).sum::<usize>()));

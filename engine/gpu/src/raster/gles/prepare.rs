@@ -257,10 +257,11 @@ impl Gles {
         let Some(list) = std::env::var_os("ZAKURO_VERTEX_LIST").map(std::path::PathBuf::from).filter(|_| prewarm && !self.generic) else { return };
         let dir = list.parent().map(std::path::Path::to_path_buf).unwrap_or_default();
         let Ok(vertices) = std::fs::read_to_string(&list) else { return };
-        // a game built without the list still has its vertex programs
+        // a game built without the list still has its vertex programs, and
+        // the engine's lists. an empty one is a kit told to list nothing
         let listed = std::fs::read_to_string(dir.join("precache.txt")).ok();
-        let own = listed.is_some().then(lists::own);
-        let text = listed.or_else(|| separable().then(|| "pocket-native precache 1\n".to_owned())).unwrap_or_default();
+        let own = listed.as_ref().is_none_or(|text| text.lines().nth(1).is_some()).then(lists::own);
+        let text = listed.unwrap_or_else(|| "pocket-native precache 1\n".to_owned());
         if text.lines().next() != Some("pocket-native precache 1") || vertices.lines().next() != Some("pocket-native vertex 1") {
             return;
         }
@@ -290,6 +291,9 @@ impl Gles {
             }
             _ => text,
         };
+        if text.lines().nth(1).is_none() && !separable() {
+            return;
+        }
         let mut precache = Precache::new(dir, &text, &vertices, stamp);
         if built {
             log::info!("the precache list was built at an earlier start, its shaders load as the game needs them");

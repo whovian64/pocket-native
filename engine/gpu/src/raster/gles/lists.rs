@@ -23,7 +23,8 @@ fn list(title: &Path) -> Option<String> {
 
 /// a game's precache list with what the title's own list has that it lacks,
 /// first, and what other titles with its materials have, last, as the kit
-/// puts them in.
+/// puts them in. one with no list at all takes those of the titles it shares
+/// its programs with, as a game's other releases do.
 pub(super) fn newest(text: &str, own: &str, dir: &Path) -> String {
     let others = TITLES.get().map(|(titles, id)| {
         let mut others: Vec<PathBuf> = std::fs::read_dir(titles).into_iter().flatten().flatten().map(|entry| entry.path()).filter(|path| path.file_name().is_some_and(|name| name != id.as_str())).collect();
@@ -37,9 +38,7 @@ fn merged(text: &str, own: &str, programs: &HashMap<u64, usize>, others: impl It
     let named = |line: &str, own: bool| {
         let (vertex, setup) = line.split_once(' ')?;
         let Some((key, entry)) = vertex.split_once(':') else { return (own && vertex == "0").then(|| line.to_owned()) };
-        // one with no DVLB, its key then where its words are
-        let key = key.strip_prefix('r').and_then(|key| key.split('@').next()).unwrap_or(key);
-        Some(format!("{}:{entry} {setup}", programs.get(&u64::from_str_radix(key, 16).ok()?)?))
+        Some(format!("{}:{entry} {setup}", programs.get(&key_of(key)?)?))
     };
     let program = |line: &str| line.split(' ').next().map(|vertex| vertex.rsplit_once(":s").map_or((vertex.to_owned(), false), |(vertex, _)| (vertex.to_owned(), true)));
     let own: Vec<String> = own.lines().skip(1).filter_map(|line| named(line, true)).collect();
@@ -54,15 +53,25 @@ fn merged(text: &str, own: &str, programs: &HashMap<u64, usize>, others: impl It
     lines.extend(own.iter().cloned().chain(old).filter(|line| seen.insert(line.clone())));
     let ours: HashSet<String> = lines.iter().filter_map(|line| line.split_once(' ')).map(|(_, setup)| material(setup)).collect();
     for other in others {
-        let shared: Vec<String> = other.lines().skip(1).filter_map(|line| named(line, false)).collect();
+        let release = ours.is_empty() && {
+            let keys: HashSet<u64> = other.lines().skip(1).filter_map(|line| key_of(line.split(':').next()?)).collect();
+            // many games have a few of the console library's
+            keys.len() >= 5 && keys.iter().filter(|key| programs.contains_key(key)).count() * 10 >= keys.len() * 9
+        };
+        let shared: Vec<String> = other.lines().skip(1).filter_map(|line| named(line, release)).collect();
         let theirs: HashSet<String> = shared.iter().filter_map(|line| line.split_once(' ')).map(|(_, setup)| material(setup)).collect();
         // a game's other releases have most of its materials
-        if theirs.iter().filter(|material| ours.contains(*material)).count() * 4 >= theirs.len() {
+        if release || !ours.is_empty() && theirs.iter().filter(|material| ours.contains(*material)).count() * 4 >= theirs.len() {
             let room = MOST.saturating_sub(lines.len());
             lines.extend(shared.into_iter().filter(|line| seen.insert(line.clone())).take(room));
         }
     }
     text.lines().take(1).map(str::to_owned).chain(lines).collect::<Vec<_>>().join("\n") + "\n"
+}
+
+/// a program's key in a list, one with no DVLB's before where its words are.
+fn key_of(name: &str) -> Option<u64> {
+    u64::from_str_radix(name.strip_prefix('r').and_then(|key| key.split('@').next()).unwrap_or(name), 16).ok()
 }
 
 /// a setup's texture combiner stages, their sources and how they combine.
@@ -110,5 +119,11 @@ mod tests {
         // whole where the title's own is, the other's with none of our materials left out
         assert_eq!(merged(text, &own, &programs, others.into_iter()), "pocket-native precache 1\n0:1c 1 c0=a\n0:1c 1 c0=d\n1:2:s3 1 c0=e\n0 1 c0=f\n1:2 1 c0=b\n1:2:s3 1 c0=c\n1:2 1 c0=a 83=1\n");
         assert_eq!(merged(text, "", &programs, std::iter::empty()), text);
+
+        // with no list, what another release of it has: nearly all of its programs are here
+        let programs: HashMap<u64, usize> = (0..9).map(|n| (0x10 + n as u64, n)).collect();
+        let list = |keys: std::ops::Range<u64>| format!("pocket-native title shaders 1\n{}0 1 c0=z\n", keys.map(|key| format!("{key:016x}:0 1 c0={key:x}\n")).collect::<String>());
+        let took = |keys| merged("pocket-native precache 1\n", "", &programs, std::iter::once(list(keys))).lines().count() - 1;
+        assert_eq!((took(0x10..0x15), took(0x10..0x14), took(0x14..0x1E)), (6, 0, 0));
     }
 }
