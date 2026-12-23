@@ -28,11 +28,11 @@ case "${rom,,}" in
         rom="/work/game.${kind#.z}"
         ;;
 esac
-case "${rom,,}" in
-    *.cia)
-        [ -n "$keys" ] || { echo "a .cia needs your console's aes_keys.txt, give it with --keys"; exit 1; }
+# a .cia by its header's size, whatever its name says
+case "$(od -An -tx4 -N4 "$rom" | tr -d ' ')" in
+    00002020)
         echo "== decrypting the .cia"
-        python3 tools/cia2cci.py "$rom" /work/game.3ds "$keys"
+        python3 tools/cia2cci.py "$rom" /work/game.3ds ${keys:+"$keys"}
         game=/work/game.3ds
         ;;
     *)

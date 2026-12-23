@@ -201,7 +201,7 @@ impl RomFs {
 }
 
 /// a .cia's header size, which is also its first field.
-const CIA_HEADER_SIZE: u32 = 0x2020;
+pub const CIA_HEADER_SIZE: u32 = 0x2020;
 
 /// where the executable content of a .cia starts. the header, certificates,
 /// ticket, TMD and contents each start on 64 bytes, and the contents follow

@@ -656,7 +656,7 @@ public final class Launcher extends Activity {
 
     private void refresh() {
         if (keysLabel != null) {
-            keysLabel.setText(keysFile().isFile() ? "Console keys: added" : "Console keys: none, needed for .cia files and encrypted games");
+            keysLabel.setText(keysFile().isFile() ? "Console keys: added" : "Console keys: none, needed only for encrypted games");
         }
         // the list made once the games from before 0.7.0 are laid out anew
         if (laying || !allLaidOut()) {
@@ -1986,7 +1986,7 @@ public final class Launcher extends Activity {
             makeBuildPage();
             showList();
         }
-        keysLabel.setText(keysFile().isFile() ? "Console keys: added" : "Console keys: none, needed for .cia files and encrypted games");
+        keysLabel.setText(keysFile().isFile() ? "Console keys: added" : "Console keys: none, needed only for encrypted games");
         if (!building && busyBuilding()) {
             currentLabel.setText("Games are building in the background, their progress is in the notification");
             progressBox.setVisibility(View.VISIBLE);
@@ -2305,12 +2305,12 @@ public final class Launcher extends Activity {
                     }
                 }
                 picks.add(ticked.toString());
-                cia += rom.name.toLowerCase().matches(".*\\.z?cia$") ? 1 : 0;
+                cia += rom.name.toLowerCase().endsWith(".cia") && encrypted(Uri.parse(uris.get(uris.size() - 1))) ? 1 : 0;
             }
         }
         if (cia > 0 && !keysFile().isFile()) {
             new AlertDialog.Builder(this).setTitle("Console keys needed")
-                    .setMessage(cia + (cia == 1 ? " of these is a .cia" : " of these are .cia files") + ", which can't be built without your console's keys. Add them with \"Add console keys\", or untick those games.")
+                    .setMessage(cia + (cia == 1 ? " of these is an encrypted .cia" : " of these are encrypted .cia files") + ", which can't be built without your console's keys. Add them with \"Add console keys\", or untick those games.")
                     .setPositiveButton("OK", null).show();
             return;
         }
@@ -2398,6 +2398,29 @@ public final class Launcher extends Activity {
             }
         }
         return false;
+    }
+
+    /** whether a .cia's game can't be read without the console's keys: its first content, after the
+     * header, certificates, ticket and TMD, each on 64 bytes, isn't an NCCH partition. */
+    private boolean encrypted(Uri cia) {
+        try (java.io.DataInputStream in = new java.io.DataInputStream(new java.io.BufferedInputStream(getContentResolver().openInputStream(cia)))) {
+            int[] sizes = new int[8];
+            for (int i = 0; i < sizes.length; i++) {
+                sizes[i] = Integer.reverseBytes(in.readInt());
+            }
+            int at = 0;
+            for (int part : new int[] {0, 2, 3, 4}) {
+                at = at + sizes[part] + 63 & ~63;
+            }
+            // far less than this in any game's, a damaged file is the build's to name
+            if (at < 32 || at > 1 << 20) {
+                return false;
+            }
+            in.readFully(new byte[at + 0x100 - 32]);
+            return in.readInt() != 0x4E434348;
+        } catch (IOException e) {
+            return false;
+        }
     }
 
     private File keysFile() {

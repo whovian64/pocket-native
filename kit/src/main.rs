@@ -372,7 +372,7 @@ impl eframe::App for App {
                 ui.label("Console keys");
                 match &self.saved.keys {
                     Some(keys) => ui.monospace(keys.display().to_string()),
-                    None => ui.label(egui::RichText::new("none, needed only for encrypted games and .cia files").weak()),
+                    None => ui.label(egui::RichText::new("none, needed only for encrypted games").weak()),
                 };
                 if ui.add_enabled(idle, egui::Button::new("Choose…")).clicked() {
                     self.pick(&ctx, || rfd::FileDialog::new().add_filter("aes_keys.txt", &["txt"]).pick_file().map(Picked::Keys));

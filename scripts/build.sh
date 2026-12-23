@@ -111,7 +111,7 @@ keys_for() {
     done
     case "$1" in *.[cC][iI][aA]|*.[zZ][cC][iI][aA]) ;; *) return 0 ;; esac
     if [ -n "${DISPLAY:-}${WAYLAND_DISPLAY:-}" ]; then
-        keys=$(pick "A .cia needs your console's aes_keys.txt, pick it" "aes_keys.txt" "aes_keys.txt *.txt" || true)
+        keys=$(pick "Pick your console's aes_keys.txt, or cancel if the .cia is decrypted" "aes_keys.txt" "aes_keys.txt *.txt" || true)
         rom_keys="$keys"
     fi
 }

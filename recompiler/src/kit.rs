@@ -748,7 +748,7 @@ fn unpacked(rom: &Path, work: &Path, keys: Option<&Keys>, say: &dyn Fn(String)) 
             return Err(format!("the Z3DS game came out {written} bytes, its header says {size}"));
         }
     }
-    if game.extension().is_some_and(|e| e.eq_ignore_ascii_case("cia")) {
+    if cia(&game)? {
         say("== decrypting the .cia".to_owned());
         let out = work.join("game.3ds");
         decrypt::decrypt(&game, &out, keys)?;
@@ -761,6 +761,14 @@ fn unpacked(rom: &Path, work: &Path, keys: Option<&Keys>, say: &dyn Fn(String)) 
         return Ok(out);
     }
     Ok(game)
+}
+
+/// whether a file is a .cia, whatever its name says.
+fn cia(game: &Path) -> Result<bool, String> {
+    use std::io::Read;
+    let mut size = [0u8; 4];
+    let mut file = std::fs::File::open(game).map_err(|e| format!("{}, {e}", game.display()))?;
+    Ok(file.read_exact(&mut size).is_ok() && u32::from_le_bytes(size) == crate::rom::CIA_HEADER_SIZE)
 }
 
 /// whether a card image's first partition lacks the no-crypto flag, as one

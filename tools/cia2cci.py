@@ -97,6 +97,10 @@ def cia_contents(f, keys=None):
     out, off, key = [], co, None
     for i in range(count):
         _, idx, typ, size = struct.unpack(">IHHQ", rec[i * 0x30:i * 0x30 + 16])
+        # some tools decrypt the contents and leave the TMD saying otherwise
+        f.seek(off + 0x100)
+        if f.read(4) == b"NCCH":
+            typ &= ~1
         if typ & 1 and key is None:
             f.seek(al(al(hs) + cs))
             key = title_key(f.read(ts), keys)

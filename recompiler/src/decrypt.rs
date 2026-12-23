@@ -300,7 +300,10 @@ pub fn decrypt(input: &Path, output: &Path, keys: Option<&Keys>) -> Result<(), S
     let mut title = [0u8; 8];
     for (_, index, kind, size) in contents(&tmd)? {
         if index < 8 {
-            let encrypted = kind & 1 != 0;
+            // some tools decrypt the contents and leave the TMD saying otherwise
+            let mut magic = [0u8; 4];
+            src.read_at(at + 0x100, &mut magic).map_err(io)?;
+            let encrypted = kind & 1 != 0 && &magic != b"NCCH";
             if encrypted && key.is_none() {
                 key = Some(title_key(&ticket, keys)?);
             }
@@ -359,6 +362,39 @@ mod tests {
         card[0x124] = 9;
         std::fs::write(&input, &card).unwrap();
         assert!(decrypt(&input, &output, None).unwrap_err().contains("cut short"));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// a decrypted .cia needs no keys, its TMD saying so or not, whatever the
+    /// file is named, and one still encrypted asks for them.
+    #[test]
+    fn a_decrypted_cia_needs_no_keys() {
+        let dir = std::env::temp_dir().join(format!("pn-cia-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (ticket, tmd, content) = (0x2040, 0x2040 + 0x380, 0x2040 + 0x380 + 0xB40);
+        let mut cia = vec![0u8; content + 0x400];
+        cia[..4].copy_from_slice(&0x2020u32.to_le_bytes());
+        cia[0x0C..0x10].copy_from_slice(&0x350u32.to_le_bytes());
+        cia[0x10..0x14].copy_from_slice(&0xB34u32.to_le_bytes());
+        for signed in [ticket, tmd] {
+            cia[signed..signed + 4].copy_from_slice(&0x10004u32.to_be_bytes());
+        }
+        cia[tmd + 0x140 + 0x9F] = 1;
+        cia[tmd + 0x140 + 0x9C4 + 14] = 4;
+        cia[content + 0x100..content + 0x104].copy_from_slice(b"NCCH");
+        cia[content + 0x108..content + 0x110].copy_from_slice(&0x0004_0000_0E4C_3200u64.to_le_bytes());
+        cia[content + 0x18F] = 0x04;
+        let (input, output) = (dir.join("game.cci"), dir.join("out.3ds"));
+        for flag in [0, 1] {
+            cia[tmd + 0x140 + 0x9C4 + 7] = flag;
+            std::fs::write(&input, &cia).unwrap();
+            decrypt(&input, &output, None).unwrap();
+            let out = std::fs::read(&output).unwrap();
+            assert_eq!((&out[0x100..0x104], &out[0x108..0x110], &out[0x4100..0x4104]), (&b"NCSD"[..], &0x0004_0000_0E4C_3200u64.to_le_bytes()[..], &b"NCCH"[..]));
+        }
+        cia[content + 0x100] = 0;
+        std::fs::write(&input, &cia).unwrap();
+        assert!(decrypt(&input, &output, None).unwrap_err().contains("aes_keys.txt"));
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
