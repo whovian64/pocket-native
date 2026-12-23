@@ -40,6 +40,19 @@ fn float_uniform(staged: &[u32], wide: bool) -> Vec4 {
 /// a four-component vector, which is the only data type the shader has.
 pub type Vec4 = [f32; 4];
 
+/// words hashed in four lanes the CPU works on side by side, titles switch
+/// programs often enough for one chain through every word to show.
+fn mixed<'a>(words: impl Iterator<Item = &'a [u32; 4]>, start: u64) -> u64 {
+    let mix = |hash: u64, word: u64| (hash.rotate_left(5) ^ word).wrapping_mul(0x517C_C1B7_2722_0A95);
+    let mut lanes = [0u64; 4];
+    for chunk in words {
+        for (lane, &word) in lanes.iter_mut().zip(chunk) {
+            *lane = mix(*lane, word as u64);
+        }
+    }
+    lanes.into_iter().fold(start, mix)
+}
+
 /// how many decoded programs a unit keeps before starting over.
 const DECODED_KEPT: usize = 64;
 
@@ -77,7 +90,7 @@ pub struct ShaderUnit {
     /// the program decoded, none since it or its descriptors changed.
     #[serde(skip)]
     decoded: Option<Arc<Program>>,
-    /// programs decoded before, by fingerprint. titles upload the program
+    /// programs decoded before, by words_hash. titles upload the program
     /// again each time they switch shaders, often the same few.
     #[serde(skip)]
     decoded_before: HashMap<u64, Arc<Program>>,
@@ -153,15 +166,15 @@ impl ShaderUnit {
         if self.decoded.is_some() {
             return;
         }
-        let fingerprint = self.fingerprint();
-        let program = match self.decoded_before.get(&fingerprint) {
+        let words = self.words_hash();
+        let program = match self.decoded_before.get(&words) {
             Some(program) => program.clone(),
             None => {
                 let program = Arc::new(Program::decode(self));
                 if self.decoded_before.len() >= DECODED_KEPT {
                     self.decoded_before.clear();
                 }
-                self.decoded_before.insert(fingerprint, program.clone());
+                self.decoded_before.insert(words, program.clone());
                 program
             }
         };
@@ -188,17 +201,16 @@ impl ShaderUnit {
         if let Some(program) = &self.decoded {
             return program.fingerprint;
         }
-        // four lanes the CPU works on side by side, titles switch programs
-        // often enough for one chain through every word to show
-        let mix = |hash: u64, word: u64| (hash.rotate_left(5) ^ word).wrapping_mul(0x517C_C1B7_2722_0A95);
-        let mut lanes = [0u64; 4];
-        let words = self.program.as_chunks::<4>().0.iter().chain(self.descriptors.as_chunks::<4>().0);
-        for chunk in words {
-            for (lane, &word) in lanes.iter_mut().zip(chunk) {
-                *lane = mix(*lane, word as u64);
-            }
-        }
-        lanes.into_iter().fold(0, mix)
+        mixed(self.program.as_chunks().0.iter().chain(self.descriptors.as_chunks().0), 0)
+    }
+
+    /// a hash of the program and its descriptors up to the last word that
+    /// isn't zero: tells programs apart as well as the fingerprint, in a
+    /// part of the time, for titles that switch hundreds of times a frame.
+    fn words_hash(&self) -> u64 {
+        let program = self.program.as_chunks::<16>().0;
+        let used = program.iter().rposition(|words| words.iter().fold(0, |any, word| any | word) != 0).map_or(0, |last| last + 1);
+        mixed(program[..used].as_flattened().as_chunks().0.iter().chain(self.descriptors.as_chunks().0), used as u64)
     }
 
     /// starts a float uniform upload at the register the raw value names.
@@ -530,6 +542,10 @@ impl std::ops::Index<usize> for Ops {
     }
 }
 
+/// the most vertices or primitives that go one by one, where a batch works
+/// for all its lanes: Monster Hunter draws hundreds of lone ones a frame.
+const FEW: usize = 2;
+
 /// runs the vertex shader over many vertices, a batch of them at a time,
 /// giving what running it on each would give.
 pub fn run_vertices(unit: &ShaderUnit, inputs: &[[Vec4; INPUT_REGISTERS]]) -> Vec<[Vec4; OUTPUT_REGISTERS]> {
@@ -547,7 +563,7 @@ pub fn run_vertices(unit: &ShaderUnit, inputs: &[[Vec4; INPUT_REGISTERS]]) -> Ve
     let (mut blocks, mut forks) = (Vec::with_capacity(16), Vec::new());
     let mut state = ShaderState::new();
     for (inputs, outputs) in inputs.chunks(batch::LANES).zip(outputs.chunks_mut(batch::LANES)) {
-        if !trace_nan {
+        if !trace_nan && inputs.len() > FEW {
             batch::run(unit, program, inputs, outputs, &mut blocks, &mut forks);
             continue;
         }
@@ -583,10 +599,10 @@ pub fn run_geometry_many(unit: &ShaderUnit, inputs: &[[Vec4; INPUT_REGISTERS]]) 
     let trace_nan = log::log_enabled!(target: "zakuro_gpu::shader::nan", log::Level::Trace);
     let mut triangles = Vec::with_capacity(inputs.len());
     let (mut blocks, mut forks) = (Vec::with_capacity(16), Vec::new());
+    let mut state = ShaderState::new();
     for inputs in inputs.chunks(batch::LANES) {
-        if trace_nan {
+        if trace_nan || inputs.len() <= FEW {
             for input in inputs {
-                let mut state = ShaderState::new();
                 state.input = *input;
                 let mut emitter = Emitter::default();
                 execute(unit, program, &mut state, Some(&mut emitter));

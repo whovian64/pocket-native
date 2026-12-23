@@ -373,9 +373,10 @@ fn pack_outputs(outputs: &[Vec4; shader::OUTPUT_REGISTERS], mask: u32) -> [Vec4;
         return *outputs;
     }
     let mut packed = [shader::ZERO; 16];
-    let enabled = (0..shader::OUTPUT_REGISTERS).filter(|register| mask & (1 << register) != 0);
-    for (slot, register) in enabled.enumerate() {
-        packed[slot] = outputs[register];
+    let mut left = mask & 0xFFFF;
+    for slot in packed.iter_mut().take(left.count_ones() as usize) {
+        *slot = outputs[left.trailing_zeros() as usize];
+        left &= left - 1;
     }
     packed
 }
