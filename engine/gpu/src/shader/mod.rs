@@ -549,6 +549,13 @@ const FEW: usize = 2;
 /// runs the vertex shader over many vertices, a batch of them at a time,
 /// giving what running it on each would give.
 pub fn run_vertices(unit: &ShaderUnit, inputs: &[[Vec4; INPUT_REGISTERS]]) -> Vec<[Vec4; OUTPUT_REGISTERS]> {
+    let mut outputs = vec![[ZERO; OUTPUT_REGISTERS]; inputs.len()];
+    run_vertices_into(unit, inputs, &mut outputs);
+    outputs
+}
+
+/// run_vertices into outputs that are zero, one for each input.
+pub fn run_vertices_into(unit: &ShaderUnit, inputs: &[[Vec4; INPUT_REGISTERS]], outputs: &mut [[Vec4; OUTPUT_REGISTERS]]) {
     let decoded;
     let program = match &unit.decoded {
         Some(program) => program.as_ref(),
@@ -559,7 +566,6 @@ pub fn run_vertices(unit: &ShaderUnit, inputs: &[[Vec4; INPUT_REGISTERS]]) -> Ve
     };
     // tracing NaNs is the interpreter's
     let trace_nan = log::log_enabled!(target: "zakuro_gpu::shader::nan", log::Level::Trace);
-    let mut outputs = vec![[ZERO; OUTPUT_REGISTERS]; inputs.len()];
     let (mut blocks, mut forks) = (Vec::with_capacity(16), Vec::new());
     let mut state = ShaderState::new();
     for (inputs, outputs) in inputs.chunks(batch::LANES).zip(outputs.chunks_mut(batch::LANES)) {
@@ -573,7 +579,6 @@ pub fn run_vertices(unit: &ShaderUnit, inputs: &[[Vec4; INPUT_REGISTERS]]) -> Ve
             *output = state.output;
         }
     }
-    outputs
 }
 
 /// runs the shader over one vertex.
@@ -585,9 +590,9 @@ pub fn run(unit: &ShaderUnit, state: &mut ShaderState) {
 }
 
 /// runs a geometry shader over many primitives' inputs, a batch of them
-/// at a time, giving each one's triangles in order, what running it on
+/// at a time, handing over the triangles in order, what running it on
 /// each would give.
-pub fn run_geometry_many(unit: &ShaderUnit, inputs: &[[Vec4; INPUT_REGISTERS]]) -> Vec<Vec<batch::Triangle>> {
+pub fn run_geometry_many(unit: &ShaderUnit, inputs: &[[Vec4; INPUT_REGISTERS]], mut take: impl FnMut(&batch::Triangle)) {
     let decoded;
     let program = match &unit.decoded {
         Some(program) => program.as_ref(),
@@ -597,24 +602,28 @@ pub fn run_geometry_many(unit: &ShaderUnit, inputs: &[[Vec4; INPUT_REGISTERS]]) 
         }
     };
     let trace_nan = log::log_enabled!(target: "zakuro_gpu::shader::nan", log::Level::Trace);
-    let mut triangles = Vec::with_capacity(inputs.len());
     let (mut blocks, mut forks) = (Vec::with_capacity(16), Vec::new());
-    let mut state = ShaderState::new();
+    let (mut state, mut emitters) = (ShaderState::new(), None);
     for inputs in inputs.chunks(batch::LANES) {
         if trace_nan || inputs.len() <= FEW {
             for input in inputs {
                 state.input = *input;
                 let mut emitter = Emitter::default();
                 execute(unit, program, &mut state, Some(&mut emitter));
-                triangles.push(emitter.triangles);
+                emitter.triangles.iter().for_each(&mut take);
             }
             continue;
         }
-        let mut emitters = batch::Emitters::new();
-        batch::run_geometry(unit, program, inputs, &mut emitters, &mut blocks, &mut forks);
-        triangles.extend(emitters.triangles.into_iter().take(inputs.len()));
+        let emitters = match &mut emitters {
+            Some(emitters) => {
+                batch::Emitters::clear(emitters, program);
+                emitters
+            }
+            none => none.insert(batch::Emitters::new()),
+        };
+        batch::run_geometry(unit, program, inputs, emitters, &mut blocks, &mut forks);
+        emitters.triangles.iter().take(inputs.len()).flatten().for_each(&mut take);
     }
-    triangles
 }
 
 /// runs a geometry shader over one primitive's worth of input, collecting
@@ -813,7 +822,7 @@ fn source_value(unit: &ShaderUnit, state: &ShaderState, register: u32) -> Vec4 {
 }
 
 /// a source's value, swizzled and negated as its descriptor says.
-#[inline]
+#[inline(always)]
 fn operand(unit: &ShaderUnit, state: &ShaderState, operand: &Operand) -> Vec4 {
     let register = indexed(state, operand.register, operand.index);
     let value = source_value(unit, state, register);
@@ -1507,6 +1516,18 @@ mod tests {
         state.input[1] = [10.0, 0.0, 0.0, 0.0];
         let mut emitter = Emitter::default();
         run_geometry(&unit, &mut state, &mut emitter);
+
+        // many at once give each one's, in order
+        let inputs: Vec<_> = (0..21).map(|i| { let mut input = state.input; input[0][0] = i as f32; input }).collect();
+        let (mut together, mut apart) = (Vec::new(), Vec::new());
+        run_geometry_many(&unit, &inputs, |triangle| together.push(*triangle));
+        for input in &inputs {
+            let mut emitter = Emitter::default();
+            state.input = *input;
+            run_geometry(&unit, &mut state, &mut emitter);
+            apart.extend(emitter.triangles);
+        }
+        assert_eq!(together, apart);
 
         assert_eq!(emitter.triangles.len(), 1);
         let [a, b, c] = emitter.triangles[0];

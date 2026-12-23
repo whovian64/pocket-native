@@ -64,6 +64,16 @@ impl Emitters {
             triangles: std::array::from_fn(|_| Vec::new()),
         }
     }
+
+    /// as new, for the next primitives, but for the triangles' memory.
+    pub(super) fn clear(&mut self, program: &Program) {
+        self.slot = [0; LANES];
+        self.completes = [false; LANES];
+        self.triangles.iter_mut().for_each(Vec::clear);
+        for register in (0..OUTPUT_REGISTERS).filter(|register| program.outputs & (1 << register) != 0) {
+            self.slots.iter_mut().flatten().for_each(|vertex| vertex[register] = [0.0; 4]);
+        }
+    }
 }
 
 /// shades up to LANES vertices, writing their output registers.

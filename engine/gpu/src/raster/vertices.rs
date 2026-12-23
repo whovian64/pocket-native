@@ -439,11 +439,10 @@ pub(super) fn process_vertices(
     // names more than once
     let map = read_output_map(registers);
     if registers[REG_GEOSTAGE_CONFIG] & 0x3 == 2 {
-        let outputs: Box<dyn Iterator<Item = [Vec4; 16]>> = match order {
-            Some(order) => Box::new(order.iter().map(|&i| shaded[i])),
-            None => Box::new(shaded.iter().copied()),
+        return match order {
+            Some(order) => geometry_stage(registers, geometry_shader, &map, order.iter().map(|&i| &shaded[i])),
+            None => geometry_stage(registers, geometry_shader, &map, shaded.iter()),
         };
-        return geometry_stage(registers, geometry_shader, &map, outputs);
     }
     // each vertex made once, then repeated
     let vertices: Vec<Vertex> = shaded.iter().map(|attributes| to_vertex(&map, attributes)).collect();
@@ -654,20 +653,24 @@ const PARALLEL_CHUNK: usize = 64;
 
 fn shade(registers: &[u32], unit: &ShaderUnit, inputs: &[[Vec4; shader::INPUT_REGISTERS]]) -> Vec<[Vec4; 16]> {
     let mask = registers[REG_VS_OUTPUT_MASK];
-    let shade = |inputs: &[[Vec4; shader::INPUT_REGISTERS]]| {
-        shader::run_vertices(unit, inputs).into_iter().map(move |outputs| pack_outputs(&outputs, mask))
+    let mut shaded = vec![[shader::ZERO; 16]; inputs.len()];
+    let shade = |inputs: &[[Vec4; shader::INPUT_REGISTERS]], shaded: &mut [[Vec4; 16]]| {
+        shader::run_vertices_into(unit, inputs, shaded);
+        shaded.iter_mut().for_each(|outputs| *outputs = pack_outputs(outputs, mask));
     };
     if inputs.len() < PARALLEL_VERTICES {
-        return shade(inputs).collect();
+        shade(inputs, &mut shaded);
+    } else {
+        inputs.par_chunks(PARALLEL_CHUNK).zip(shaded.par_chunks_mut(PARALLEL_CHUNK)).for_each(|(inputs, shaded)| shade(inputs, shaded));
     }
-    inputs.par_chunks(PARALLEL_CHUNK).flat_map_iter(shade).collect()
+    shaded
 }
 
-fn geometry_stage(
+fn geometry_stage<'a>(
     registers: &[u32],
     unit: &ShaderUnit,
     map: &OutputMap,
-    vertex_outputs: impl Iterator<Item = [Vec4; 16]>,
+    vertex_outputs: impl Iterator<Item = &'a [Vec4; 16]>,
 ) -> Vec<Vertex> {
     let mode = registers[REG_GS_CONFIG] & 0xFF;
     if mode == 2 {
@@ -680,30 +683,35 @@ fn geometry_stage(
     let per_vertex = ((registers[REG_VS_OUTPUT_TOTAL] & 0xF) + 1) as usize;
     let per_invocation = ((registers[REG_GS_BLOCK + SHADER_INPUT_CONFIG] & 0xF) + 1) as usize;
     let output_mask = registers[REG_GS_BLOCK + SHADER_OUTPUT_MASK];
+    let input_map = registers[REG_GS_BLOCK + SHADER_INPUT_MAP_LOW] as u64 | ((registers[REG_GS_BLOCK + SHADER_INPUT_MAP_HIGH] as u64) << 32);
+    let input_register: [usize; 16] = std::array::from_fn(|id| (input_map >> (id * 4)) as usize & 0xF);
 
     // every invocation's inputs, then all of them through the shader in
     // batches
-    let mut pending: Vec<Vec4> = Vec::with_capacity(16);
-    let mut invocations = Vec::new();
+    let mut invocations: Vec<[Vec4; shader::INPUT_REGISTERS]> = Vec::with_capacity(vertex_outputs.size_hint().0 / per_invocation.div_ceil(per_vertex));
+    let mut filled = 0;
     for outputs in vertex_outputs {
-        pending.extend_from_slice(&outputs[..per_vertex]);
-        if pending.len() < per_invocation {
-            continue;
+        if filled == 0 {
+            invocations.push([shader::ZERO; shader::INPUT_REGISTERS]);
         }
-        invocations.push(map_inputs(registers, REG_GS_BLOCK, &pending[..per_invocation]));
-        pending.clear();
+        if let Some(input) = invocations.last_mut() {
+            for (value, &register) in outputs[..per_vertex].iter().zip(&input_register[filled..per_invocation]) {
+                input[register] = *value;
+            }
+        }
+        filled += per_vertex;
+        if filled >= per_invocation {
+            filled = 0;
+        }
     }
-    // many primitives go over threads, like many vertices do
-    let emitted: Vec<Vec<_>> = if invocations.len() < PARALLEL_VERTICES / 4 {
-        shader::run_geometry_many(unit, &invocations)
-    } else {
-        invocations.par_chunks(PARALLEL_CHUNK / 4).flat_map_iter(|chunk| shader::run_geometry_many(unit, chunk)).collect()
-    };
-
-    let mut vertices = Vec::new();
-    for (input, triangles) in invocations.iter().zip(&emitted) {
-        if vertices.is_empty() && log::log_enabled!(log::Level::Trace) {
+    if filled != 0 {
+        invocations.pop();
+    }
+    if log::log_enabled!(log::Level::Trace) {
+        if let Some(input) = invocations.first() {
             let used_uniforms = unit.float_uniforms.iter().filter(|u| **u != shader::ZERO).count();
+            let mut first = Vec::new();
+            shader::run_geometry_many(unit, &invocations[..1], |triangle| first.push(*triangle));
             log::trace!(
                 "geometry shader: entry {} com mode 0x{:X}, {per_vertex} per vertex, \
                  {per_invocation} per invocation, input map 0x{:08X}, output mask 0x{:X}, \
@@ -716,24 +724,31 @@ fn geometry_stage(
                 unit.bool_uniforms,
                 unit.int_uniforms,
                 &input[..per_invocation.min(4)],
-                triangles.first().map(|t| &t[0][..4]),
-                triangles.len(),
+                first.first().map(|t| &t[0][..4]),
+                first.len(),
             );
         }
-        for triangle in triangles {
-            for outputs in triangle {
-                vertices.push(to_vertex(map, &pack_outputs(outputs, output_mask)));
-            }
-        }
     }
-    vertices
+    let run = |invocations: &[[Vec4; shader::INPUT_REGISTERS]]| {
+        let mut vertices = Vec::new();
+        shader::run_geometry_many(unit, invocations, |triangle| {
+            vertices.extend(triangle.iter().map(|outputs| to_vertex(map, &pack_outputs(outputs, output_mask))));
+        });
+        vertices
+    };
+    // many primitives go over threads, like many vertices do
+    if invocations.len() < PARALLEL_VERTICES / 4 {
+        run(&invocations)
+    } else {
+        invocations.par_chunks(PARALLEL_CHUNK / 4).map(run).collect::<Vec<_>>().concat()
+    }
 }
 
 /// the fixed primitive mode: each vertex's outputs go into the geometry
 /// shader's float uniforms from the one bits 16-23 name on, and the shader
 /// runs, with no inputs, once every vertex count in bits 8-11 has.
 /// Kid Icarus: Uprising draws with it.
-fn fixed_geometry(registers: &[u32], unit: &ShaderUnit, map: &OutputMap, vertex_outputs: impl Iterator<Item = [Vec4; 16]>) -> Vec<Vertex> {
+fn fixed_geometry<'a>(registers: &[u32], unit: &ShaderUnit, map: &OutputMap, vertex_outputs: impl Iterator<Item = &'a [Vec4; 16]>) -> Vec<Vertex> {
     let config = registers[REG_GS_CONFIG];
     let per_vertex = ((registers[REG_VS_OUTPUT_TOTAL] & 0xF) + 1) as usize;
     let start = (config >> 16 & 0xFF) as usize;
@@ -751,9 +766,9 @@ fn fixed_geometry(registers: &[u32], unit: &ShaderUnit, map: &OutputMap, vertex_
         }
         if at >= end {
             at = start;
-            for triangle in shader::run_geometry_many(&unit, &[[shader::ZERO; shader::INPUT_REGISTERS]]).into_iter().flatten() {
+            shader::run_geometry_many(&unit, &[[shader::ZERO; shader::INPUT_REGISTERS]], |triangle| {
                 vertices.extend(triangle.iter().map(|outputs| to_vertex(map, &pack_outputs(outputs, output_mask))));
-            }
+            });
         }
     }
     vertices
