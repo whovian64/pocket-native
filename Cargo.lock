@@ -2704,6 +2704,7 @@ dependencies = [
 name = "recomp-abi"
 version = "0.7.2"
 dependencies = [
+ "libc",
  "libloading",
 ]
 

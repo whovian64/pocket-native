@@ -10,7 +10,11 @@ pub mod cheats;
 pub mod found;
 pub mod folders;
 pub mod live;
+#[cfg(all(unix, feature = "load"))]
+pub mod low;
 pub mod mods;
+#[cfg_attr(not(feature = "load"), allow(dead_code, unused_imports))]
+pub mod pieces;
 
 use std::ffi::{c_char, c_void, CStr};
 #[cfg(feature = "load")]
@@ -36,6 +40,8 @@ pub const EXIT_NONE: u32 = 0;
 pub const EXIT_SVC: u32 = 1;
 pub const EXIT_BUDGET: u32 = 2;
 pub const EXIT_UNWIND: u32 = 3;
+
+pub const MOST_AT_ONCE: i32 = 1 << 15;
 
 pub type Code = unsafe extern "C" fn(*mut Context);
 
@@ -199,6 +205,9 @@ pub struct Library {
     ranges: Option<(*const [u32; 3], usize)>,
     replaced: *const live::Replaced,
     taken_out: usize,
+    piece: Option<pieces::Piece>,
+    joined: Option<pieces::Joined>,
+    trouble: Option<String>,
     /// the library the tables are in, none when they are linked in.
     #[cfg(feature = "load")]
     _library: Option<libloading::Library>,
@@ -206,11 +215,94 @@ pub struct Library {
 
 // SAFETY: as for Linked
 unsafe impl Send for Library {}
+unsafe impl Sync for Library {}
 
 impl Library {
     /// a library 3dsrecomp build made.
     #[cfg(feature = "load")]
     pub fn open(path: &Path) -> Result<Library, String> {
+        Library::open_most(path, u64::MAX)
+    }
+
+    #[cfg(feature = "load")]
+    pub fn open_most(path: &Path, most: u64) -> Result<Library, String> {
+        let size = |n: usize| std::fs::metadata(pieces::path(path, n)).map_or(0, |about| about.len());
+        let mut all = size(0);
+        let first = Library::open_one(path)?;
+        if first.piece.is_none() {
+            return Ok(first);
+        }
+        let mut parts = vec![std::sync::Arc::new(first)];
+        let mut trouble = None;
+        while all < most {
+            all = all.saturating_add(size(parts.len()));
+            match Library::open_piece(path, parts.len()) {
+                Ok(Some(next)) if next.beside(&parts[0]) => parts.push(std::sync::Arc::new(next)),
+                Ok(None) => break,
+                other => {
+                    let error = other.err().unwrap_or_else(|| "it is of other code".to_owned());
+                    trouble = Some(format!("piece {} and those after it are left out, {error}", parts.len()));
+                    break;
+                }
+            }
+        }
+        Ok(Library { trouble, ..Library::join(parts) })
+    }
+
+    #[cfg(feature = "load")]
+    pub fn open_piece(path: &Path, n: usize) -> Result<Option<Library>, String> {
+        let path = pieces::path(path, n);
+        if !path.exists() {
+            return Ok(None);
+        }
+        pieces::open(&path).map(Some)
+    }
+
+    pub fn beside(&self, other: &Library) -> bool {
+        self.piece.as_ref().map(|piece| piece.stamp) == other.piece.as_ref().map(|piece| piece.stamp)
+    }
+
+    pub fn join(parts: Vec<std::sync::Arc<Library>>) -> Library {
+        let first = parts[0].clone();
+        let (modules, module_count, fastmem, mods, module_hashes) = (first.modules, first.module_count, first.fastmem, first.mods, first.module_hashes.clone());
+        let joined = pieces::Joined::new(parts);
+        Library {
+            entries: first.entries,
+            count: 0,
+            modules,
+            module_count,
+            placed: std::sync::RwLock::new(Vec::new()),
+            fastmem,
+            shared: None,
+            mods,
+            module_hashes,
+            ranges: None,
+            replaced: std::ptr::null(),
+            taken_out: 0,
+            piece: None,
+            joined: Some(joined),
+            trouble: None,
+            #[cfg(feature = "load")]
+            _library: None,
+        }
+    }
+
+    pub fn parts(&self) -> &[std::sync::Arc<Library>] {
+        if let Some(joined) = &self.joined {
+            return &joined.parts;
+        }
+        &[]
+    }
+
+    pub fn code(&self) -> std::ops::Range<usize> {
+        self.piece.as_ref().map_or(0..0, |piece| piece.code())
+    }
+
+    #[cfg(feature = "load")]
+    fn open_one(path: &Path) -> Result<Library, String> {
+        if pieces::is(path) {
+            return pieces::open(path);
+        }
         // SAFETY: a library 3dsrecomp built, whose symbols have the types
         // recomp.h gives them, which the version check makes sure of
         unsafe {
@@ -257,9 +349,14 @@ impl Library {
         self.fastmem
     }
 
+    pub fn needs_low(&self) -> bool {
+        self.piece.is_some() || self.joined.is_some()
+    }
+
     /// whether another core's code may run beside this one, its strex and
     /// swp atomic then; set before any of it runs.
     pub fn set_shared(&self, shared: bool) {
+        self.parts().iter().for_each(|part| part.set_shared(shared));
         if let Some(flag) = self.shared {
             // SAFETY: the library's own byte for this, nothing running yet
             unsafe { *flag = shared as u8 }
@@ -287,7 +384,19 @@ impl Library {
     /// whether the library says which code its functions came from, so that
     /// the host can change it while the game runs.
     pub fn knows_code(&self) -> bool {
-        self.ranges.is_some()
+        self.ranges.is_some() || self.joined.is_some()
+    }
+
+    pub fn in_pieces(&self) -> bool {
+        self.joined.is_some()
+    }
+
+    pub fn title(&self) -> Option<u64> {
+        self.piece.as_ref().or_else(|| self.parts().first()?.piece.as_ref()).map(|piece| piece.title)
+    }
+
+    pub fn trouble(&self) -> Option<&str> {
+        self.trouble.as_deref().or_else(|| self.joined.as_ref()?.trouble.as_deref())
     }
 
     /// the functions with code in changed, the guest's addresses in order.
@@ -336,6 +445,9 @@ impl Library {
             ranges: None,
             replaced: std::ptr::null(),
             taken_out: 0,
+            piece: None,
+            joined: None,
+            trouble: None,
             #[cfg(feature = "load")]
             _library: None,
         })
@@ -351,9 +463,15 @@ impl Library {
         unsafe { std::slice::from_raw_parts(self.modules, self.module_count) }
     }
 
+    pub fn starts(&self, unit: usize) -> Vec<u32> {
+        let entries = || if unit == 0 { self.entries() } else { self.modules()[unit - 1].entries() };
+        self.joined.as_ref().map_or_else(|| entries().iter().map(|entry| entry.address).collect(), |joined| joined.starts(unit))
+    }
+
     /// how many functions and modules there is code for.
     pub fn describe(&self) -> String {
-        format!("{} entry points, {} modules", self.count, self.module_count)
+        let pieces = if self.parts().is_empty() { String::new() } else { format!(" in {} pieces", self.parts().len()) };
+        format!("{} entry points, {} modules{pieces}", self.joined.as_ref().map_or(self.count, pieces::Joined::count), self.module_count)
     }
 
     /// the code that can run from address, bit 0 set for Thumb, in the
@@ -362,10 +480,11 @@ impl Library {
         let find = |entries: &[Entry], address: u32| {
             entries.binary_search_by_key(&address, |entry| entry.address).ok().map(|i| entries[i].code)
         };
-        find(self.entries(), address).or_else(|| {
+        let own = || self.joined.as_ref().map_or_else(|| find(self.entries(), address), |joined| joined.lookup(0, address));
+        own().or_else(|| {
             let placed = self.placed.read().unwrap_or_else(|poisoned| poisoned.into_inner());
             let &(base, _, index) = placed.iter().find(|&&(base, size, _)| address.wrapping_sub(base) < size)?;
-            find(self.modules()[index].entries(), address - base)
+            self.joined.as_ref().map_or_else(|| find(self.modules()[index].entries(), address - base), |joined| joined.lookup(index + 1, address - base))
         })
     }
 
@@ -378,9 +497,12 @@ impl Library {
     /// away.
     pub fn place(&self, index: usize, base: u32) {
         let module = &self.modules()[index];
-        // SAFETY: base points at the module's variable beside the code, which
-        // the code only reads on entry
-        unsafe { *module.base = base };
+        match &self.joined {
+            Some(joined) => joined.place(index + 1, base),
+            // SAFETY: base points at the module's variable beside the code, which
+            // the code only reads on entry
+            None => unsafe { *module.base = base },
+        }
         let size = module.size;
         let mut placed = self.placed.write().unwrap_or_else(|poisoned| poisoned.into_inner());
         placed.retain(|&(_, _, i)| i != index);
