@@ -114,8 +114,13 @@ pub fn add(folders: &Folders, rom: &Path, moves: bool, titles: &Path, events: &(
         }
     }
     for id in std::iter::once(id).chain(std::fs::read_dir(folders.download_play()).into_iter().flatten().flatten().map(|child| child.file_name().to_string_lossy().into_owned())) {
-        if !folders.game(&id).join("vertex").is_dir() && folders.rom(&id).is_file() {
+        let game = folders.game(&id);
+        if !game.join("vertex").is_dir() && folders.rom(&id).is_file() {
+            // stopped in the middle, it's one to update
+            let built = game.join(kit::BUILT);
+            let _ = std::fs::remove_file(&built);
             list_shaders(folders, &id, titles, events);
+            std::fs::write(&built, concat!(env!("CARGO_PKG_VERSION"), "\n")).map_err(|e| format!("{}, {e}", built.display()))?;
         }
     }
     let _ = std::fs::remove_dir_all(&work);
