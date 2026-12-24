@@ -30,6 +30,7 @@ usage, 3dsrecomp analyze <rom>
        3dsrecomp kit <rom> <out> [--kit <dir>] [--work <dir>] [--keys <aes_keys.txt>] [--precache] [--game-only] [--extras <file>] [--prepare | --finish]
        3dsrecomp migrate <out>
        3dsrecomp update <Pocket Native folder> <title id>... [--titles <dir>]
+       3dsrecomp add <Pocket Native folder> <rom> [move] [--titles <dir>]
        3dsrecomp extras <rom>...
        3dsrecomp take <rom> <title id> <out> [--work <dir>] [--keys <aes_keys.txt>] [--extras <file>]
 
@@ -116,7 +117,7 @@ fn main() {
         ["build", rom, dir] => build(rom, Some(Path::new(dir)), &options),
         #[cfg(target_os = "linux")]
         ["bare", rom, library] => {
-            if let Err(error) = recomp3ds::bare::build(Path::new(rom), Path::new(library), &recomp3ds::bare::Options::from_env(), &|line| println!("{line}")) {
+            if let Err(error) = recomp3ds::bare::build(Path::new(rom), Some(Path::new(rom).with_extension("update.3ds")).filter(|update| update.is_file()).as_deref(), Path::new(library), &recomp3ds::bare::Options::from_env(), &|line| println!("{line}")) {
                 eprintln!("{error}");
                 exit(1);
             }
@@ -154,7 +155,16 @@ fn main() {
                 }
             }
         }
-        // what update runs for its last step
+        #[cfg(target_os = "linux")]
+        ["add", root, rom, ref how @ ..] if matches!(how, [] | ["move"]) => {
+            let folders = recomp3ds::abi::folders::Folders::new(Path::new(root));
+            let titles = options.titles.clone().unwrap_or_else(|| folders.engine().join("titles"));
+            if let Err(error) = recomp3ds::update::add(&folders, Path::new(rom), !how.is_empty(), &titles, &print_each) {
+                println!("== failed {error}");
+                exit(1);
+            }
+        }
+        // what update and add run for their last step
         ["update-shaders", root, id] => {
             let folders = recomp3ds::abi::folders::Folders::new(Path::new(root));
             let titles = options.titles.clone().unwrap_or_else(|| folders.engine().join("titles"));
@@ -167,7 +177,7 @@ fn main() {
         ["take", rom, id, out] => {
             let picked = picked(&options);
             let work = options.work.clone().unwrap_or_else(|| build::cache_dir(0).with_file_name("kit"));
-            let kit = kit::Kit { rom: Path::new(rom), out: Path::new(out), kit: Path::new("."), work: &work, precache: false, keys: options.keys.as_deref(), game_only: true, fetch: None, extras: picked.as_deref() };
+            let kit = kit::Kit { rom: Path::new(rom), out: Path::new(out), kit: Path::new("."), work: &work, precache: false, keys: options.keys.as_deref(), game_only: true, fetch: None, extras: picked.as_deref(), on_card: false, moves: false };
             match kit::take(&kit, id, &|line| println!("{line}")) {
                 Ok(Some(update)) => println!("update\t{}", update.display()),
                 Ok(None) => {}
@@ -188,7 +198,7 @@ fn main() {
             let picked = picked(&options);
             let kit_dir = options.kit.unwrap_or_else(|| PathBuf::from("."));
             let work = options.work.unwrap_or_else(|| build::cache_dir(0).with_file_name("kit"));
-            let kit = kit::Kit { rom: Path::new(rom), out: Path::new(out), kit: &kit_dir, work: &work, precache: options.precache, keys: options.keys.as_deref(), game_only: options.game_only, fetch: None, extras: picked.as_deref() };
+            let kit = kit::Kit { rom: Path::new(rom), out: Path::new(out), kit: &kit_dir, work: &work, precache: options.precache, keys: options.keys.as_deref(), game_only: options.game_only, fetch: None, extras: picked.as_deref(), on_card: false, moves: false };
             let done = match options.step {
                 Some("prepare") => kit::prepare(&kit, &print_event).and_then(|prepared| write_plan(&prepared, &work)),
                 Some(_) => kit::Prepared::load(&work).and_then(|prepared| kit::finish(&kit, &prepared, &print_event)),

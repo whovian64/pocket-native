@@ -262,6 +262,14 @@ impl Library {
         self.piece.as_ref().map(|piece| piece.stamp) == other.piece.as_ref().map(|piece| piece.stamp)
     }
 
+    /// whether the pieces at path are all of the game's.
+    #[cfg(feature = "load")]
+    pub fn is_whole(&self, path: &Path) -> bool {
+        let parts = self.parts();
+        let stamp = parts.first().and_then(|part| part.piece.as_ref()).map(|piece| piece.stamp);
+        stamp.is_some_and(|stamp| std::fs::read_to_string(pieces::whole(path)).is_ok_and(|text| text == pieces::whole_text(stamp, parts.len())))
+    }
+
     pub fn join(parts: Vec<std::sync::Arc<Library>>) -> Library {
         let first = parts[0].clone();
         let (modules, module_count, fastmem, mods, module_hashes) = (first.modules, first.module_count, first.fastmem, first.mods, first.module_hashes.clone());

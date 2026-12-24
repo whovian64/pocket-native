@@ -21,6 +21,17 @@ pub fn reserve() -> bool {
     false
 }
 
+/// whether a program here can have the game's memory at its own addresses.
+pub fn possible() -> bool {
+    let got = cfg!(target_arch = "aarch64") && reserve();
+    #[cfg(target_os = "linux")]
+    if got {
+        // SAFETY: the reservation just made
+        unsafe { libc::munmap(FROM as *mut c_void, END - FROM) };
+    }
+    got
+}
+
 static CODE: [[AtomicUsize; 2]; 1024] = [const { [const { AtomicUsize::new(0) }; 2] }; 1024];
 
 static USED: AtomicUsize = AtomicUsize::new(0);

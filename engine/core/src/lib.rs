@@ -10,7 +10,9 @@ pub mod live;
 pub mod kernel;
 pub mod loader;
 pub mod memory;
-pub use recomp_abi::{folders, found, mods};
+#[cfg(unix)]
+pub use recomp_abi::low;
+pub use recomp_abi::{folders, found, mods, pieces};
 pub mod replay;
 pub mod recompiled;
 pub mod services;
@@ -50,6 +52,9 @@ pub struct Config {
     /// a library 3dsrecomp built for the title, or a directory holding one
     /// named after its title id.
     pub recompiled: Option<std::path::PathBuf>,
+    /// 3dsrecomp and the game's ROM, for what a library in pieces doesn't
+    /// have to be translated beside the game.
+    pub translator: Option<(std::path::PathBuf, std::path::PathBuf)>,
     /// recompiled code linked into the program, which comes before a
     /// library.
     pub linked: Option<recompiled::Linked>,
@@ -95,6 +100,7 @@ impl Default for Config {
             user_name: "Zakuro".into(),
             slider_3d: 0.0,
             recompiled: None,
+            translator: None,
             linked: None,
             find_recompiled: false,
             data_dir: None,

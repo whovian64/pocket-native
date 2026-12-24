@@ -3,8 +3,9 @@ use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::Instant;
 
-use recomp_abi::pieces;
+use recomp_abi::{folders::Folders, pieces};
 
+use crate::build::Event;
 use crate::codegen::bare::{self, Next, Work};
 use crate::discover::Program;
 use crate::rom::Title;
@@ -101,19 +102,40 @@ fn made_of_it(library: &Path) -> Vec<u8> {
     std::fs::read(library.with_extension("code")).unwrap_or_default()
 }
 
-pub fn build(rom: &Path, library: &Path, options: &Options, say: &(dyn Fn(String) + Sync)) -> Result<(), String> {
-    while !build_with(&made_of_it(library), rom, library, options, say)? {
+/// a game on the card with its update, its mods and the patches tested on it.
+pub fn on_card(rom: &Path, update: Option<&Path>, folders: &Folders, titles: &Path, library: &Path, events: &(dyn Fn(Event) + Sync)) -> Result<Title, String> {
+    let mut title = load(rom, update)?;
+    let code = library.with_extension("code");
+    match crate::build::code_mods(&mut title, folders, Some(titles), events)? {
+        Some((_, patch)) if !patch.is_empty() => std::fs::write(&code, patch).map_err(|error| format!("{}, {error}", code.display()))?,
+        _ => drop(std::fs::remove_file(&code)),
+    }
+    let jobs = std::thread::available_parallelism().map_or(1, |cores| cores.get() - 1).max(1);
+    build(rom, update, library, &Options { jobs, ..Options::from_env() }, &|line| events(Event::Note(line)))?;
+    Ok(title)
+}
+
+fn load(rom: &Path, update: Option<&Path>) -> Result<Title, String> {
+    let mut title = Title::load(rom).map_err(|error| format!("could not load {}, {error}", rom.display()))?;
+    if let Some(update) = update {
+        title.with_update(update).map_err(|error| format!("could not take the update {}, {error}", update.display()))?;
+    }
+    Ok(title)
+}
+
+pub fn build(rom: &Path, update: Option<&Path>, library: &Path, options: &Options, say: &(dyn Fn(String) + Sync)) -> Result<(), String> {
+    while !build_with(&made_of_it(library), rom, update, library, options, say)? {
         say("the title starts with other code now: from the beginning".to_owned());
     }
     Ok(())
 }
 
-fn build_with(patch: &[u8], rom: &Path, library: &Path, options: &Options, say: &(dyn Fn(String) + Sync)) -> Result<bool, String> {
+fn build_with(patch: &[u8], rom: &Path, update: Option<&Path>, library: &Path, options: &Options, say: &(dyn Fn(String) + Sync)) -> Result<bool, String> {
     step_back();
     let start = Instant::now();
     let mut steps = Vec::new();
     let mut step = |name: &str| steps.push(format!("{name} {:.2}", start.elapsed().as_secs_f64()));
-    let mut title = Title::load(rom).map_err(|error| format!("could not load {}, {error}", rom.display()))?;
+    let mut title = load(rom, update)?;
     if !patch.is_empty() {
         let mut code = title.code().map_err(|error| format!("could not read the code, {error}"))?;
         recomp_abi::mods::apply_ips(&mut code, patch).map_err(|error| format!("what is made of the code does not fit it, {error}"))?;
@@ -231,6 +253,8 @@ fn build_with(patch: &[u8], rom: &Path, library: &Path, options: &Options, say: 
     if done.pieces == 0 || !waiting.piece.taken.is_empty() {
         finish(&mut done, waiting)?;
     }
+    let mark = pieces::whole(library);
+    std::fs::write(&mark, pieces::whole_text(stamp, done.pieces)).map_err(|error| format!("{}, {error}", mark.display()))?;
     let mut left: Vec<_> = std::mem::take(&mut done.left).into_iter().collect();
     left.sort_by_key(|&(_, count)| std::cmp::Reverse(count));
     let kinds: Vec<_> = left.iter().map(|(kind, count)| format!("{count} {kind}")).collect();

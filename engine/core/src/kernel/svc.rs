@@ -1168,6 +1168,7 @@ fn control_process_memory(system: &mut System) {
         log::info!("the code changes what 0x{size:X} bytes of memory at 0x{addr:08X} may be used for, {permission:?}");
         if permission.contains(Permission::WRITE) {
             system.code_changed(addr..addr.saturating_add(size));
+            system.code.stays |= system.code.changed;
             system.leave_changed_code();
         }
         0

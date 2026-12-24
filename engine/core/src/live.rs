@@ -271,17 +271,32 @@ impl System {
         let check = recomp_abi::pieces::check(&text);
         self.code.started = Some(check);
         let pieces = self.recompiled.as_ref().is_some_and(|library| library.in_pieces());
+        if self.code.again > 0 {
+            if let Ok(mut built) = title.code() {
+                built.truncate(text.len());
+                self.code.patch = if built == text { Vec::new() } else { recomp_abi::mods::diff(&built, &text) };
+            }
+        }
         if pieces && self.recompiled.as_ref().and_then(|library| library.title()) != Some(check) {
             log::warn!("what is translated is of other code than the title has now, with its code mods and cheats: the interpreter runs it till that is translated");
             self.recompiled = None;
         }
-        if let Some(path) = self.config.recompiled.as_ref().filter(|_| pieces || self.newer.is_some()) {
-            let (path, patch) = (path.with_extension("code"), std::mem::take(&mut self.code.patch));
+        let library = self.config.recompiled.as_ref();
+        if library.zip(self.recompiled.as_ref()).is_some_and(|(path, library)| library.is_whole(path)) {
+            self.newer = None;
+        }
+        if let Some(library) = library.filter(|_| pieces || self.newer.is_some()) {
+            let (library, patch) = (library.clone(), std::mem::take(&mut self.code.patch));
+            let translator = self.config.translator.clone().filter(|_| self.newer.is_some());
             zakuro_common::behind::write(move || {
+                let path = library.with_extension("code");
                 let partial = path.with_extension("code.new");
                 let written = if patch.is_empty() { std::fs::remove_file(&path) } else { std::fs::write(&partial, &patch).and_then(|()| std::fs::rename(&partial, &path)) };
                 if let Err(error) = written.or_else(|error| if error.kind() == std::io::ErrorKind::NotFound { Ok(()) } else { Err(error) }) {
                     log::warn!("could not write {} for the translator, {error}", path.display());
+                }
+                if let Some((translator, rom)) = translator {
+                    crate::newer::translate(translator, rom, library);
                 }
             });
         }
@@ -301,6 +316,12 @@ impl System {
         if let Some(library) = self.recompiled.take_if(|library| library.in_pieces()) {
             library.close();
         }
+        if let Some(path) = self.config.recompiled.as_ref().filter(|_| self.config.translator.is_some() && !self.code.stays && self.code.again < AGAIN) {
+            log::info!("the title's code changed while it runs: the interpreter runs it till it is translated again");
+            self.newer = crate::newer::Newer::watch(path, None);
+            (self.code.started, self.code.changed, self.code.again) = (None, false, self.code.again + 1);
+            return;
+        }
         log::warn!("the title's code changed while it runs: the interpreter runs all of it till the title starts again");
     }
 
@@ -312,7 +333,7 @@ impl System {
     /// the game's memory for its cheats, whose writes into its code count.
     pub fn cheat_space(&mut self) -> impl Space + '_ {
         let library = self.recompiled.as_deref().filter(|library| library.knows_code() && !library.in_pieces());
-        CheatSpace { places: self.code_places(), library, memory: &mut self.memory, changed: &mut self.code.changed }
+        CheatSpace { places: self.code_places(), library, memory: &mut self.memory, changed: &mut self.code.changed, stays: &mut self.code.stays }
     }
 }
 
@@ -321,7 +342,14 @@ pub(crate) struct Code {
     pub(crate) started: Option<u64>,
     patch: Vec<u8>,
     pub(crate) changed: bool,
+    /// changed where a translation of the executable's code doesn't see it.
+    pub(crate) stays: bool,
+    again: u32,
 }
+
+/// how often a game's changed code is translated while it runs, for one that
+/// keeps changing it.
+const AGAIN: u32 = 5;
 
 fn overlaps(places: &[Range<u32>], range: &Range<u32>) -> bool {
     places.iter().any(|own| range.start < own.end && own.start < range.end)
@@ -332,6 +360,7 @@ struct CheatSpace<'a> {
     library: Option<&'a Library>,
     places: Vec<Range<u32>>,
     changed: &'a mut bool,
+    stays: &'a mut bool,
 }
 
 impl Space for CheatSpace<'_> {
@@ -348,6 +377,7 @@ impl Space for CheatSpace<'_> {
                 return;
             }
             *self.changed = true;
+            *self.stays |= !overlaps(&self.places[..1], &range);
             if let Some(Err(error)) = self.library.filter(|_| overlaps(&self.places[..1], &range)).map(|library| library.take_out(std::slice::from_ref(&range), true)) {
                 log::warn!("a cheat's change to the code at {addr:08X} has no effect, {error}");
             }

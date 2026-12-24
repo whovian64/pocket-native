@@ -3,6 +3,7 @@
 
 use std::path::{Path, PathBuf};
 
+use recomp_abi::pieces;
 use crate::parts::hash_file;
 
 fn beside(path: &Path, ending: &str) -> PathBuf {
@@ -62,6 +63,27 @@ pub fn put(made: &Path, path: &Path) -> Result<(), String> {
     sync_names(folder);
     let _ = remove(&old);
     Ok(())
+}
+
+/// a library in pieces put in the place of another, its first piece last: the
+/// old one plays till then.
+pub fn put_pieces(made: &Path, library: &Path) -> Result<(), String> {
+    let count = (0..).take_while(|&n| pieces::path(made, n).is_file()).count();
+    remove_pieces(library, count.max(1));
+    for ending in ["code", "whole"] {
+        let (made, its) = (made.with_extension(ending), library.with_extension(ending));
+        if made.is_file() {
+            put(&made, &its)?;
+        } else {
+            remove(&its).map_err(|e| format!("{}, {e}", its.display()))?;
+        }
+    }
+    (0..count).rev().try_for_each(|n| put(&pieces::path(made, n), &pieces::path(library, n)))
+}
+
+/// the pieces of a library from the one on, which one of fewer has no use for.
+pub fn remove_pieces(library: &Path, from: usize) {
+    let _ = (from..).try_for_each(|n| std::fs::remove_file(pieces::path(library, n)));
 }
 
 /// a file as the card has it, read again once written out: one that isn't

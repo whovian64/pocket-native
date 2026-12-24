@@ -14,6 +14,16 @@ pub fn path(library: &Path, n: usize) -> PathBuf {
     name.into()
 }
 
+/// the file beside a library in pieces that has all of its game: the stamp
+/// and count of its pieces.
+pub fn whole(library: &Path) -> PathBuf {
+    library.with_extension("whole")
+}
+
+pub fn whole_text(stamp: u64, count: usize) -> String {
+    format!("{stamp:016X} {count}\n")
+}
+
 const MAGIC: u64 = u64::from_le_bytes(*b"3DSPIECE");
 const VERSION: u64 = 6 | (crate::ABI as u64) << 32;
 const HEADER: usize = 11;
@@ -304,7 +314,8 @@ impl Piece {
 }
 
 #[cfg(feature = "load")]
-pub(crate) fn is(path: &Path) -> bool {
+/// whether the file is a library in pieces.
+pub fn is(path: &Path) -> bool {
     use std::io::Read;
     let mut magic = [0; 8];
     std::fs::File::open(path).and_then(|mut file| file.read_exact(&mut magic)).is_ok() && u64::from_le_bytes(magic) == MAGIC

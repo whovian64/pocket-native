@@ -28,6 +28,11 @@ pub fn region_lockout(path: impl AsRef<std::path::Path>) -> Option<u32> {
     Some(u32::from_le_bytes(title.exefs_file("icon")?.get(0x2018..0x201C)?.try_into().ok()?))
 }
 
+/// the title id of a game's file, of an update's or DLC's too.
+pub fn title_id(path: impl AsRef<std::path::Path>) -> Option<u64> {
+    zakuro_fs::extras::title_of(path.as_ref()).map(|(id, _)| id)
+}
+
 /// the game's name in its SMDH, the English one, else the Japanese one.
 pub fn name(path: impl AsRef<std::path::Path>) -> Option<String> {
     let title = Title::load(path).ok()?;
@@ -185,7 +190,7 @@ pub fn empty(config: Config) -> System {
 fn open_library(system: &System, title: &Title) -> Result<Option<(crate::recompiled::Library, std::path::PathBuf)>, LoadError> {
     let Some(path) = system.config.recompiled.clone().or_else(|| installed(system, title)) else { return Ok(None) };
     let path = if path.is_dir() { path.join(recomp_abi::library_name(title.program_id())) } else { path };
-    let most = if crate::newer::watches() { crate::newer::FIRST } else { u64::MAX };
+    let most = if crate::newer::watches() && !recomp_abi::pieces::whole(&path).is_file() { crate::newer::FIRST } else { u64::MAX };
     match crate::recompiled::Library::open(&path, most) {
         Ok(library) => Ok(Some((library, path))),
         Err(error) if error.contains("of the interface") => {
@@ -450,7 +455,7 @@ mod tests {
         words.iter().enumerate().for_each(|(at, word)| image[0xC00 + 4 * at..][..4].copy_from_slice(&word.to_le_bytes()));
         std::fs::write(dir.join("game.cxi"), &image).unwrap();
         let options = recomp3ds::bare::Options { jobs: 1, chunk: 100, piece: 100 };
-        recomp3ds::bare::build(&dir.join("game.cxi"), &dir.join("game.so"), &options, &|_| ()).unwrap();
+        recomp3ds::bare::build(&dir.join("game.cxi"), None, &dir.join("game.so"), &options, &|_| ()).unwrap();
         let system = load(dir.join("game.cxi"), Config { recompiled: Some(dir.join("game.so")), ..Config::default() }).unwrap();
         assert!(system.recompiled.is_some());
         system
@@ -469,7 +474,7 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join("game.cxi"), bare_title()).unwrap();
         let options = recomp3ds::bare::Options { jobs: 1, chunk: 100, piece: 100 };
-        recomp3ds::bare::build(&dir.join("game.cxi"), &dir.join("game.so"), &options, &|_| ()).unwrap();
+        recomp3ds::bare::build(&dir.join("game.cxi"), None, &dir.join("game.so"), &options, &|_| ()).unwrap();
         let system = load(dir.join("game.cxi"), Config { recompiled: Some(dir.join("game.so")), ..Config::default() }).unwrap();
         assert!(dir.join("game.so").is_file() && system.recompiled.is_none());
         std::fs::remove_dir_all(&dir).unwrap();
@@ -667,7 +672,7 @@ mod tests {
         assert_eq!((runs(&mut system), system.recompiled.is_none()), ((2, 0x11), true));
         drop(system);
         let options = recomp3ds::bare::Options { jobs: 1, chunk: 100, piece: 100 };
-        recomp3ds::bare::build(&dir.join("game.cxi"), &dir.join("game.so"), &options, &|_| ()).unwrap();
+        recomp3ds::bare::build(&dir.join("game.cxi"), None, &dir.join("game.so"), &options, &|_| ()).unwrap();
         let mut system = start();
         assert_eq!(runs(&mut system), (2, 0x11));
         assert!(system.recompiled.is_some() && system.recompiled_instructions > 0 && !system.code.changed);
@@ -687,7 +692,7 @@ mod tests {
         assert_eq!((runs(&mut system), system.recompiled.is_none()), ((2, 0x11), true));
         zakuro_common::behind::finish();
         let options = recomp3ds::bare::Options { jobs: 1, chunk: 100, piece: 100 };
-        recomp3ds::bare::build(&dir.join("game.cxi"), &dir.join("game.so"), &options, &|_| ()).unwrap();
+        recomp3ds::bare::build(&dir.join("game.cxi"), None, &dir.join("game.so"), &options, &|_| ()).unwrap();
         for _ in 0..500 {
             if system.recompiled.is_some() {
                 break;

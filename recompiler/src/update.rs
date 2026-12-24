@@ -8,6 +8,8 @@ use std::process::Command;
 use crate::abi::folders::{Folders, TOOLS, WORK};
 use crate::build::{self, Event};
 use crate::parts::{self, Parts};
+#[cfg(target_os = "linux")]
+use crate::kit::Kit;
 use crate::{compile, kit, swap};
 
 /// the share of a whole build from which all of it is built anew, as what is
@@ -69,6 +71,10 @@ fn unpack(tools: &Path) -> Result<(), String> {
 /// builds the game id with this version, its titles in titles.
 pub fn update(folders: &Folders, id: &str, titles: &Path, events: &(dyn Fn(Event) + Sync)) -> Result<(), String> {
     let _alone = alone(folders.root())?;
+    #[cfg(target_os = "linux")]
+    if std::env::var_os("RECOMP_DIRECT").is_some() {
+        return translated(folders, id, titles, events);
+    }
     unpack(&folders.engine().join(TOOLS))?;
     if !built(folders, id, titles, events)? {
         // its parts are no use, and without their list all of it is built
@@ -77,6 +83,55 @@ pub fn update(folders: &Folders, id: &str, titles: &Path, events: &(dyn Fn(Event
         built(folders, id, titles, events)?;
     }
     Ok(())
+}
+
+/// a game new to the card, its ROM moved into roms or copied.
+#[cfg(target_os = "linux")]
+pub fn add(folders: &Folders, rom: &Path, moves: bool, titles: &Path, events: &(dyn Fn(Event) + Sync)) -> Result<(), String> {
+    let _alone = alone(folders.root())?;
+    let _ = std::fs::write("/proc/self/oom_score_adj", "1000");
+    let (engine, work) = (folders.engine(), folders.root().join(WORK));
+    let keys = [rom.with_file_name("aes_keys.txt"), folders.root().join("aes_keys.txt")].into_iter().find(|keys| keys.is_file());
+    let id = kit::translated(&Kit { rom, out: folders.root(), kit: &engine, work: &work, precache: true, keys: keys.as_deref(), game_only: true, fetch: None, extras: None, on_card: true, moves }, events)?;
+    // one it unpacked is in roms like that, its own file left
+    if let (true, Ok(from), Ok(to)) = (moves, std::fs::metadata(rom), std::fs::metadata(folders.rom(&id))) {
+        use std::os::unix::fs::MetadataExt;
+        if (from.dev(), from.ino()) != (to.dev(), to.ino()) {
+            let _ = std::fs::remove_file(rom);
+        }
+    }
+    for id in std::iter::once(id).chain(std::fs::read_dir(folders.download_play()).into_iter().flatten().flatten().map(|child| child.file_name().to_string_lossy().into_owned())) {
+        if !folders.game(&id).join("vertex").is_dir() && folders.rom(&id).is_file() {
+            list_shaders(folders, &id, titles, events);
+        }
+    }
+    let _ = std::fs::remove_dir_all(&work);
+    events(Event::Note("== done".to_owned()));
+    Ok(())
+}
+
+/// the game's code in this version, translated without a compiler.
+#[cfg(target_os = "linux")]
+fn translated(folders: &Folders, id: &str, titles: &Path, events: &(dyn Fn(Event) + Sync)) -> Result<(), String> {
+    let (game, rom, work) = (folders.game(id), folders.rom(id), folders.root().join(WORK));
+    recover(&game)?;
+    if !rom.is_file() {
+        return Err(format!("no ROM at roms/{id}.3ds"));
+    }
+    let _ = std::fs::write("/proc/self/oom_score_adj", "1000");
+    events(Event::Note(format!("== {id} {}", std::fs::read_to_string(game.join("name.txt")).unwrap_or_default().trim())));
+    events(Event::Note("== recompiling the game".to_owned()));
+    std::env::set_var("RECOMP_HINTS", game.join("title.hints"));
+    let dir = work.join("recomp").join(id);
+    std::fs::create_dir_all(&dir).map_err(|e| format!("{}, {e}", dir.display()))?;
+    let its_update = Some(rom.with_extension("update.3ds")).filter(|update| update.is_file());
+    let made = dir.join("title.so");
+    drop(crate::bare::on_card(&rom, its_update.as_deref(), folders, titles, &made, events)?);
+    std::fs::create_dir_all(&game).map_err(|e| format!("{}, {e}", game.display()))?;
+    swap::put_pieces(&made, &game.join("title.so"))?;
+    // what a compiled library is linked from
+    let _ = std::fs::remove_dir_all(game.join("parts"));
+    done(folders, id, titles, events)
 }
 
 /// false when the parts there are don't make the game.
@@ -161,18 +216,29 @@ fn built(folders: &Folders, id: &str, titles: &Path, events: &(dyn Fn(Event) + S
         events(Event::Built { library: library.clone(), took: start.elapsed() });
     }
 
-    // a program of its own: one game's files took a gigabyte, and killed for
-    // it the list there stays, with the new library
+    done(folders, id, titles, events)?;
+    Ok(true)
+}
+
+/// lists the game's shaders in a program of its own: one game's files took a
+/// gigabyte, and killed for it the list there stays, with the new library.
+fn list_shaders(folders: &Folders, id: &str, titles: &Path, events: &(dyn Fn(Event) + Sync)) {
     let shaders = std::env::current_exe().and_then(|own| Command::new(own).arg("update-shaders").arg(folders.root()).arg(id).arg("--titles").arg(titles).status());
     if !shaders.is_ok_and(|status| status.success()) {
-        say("the shader list stays as it was".to_owned());
+        events(Event::Note("the shader list stays as it was".to_owned()));
     }
+}
+
+/// the last of an update.
+fn done(folders: &Folders, id: &str, titles: &Path, events: &(dyn Fn(Event) + Sync)) -> Result<(), String> {
+    let (game, work) = (folders.game(id), folders.root().join(WORK));
+    list_shaders(folders, id, titles, events);
     let stamp = work.join(kit::BUILT);
     std::fs::write(&stamp, concat!(env!("CARGO_PKG_VERSION"), "\n")).map_err(|e| format!("{}, {e}", stamp.display()))?;
     swap::put(&stamp, &game.join(kit::BUILT))?;
     let _ = std::fs::remove_dir_all(&work);
-    say("== done".to_owned());
-    Ok(true)
+    events(Event::Note("== done".to_owned()));
+    Ok(())
 }
 
 /// lists the game's shaders again with this version.

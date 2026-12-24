@@ -433,6 +433,11 @@ impl Library {
         self.code.in_pieces()
     }
 
+    /// whether there is nothing left to translate of the game.
+    pub(crate) fn is_whole(&self, path: &Path) -> bool {
+        self.code.is_whole(path)
+    }
+
     pub(crate) fn close(&self) {
         self.closed.store(true, Ordering::SeqCst);
         for core in (0..INSIDE.len()).filter(|&core| core != crate::dual::core() as usize) {

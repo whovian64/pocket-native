@@ -75,6 +75,46 @@ pub fn list(folders: &Folders) -> Vec<Installed> {
     games
 }
 
+/// a game's file on the card that isn't built.
+pub struct Found {
+    pub path: PathBuf,
+    pub name: String,
+    pub size: u64,
+}
+
+/// where the player's own games are: the 3DS folder beside the one Pocket
+/// Native's is in, else that one.
+pub fn own_roms(folders: &Folders) -> PathBuf {
+    let above = folders.root().parent().unwrap_or(folders.root());
+    let beside = above.parent().into_iter().flat_map(|roms| ["3ds", "n3ds"].map(|name| roms.join(name)));
+    beside.into_iter().find(|place| place.is_dir()).unwrap_or_else(|| above.to_owned())
+}
+
+/// the games in roms and around Pocket Native's folder that aren't built, by
+/// name.
+pub fn found(folders: &Folders) -> Vec<Found> {
+    let places = [folders.roms(), folders.root().to_owned(), own_roms(folders)].into_iter().chain(folders.root().parent().map(Path::to_owned));
+    let places: std::collections::BTreeSet<PathBuf> = places.filter_map(|place| place.canonicalize().ok()).collect();
+    let mut found = Vec::new();
+    for entry in places.iter().flat_map(std::fs::read_dir).flatten().flatten() {
+        let path = entry.path();
+        let ending = path.extension().map(|ending| ending.to_string_lossy().to_lowercase()).unwrap_or_default();
+        // a compressed one doesn't say what it is
+        let packed = matches!(ending.as_str(), "zcci" | "zcia");
+        if !path.is_file() || !packed && !matches!(ending.as_str(), "3ds" | "cci" | "cia" | "cxi") {
+            continue;
+        }
+        let id = zakuro_core::loader::title_id(&path);
+        if !packed && id.is_none_or(|id| id >> 32 != 0x0004_0000 || folders.game(&format!("{id:016X}")).join("title.so").is_file()) {
+            continue;
+        }
+        let name = zakuro_core::loader::name(&path).or_else(|| Some(path.file_stem()?.to_string_lossy().into_owned())).unwrap_or_default();
+        found.push(Found { name, size: std::fs::metadata(&path).map_or(0, |meta| meta.len()), path });
+    }
+    found.sort_by_key(|game| (game.name.to_lowercase(), game.path.clone()));
+    found
+}
+
 /// whether text is the launcher the kit writes for the game, of now or from
 /// before it went through bash.
 fn launches(text: &str, id: &str) -> bool {
@@ -135,6 +175,16 @@ pub mod tests {
 
     pub const ONE: &str = "0004000000AA0100";
     pub const TWO: &str = "0004000000AA0200";
+
+    /// as much of a card image as says which game it is.
+    pub fn image(id: &str) -> Vec<u8> {
+        let mut image = vec![0u8; 0x600];
+        image[0x100..0x104].copy_from_slice(b"NCSD");
+        image[0x120] = 2;
+        image[0x500..0x504].copy_from_slice(b"NCCH");
+        image[0x518..0x520].copy_from_slice(&u64::from_str_radix(id, 16).unwrap().to_le_bytes());
+        image
+    }
 
     /// a card with two games and Download Play, in a folder of the test's.
     pub fn card(test: &str) -> (PathBuf, Folders) {
