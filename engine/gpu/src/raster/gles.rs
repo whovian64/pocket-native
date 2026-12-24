@@ -3436,8 +3436,9 @@ pub struct Gles {
     replaced: rustc_hash::FxHashMap<u64, glow::Texture>,
         samplers: rustc_hash::FxHashMap<(bool, Wrap, Wrap, Lod, bool), glow::Sampler>,
     blank: glow::Texture,
-    transfer: Option<glow::Program>,
-    transfer_one: Option<glow::Program>,
+    /// by how many pixels go to one, and the formats, none of which Vulkan's
+    /// one asks for.
+    transfers: rustc_hash::FxHashMap<((u32, u32), i32, i32), glow::Program>,
     reinterpreter: Option<glow::Program>,
     /// the last draw's colour words and program and what they came from.
     fragment: Option<((u64, u32, [bool; 3], bool, bool, u64), Arc<[u32]>, glow::Program, u64)>,
@@ -3678,8 +3679,7 @@ impl Gles {
                 replaced: Default::default(),
                 samplers: Default::default(),
                 blank,
-                transfer: None,
-                transfer_one: None,
+                transfers: Default::default(),
                 reinterpreter: None,
                 fragment: None,
                 vertex_words: None,
@@ -3742,12 +3742,14 @@ impl Gles {
     /// compiler thread has work, or the first one needed waits for its lock.
     fn prepare_helpers(&mut self) {
         let mut build = || -> Result<(), String> {
-            self.transfer = Some(self.pixels(TRANSFER_SOURCE, TRANSFER_AT)?);
             if vulkan() {
+                self.transfers.insert(Default::default(), self.compute(TRANSFER_SOURCE)?);
                 return Ok(());
             }
-            self.transfer_one = Some(self.pixels(TRANSFER_ONE_SOURCE, TRANSFER_AT)?);
-            self.reinterpreter = Some(self.pixels(REINTERPRET_SOURCE, REINTERPRET_AT)?);
+            for key in [((1, 1), 0, 0), ((1, 1), 0, 1), ((1, 1), 0, 2), ((2, 1), 0, 1), ((2, 2), 0, 1)] {
+                self.transfers.insert(key, self.graphics(PACK_VERTEX_SOURCE, &transfer_source(key))?);
+            }
+            self.reinterpreter = Some(self.reinterpret_program()?);
             self.upright = Some(self.compute(UPRIGHT_SOURCE)?);
             let depth = self.graphics(PACK_VERTEX_SOURCE, PACK_DEPTH_SOURCE)?;
             let stencil = self.graphics(PACK_VERTEX_SOURCE, PACK_STENCIL_SOURCE)?;
@@ -5386,13 +5388,13 @@ impl Gles {
         let dst_q = (self.surfaces[target].qx, self.surfaces[target].qy);
         let eff_sx = t.scale.0 * src_q.0 / dst_q.0;
         let eff_sy = t.scale.1 * src_q.1 / dst_q.1;
-        let one = (eff_sx, eff_sy) == (1, 1) && !vulkan();
-        let program = match if one { self.transfer_one } else { self.transfer } {
-            Some(program) => program,
+        let key = if vulkan() { Default::default() } else { ((eff_sx, eff_sy), format_index(t.input_format), format_index(t.output_format)) };
+        let program = match self.transfers.get(&key) {
+            Some(&program) => program,
             None => {
                 let worker = self.worker.clone();
-                let program = worker.run(|| self.pixels(if one { TRANSFER_ONE_SOURCE } else { TRANSFER_SOURCE }, TRANSFER_AT))?;
-                *if one { &mut self.transfer_one } else { &mut self.transfer } = Some(program);
+                let program = worker.run(|| if vulkan() { self.compute(TRANSFER_SOURCE) } else { self.graphics(PACK_VERTEX_SOURCE, &transfer_source(key)) })?;
+                self.transfers.insert(key, program);
                 program
             }
         };
@@ -5520,11 +5522,10 @@ impl Gles {
         Ok(true)
     }
 
-    /// a program that makes a surface's pixels, drawn with but on Vulkan.
-    fn pixels(&self, source: &str, at: &str) -> Result<glow::Program, String> {
+    fn reinterpret_program(&self) -> Result<glow::Program, String> {
         match vulkan() {
-            true => self.compute(source),
-            false => self.graphics(PACK_VERTEX_SOURCE, &drawn(source, at)),
+            true => self.compute(REINTERPRET_SOURCE),
+            false => self.graphics(PACK_VERTEX_SOURCE, &drawn(REINTERPRET_SOURCE, REINTERPRET_AT)),
         }
     }
 
@@ -6671,10 +6672,10 @@ impl Gles {
             Some(program) => program,
             None => {
                 let program = if self.worker.here() {
-                    self.pixels(REINTERPRET_SOURCE, REINTERPRET_AT)?
+                    self.reinterpret_program()?
                 } else {
                     let worker = self.worker.clone();
-                    worker.run(|| self.pixels(REINTERPRET_SOURCE, REINTERPRET_AT))?
+                    worker.run(|| self.reinterpret_program())?
                 };
                 self.reinterpreter = Some(program);
                 program

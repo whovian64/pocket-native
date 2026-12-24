@@ -122,9 +122,8 @@ void main() {
 }
 "#;
 
-/// the transfer of one pixel to one without the loop, which Mali-G52 runs
-/// in well under half the time.
-pub(super) const TRANSFER_ONE_SOURCE: &str = r#"#version 310 es
+/// TRANSFER_SOURCE for a picture whose pixels go over as they are.
+pub(super) const FLAT_TRANSFER_SOURCE: &str = r#"#version 310 es
 precision highp float;
 precision highp int;
 precision highp image2D;
@@ -134,7 +133,6 @@ layout(binding = 1, rgba8) uniform writeonly image2D target;
 uniform ivec2 size;
 uniform int input_height;
 uniform int output_height;
-uniform ivec2 scale;
 uniform int flip;
 uniform int input_format;
 uniform int output_format;
@@ -143,26 +141,6 @@ uniform int source_column;
 uniform int target_column;
 uniform int target_row;
 uniform int source_height;
-
-uint expand(uint value, uint bits) {
-    return (value << (8u - bits)) | (value >> (2u * bits - 8u));
-}
-
-uvec4 quantize(uvec4 c, int format) {
-    switch (format) {
-    case 0:
-        return c;
-    case 1:
-        return uvec4(c.rgb, 255u);
-    case 2:
-        return uvec4(expand(c.r >> 3, 5u), expand(c.g >> 2, 6u), expand(c.b >> 3, 5u), 255u);
-    case 3:
-        return uvec4(expand(c.r >> 3, 5u), expand(c.g >> 3, 5u), expand(c.b >> 3, 5u), c.a >= 128u ? 255u : 0u);
-    default:
-        return (c >> 4) * 17u;
-    }
-}
-
 void main() {
     ivec2 at = ivec2(gl_GlobalInvocationID.xy);
     if (at.x >= size.x || at.y >= size.y) {
@@ -170,8 +148,8 @@ void main() {
     }
     int y = flip != 0 ? input_height - 1 - at.y : at.y;
     vec4 texel = imageLoad(source, ivec2(source_column + at.x, source_height - 1 - (source_row + y)));
-    uvec4 pixel = quantize(quantize(uvec4(round(texel * 255.0)), input_format), output_format);
-    imageStore(target, ivec2(target_column + at.x, output_height - 1 - (target_row + at.y)), vec4(pixel) / 255.0);
+    texel.a = input_format + output_format != 0 ? 1.0 : texel.a;
+    imageStore(target, ivec2(target_column + at.x, output_height - 1 - (target_row + at.y)), texel);
 }
 "#;
 
@@ -186,7 +164,16 @@ pub(super) fn drawn(source: &str, at: &str) -> String {
         .replace("ivec2(gl_GlobalInvocationID.xy)", at)
 }
 
-pub(super) const TRANSFER_AT: &str = "ivec2(int(gl_FragCoord.x) - target_column, output_height - 1 - target_row - int(gl_FragCoord.y))";
+/// the transfer from one format to another, so many pixels to one.
+pub(super) fn transfer_source((scale, input, output): ((u32, u32), i32, i32)) -> String {
+    let flat = scale == (1, 1) && input <= 1 && output <= 1;
+    drawn(if flat { FLAT_TRANSFER_SOURCE } else { TRANSFER_SOURCE }, "ivec2(int(gl_FragCoord.x) - target_column, output_height - 1 - target_row - int(gl_FragCoord.y))")
+        .replace("    if (at.x >= size.x || at.y >= size.y) {\n        return;\n    }\n", "")
+        .replace("uniform ivec2 scale;", &format!("const ivec2 scale = ivec2({}, {});", scale.0, scale.1))
+        .replace("uniform int input_format;", &format!("const int input_format = {input};"))
+        .replace("uniform int output_format;", &format!("const int output_format = {output};"))
+}
+
 pub(super) const REINTERPRET_AT: &str = "ivec2(int(gl_FragCoord.x), target_shape.y - 1 - rows.x - int(gl_FragCoord.y))";
 
 /// a surface's pixels from another's drawn over the same memory in another

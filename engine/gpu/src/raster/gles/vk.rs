@@ -624,37 +624,6 @@ void main() {
 }
 ";
 
-/// TRANSFER_SOURCE for a picture whose pixels go over as they are.
-const FLAT_TRANSFER_SOURCE: &str = r#"#version 310 es
-precision highp float;
-precision highp int;
-precision highp image2D;
-layout(local_size_x = 8, local_size_y = 8) in;
-layout(binding = 0, rgba8) uniform readonly image2D source;
-layout(binding = 1, rgba8) uniform writeonly image2D target;
-uniform ivec2 size;
-uniform int input_height;
-uniform int output_height;
-uniform int flip;
-uniform int input_format;
-uniform int output_format;
-uniform int source_row;
-uniform int source_column;
-uniform int target_column;
-uniform int target_row;
-uniform int source_height;
-void main() {
-    ivec2 at = ivec2(gl_GlobalInvocationID.xy);
-    if (at.x >= size.x || at.y >= size.y) {
-        return;
-    }
-    int y = flip != 0 ? input_height - 1 - at.y : at.y;
-    vec4 texel = imageLoad(source, ivec2(source_column + at.x, source_height - 1 - (source_row + y)));
-    texel.a = input_format + output_format != 0 ? 1.0 : texel.a;
-    imageStore(target, ivec2(target_column + at.x, output_height - 1 - (target_row + at.y)), texel);
-}
-"#;
-
 /// COPY_COLOR_SOURCE as a compute shader, for a drawn texture's copy.
 pub(super) const COPY_COMPUTE_SOURCE: &str = r#"#version 310 es
 precision highp float;
@@ -1736,7 +1705,7 @@ void main() {{
             return Ok(program);
         }
         let flat = scale == [1, 1] && input <= 1 && output <= 1;
-        let mut source = if flat { FLAT_TRANSFER_SOURCE } else { super::sources::TRANSFER_SOURCE }.replace("uniform ivec2 scale;", &format!("const ivec2 scale = ivec2({}, {});", scale[0], scale[1]));
+        let mut source = if flat { super::sources::FLAT_TRANSFER_SOURCE } else { super::sources::TRANSFER_SOURCE }.replace("uniform ivec2 scale;", &format!("const ivec2 scale = ivec2({}, {});", scale[0], scale[1]));
         for (name, value) in [("flip", flip), ("input_format", input), ("output_format", output)] {
             source = source.replace(&format!("uniform int {name};"), &format!("const int {name} = {value};"));
         }
