@@ -656,7 +656,7 @@ pub fn run(mut args: Vec<String>) {
         // away: nothing runs, the screens only go up now and then, which is
         // when the renderer lets go of a window that went
         if input::PAUSED.load(std::sync::atomic::Ordering::Relaxed) {
-            system.present_panel(layout::shown(&settings), None, Vec::new(), settings.smooth, None);
+            system.present_panel(layout::shown(&settings), None, Vec::new(), settings.smooth, None, false);
             std::thread::sleep(frame);
             next = Instant::now();
             continue;
@@ -672,7 +672,7 @@ pub fn run(mut args: Vec<String>) {
                 next = Instant::now();
             } else {
                 let edited = controls.edit_overlay(&font);
-                system.present_panel(layout::shown(&settings), None, vec![edited], settings.smooth, None);
+                system.present_panel(layout::shown(&settings), None, vec![edited], settings.smooth, None, false);
             }
             hotkeys.idle(&keys);
             held = keys;
@@ -691,7 +691,7 @@ pub fn run(mut args: Vec<String>) {
                 next = Instant::now();
             } else {
                 let shown = layout::shown(&settings);
-                system.present_panel(shown, None, vec![editor.overlay(&font, &settings, size)], settings.smooth, None);
+                system.present_panel(shown, None, vec![editor.overlay(&font, &settings, size)], settings.smooth, None, false);
                 arranging = Some(editor);
             }
             hotkeys.idle(&keys);
@@ -826,12 +826,12 @@ pub fn run(mut args: Vec<String>) {
                     let mut drawn = canvas.finish();
                     drawn.bottom = true;
                     overlay = Some(Arc::new(drawn));
-                    system.present_panel(areas, None, overlays(&overlay, &controls_overlay), settings.smooth, None);
+                    system.present_panel(areas, None, overlays(&overlay, &controls_overlay), settings.smooth, None, false);
                     typing_drawn = true;
                 } else if zakuro_gpu::clipboard() {
                     // a desktop window's events, the keys typed among them,
                     // come as it goes up
-                    system.present_panel(areas, None, overlays(&overlay, &controls_overlay), settings.smooth, None);
+                    system.present_panel(areas, None, overlays(&overlay, &controls_overlay), settings.smooth, None, false);
                 }
                 std::thread::sleep(frame);
                 continue;
@@ -1090,7 +1090,7 @@ pub fn run(mut args: Vec<String>) {
                         menu.draw(&mut canvas, &settings, &game, &profile, &title);
                         overlay = Some(Arc::new(canvas.finish()));
                     }
-                    system.present_panel(layout::shown(&settings), None, overlays(&overlay, &controls_overlay), settings.smooth, None);
+                    system.present_panel(layout::shown(&settings), None, overlays(&overlay, &controls_overlay), settings.smooth, None, false);
                     (menu_drawn, menu_controls) = (true, drawn_controls);
                 }
                 std::thread::sleep(frame);
@@ -1411,7 +1411,10 @@ pub fn run(mut args: Vec<String>) {
         // the time the thread slept between presents, which is no work
         let mut slept = Duration::ZERO;
         let due = frame_number >= presented + every && (!skip || waiting);
-        if due || (filling && !skip) {
+        // a picture drawn before may come up in a skipped frame, the next one
+        // drawn would take its place
+        let skipped_one = skip && !due && frame_number >= presented + every && fast.is_none();
+        if due || skipped_one || (filling && !skip) {
             if due {
                 (presented, waiting) = (frame_number, false);
             }
@@ -1429,7 +1432,7 @@ pub fn run(mut args: Vec<String>) {
                         continue;
                     }
                 }
-                fps += 1;
+                fps += u32::from(!skipped_one);
                 let second = fps_since.elapsed() >= Duration::from_secs(1);
                 if second {
                     last_speed = (ran as f64 * 100.0 / 60.0 / vblank_rate / fps_since.elapsed().as_secs_f64()).round() as u32;
@@ -1480,7 +1483,7 @@ pub fn run(mut args: Vec<String>) {
                 let pointer = areas[1].filter(|_| cursor_shown).map(|[x, y, width, height]| (x + (cursor.0 * width as f32 / 320.0) as i32, y + (cursor.1 * height as f32 / 240.0) as i32));
                 let timing = interpolating.then(|| zakuro_gpu::Timing { at: frame_number as f64 + at, step: if per_frame > 1.0 { 1.0 / per_frame } else if filling { 1.0 } else { every as f64 } });
                 let shown_over = if menu.open && menu_shown.is_some() { &menu_shown } else { &overlay };
-                system.present_panel(areas, pointer, overlays(shown_over, &controls_overlay), settings.smooth, timing);
+                system.present_panel(areas, pointer, overlays(shown_over, &controls_overlay), settings.smooth, timing, skipped_one);
                 filters::lasted();
                 if starting.is_some_and(|before| zakuro_gpu::shown() > before) {
                     settings::started_in(&config_dir);
@@ -1628,7 +1631,7 @@ fn prepare_shaders(system: &mut System, font: &Font, settings: &Settings, pad: &
             menu::preparing(&mut canvas, PANEL, done, total, remaining);
             Arc::new(canvas.finish())
         });
-        system.present_panel(layout::shown(settings), None, overlays(&screen, &None), settings.smooth, None);
+        system.present_panel(layout::shown(settings), None, overlays(&screen, &None), settings.smooth, None, false);
         std::thread::sleep(Duration::from_millis(20));
     }
     log::info!("prepared {} shaders in {:.1} s", zakuro_gpu::preparing().0, started.elapsed().as_secs_f64());

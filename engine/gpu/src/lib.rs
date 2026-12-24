@@ -458,12 +458,14 @@ pub struct Gpu {
     pub draw_calls: u64,
     pub fills: u64,
     pub transfers: u64,
-    /// the transfers and copies that may have changed a screen, skipped
-    /// pictures left out.
-    pub pictures: u64,
-    /// the screen transfer count and the buffers shown when the panel last
-    /// showed the screens.
-    pub presented: Option<(u64, u32, u32)>,
+    /// how often something went to a screen's buffer, skipped pictures left
+    /// out, and which time was the last for each of the buffers.
+    pictures: u64,
+    sent: Vec<(u32, u64)>,
+    /// what the screens showed when the panel last did.
+    pub presented: Option<[(u32, u64); 2]>,
+    /// the presents since, with nothing new to show.
+    pub unchanged: u32,
     /// the frame the last picture went up at.
     pub presented_frame: u64,
     /// when the last present that showed something new went up, as Timing
@@ -624,6 +626,8 @@ impl Gpu {
             fills: 0,
             transfers: 0,
             pictures: 0,
+            sent: Vec::new(),
+            unchanged: 0,
             presented: None,
             presented_frame: 0,
             presented_new: f64::NEG_INFINITY,
@@ -827,6 +831,7 @@ impl Gpu {
     }
 
     fn fill<M: GpuMemory>(&mut self, memory: &mut M, start: u32, end: u32, value: u32, width: u32) {
+        self.sent(memory, (start, end));
         self.spoil((start, end), None);
         let length = (end - start) as usize;
         let address = memory.translate(start);
@@ -1062,7 +1067,7 @@ impl Gpu {
             self.transfers += 1;
             return;
         }
-        self.pictures += 1;
+        self.sent(memory, written);
         self.written(written, shown_on);
         let output_paddr = destination;
         let (input_base, output_base) = (memory.translate(input_paddr), memory.translate(output_paddr));
@@ -1284,6 +1289,7 @@ impl Gpu {
             self.transfers += 1;
             return;
         }
+        self.sent(memory, (output_paddr, output_end));
         self.written((output_paddr, output_end), reached.map(|(screen, _)| screen));
         // a copy of what the host GPU drew it does itself, without reading
         // the picture back
@@ -1965,15 +1971,38 @@ impl Gpu {
     /// the last few the screens were given, the one given last of those
     /// that tie.
     fn on_screen<M: GpuMemory>(&self, memory: &M, start: u32, length: u32) -> Option<(usize, u32)> {
+        self.screens_at(memory, start, length).max_by_key(|&(key, _)| key).map(|(_, found)| found)
+    }
+
+    /// the screens' buffers a range reaches, by how much of each.
+    fn screens_at<'a, M: GpuMemory>(&'a self, memory: &'a M, start: u32, length: u32) -> impl Iterator<Item = ((u64, usize), (usize, u32))> + use<'a, M> {
         let start = memory.translate(start) as u64;
         let end = start + length as u64;
-        let overlaps = self.screen_buffers.iter().enumerate().filter_map(|(given, &(screen, buffer, _))| {
+        self.screen_buffers.iter().enumerate().filter_map(move |(given, &(screen, buffer, _))| {
             let at = memory.translate(buffer) as u64;
             let size = self.framebuffers[screen].stride as u64 * if screen == 0 { 400 } else { 320 };
             let overlap = end.min(at + size).saturating_sub(start.max(at));
             (overlap > 0).then_some(((overlap, given), (screen, buffer)))
-        });
-        overlaps.max_by_key(|&(key, _)| key).map(|(_, found)| found)
+        })
+    }
+
+    /// something new went to a range, into screens' buffers perhaps.
+    pub fn sent<M: GpuMemory>(&mut self, memory: &M, (start, end): (u32, u32)) {
+        let reached: Vec<u32> = self.screens_at(memory, start, end.saturating_sub(start)).map(|(_, (_, buffer))| buffer).collect();
+        if !reached.is_empty() {
+            self.pictures += 1;
+            self.sent.retain(|(buffer, _)| !reached.contains(buffer) && self.screen_buffers.iter().any(|(_, given, _)| given == buffer));
+            self.sent.extend(reached.into_iter().map(|buffer| (buffer, self.pictures)));
+        }
+    }
+
+    /// what the screens show, the buffer and what went there last. a picture
+    /// in a buffer not shown yet is nothing new.
+    pub fn showing(&self) -> [(u32, u64); 2] {
+        [0, 1].map(|screen| {
+            let shown = self.shown_address(screen);
+            (shown, self.sent.iter().find(|&&(buffer, _)| buffer == shown).map_or(0, |&(_, last)| last))
+        })
     }
 
     /// a frame of the title's begins, skipped when the frontend is behind, or
@@ -2746,6 +2775,37 @@ mod tests {
         assert_eq!(pixel(start), [0, 255, 0, 255], "the flipped output begins with the input's last line");
         assert_eq!(pixel(start + 2 * 3), [255, 0, 0, 255]);
         assert_eq!(&memory.0[0x200..start], &[0; 6], "nothing before where it starts");
+    }
+
+    /// a picture sent to a hidden buffer is new once that is shown, also when
+    /// both had one since.
+    #[test]
+    fn a_picture_is_new_once_its_buffer_is_shown() {
+        const BUFFERS: [u32; 2] = [0x200, 0x4000];
+        let mut memory = FlatMemory(vec![0; 0x8000]);
+        let mut gpu = Gpu::new();
+        gpu.framebuffers[0].stride = 6;
+        for (at, &buffer) in BUFFERS.iter().enumerate() {
+            gpu.set_framebuffer(0, at as u32, buffer, 0, 6, 0);
+        }
+        let mut send = |gpu: &mut Gpu, at: usize| gpu.display_transfer(&mut memory, 0x100, BUFFERS[at], 2 | (2 << 16), 2 | (2 << 16), 1 | (1 << 1) | (1 << 5) | (1 << 12));
+        let show = |gpu: &mut Gpu, at: usize| gpu.set_framebuffer(0, at as u32, BUFFERS[at], 0, 6, 0);
+        show(&mut gpu, 0);
+        let before = gpu.showing();
+        send(&mut gpu, 1);
+        assert_eq!(gpu.showing(), before, "sent, not shown yet");
+        show(&mut gpu, 1);
+        let shown = gpu.showing();
+        assert_ne!(shown, before);
+        send(&mut gpu, 0);
+        show(&mut gpu, 0);
+        send(&mut gpu, 1);
+        show(&mut gpu, 1);
+        assert_eq!(gpu.showing()[0].0, shown[0].0);
+        assert_ne!(gpu.showing(), shown, "the same buffer, another picture");
+        let shown = gpu.showing();
+        send(&mut gpu, 1);
+        assert_ne!(gpu.showing(), shown, "sent to the one shown");
     }
 
     /// a title sending something every frame but showing a new picture every

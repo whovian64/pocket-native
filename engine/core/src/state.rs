@@ -314,7 +314,7 @@ impl System {
         self.lcd_force_black = clock.lcd_force_black;
         self.screen_buffers = clock.screen_buffers;
         self.flushed = clock.flushed;
-        (self.showing, self.panel) = ([None, None], (None, 0));
+        (self.showing, self.panel) = ([None, None], None);
         Ok(())
     }
 }
