@@ -64,6 +64,11 @@ final class Folders {
         return new File(new File(root, ROMS), id + ".update.3ds");
     }
 
+    /** its DLC, beside its ROM too. */
+    static File dlc(File root, String id) {
+        return new File(new File(root, ROMS), id + ".dlc.cia");
+    }
+
     static File saves(File root, String id) {
         return new File(new File(root, SAVES), id);
     }

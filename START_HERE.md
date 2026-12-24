@@ -90,14 +90,14 @@ Windows says it protected your PC, or Linux won't open the kit? See
 
 ### Game updates and mods
 
-Put a game's update (`.cia` or `.3ds`) or mods (folders or `.zip` files)
-next to the game, or in a folder beside it like `updates` or `mods`. The
-kit and the Android app's Build page list them under the game with a box
-each. Updates start ticked, mods don't. You can turn mods on and off later
-in the game's menu.
+Put a game's update (`.cia` or `.3ds`), DLC (`.cia`) or mods (folders or
+`.zip` files) next to the game, or in a folder beside it like `updates`,
+`dlc` or `mods`. The kit and the Android app's Build page list them under
+the game with a box each. Updates and DLC start ticked, mods don't. You can
+turn mods on and off later in the game's menu.
 
-DLC doesn't work yet. An update can't be built on its own, you need the
-game too.
+DLC is new and might not work in every game. An update or DLC can't be
+built on its own, you need the game too.
 
 ### Precache shaders
 

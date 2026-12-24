@@ -454,10 +454,11 @@ public final class Launcher extends Activity {
     /** a game's parts on a root, what playing made, its ROM, and its build last, the one that lists it. */
     private static File[] parts(File root, String id) {
         File[] played = Folders.played(root, id);
-        File[] all = java.util.Arrays.copyOf(played, played.length + 3);
+        File[] all = java.util.Arrays.copyOf(played, played.length + 4);
         all[played.length] = Folders.update(root, id);
-        all[played.length + 1] = Folders.rom(root, id);
-        all[played.length + 2] = Folders.game(root, id);
+        all[played.length + 1] = Folders.dlc(root, id);
+        all[played.length + 2] = Folders.rom(root, id);
+        all[played.length + 3] = Folders.game(root, id);
         return all;
     }
 
@@ -1040,6 +1041,7 @@ public final class Launcher extends Activity {
                     deleteAll(game);
                     deleteAll(Folders.rom(root, game.getName()));
                     deleteAll(Folders.update(root, game.getName()));
+                    deleteAll(Folders.dlc(root, game.getName()));
                     for (File part : Folders.played(root, game.getName())) {
                         deleteAll(part);
                     }
@@ -2226,12 +2228,12 @@ public final class Launcher extends Activity {
                 String uri = DocumentsContract.buildDocumentUriUsingTree(tree, file.id).toString();
                 extra.line = parts[1] + "\t" + parts[2] + "\t" + uri + "\t" + parts[4] + "\t" + parts[5];
                 extra.name = parts[5];
-                extra.on = parts[2].startsWith("update");
+                extra.on = parts[2].startsWith("update") || parts[2].startsWith("dlc");
                 extra.detail = extra.on ? file.name : "Mod \u00b7 " + file.name;
                 extras.computeIfAbsent(rom, key -> new ArrayList<>()).add(extra);
             }
             roms.removeIf(rom -> skipped.contains(rom.path));
-            extras.values().forEach(list -> list.sort((a, b) -> Boolean.compare(!a.line.split("\t")[1].startsWith("update"), !b.line.split("\t")[1].startsWith("update"))));
+            extras.values().forEach(list -> list.sort((a, b) -> Boolean.compare(!a.on, !b.on)));
         } catch (RuntimeException | UnsatisfiedLinkError error) {
             // the games without their updates and mods
         } finally {
@@ -2704,13 +2706,15 @@ public final class Launcher extends Activity {
         List<List<Document>> found = new ArrayList<>();
         findGames(tree, DocumentsContract.getTreeDocumentId(tree), 0, found);
         for (List<Document> game : found) {
-            Document rom = null, code = null, font = null, update = null;
+            Document rom = null, code = null, font = null, update = null, dlc = null;
             List<Document> mii = new ArrayList<>();
             for (Document document : game) {
                 if ("game.3ds".equals(document.name)) {
                     rom = document;
                 } else if ("game.update.3ds".equals(document.name)) {
                     update = document;
+                } else if ("game.dlc.cia".equals(document.name)) {
+                    dlc = document;
                 } else if ("title.so".equals(document.name)) {
                     code = document;
                 } else if ("shared_font.bin".equals(document.name)) {
@@ -2727,6 +2731,9 @@ public final class Launcher extends Activity {
             }
             if (update != null) {
                 copy(open(tree, update.id), new File(incoming, "game.update.3ds"), "its update", update.size, progress);
+            }
+            if (dlc != null) {
+                copy(open(tree, dlc.id), new File(incoming, "game.dlc.cia"), "its DLC", dlc.size, progress);
             }
             for (Document document : game) {
                 if (document.name.startsWith("vertex/")) {
@@ -2788,14 +2795,16 @@ public final class Launcher extends Activity {
                 named.name = "game.3ds";
                 named.size = image.size;
                 files.add(named);
-                // its update beside its ROM, and the mods it was built with
+                // its update and DLC beside its ROM, and the mods it was built with
                 for (Document file : romFiles) {
-                    if (!file.folder && (build.name + ".update.3ds").equals(file.name)) {
-                        Document update = new Document();
-                        update.id = file.id;
-                        update.name = "game.update.3ds";
-                        update.size = file.size;
-                        files.add(update);
+                    for (String kind : new String[] {".update.3ds", ".dlc.cia"}) {
+                        if (!file.folder && (build.name + kind).equals(file.name)) {
+                            Document extra = new Document();
+                            extra.id = file.id;
+                            extra.name = "game" + kind;
+                            extra.size = file.size;
+                            files.add(extra);
+                        }
                     }
                 }
                 for (Document folder : mods == null ? Collections.<Document>emptyList() : children(tree, mods.id)) {
@@ -2861,6 +2870,10 @@ public final class Launcher extends Activity {
         File update = Folders.update(root, id);
         if (update.isFile()) {
             put(tree, folder(tree, top, Folders.ROMS), id + ".update.3ds", new FileInputStream(update), update.length(), progress);
+        }
+        File dlc = Folders.dlc(root, id);
+        if (dlc.isFile()) {
+            put(tree, folder(tree, top, Folders.ROMS), id + ".dlc.cia", new FileInputStream(dlc), dlc.length(), progress);
         }
         if (saves.isDirectory()) {
             putTree(tree, folder(tree, folder(tree, top, Folders.SAVES), id), saves, java.util.Arrays.asList("user", "shaders.txt", "settings.toml"), progress);
@@ -3136,12 +3149,17 @@ public final class Launcher extends Activity {
         }
         File roms = Folders.rom(root, id);
         roms.getParentFile().mkdirs();
-        // its update beside its ROM, one from before gone with a build
+        // its update and DLC beside its ROM, one from before gone with a build
         // without; the mods it was built with put in, the ones it had kept
         File update = new File(incoming, "game.update.3ds"), beside = Folders.update(root, id);
         beside.delete();
         if (update.isFile() && !update.renameTo(beside)) {
             throw new IOException("could not move its update");
+        }
+        File dlc = new File(incoming, "game.dlc.cia"), dlcBeside = Folders.dlc(root, id);
+        dlcBeside.delete();
+        if (dlc.isFile() && !dlc.renameTo(dlcBeside)) {
+            throw new IOException("could not move its DLC");
         }
         File[] mods = new File(incoming, "mods").listFiles();
         for (File mod : mods == null ? new File[0] : mods) {
@@ -3208,6 +3226,7 @@ public final class Launcher extends Activity {
             deleteAll(old);
             Folders.rom(Folders.root(old), id).delete();
             Folders.update(Folders.root(old), id).delete();
+            Folders.dlc(Folders.root(old), id).delete();
             for (File gone : taken) {
                 deleteAll(gone);
             }

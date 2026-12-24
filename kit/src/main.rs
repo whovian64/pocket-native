@@ -469,7 +469,7 @@ impl eframe::App for App {
                                 ui.label(&extra.name).on_hover_text(extra.path.display().to_string());
                                 let file = extra.path.file_name().map_or_else(String::new, |name| name.to_string_lossy().into_owned());
                                 let detail = match extra.kind {
-                                    extras::Kind::Update { .. } => file,
+                                    extras::Kind::Update { .. } | extras::Kind::Dlc { .. } => file,
                                     extras::Kind::Mod => format!("Mod · {file}"),
                                 };
                                 ui.label(egui::RichText::new(detail).weak().small());

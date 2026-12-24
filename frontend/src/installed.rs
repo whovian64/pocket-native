@@ -39,9 +39,9 @@ fn size(path: &Path) -> u64 {
     }
 }
 
-/// a game's ROM and the update beside it.
-fn roms(folders: &Folders, id: &str) -> [PathBuf; 2] {
-    [folders.rom(id), folders.rom(id).with_extension("update.3ds")]
+/// a game's ROM and the update and DLC beside it.
+fn roms(folders: &Folders, id: &str) -> [PathBuf; 3] {
+    [folders.rom(id), folders.rom(id).with_extension("update.3ds"), folders.rom(id).with_extension("dlc.cia")]
 }
 
 /// every game built on the card, Download Play's children too, by name.
@@ -183,8 +183,9 @@ pub mod tests {
         // moved up beside the folder, as ArkOS lists them, and an old form
         std::fs::write(dir.join("Zebra.sh"), folders::launcher(ONE).replace("exec bash ", "exec ")).unwrap();
         std::fs::write(folders.rom(ONE).with_extension("update.3ds"), "update").unwrap();
+        std::fs::write(folders.rom(ONE).with_extension("dlc.cia"), "dlc").unwrap();
         remove(&folders, ONE, false).unwrap();
-        assert!(!folders.game(ONE).exists() && !folders.rom(ONE).exists() && !folders.rom(ONE).with_extension("update.3ds").exists());
+        assert!(!folders.game(ONE).exists() && !folders.rom(ONE).exists() && !folders.rom(ONE).with_extension("update.3ds").exists() && !folders.rom(ONE).with_extension("dlc.cia").exists());
         assert!(!folders.root().join("Zebra.sh").exists() && !dir.join("Zebra.sh").exists());
         assert!(folders.saves(ONE).join("save.bin").exists() && folders.mods(ONE).join("mod").exists());
         for kept in [folders.game(TWO).join("title.so"), folders.rom(TWO), folders.saves(TWO).join("save.bin"), folders.root().join("apple.sh"), folders.root().join("Download Play.sh"), folders.download_play().join("name.txt"), folders.engine().join("run"), dir.join("Other port.sh")] {
