@@ -1267,12 +1267,14 @@ pub(super) unsafe fn draw_parts(
                         gl.scissor(x, y, width, height);
                     }
                     let fast_allowed = smooth && full && area[2] >= screen[0] && area[3] >= screen[1];
-                    if fast_allowed {
-                        let fast = match panel.fast_program {
+                    let shrinks = smooth && (0..2).all(|i| area[2 + i] < screen[i] && screen[i] <= area[2 + i] * 2);
+                    if fast_allowed || shrinks {
+                        let kept = if shrinks { &mut panel.shrink_program } else { &mut panel.fast_program };
+                        let fast = match *kept {
                             Some(p) => p,
                             None => {
-                                let p = link(gl, FAST_PRESENT_VERTEX_SOURCE, FAST_PRESENT_FRAGMENT_SOURCE)?;
-                                panel.fast_program = Some(p);
+                                let p = link(gl, FAST_PRESENT_VERTEX_SOURCE, if shrinks { SHRINK_FRAGMENT_SOURCE } else { FAST_PRESENT_FRAGMENT_SOURCE })?;
+                                *kept = Some(p);
                                 p
                             }
                         };
@@ -1294,6 +1296,7 @@ pub(super) unsafe fn draw_parts(
     Ok(())
 }
 
+                        gl.uniform_2_f32(gl.get_uniform_location(fast, "covers").as_ref(), screen[0] as f32 / area[2] as f32, screen[1] as f32 / area[3] as f32);
 /// a screen's picture with the present program over an area of what is bound,
 /// its bottom row first.
 unsafe fn present_one(gl: &glow::Context, program: glow::Program, texture: glow::Texture, area: [i32; 4], screen: [i32; 4], upright: i32, linear: Option<glow::Sampler>) {
@@ -1721,6 +1724,7 @@ pub(super) struct Panel {
     pub(super) second: Option<(egl::types::EGLSurface, *mut c_void, (i32, i32))>,
     /// the filter over the screens by its name, none where it doesn't build,
     /// and the pictures it keeps.
+    pub(super) shrink_program: Option<glow::Program>,
     pub(super) filter: Option<(String, Option<filter::Filter>)>,
     pub(super) pictures: filter::Pictures,
 }
@@ -2433,7 +2437,7 @@ mod fast_present_tests {
         // SAFETY: offscreen EGL context is current on this test thread
         unsafe {
             let prog_ref = link(&gl, PACK_VERTEX_SOURCE, PRESENT_SOURCE).unwrap();
-            let prog_fast = link(&gl, FAST_PRESENT_VERTEX_SOURCE, FAST_PRESENT_FRAGMENT_SOURCE).unwrap();
+            let prog_fast = link(&gl, FAST_PRESENT_VERTEX_SOURCE, fragment).unwrap();
             let vao = gl.create_vertex_array().unwrap();
             let linear = gl.create_sampler().unwrap();
             for (p, v) in [
@@ -2443,8 +2447,17 @@ mod fast_present_tests {
                 (glow::TEXTURE_WRAP_T, glow::CLAMP_TO_EDGE),
             ] {
                 gl.sampler_parameter_i32(linear, p, v as i32);
+        matches_present_source(FAST_PRESENT_FRAGMENT_SOURCE, (4, 6), [(0, [6, 4, 6, 0]), (1, [4, 6, 0, 0])], false);
+    }
+
+    #[test]
+    fn a_shrunk_screen_is_as_present_source_has_it() {
+        // a screen in a longer buffer too, whose other rows stay out of it
+        matches_present_source(SHRINK_FRAGMENT_SOURCE, (13, 23), [(0, [19, 13, 23, 2]), (1, [13, 15, 0, 0])], true);
+    }
+
+    fn matches_present_source(fragment: &str, (tw, th): (i32, i32), screens: [(i32, [i32; 4]); 2], every: bool) {
             }
-            let (tw, th) = (4i32, 6i32);
             let mut src_px = vec![0u8; (tw * th * 4) as usize];
             for y in 0..th {
                 for x in 0..tw {
@@ -2474,7 +2487,7 @@ mod fast_present_tests {
             let (_, fb_fast) = make_rt();
             gl.bind_vertex_array(Some(vao));
             gl.active_texture(glow::TEXTURE0);
-            for (upright, screen) in [(0, [th, tw, th, 0]), (1, [tw, th, 0, 0])] {
+            for (upright, screen) in screens {
                 gl.bind_framebuffer(glow::FRAMEBUFFER, Some(fb_ref));
                 present_one(&gl, prog_ref, src, [0, 0, ow, oh], screen, upright, Some(linear));
                 let mut a = vec![0u8; (ow * oh * 4) as usize];
@@ -2491,7 +2504,7 @@ mod fast_present_tests {
                 let mut b = vec![0u8; (ow * oh * 4) as usize];
                 gl.read_pixels(0, 0, ow, oh, glow::RGBA, glow::UNSIGNED_BYTE, glow::PixelPackData::Slice(Some(&mut b)));
 
-                for (cx, cy) in [(0, 0), (ow - 1, 0), (0, oh - 1), (ow - 1, oh - 1)] {
+                for (cx, cy) in (0..ow * oh).map(|i| (i % ow, i / ow)).filter(|&(x, y)| every || (x == 0 || x == ow - 1) && (y == 0 || y == oh - 1)) {
                     let i = ((cy * ow + cx) * 4) as usize;
                     for c in 0..3 {
                         let d = (a[i + c] as i32 - b[i + c] as i32).abs();
@@ -2499,6 +2512,7 @@ mod fast_present_tests {
                     }
                 }
             }
+                gl.uniform_2_f32(gl.get_uniform_location(prog_fast, "covers").as_ref(), screen[0] as f32 / ow as f32, screen[1] as f32 / oh as f32);
         }
     }
 }

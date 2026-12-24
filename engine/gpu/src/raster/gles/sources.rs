@@ -1043,15 +1043,25 @@ pub(super) const FAST_PRESENT_VERTEX_SOURCE: &str = r#"#version 310 es
 uniform highp sampler2D source;
 uniform ivec4 screen;
 uniform int upright;
+uniform vec2 covers;
 out highp vec2 v_uv;
+// a quarter of what a pixel covers, and the middles of the screen's
+// outermost pixels
+flat out highp vec2 apart;
+flat out highp vec4 inside;
+vec2 place(vec2 at) {
+    return (upright != 0 ? at : vec2(float(screen.y) - at.y, float(screen.z - screen.w) - at.x)) / vec2(textureSize(source, 0));
+}
 void main() {
     vec2 corner = vec2(float((gl_VertexID & 1) * 4 - 1), float((gl_VertexID & 2) * 2 - 1));
     vec2 p = corner * 0.5 + 0.5;
     // screen as PRESENT_SOURCE has it: the width, the height, the buffer's
     // length and where in it the screen starts
-    vec2 at = vec2(p.x, 1.0 - p.y) * vec2(screen.xy);
-    vec2 texel = upright != 0 ? at : vec2(float(screen.y) - at.y, float(screen.z - screen.w) - at.x);
-    v_uv = texel / vec2(textureSize(source, 0));
+    v_uv = place(vec2(p.x, 1.0 - p.y) * vec2(screen.xy));
+    apart = abs(place(covers * 0.25) - place(vec2(0.0)));
+    vec2 one = place(vec2(0.5));
+    vec2 other = place(vec2(screen.xy) - 0.5);
+    inside = vec4(min(one, other), max(one, other));
     gl_Position = vec4(corner, 0.0, 1.0);
 }
 "#;
@@ -1064,6 +1074,22 @@ in highp vec2 v_uv;
 layout(location = 0) out vec4 color;
 void main() {
     color = vec4(texture(source, v_uv).rgb, 1.0);
+}
+"#;
+
+/// PRESENT_SOURCE for a smooth screen up to twice the area's size, the same
+/// four reads a pixel without working out where each goes.
+pub(super) const SHRINK_FRAGMENT_SOURCE: &str = r#"#version 310 es
+precision mediump float;
+uniform highp sampler2D source;
+in highp vec2 v_uv;
+flat in highp vec2 apart;
+flat in highp vec4 inside;
+layout(location = 0) out vec4 color;
+void main() {
+    highp vec4 at = clamp(vec4(v_uv - apart, v_uv + apart), inside.xyxy, inside.zwzw);
+    vec3 sum = texture(source, at.xy).rgb + texture(source, at.zy).rgb + texture(source, at.xw).rgb + texture(source, at.zw).rgb;
+    color = vec4(sum * 0.25, 1.0);
 }
 "#;
 
