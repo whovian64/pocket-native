@@ -1577,9 +1577,11 @@ impl DrawJob {
                                     // as all do without the mesh cache, new for every draw
                                     let cached = crate::fast_with(crate::speedup::MESHES);
                                     let kept = |index: usize, array: &[u8]| streamed & 1 << index == 0 && (cached || array.len() > STREAMED_BYTES);
-                                    // the ring grown first, not between two of its arrays
-                                    let most = arrays.iter().enumerate().filter(|(index, array)| !kept(*index, array)).map(|(_, array)| array.len()).max();
-                                    local.inputs.room(&gl, glow::ARRAY_BUFFER, most.unwrap_or(0), 16)?;
+                                    // the ring grown first, not between two of its arrays, for
+                                    // all of them: a draw's in two quarters at most, whose
+                                    // fences come after it
+                                    let all = arrays.iter().enumerate().filter(|(index, array)| !kept(*index, array)).map(|(_, array)| array.len() + 16).sum();
+                                    local.inputs.room(&gl, glow::ARRAY_BUFFER, all, 16)?;
                                     let mut buffers = Vec::with_capacity(arrays.len());
                                     for (index, array) in arrays.iter().enumerate() {
                                         buffers.push(match kept(index, array) {
@@ -4519,6 +4521,7 @@ impl Gles {
         });
         self.copied.retain(|t, _| !made_from(t));
         self.over_drawing.retain(|t, _| !made_from(t));
+        self.drawn_into = None;
         for ((color, depth), framebuffer) in std::mem::take(&mut self.framebuffers) {
             let (color, depth) = (color.map(|i| remap[i]), depth.map(|i| remap[i]));
             match (color, depth) {
@@ -5299,6 +5302,11 @@ impl Gles {
         // into the taller drawing already there, as Federation Force copies 400
         // rows into its 416, rather than one of its own it would take after
         let height = if t.output_tiled && tail.is_none() { self.taller(t.output, output_kind, t.output_width, t.output_height) } else { t.output_height };
+        // from rows of a drawing to others of the same one: it can't be read
+        // while it's drawn into
+        if (addr, input_size, input_kind, tiled) == (t.output, (t.output_width, height), output_kind, t.output_tiled) {
+            return Ok(false);
+        }
         self.current()?;
         let (source, target) = loop {
             let source = self.surface_rows(memory, addr, input_size, input_kind, tiled, Some((row, row + rows)))?;
