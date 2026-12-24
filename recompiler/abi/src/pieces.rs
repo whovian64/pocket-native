@@ -25,7 +25,7 @@ pub fn whole_text(stamp: u64, count: usize) -> String {
 }
 
 const MAGIC: u64 = u64::from_le_bytes(*b"3DSPIECE");
-const VERSION: u64 = 7 | (crate::ABI as u64) << 32;
+const VERSION: u64 = 8 | (crate::ABI as u64) << 32;
 const HEADER: usize = 12;
 const CHECKED_FROM: usize = 3 * 8;
 const PAGE: usize = 1 << 14;
@@ -39,6 +39,11 @@ pub fn table_place(unit: u32) -> u32 {
 }
 
 pub const BASE_FROM_TABLE: i32 = -4;
+
+/// how many ways taken last are kept in the page before a table, from its
+/// start: the offset in a word's low half, the way from the table above it.
+pub const LATEST: u32 = 1024;
+const _: () = assert!(LATEST as usize * 16 == PAGE);
 
 pub fn span(base: u32, size: usize, unit: usize) -> (u32, u32) {
     if unit == 0 { (base, size as u32) } else { (0, base + size as u32) }
@@ -253,7 +258,10 @@ struct Table {
 impl Table {
     fn new(unit: &Unit) -> std::io::Result<Table> {
         let bits = table_bits(unit.size);
-        Ok(Table { words: Map::empty(PAGE + (3 << bits) * 4)?, base: unit.base, bits, enter: AtomicUsize::new(0), count: AtomicUsize::new(0) })
+        let words = Map::empty(PAGE + (3 << bits) * 4)?;
+        // an empty one is no way to the first address
+        unsafe { words.at.cast::<u64>().write(u64::MAX) };
+        Ok(Table { words, base: unit.base, bits, enter: AtomicUsize::new(0), count: AtomicUsize::new(0) })
     }
 
     fn at(&self) -> usize {

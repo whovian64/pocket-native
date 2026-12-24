@@ -145,6 +145,7 @@ pub enum Sub {
     Svc,
     Over,
     OverThere,
+    NewWay,
     Away,
     Written,
     Leave,
