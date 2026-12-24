@@ -48,8 +48,8 @@ if (Test-Path -LiteralPath $recomp -PathType Leaf) {
 }
 
 # each game builds from its copy in roms, which stays as it is; a Download
-# Play child builds with its game
-$built = @(Get-ChildItem -LiteralPath $roms -Filter *.3ds -ErrorAction SilentlyContinue | Where-Object { -not $_.BaseName.StartsWith("00040001") } | ForEach-Object { $_.FullName })
+# Play child builds with its game, an update with the game it's beside
+$built = @(Get-ChildItem -LiteralPath $roms -Filter *.3ds -ErrorAction SilentlyContinue | Where-Object { -not $_.BaseName.StartsWith("00040001") -and -not $_.BaseName.EndsWith(".update") } | ForEach-Object { $_.FullName })
 if ($built.Count -eq 0) {
     Write-Host "== no games in $Out to build again, build them as before"
     exit 0
