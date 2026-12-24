@@ -1471,7 +1471,7 @@ impl System {
             presents.fetch_add(1, Ordering::AcqRel);
         }
         self.gpu_work(&[], move |gpu, _, guest| {
-            let state = Some(gpu.showing());
+            let state = Some(gpu.showing(guest));
             // pictures between the new one and the one before go up until
             // the newer, which comes no later than the longest blended after
             let new = gpu.presented != state;

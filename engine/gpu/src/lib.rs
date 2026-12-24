@@ -1998,11 +1998,21 @@ impl Gpu {
 
     /// what the screens show, the buffer and what went there last. a picture
     /// in a buffer not shown yet is nothing new.
-    pub fn showing(&self) -> [(u32, u64); 2] {
+    pub fn showing<M: GpuMemory>(&self, memory: &mut M) -> [(u32, u64); 2] {
         [0, 1].map(|screen| {
             let shown = self.shown_address(screen);
-            (shown, self.sent.iter().find(|&&(buffer, _)| buffer == shown).map_or(0, |&(_, last)| last))
+            let last = self.sent.iter().find(|&&(buffer, _)| buffer == shown).map(|&(_, last)| last);
+            (shown, last.unwrap_or_else(|| self.painted(memory, screen, shown)))
         })
+    }
+
+    /// a hash of a screen the CPU paints itself, a boot logo, as nothing
+    /// tells when it does.
+    fn painted<M: GpuMemory>(&self, memory: &mut M, screen: usize, shown: u32) -> u64 {
+        let size = self.framebuffers[screen].stride * if screen == 0 { 400 } else { 320 };
+        let at = memory.translate(shown);
+        let bytes = if shown == 0 { None } else { memory.slice(at, size as usize) };
+        bytes.map_or(0, |bytes| bytes.as_chunks::<8>().0.iter().fold(0u64, |hash, &word| (hash.rotate_left(5) ^ u64::from_le_bytes(word)).wrapping_mul(0x517C_C1B7_2722_0A95)))
     }
 
     /// a frame of the title's begins, skipped when the frontend is behind, or
@@ -2788,24 +2798,24 @@ mod tests {
         for (at, &buffer) in BUFFERS.iter().enumerate() {
             gpu.set_framebuffer(0, at as u32, buffer, 0, 6, 0);
         }
-        let mut send = |gpu: &mut Gpu, at: usize| gpu.display_transfer(&mut memory, 0x100, BUFFERS[at], 2 | (2 << 16), 2 | (2 << 16), 1 | (1 << 1) | (1 << 5) | (1 << 12));
+        let send = |gpu: &mut Gpu, memory: &mut FlatMemory, at: usize| gpu.display_transfer(memory, 0x100, BUFFERS[at], 2 | (2 << 16), 2 | (2 << 16), 1 | (1 << 1) | (1 << 5) | (1 << 12));
         let show = |gpu: &mut Gpu, at: usize| gpu.set_framebuffer(0, at as u32, BUFFERS[at], 0, 6, 0);
         show(&mut gpu, 0);
-        let before = gpu.showing();
-        send(&mut gpu, 1);
-        assert_eq!(gpu.showing(), before, "sent, not shown yet");
+        let before = gpu.showing(&mut memory);
+        send(&mut gpu, &mut memory, 1);
+        assert_eq!(gpu.showing(&mut memory), before, "sent, not shown yet");
         show(&mut gpu, 1);
-        let shown = gpu.showing();
+        let shown = gpu.showing(&mut memory);
         assert_ne!(shown, before);
-        send(&mut gpu, 0);
+        send(&mut gpu, &mut memory, 0);
         show(&mut gpu, 0);
-        send(&mut gpu, 1);
+        send(&mut gpu, &mut memory, 1);
         show(&mut gpu, 1);
-        assert_eq!(gpu.showing()[0].0, shown[0].0);
-        assert_ne!(gpu.showing(), shown, "the same buffer, another picture");
-        let shown = gpu.showing();
-        send(&mut gpu, 1);
-        assert_ne!(gpu.showing(), shown, "sent to the one shown");
+        assert_eq!(gpu.showing(&mut memory)[0].0, shown[0].0);
+        assert_ne!(gpu.showing(&mut memory), shown, "the same buffer, another picture");
+        let shown = gpu.showing(&mut memory);
+        send(&mut gpu, &mut memory, 1);
+        assert_ne!(gpu.showing(&mut memory), shown, "sent to the one shown");
     }
 
     /// a title sending something every frame but showing a new picture every
