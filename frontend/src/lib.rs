@@ -541,7 +541,7 @@ pub fn run(mut args: Vec<String>) {
 
     let mut frame = Duration::from_secs_f64(1.0 / 60.0);
     let mut next = Instant::now();
-    let mut pulled = Duration::ZERO;
+    let mut clock = zakuro_gpu::PanelClock::default();
     // ZAKURO_FPS_CAP=n shows the screens at most n times a second whatever
     // the menu says, counted in the title's 60 frames
     let fixed_cap: Option<f64> = std::env::var("ZAKURO_FPS_CAP").ok().and_then(|v| v.parse().ok()).filter(|&n: &f64| n > 0.0);
@@ -1513,19 +1513,10 @@ pub fn run(mut args: Vec<String>) {
         }
         // a frame lasts as long as the panel's refresh, and the frames move
         // to when the panel is best handed its pictures
-        if let Some((period, off)) = zakuro_gpu::panel_timing() {
+        if let Some((period, nudge)) = clock.next(!behind && fast.is_none()) {
             frame = period;
-            if !behind && fast.is_none() {
-                // sooner only so far, a GPU too slow for it would have the
-                // game run ahead of the panel
-                let nudge = Duration::from_secs_f64((off.abs() / 4.0).min(0.001));
-                if off > 0.0 {
-                    (next, pulled) = (next + nudge, pulled.saturating_sub(nudge));
-                } else if pulled < period {
-                    (next, pulled) = (next - nudge, pulled + nudge);
-                }
-                pulled = pulled.mul_f64(0.998);
-            }
+            let by = Duration::from_secs_f64(nudge.abs());
+            next = if nudge < 0.0 { next - by } else { next + by };
         }
         let now = Instant::now();
         if let Some(hint) = &hint {

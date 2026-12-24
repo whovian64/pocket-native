@@ -124,7 +124,7 @@ pub(crate) fn top_shaped(width: f32, height: f32) -> Option<bool> {
 }
 
 #[cfg(feature = "gles")]
-pub use raster::gles::{set_filter, set_filter_failed, filter_failed, set_look, Look, clipboard, compiling, compiling_stand_ins, preparing, skip_preparing, start_playing, waited_draws, laid_out, layout_scale, layout_size, note_compiler_crash, panel_timing, paste, second_window, set_drops, set_second_shows_top, set_second_stretched, set_second_window, set_stacked, set_top_crop, set_typing, set_window, stacked, typed, vulkan_note, vulkan_usable, adreno, choose_vulkan, shown, Typed, VULKAN_BUILT, ask_frame_rate, asked_frame_rate, refresh_rate, set_refresh_rate};
+pub use raster::gles::{set_filter, set_filter_failed, filter_failed, set_look, Look, clipboard, compiling, compiling_stand_ins, preparing, skip_preparing, start_playing, waited_draws, laid_out, layout_scale, layout_size, note_compiler_crash, PanelClock, paste, second_window, set_drops, set_second_shows_top, set_second_stretched, set_second_window, set_stacked, set_top_crop, set_typing, set_window, stacked, typed, vulkan_note, vulkan_usable, adreno, choose_vulkan, shown, Typed, VULKAN_BUILT, ask_frame_rate, asked_frame_rate, refresh_rate, set_refresh_rate};
 
 /// when a present goes up, for the top screen's pictures between its last
 /// two: the game's frame it goes up in, with the fraction of that frame

@@ -96,7 +96,7 @@ use display::*;
 use prepare::Precache;
 use programs::*;
 use sources::*;
-pub use display::{set_filter, set_filter_failed, filter_failed, set_look, Look, ask_frame_rate, asked_frame_rate, clipboard, laid_out, layout_scale, layout_size, panel_timing, paste, refresh_rate, second_window, set_second_shows_top, set_second_stretched, set_refresh_rate, set_second_window, set_stacked, set_top_crop, set_typing, set_window, stacked, typed, Typed};
+pub use display::{set_filter, set_filter_failed, filter_failed, set_look, Look, ask_frame_rate, asked_frame_rate, clipboard, laid_out, layout_scale, layout_size, PanelClock, paste, refresh_rate, second_window, set_second_shows_top, set_second_stretched, set_refresh_rate, set_second_window, set_stacked, set_top_crop, set_typing, set_window, stacked, typed, Typed};
 pub use programs::{compiling, compiling_stand_ins, note_compiler_crash, preparing, skip_preparing, start_playing, waited_draws};
 pub(crate) use programs::{COMPILING, WAITED};
 
