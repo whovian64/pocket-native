@@ -2693,7 +2693,7 @@ public final class Launcher extends Activity {
         List<List<Document>> found = new ArrayList<>();
         findGames(tree, DocumentsContract.getTreeDocumentId(tree), 0, found);
         for (List<Document> game : found) {
-            Document rom = null, code = null, whole = null, font = null, update = null, dlc = null;
+            Document rom = null, code = null, whole = null, built = null, font = null, update = null, dlc = null;
             List<Document> mii = new ArrayList<>();
             for (Document document : game) {
                 if ("game.3ds".equals(document.name)) {
@@ -2706,6 +2706,8 @@ public final class Launcher extends Activity {
                     code = document;
                 } else if ("title.whole".equals(document.name)) {
                     whole = document;
+                } else if ("built.txt".equals(document.name)) {
+                    built = document;
                 } else if ("shared_font.bin".equals(document.name)) {
                     font = document;
                 } else if (miiParts(document.name)) {
@@ -2717,6 +2719,9 @@ public final class Launcher extends Activity {
             copy(open(tree, code.id), new File(incoming, "title.so"), "title.so", code.size, progress);
             if (whole != null) {
                 copy(open(tree, whole.id), new File(incoming, "title.whole"), "title.so", whole.size, progress);
+            }
+            if (built != null) {
+                copy(open(tree, built.id), new File(incoming, "built.txt"), "title.so", built.size, progress);
             }
             if (font != null) {
                 copy(open(tree, font.id), new File(new File(incoming, "sysdata"), "shared_font.bin"), "system font", font.size, progress);
@@ -2855,7 +2860,7 @@ public final class Launcher extends Activity {
         }
         // what the handheld reads, and of what playing made the saves, the
         // shaders it learned and its settings, not logs or this phone's leftovers
-        List<String> kept = new ArrayList<>(java.util.Arrays.asList("sysdata", "vertex", "title.hints", "name.txt", "icon.png"));
+        List<String> kept = new ArrayList<>(java.util.Arrays.asList("sysdata", "vertex", "title.hints", "name.txt", "icon.png", "built.txt"));
         for (String name : GAME_FILES) {
             if (name.startsWith("banner.")) {
                 kept.add(name);
@@ -2875,8 +2880,11 @@ public final class Launcher extends Activity {
             putTree(tree, folder(tree, folder(tree, top, Folders.SAVES), id), saves, java.util.Arrays.asList("user", "shaders.txt", "settings.toml"), progress);
         }
         String named = name(game).replace(": ", " - ").replaceAll("[\\\\/:*?\"<>|'!$`]", "");
-        byte[] launcher = ("#!/bin/bash\nd=\"$(dirname \"$0\")\"; [ -f \"$d/engine/run\" ] || d=\"$d/Pocket Native\"\nexec bash \"$d/engine/run\" " + id + "\n").getBytes(StandardCharsets.UTF_8);
-        put(tree, top, (named.trim().isEmpty() ? id : named.trim()) + ".sh", new java.io.ByteArrayInputStream(launcher), launcher.length, progress);
+        String[][] launchers = {{named.trim().isEmpty() ? id : named.trim(), id}, {"Pocket Native", "manage"}};
+        for (String[] of : launchers) {
+            byte[] launcher = ("#!/bin/bash\nd=\"$(dirname \"$0\")\"; [ -f \"$d/engine/run\" ] || d=\"$d/Pocket Native\"\nexec bash \"$d/engine/run\" " + of[1] + "\n").getBytes(StandardCharsets.UTF_8);
+            put(tree, top, of[0] + ".sh", new java.io.ByteArrayInputStream(launcher), launcher.length, progress);
+        }
         return "Copied, the Pocket Native folder goes in the handheld's ports";
     }
 
@@ -2904,6 +2912,7 @@ public final class Launcher extends Activity {
                 String to = name.startsWith("titles/") ? name
                         : name.startsWith("bin/aarch64/") ? name.substring("bin/aarch64/".length())
                         : name.matches("scripts/device/(run|migrate|power|3ds)\\.sh") ? name.substring("scripts/device/".length(), name.length() - ".sh".length())
+                        : name.equals("assets/logo/pocket-native.png") ? "icon.png"
                         : name.equals("LICENSE") || name.equals("CREDITS.md") || name.equals("assets/fonts/OFL.txt") ? name.substring(name.lastIndexOf('/') + 1)
                         : "";
                 File file = new File(engine, to);
@@ -3020,7 +3029,7 @@ public final class Launcher extends Activity {
                 } else if ("title.so".equals(name)) {
                     copy(zip, new File(incoming, name), name, entry.getSize(), progress);
                     code = true;
-                } else if ("title.whole".equals(name)) {
+                } else if ("title.whole".equals(name) || "built.txt".equals(name)) {
                     copy(zip, new File(incoming, name), "title.so", entry.getSize(), progress);
                 } else if ("shared_font.bin".equals(name)) {
                     copy(zip, new File(new File(incoming, "sysdata"), name), "system font", entry.getSize(), progress);
