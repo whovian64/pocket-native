@@ -115,6 +115,7 @@ enum Field {
     Amiibo,
     Renderer,
     GpuDriver,
+    GlDriver,
     ImportDriver,
     Restart,
     Compatible,
@@ -397,6 +398,7 @@ fn useful(field: Field, settings: &Settings) -> bool {
         Field::Rotation => crate::input::shared().is_none(),
         Field::Power => std::env::var_os("POCKET_NATIVE_POWER").is_some(),
         Field::GpuDriver => takes_vulkan(settings) && settings.renderer(defaults()) == Renderer::Vulkan && drivers().len() > 1 && (!cfg!(target_os = "android") || zakuro_gpu::adreno()),
+        Field::GlDriver => settings.renderer(defaults()) == Renderer::Gles && crate::settings::carried_gl().is_some(),
         Field::ImportDriver => adds_drivers(cfg!(target_os = "android"), zakuro_gpu::adreno(), settings),
         Field::Identity => settings.wireless_mac.is_some(),
         _ => true,
@@ -488,7 +490,7 @@ fn every(page: Page, profile: &Profile, settings: &Settings) -> Vec<(&'static st
         Page::Device => vec![
             ("Touch", vec![Field::TouchControls, Field::TouchSolid, Field::EditControls, Field::TouchSpeed, Field::Cursor]),
             ("Console", vec![Field::PlayCoins]),
-            ("Graphics", vec![Field::Renderer, Field::GpuDriver, Field::ImportDriver]),
+            ("Graphics", vec![Field::Renderer, Field::GpuDriver, Field::GlDriver, Field::ImportDriver]),
             back,
         ],
         Page::Multiplayer => {
@@ -839,6 +841,7 @@ fn label(field: Field, settings: &Settings, game: &GameSettings, profile: &Profi
         Field::Identity => ("This device", settings.wireless_mac.as_deref().map_or("", |mac| mac.get(9..).unwrap_or(mac)).into()),
         Field::Amiibo => ("amiibo", crate::amiibo::label()),
         Field::Renderer => ("Graphics API", if settings.renderer(defaults()) == Renderer::Vulkan { "Vulkan" } else { "OpenGL ES" }.into()),
+        Field::GlDriver => ("GPU driver", if settings.system_gl { "System" } else { "Built in" }.into()),
         Field::GpuDriver => {
             let driver = settings.gpu_driver(defaults());
             ("GPU driver", drivers().iter().find(|(name, _)| name == driver).map_or_else(|| driver.to_owned(), |(_, label)| label.clone()))
@@ -1055,6 +1058,7 @@ fn change(field: Field, by: isize, settings: &mut Settings, game: &mut GameSetti
         Field::Renderer if !takes_vulkan(settings) => {}
         Field::Renderer => settings.renderer = Some(step(&[Renderer::Gles, Renderer::Vulkan], settings.renderer(defaults()), by)),
         Field::GpuDriver => settings.gpu_driver = Some(step(&drivers().iter().map(|(name, _)| name.as_str()).collect::<Vec<_>>(), settings.gpu_driver(defaults()), by).to_owned()),
+        Field::GlDriver => settings.system_gl = !settings.system_gl,
         Field::Compatible => game.advanced = Some(Advanced::compatible(Advanced::of(game, profile))),
         Field::Defaults => game.advanced = None,
         Field::Map(index) => map_step(&mut game.buttons, MAPPED[index].0, by),
@@ -1158,6 +1162,7 @@ fn help(field: Field, profile: &Profile) -> &str {
         Field::Renderer if !zakuro_gpu::vulkan_usable() => "Vulkan doesn't run on this device.",
         Field::Renderer => "Vulkan may be faster on some devices. Needs a restart.",
         Field::GpuDriver => "Vulkan driver to use. Needs a restart.",
+        Field::GlDriver => "OpenGL ES driver to use. Needs a restart.",
         Field::ImportDriver => "Pick a driver .zip or .so file.",
         Field::Restart => "Restart the game to apply settings that need it.",
         Field::SaveReport => "Saves what a bug report needs to report.txt in the Pocket Native folder.",
@@ -2193,7 +2198,7 @@ mod tests {
         let settings = [
             Field::Layout, Field::Aspect, Field::Widescreen, Field::Resolution, Field::Smooth, Field::OwnScreens, Field::SetDefault, Field::SmallCorner, Field::SmallSize, Field::SmallSolid, Field::EditLayout, Field::Stretch, Field::Interpolate, Field::ShowFps, Field::ShowClock, Field::ShowBuilding, Field::ShowSaving, Field::Rotation,
             Field::FrameCap, Field::FastForward, Field::Power, Field::FrameSkip, Field::TouchSpeed, Field::Cursor, Field::Buttons, Field::LeftStick, Field::Dpad, Field::RightStick, Field::ReverseTiltX, Field::ReverseTiltY,
-            Field::TouchControls, Field::TouchSolid, Field::EditControls, Field::SaveReport, Field::Language, Field::Region, Field::Name, Field::PlayCoins, Field::Wireless, Field::WirelessStatus, Field::Port, Field::AddPeer, Field::Identity, Field::Room, Field::Amiibo, Field::Renderer, Field::GpuDriver, Field::ImportDriver, Field::Resume, Field::StateSlot, Field::SaveState, Field::LoadState, Field::Reset, Field::Quit, Field::Restart, Field::Compatible, Field::Defaults, Field::Unmap,
+            Field::TouchControls, Field::TouchSolid, Field::EditControls, Field::SaveReport, Field::Language, Field::Region, Field::Name, Field::PlayCoins, Field::Wireless, Field::WirelessStatus, Field::Port, Field::AddPeer, Field::Identity, Field::Room, Field::Amiibo, Field::Renderer, Field::GpuDriver, Field::GlDriver, Field::ImportDriver, Field::Resume, Field::StateSlot, Field::SaveState, Field::LoadState, Field::Reset, Field::Quit, Field::Restart, Field::Compatible, Field::Defaults, Field::Unmap,
         ];
         for setting in settings {
             assert_eq!(fields.iter().filter(|&&field| field == setting).count(), 1, "{setting:?}");
@@ -2534,7 +2539,7 @@ mod tests {
             assert!(!fields(Page::Device, &profile, settings).contains(&Field::ImportDriver));
         }
         let graphics = every(Page::Device, &profile, &Settings::default()).into_iter().find(|(section, _)| *section == "Graphics").map(|(_, fields)| fields);
-        assert_eq!(graphics, Some(vec![Field::Renderer, Field::GpuDriver, Field::ImportDriver]));
+        assert_eq!(graphics, Some(vec![Field::Renderer, Field::GpuDriver, Field::GlDriver, Field::ImportDriver]));
     }
 
     /// Import driver asks for the picker, and not again while a driver goes

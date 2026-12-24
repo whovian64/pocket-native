@@ -326,6 +326,9 @@ pub fn run(mut args: Vec<String>) {
     }
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
     quicker_amd_shaders();
+    if let Some(dir) = settings::carried_gl().filter(|_| !settings.system_gl) {
+        carried_gl(dir, &config_dir);
+    }
     // the mods that are on, laid over the game's RomFS
     let mods = mods::Mods::load(&folders, title_id_of(&path));
     let (romfs_mods, exheader) = (mods.romfs(), zakuro_core::mods::exheader(&folders, title_id_of(&path)));
@@ -1701,6 +1704,34 @@ fn quicker_amd_shaders() {
     if version >= Some(25) && std::env::var_os("AMD_DEBUG").is_none() {
         std::env::set_var("AMD_DEBUG", "useaco");
     }
+}
+
+/// loads the OpenGL ES driver in a folder, which is then the one there when
+/// it is asked for by name.
+fn carried_gl(dir: &std::path::Path, config_dir: &std::path::Path) {
+    if !settings::carried_gl_starts(config_dir) {
+        log::warn!("the OpenGL ES driver in {} brought no picture up before, the device's draws", dir.display());
+        return;
+    }
+    // each needs the ones before it
+    let mut names = std::fs::read_dir(dir).into_iter().flatten().flatten().filter_map(|file| file.file_name().into_string().ok());
+    let Some(gallium) = names.find(|name| name.starts_with("libgallium-")) else { return };
+    for name in [&gallium, "libgbm.so.1", "libEGL.so.1", "libGLESv2.so.2"] {
+        // SAFETY: as the device's own, kept for as long as the game runs
+        match unsafe { libloading::Library::new(dir.join(name)) } {
+            Ok(library) => std::mem::forget(library),
+            Err(error) => return log::warn!("the device's OpenGL ES draws, {error}"),
+        }
+    }
+    std::env::set_var("GBM_BACKENDS_PATH", dir.join("gbm"));
+    log::info!("OpenGL ES draws with {gallium} from {}", dir.display());
+    let config_dir = config_dir.to_owned();
+    std::thread::spawn(move || {
+        while zakuro_gpu::shown() == 0 {
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        settings::carried_gl_works(&config_dir);
+    });
 }
 
 /// the folder of the Vulkan driver the next game may draw with, as the

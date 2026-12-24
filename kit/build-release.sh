@@ -53,8 +53,13 @@ fi
 # Device > Graphics, and Mesa's license beside the engine's others
 bash "$repo/kit/build-panvk.sh" "$work/panvk" >/dev/null
 mkdir -p "$work/bin/linux/aarch64/drivers" && cp -r "$work/panvk/out/panvk" "$work/bin/linux/aarch64/drivers/"
-cat "$work/panvk/out/panvk/LICENSES.txt" >> "$work/bin/linux/aarch64/THIRD_PARTY_LICENSES.txt"
-rm "$work/bin/linux/aarch64/drivers/panvk/LICENSES.txt"
+# and Mesa's OpenGL ES for the same GPUs, which draws in place of the device's
+bash "$repo/kit/build-panfrost.sh" "$work/panvk" >/dev/null
+cp -r "$work/panvk/out/panfrost" "$work/bin/linux/aarch64/drivers/"
+for driver in panvk panfrost; do
+    cat "$work/bin/linux/aarch64/drivers/$driver/LICENSES.txt" >> "$work/bin/linux/aarch64/THIRD_PARTY_LICENSES.txt"
+    rm "$work/bin/linux/aarch64/drivers/$driver/LICENSES.txt"
+done
 # what Manage Games updates games with
 if [ -n "${LLVM_HANDHELD:-}" ]; then
     tools="$work/bin/linux/aarch64/tools"
@@ -67,7 +72,7 @@ if [ -n "${LLVM_HANDHELD:-}" ]; then
 fi
 # engine/run checks the engine against it after a crash
 (cd "$work/bin/linux/aarch64" && if [ -d tools ]; then zstd -q -19 -k tools/llvm; fi &&
-    sha256sum pocket-native drivers/*/*.so $(ls tools/3dsrecomp tools/llvm* 2>/dev/null) > pocket-native.sha256 && rm -f tools/llvm)
+    sha256sum pocket-native $(find drivers -name "*.so*") $(ls tools/3dsrecomp tools/llvm* 2>/dev/null) > pocket-native.sha256 && rm -f tools/llvm)
 if [ "$platform" != linux ]; then
     cp -r "$work/bin/linux/aarch64/"* "$work/bin/windows/aarch64/"
     rm -f "$out/pocket-native-bin-$version-windows.zip" && (cd "$work/bin/windows" && zip -qr "$out/pocket-native-bin-$version-windows.zip" .)

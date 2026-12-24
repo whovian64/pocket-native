@@ -1,0 +1,123 @@
+diff -ruN a/src/gallium/drivers/panfrost/pan_bo.c b/src/gallium/drivers/panfrost/pan_bo.c
+--- a/src/gallium/drivers/panfrost/pan_bo.c
++++ b/src/gallium/drivers/panfrost/pan_bo.c
+@@ -121,9 +121,13 @@
+    return NULL;
+ }
+ 
++static void panfrost_bo_munmap(struct panfrost_bo *bo);
++
+ static void
+ panfrost_bo_free(struct panfrost_bo *bo)
+ {
++   panfrost_bo_munmap(bo);
++
+    struct pan_kmod_bo *kmod_bo = bo->kmod_bo;
+    struct pan_kmod_vm *vm = bo->dev->kmod.vm;
+    uint64_t gpu_va = bo->ptr.gpu;
+@@ -458,9 +462,9 @@
+     * lock, let's make sure it's still not referenced before freeing it.
+     */
+    if (p_atomic_read(&bo->refcnt) == 0) {
+-      /* When the reference count goes to zero, we need to cleanup */
+-      panfrost_bo_munmap(bo);
+-
++      /* The mapping stays while the BO is in the cache: mapping it again and
++       * faulting its pages back in costs more than all else here.
++       */
+       if (dev->debug & (PAN_DBG_TRACE | PAN_DBG_SYNC))
+          pandecode_inject_free(dev->decode_ctx, bo->ptr.gpu,
+                                panfrost_bo_size(bo));
+diff -ruN a/src/gallium/drivers/panfrost/pan_job.c b/src/gallium/drivers/panfrost/pan_job.c
+--- a/src/gallium/drivers/panfrost/pan_job.c
++++ b/src/gallium/drivers/panfrost/pan_job.c
+@@ -158,6 +158,37 @@
+ static void panfrost_batch_submit(struct panfrost_context *ctx,
+                                   struct panfrost_batch *batch);
+ 
++static bool
++panfrost_same_surface(const struct pipe_surface *a, const struct pipe_surface *b)
++{
++   return a == b ||
++          (a && b && a->texture == b->texture && a->format == b->format &&
++           a->nr_samples == b->nr_samples &&
++           a->u.tex.level == b->u.tex.level &&
++           a->u.tex.first_layer == b->u.tex.first_layer &&
++           a->u.tex.last_layer == b->u.tex.last_layer);
++}
++
++/* Every blit makes surfaces of its own, the batch of the last one into the
++ * same images is still the one to use. */
++static bool
++panfrost_same_framebuffer(const struct pipe_framebuffer_state *a,
++                          const struct pipe_framebuffer_state *b)
++{
++   if (a->width != b->width || a->height != b->height ||
++       a->samples != b->samples || a->layers != b->layers ||
++       a->nr_cbufs != b->nr_cbufs || a->resolve != b->resolve ||
++       a->viewmask != b->viewmask)
++      return false;
++
++   for (unsigned i = 0; i < a->nr_cbufs; i++) {
++      if (!panfrost_same_surface(a->cbufs[i], b->cbufs[i]))
++         return false;
++   }
++
++   return panfrost_same_surface(a->zsbuf, b->zsbuf);
++}
++
+ static struct panfrost_batch *
+ panfrost_get_batch(struct panfrost_context *ctx,
+                    const struct pipe_framebuffer_state *key)
+@@ -166,7 +197,7 @@
+ 
+    for (unsigned i = 0; i < PAN_MAX_BATCHES; i++) {
+       if (ctx->batches.slots[i].seqnum &&
+-          util_framebuffer_state_equal(&ctx->batches.slots[i].key, key)) {
++          panfrost_same_framebuffer(&ctx->batches.slots[i].key, key)) {
+          /* We found a match, increase the seqnum for the LRU
+           * eviction logic.
+           */
+@@ -208,8 +239,8 @@
+    /* If we already began rendering, use that */
+ 
+    if (ctx->batch) {
+-      assert(util_framebuffer_state_equal(&ctx->batch->key,
+-                                          &ctx->pipe_framebuffer));
++      assert(panfrost_same_framebuffer(&ctx->batch->key,
++                                       &ctx->pipe_framebuffer));
+       return ctx->batch;
+    }
+ 
+diff -ruN a/src/panfrost/compiler/bi_ra.c b/src/panfrost/compiler/bi_ra.c
+--- a/src/panfrost/compiler/bi_ra.c
++++ b/src/panfrost/compiler/bi_ra.c
+@@ -370,6 +370,14 @@
+          l->affinity[node] &= affinity;
+ 
+          for (unsigned i = 0; i < node_count; ++i) {
++            /* Most nodes are dead at any one time, skip them by the word */
++            uint64_t word;
++            if (i + sizeof(word) <= node_count &&
++                (memcpy(&word, live + i, sizeof(word)), !word)) {
++               i += sizeof(word) - 1;
++               continue;
++            }
++
+             uint8_t r = live[i];
+ 
+             /* Nodes only interfere if they occupy
+diff -ruN a/subprojects/libdrm.wrap b/subprojects/libdrm.wrap
+--- /dev/null
++++ b/subprojects/libdrm.wrap
+@@ -0,0 +1,10 @@
++[wrap-file]
++directory = libdrm-2.4.133
++source_url = https://dri.freedesktop.org/libdrm/libdrm-2.4.133.tar.xz
++source_filename = libdrm-2.4.133.tar.xz
++source_hash = fc68f9d0ba2ea63c9432a299e14fea09fad7a8a66e8039fcd7802ca59f77b4f5
++source_fallback_url = https://wrapdb.mesonbuild.com/v2/libdrm_2.4.133-1/get_source/libdrm-2.4.133.tar.xz
++wrapdb_version = 2.4.133-1
++
++[provide]
++dependency_names = libdrm, libdrm_amdgpu, libdrm_etnaviv, libdrm_exynos, libdrm_freedreno, libdrm_intel, libdrm_nouveau, libdrm_omap, libdrm_radeon, libdrm_tegra

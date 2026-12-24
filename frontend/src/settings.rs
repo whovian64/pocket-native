@@ -411,6 +411,9 @@ pub struct Settings {
     /// the drivers folder, as adrenotools packs them.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub gpu_driver: Option<String>,
+    /// OpenGL ES with the device's own driver where the engine carries one.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub system_gl: bool,
 }
 
 impl Default for Settings {
@@ -464,6 +467,7 @@ impl Default for Settings {
             play_coins: None,
             renderer: None,
             gpu_driver: None,
+            system_gl: false,
         }
     }
 }
@@ -1045,6 +1049,51 @@ pub fn carried_dir() -> Option<PathBuf> {
     std::env::var_os("POCKET_NATIVE_CARRIED_DRIVERS").map(PathBuf::from).or_else(|| std::env::current_exe().ok()?.parent().map(|dir| dir.join("drivers")))
 }
 
+/// the OpenGL ES driver the engine carries, where it can draw: straight to
+/// the panel of a Bifrost Mali on the kernel's own driver.
+pub fn carried_gl() -> Option<&'static Path> {
+    static FOUND: std::sync::OnceLock<Option<PathBuf>> = std::sync::OnceLock::new();
+    FOUND.get_or_init(find_carried_gl).as_deref()
+}
+
+fn find_carried_gl() -> Option<PathBuf> {
+    std::env::var_os("ZAKURO_KMS")?;
+    let bifrost = |device: PathBuf| {
+        std::fs::read_link(device.join("driver")).is_ok_and(|driver| driver.ends_with("panfrost"))
+            && std::fs::read_to_string(device.join("of_node/compatible")).is_ok_and(|names| names.contains("arm,mali-bifrost"))
+    };
+    let dir = carried_dir()?.join("panfrost");
+    (dir.join("libEGL.so.1").is_file() && std::fs::read_dir("/sys/class/drm").ok()?.flatten().any(|node| bifrost(node.path().join("device")))).then_some(dir)
+}
+
+/// whether the carried OpenGL ES may start: how it went is kept in "panfrost"
+/// in the folder, and one no picture came up with stays off until the next
+/// version.
+pub fn carried_gl_starts(dir: &Path) -> bool {
+    let mark = dir.join("panfrost");
+    let last = std::fs::read_to_string(&mark).unwrap_or_default();
+    let now = match last.strip_prefix(VERSION).map(str::trim) {
+        Some("works") => return true,
+        Some("failed") => return false,
+        Some("starting") => "failed",
+        _ => "starting",
+    };
+    let kept = std::fs::create_dir_all(dir).and_then(|()| {
+        use std::io::Write;
+        let mut file = std::fs::File::create(&mark)?;
+        write!(file, "{VERSION} {now}")?;
+        file.sync_all()
+    });
+    kept.is_ok() && now == "starting"
+}
+
+/// a picture is up with the carried OpenGL ES.
+pub fn carried_gl_works(dir: &Path) {
+    let _ = std::fs::write(dir.join("panfrost"), format!("{VERSION} works"));
+}
+
+const VERSION: &str = env!("CARGO_PKG_VERSION");
+
 /// a driver's folder by name: one added, else one the engine carries.
 fn driver_folder(name: &str) -> PathBuf {
     let added = drivers_dir().join(name);
@@ -1178,6 +1227,22 @@ mod tests {
     /// the drivers as Drivers.java lists them: the system's, the built-in
     /// Turnip once, then folders with a meta.json by name, named by it or,
     /// when it does not read, by the folder.
+    #[test]
+    fn a_carried_opengl_that_brought_no_picture_up_stays_off_until_the_next_version() {
+        let dir = std::env::temp_dir().join(format!("pn-carried-gl-{}", std::process::id()));
+        // the first start works, and so do those after it
+        assert!(carried_gl_starts(&dir));
+        carried_gl_works(&dir);
+        assert!(carried_gl_starts(&dir) && carried_gl_starts(&dir));
+        // a version later the first one shows nothing
+        std::fs::write(dir.join("panfrost"), "0.0.1 works").unwrap();
+        assert!(carried_gl_starts(&dir));
+        assert!(!carried_gl_starts(&dir) && !carried_gl_starts(&dir));
+        std::fs::write(dir.join("panfrost"), "0.0.1 failed").unwrap();
+        assert!(carried_gl_starts(&dir));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
     #[test]
     fn drivers_are_listed_as_the_app_lists_them() {
         let dir = std::env::temp_dir().join(format!("pn-drivers-{}", std::process::id()));
