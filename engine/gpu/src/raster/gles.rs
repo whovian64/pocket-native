@@ -3747,7 +3747,8 @@ impl Gles {
                 return Ok(());
             }
             for key in [((1, 1), 0, 0), ((1, 1), 0, 1), ((1, 1), 0, 2), ((2, 1), 0, 1), ((2, 2), 0, 1)] {
-                self.transfers.insert(key, self.graphics(PACK_VERTEX_SOURCE, &transfer_source(key))?);
+                let (vertex, fragment) = transfer_sources(key);
+                self.transfers.insert(key, self.graphics(vertex, &fragment)?);
             }
             self.reinterpreter = Some(self.reinterpret_program()?);
             self.upright = Some(self.compute(UPRIGHT_SOURCE)?);
@@ -5393,7 +5394,10 @@ impl Gles {
             Some(&program) => program,
             None => {
                 let worker = self.worker.clone();
-                let program = worker.run(|| if vulkan() { self.compute(TRANSFER_SOURCE) } else { self.graphics(PACK_VERTEX_SOURCE, &transfer_source(key)) })?;
+                let program = worker.run(|| if vulkan() { self.compute(TRANSFER_SOURCE) } else { {
+                    let (vertex, fragment) = transfer_sources(key);
+                    self.graphics(vertex, &fragment)
+                } })?;
                 self.transfers.insert(key, program);
                 program
             }
@@ -5403,6 +5407,11 @@ impl Gles {
         let rows = t.copy.1 * t.scale.1;
         let (target_texture, height, width) = (self.surfaces[target].texture, self.surfaces[target].height, self.surfaces[target].width);
         let framebuffer = if vulkan() { None } else { Some(self.framebuffer(Some(target), None)?) };
+        let placed = if vulkan() { None } else { placed(key) };
+        let between = match placed {
+            Some(true) => Some(self.sampler(true, Wrap::ClampToEdge, Wrap::ClampToEdge, Lod::default(), false)?),
+            _ => None,
+        };
         // in the surfaces' pixels: the copy, the rows, and where it reads
         let up_sx = move |length: u32| length * src_q.0 / 4;
         let up_sy = move |length: u32| length * src_q.1 / 4;
@@ -5445,6 +5454,20 @@ impl Gles {
                 unsafe {
                     let whole = area == [0, 0, up_dx(width) as i32, up_dy(height) as i32];
                     pixels_into(&gl, program, source, framebuffer, area, whole);
+                    if placed.is_some() {
+                        gl.bind_sampler(0, between);
+                        // the lowest row written comes from here, and up or,
+                        // flipped, down from it
+                        let (across, down) = (area[2] * eff_sx as i32, area[3] * eff_sy as i32);
+                        let (below, up) = match t.flip {
+                            true => (down - up_sy(rows) as i32, -down),
+                            false => (-down, down),
+                        };
+                        let first = up_sy(source_height) as i32 - up_sy(source_row) as i32 + below;
+                        gl.uniform_4_i32(gl.get_uniform_location(program, "from").as_ref(), up_sx(t.column) as i32, first, across, up);
+                        gl.draw_arrays(glow::TRIANGLES, 0, 3);
+                        continue;
+                    }
                     for (name, [x, y]) in pairs {
                         gl.uniform_2_i32(gl.get_uniform_location(program, name).as_ref(), x, y);
                     }
@@ -10465,6 +10488,62 @@ mod tests {
             assert!(gles.surfaces.iter().any(|s| s.addr == input && !s.tiled && s.dirty.is_some()), "the picture stayed on the GPU");
             gles.flush(&mut memory).unwrap();
             assert_eq!(&memory.0[output as usize..output as usize + expected.len()], &expected[..], "flip {flip}");
+        }
+    }
+
+    /// the console's arithmetic, over what a drawing's pixels may be: 8 bits a
+    /// colour in whatever format it is of.
+    #[test]
+    fn transfers_come_out_the_same_in_every_format_shrunk_flipped_and_from_a_column_on() {
+        let mut gles = match Gles::new() {
+            Ok(gles) => gles,
+            Err(error) => {
+                eprintln!("no OpenGL ES here, skipped: {error}");
+                return;
+            }
+        };
+        let formats = [ColorFormat::Rgba8, ColorFormat::Rgb8, ColorFormat::Rgb565, ColorFormat::Rgb5A1, ColorFormat::Rgba4];
+        let (input, output, width, height) = (0x1000u32, 0x40000u32, 64u32, 64u32);
+        let mut memory = Flat(vec![0; 0x80000]);
+        let mut random = 1u32;
+        let pixels: Vec<u8> = std::iter::repeat_with(|| { random = random.wrapping_mul(1_664_525).wrapping_add(1_013_904_223); (random >> 24) as u8 }).take((width * height * 4) as usize).collect();
+        let kept = |pixel: [u8; 4], format: ColorFormat| {
+            let mut bytes = [0u8; 4];
+            format.encode(pixel, &mut bytes[..format.bytes_per_pixel() as usize]);
+            format.decode(&bytes[..format.bytes_per_pixel() as usize])
+        };
+        for (from, to, scale, flip, column) in formats.into_iter().flat_map(|from| formats.map(|to| (from, to))).flat_map(|(from, to)| [((1, 1), false, 0), ((1, 1), true, 0), ((1, 1), false, 8), ((2, 1), false, 0), ((2, 2), false, 8), ((2, 2), true, 0)].map(|(scale, flip, column)| (from, to, scale, flip, column))) {
+            let index = gles.surface_rows(&mut memory, input, (width, height), Kind::Color(from), true, None).unwrap();
+            gles.surfaces[index].drew((0, height));
+            let (gl, texture, data) = (gles.gl, gles.surfaces[index].texture, pixels.clone());
+            #[cfg(feature = "vulkan")]
+            if vulkan() {
+                return;
+            }
+            gles.worker.run(move || unsafe {
+                gl.bind_texture(glow::TEXTURE_2D, Some(texture));
+                gl.tex_sub_image_2d(glow::TEXTURE_2D, 0, 0, 0, width as i32, height as i32, glow::RGBA, glow::UNSIGNED_BYTE, glow::PixelUnpackData::Slice(Some(&data)));
+            });
+            let copy = ((width - column) / scale.0 / 8 * 8, 24);
+            let transfer = Transfer { input, output, input_width: width, input_height: height, output_width: copy.0, output_height: copy.1, copy, scale, flip, input_linear: false, output_tiled: false, input_format: from, output_format: to, column, target_column: 0 };
+            assert!(gles.display_transfer(&mut memory, &transfer).unwrap());
+            let target = gles.surfaces.iter().position(|s| s.addr == output && s.kind == Kind::Color(to)).unwrap();
+            let framebuffer = gles.framebuffer(Some(target), None).unwrap();
+            let read = read_drawn(&gles, gles.surfaces[target].texture, framebuffer, copy);
+            for (x, y) in (0..copy.1).flat_map(|y| (0..copy.0).map(move |x| (x, y))) {
+                let mut sum = [0u32; 4];
+                for (dx, dy) in (0..scale.1).flat_map(|dy| (0..scale.0).map(move |dx| (dx, dy))) {
+                    let row = y * scale.1 + dy;
+                    let row = if flip { copy.1 * scale.1 - 1 - row } else { row };
+                    let at = (((height - 1 - row) * width + column + x * scale.0 + dx) * 4) as usize;
+                    let pixel = kept(pixels[at..at + 4].try_into().unwrap(), from);
+                    (0..4).for_each(|c| sum[c] += pixel[c] as u32);
+                }
+                let count = scale.0 * scale.1;
+                let at = (((copy.1 - 1 - y) * copy.0 + x) * 4) as usize;
+                assert_eq!(read[at..at + 4], kept(sum.map(|c| ((c + count / 2) / count) as u8), to), "{from:?} to {to:?}, scale {scale:?}, flip {flip}, column {column}, at ({x}, {y})");
+            }
+            gles.forget(&mut memory).unwrap();
         }
     }
 

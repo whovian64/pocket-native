@@ -164,6 +164,49 @@ pub(super) fn drawn(source: &str, at: &str) -> String {
         .replace("ivec2(gl_GlobalInvocationID.xy)", at)
 }
 
+/// whether a transfer's vertex program places what it reads, and then whether
+/// it reads between pixels.
+pub(super) fn placed(((across, down), input, output): ((u32, u32), i32, i32)) -> Option<bool> {
+    let shrinks = (across, down) != (1, 1);
+    (input.max(output) <= 2 && across.max(down) <= 2 && !(shrinks && input == 2)).then_some(shrinks)
+}
+
+/// a transfer's vertex and fragment program.
+pub(super) fn transfer_sources(key: ((u32, u32), i32, i32)) -> (&'static str, String) {
+    let Some(shrinks) = placed(key) else { return (PACK_VERTEX_SOURCE, transfer_source(key)) };
+    let pixel = match (key.1, key.2) {
+        (2, _) | (_, 2) => "vec3 v = floor(c.rgb * vec3(31.875, 63.75, 31.875) + vec3(0.07, 0.14, 0.07));
+    color = vec4((v * vec3(8.0, 4.0, 8.0) + floor(v * vec3(0.25, 0.0625, 0.25))) / 255.0, 1.0);",
+        // half a step goes up
+        (0, 0) if shrinks => "color = c + 0.0003;",
+        (0, 0) => "color = c;",
+        _ if shrinks => "color = vec4(c.rgb + 0.0003, 1.0);",
+        _ => "color = vec4(c.rgb, 1.0);",
+    };
+    let fragment = format!("#version 310 es
+precision mediump float;
+uniform highp sampler2D source;
+in highp vec2 at;
+layout(location = 0) out vec4 color;
+void main() {{
+    vec4 c = texture(source, at);
+    {pixel}
+}}
+");
+    (PLACED_VERTEX_SOURCE, fragment)
+}
+
+const PLACED_VERTEX_SOURCE: &str = r#"#version 310 es
+uniform highp sampler2D source;
+uniform highp ivec4 from;
+out highp vec2 at;
+void main() {
+    vec2 corner = vec2(float((gl_VertexID & 1) * 4 - 1), float((gl_VertexID & 2) * 2 - 1));
+    at = (vec2(from.xy) + (corner * 0.5 + 0.5) * vec2(from.zw)) / vec2(textureSize(source, 0));
+    gl_Position = vec4(corner, 0.0, 1.0);
+}
+"#;
+
 /// the transfer from one format to another, so many pixels to one.
 pub(super) fn transfer_source((scale, input, output): ((u32, u32), i32, i32)) -> String {
     let flat = scale == (1, 1) && input <= 1 && output <= 1;
