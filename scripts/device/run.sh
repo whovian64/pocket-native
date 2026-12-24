@@ -8,8 +8,10 @@
 # lays them out.
 dir="$(cd "$(dirname "$0")" && pwd)"
 root="$(dirname "$dir")"
-# a card from before 0.7.0, its pocket-native folder in this one or beside it
-bash "$dir/migrate" "$root"
+# a card from before 0.7.0, its pocket-native folder in this one or beside it.
+# an engine put on the card apart from its games goes to them
+there="$(bash "$dir/migrate" "$root")"
+[ -z "$there" ] || exec bash "$there/engine/run" "$@"
 # a copy over USB leaves them not executable (ROCKNIX)
 chmod +x "$dir/pocket-native" "$dir/power" "$dir/3ds" "$dir/tools/3dsrecomp" "$dir/tools/llvm" 2>/dev/null
 
@@ -37,9 +39,14 @@ choose "$@"
 # game: the ports list would have it twice. Only one as we wrote it goes
 above="$(dirname "$root")"
 first="#!/bin/bash"$'\n'"d=\"\$(dirname \"\$0\")\"; [ -f \"\$d/engine/run\" ] || d=\"\$d/Pocket Native\""
+app() { [ "$(tail -n 1 "$1" 2>/dev/null)" = "exec bash \"\$d/engine/run\" manage" ]; }
+# the app's beside this folder starts this one, no need for a second in it
+beside=""
+app "$above/Pocket Native.sh" && { [ "$(basename "$root")" = "Pocket Native" ] || grep -qF "$(printf %q "$(basename "$root")")" "$above/Pocket Native.sh"; } && beside=1
+[ -n "$beside" ] && app "$root/Pocket Native.sh" && rm -f "$root/Pocket Native.sh"
 for top in "$root" "$above"; do
     # the app's in 0.7.2
-    [ -f "$top/Pocket Native.sh" ] && [ "$(cat "$top/Manage Games.sh" 2>/dev/null)" = "$first"$'\n'"exec bash \"\$d/engine/run\" manage" ] && rm -f "$top/Manage Games.sh"
+    { [ -n "$beside" ] || [ -f "$top/Pocket Native.sh" ]; } && app "$top/Manage Games.sh" && rm -f "$top/Manage Games.sh"
     for old in "$top"/000400??????????.sh; do
         id="$(basename "$old" .sh)"
         ours="\"\$d/engine/run\" $id"

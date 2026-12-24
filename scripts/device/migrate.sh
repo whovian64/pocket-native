@@ -4,7 +4,8 @@
 # pocket-native folder, in the Pocket Native folder or beside it where it was
 # moved up, had the engine, and games/<id>/ the game's ROM, its data/, mods/
 # and cheats/ with its build. Everything moves by mv, nothing is written over,
-# and what can't move stays where it was, said in migration.txt.
+# and what can't move stays where it was, said in migration.txt. An engine put
+# on the card with no games goes to the ones there are, and where is printed.
 root="$1"
 [ -n "$root" ] && [ -d "$root" ] || exit 0
 shopt -s nullglob dotglob
@@ -12,8 +13,19 @@ shopt -s nullglob dotglob
 # a line in migration.txt, once
 say() { grep -qxF -- "$*" "$root/migration.txt" 2>/dev/null || echo "$*" >> "$root/migration.txt"; }
 
-# whether two files hold the same bytes
-same() { [ -f "$1" ] && [ -f "$2" ] && cmp -s "$1" "$2"; }
+# whether two files hold the same bytes, for a ROM its size and 17 parts of it:
+# reading all of two takes minutes from a card
+same() {
+    [ -f "$1" ] && [ -f "$2" ] || return 1
+    local size part=1048576 i
+    size="$(stat -c %s "$1")"
+    [ "$size" = "$(stat -c %s "$2")" ] || return 1
+    [ "$size" -gt $((64 * part)) ] || { cmp -s "$1" "$2"; return; }
+    for i in {0..15}; do
+        cmp -s -n $part "$1" "$2" $(((size - part) / 16 * i)) $(((size - part) / 16 * i)) || return 1
+    done
+    cmp -s "$1" "$2" $((size - part)) $((size - part))
+}
 
 # from moved to to when nothing is there; a folder into the one there, entry
 # by entry; a file that is there the same goes, one that differs stays
@@ -142,7 +154,7 @@ launchers() {
 
 migrate() {
     local old="$1" entry name left=""
-    [ -d "$old/games" ] || [ -f "$old/run.sh" ] || return 0
+    [ -d "$old/games" ] || [ -f "$old/run.sh" ] || { rmdir "$old" 2>/dev/null; return 0; }
     say "== moving $old into the layout of 0.7.0"
     for entry in "$old"/games/download-play/*/; do
         name="$(basename "$entry")"
@@ -164,15 +176,16 @@ migrate() {
         case "$(basename "$entry")" in pocket-native|run.sh|power.sh|3ds.sh|titles|LICENSE|CREDITS.md|OFL.txt|THIRD_PARTY_LICENSES.txt) ;; *) left="$left $(basename "$entry")" ;; esac
     done
     if [ -z "$left" ]; then
-        # the engine's files by name, and the profiles in titles/ two deep
-        for name in pocket-native run.sh power.sh 3ds.sh LICENSE CREDITS.md OFL.txt THIRD_PARTY_LICENSES.txt; do
-            [ -f "$old/$name" ] && rm -f "$old/$name"
-        done
+        # the engine's files by name, and the profiles in titles/ two deep.
+        # run.sh last, a move cut short goes on from it
         for entry in "$old"/titles/*/*/* "$old"/titles/*/*; do
             [ -f "$entry" ] && rm -f "$entry"
         done
         for entry in "$old"/titles/*/* "$old"/titles/* "$old/titles"; do
             [ -d "$entry" ] && rmdir "$entry" 2>/dev/null
+        done
+        for name in pocket-native power.sh 3ds.sh LICENSE CREDITS.md OFL.txt THIRD_PARTY_LICENSES.txt run.sh; do
+            [ -f "$old/$name" ] && rm -f "$old/$name"
         done
         if rmdir "$old" 2>/dev/null; then say "$old is gone, the engine is in $root/engine now"; else say "$old stays, it still has $(cd "$old" && echo *)"; fi
     else
@@ -180,6 +193,83 @@ migrate() {
     fi
 }
 
+# whether a folder has games as they are now, and as before 0.7.0
+now_in() {
+    local file
+    [ -f "$1/engine/run" ] || [ -f "$1/engine.old/run" ] || return 1
+    for file in "$1"/games/*/title.so "$1"/games/download-play/*/title.so; do return 0; done
+    return 1
+}
+old_in() {
+    local file
+    [ -f "$1/pocket-native/run.sh" ] || return 1
+    for file in "$1"/pocket-native/games/*/title.so; do return 0; done
+    return 1
+}
+
+# the engine moved to another Pocket Native's games, path from the launcher
+# beside this one to them
+join() {
+    local there="$1" path="$2" from="$root" name launcher="$above/Pocket Native.sh"
+    mkdir -p "$there" || return
+    # finds the engine in either place while it moves
+    if [ "$path" != . ] && [ -f "$launcher" ]; then
+        printf '#!/bin/bash\nd="$(dirname "$0")"; for p in "Pocket Native" %q; do [ -f "$d/$p/engine/run" ] && d="$d/$p" && break; done\nexec bash "$d/engine/run" manage\n' "$path" > "$launcher.part" &&
+            chmod +x "$launcher.part" && mv "$launcher.part" "$launcher" || return
+    fi
+    if [ -d "$there/engine" ]; then
+        rm -rf "$there/engine.old"
+        mv "$there/engine" "$there/engine.old" || return
+    fi
+    if ! mv "$from/engine" "$there/engine" && [ -f "$from/engine/pocket-native" ]; then
+        rm -rf "$there/engine"
+        [ ! -d "$there/engine.old" ] || mv "$there/engine.old" "$there/engine"
+        return
+    fi
+    rm -rf "$there/engine.old"
+    root="$there"
+    say "== the engine from $from is here now"
+    place "$from/config" "$there/config"
+    [ ! -f "$from/Pocket Native.sh" ] || mv -f "$from/Pocket Native.sh" "$there/Pocket Native.sh"
+    # the app's launcher in 0.7.2
+    for name in "$there/Manage Games.sh" "$(dirname "$there")/Manage Games.sh"; do
+        [ "$(tail -n 1 "$name" 2>/dev/null)" = 'exec bash "$d/engine/run" manage' ] && rm -f "$name"
+    done
+    rmdir "$from" 2>/dev/null
+    sync
+    echo "$there"
+}
+
+# an engine with no games of its own goes to the ones around it: it was
+# unzipped into their folder, beside it, in a folder of its own or in another
+# one a frontend lists
+settle() {
+    local above rel at folder
+    above="$(dirname "$root")"
+    now_in "$root" || old_in "$root" && return
+    for folder in "$root"/saves/0004*; do return; done
+    for rel in . {..,../..}/{3ds,n3ds,ports,Ports,PORTS} ..; do
+        at="$(cd "$above/$rel" 2>/dev/null && pwd)" || continue
+        if now_in "$at" || { [ "$(basename "$at")" = "Pocket Native" ] && old_in "$at"; }; then
+            join "$at" "$rel"
+            return
+        # moved up beside its launchers
+        elif old_in "$at"; then
+            [ "$at/Pocket Native" = "$root" ] || join "$at/Pocket Native" "$rel/Pocket Native"
+            return
+        fi
+        for folder in "$at"/*/; do
+            folder="${folder%/}"
+            if [ "$folder" != "$root" ] && { now_in "$folder" || old_in "$folder"; }; then
+                join "$folder" "$rel/$(basename "$folder")"
+                return
+            fi
+        done
+    done
+}
+
+[ ! -f "$root/engine/run" ] || rm -rf "$root/engine.old"
+settle
 migrate "$root/pocket-native"
 migrate "$(dirname "$root")/pocket-native"
 exit 0
