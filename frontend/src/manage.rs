@@ -1147,7 +1147,7 @@ impl App {
         let removing = self.page == Page::Remove;
         let size = game.build + game.rom + game.saves;
         let (first, (second, color)) = match removing {
-            true => ("Remove this game?".to_owned(), (format!("Frees {}", size_text(size - if self.delete_saves { 0 } else { game.saves })), DIM)),
+            true => ("Remove this game?".to_owned(), (format!("Deletes its ROM too, frees {}", size_text(size - if self.delete_saves { 0 } else { game.saves })), DIM)),
             false => (format!("Version {}   {}", if game.built.is_empty() { "unknown" } else { &game.built }, size_text(size)), self.state(game)),
         };
         canvas.text(SMALL, &first, 132.0, 62.0, rgba(if removing { TEXT } else { DIM }, 255), false);
