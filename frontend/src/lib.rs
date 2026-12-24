@@ -19,6 +19,9 @@
 //!
 //! pocket-native --probe <rom> [frames] tries a game as fast as it runs and
 //! writes a report of how it went, see probe.rs.
+//!
+//! pocket-native --shaders <rom> builds the game's shaders with nothing on
+//! the panel and prints how far along it is, for the app, manage.rs.
 
 mod amiibo;
 mod busy;
@@ -174,12 +177,38 @@ fn wireless(settings: &mut Settings, path: &std::path::Path, game: &str, title: 
     Some(wireless)
 }
 
-/// a .3ds/.cci image's title id from its header, 0 for anything else.
+/// a game's settings. one made only for Europe or Australia starts on a console
+/// of its own region, one only for Korea, China or Taiwan in its language too.
+fn game_settings(path: &std::path::Path, rom: &std::path::Path) -> GameSettings {
+    let mut game: GameSettings = settings::load(path);
+    let told = settings::told(path);
+    if let (false, Some(regions)) = (told.1, loader::region_lockout(rom)) {
+        let (region, language, name) = match regions {
+            _ if regions & 2 != 0 => (game.region, game.language, ""),
+            _ if regions & 0xC != 0 => (zakuro_core::services::cfg::REGION_EUROPE, game.language, "Europe"),
+            _ if regions & 1 != 0 => (game.region, game.language, ""),
+            _ if regions & 0x20 != 0 => (5, 7, "Korea"),
+            _ if regions & 0x10 != 0 => (4, 6, "China"),
+            _ if regions & 0x40 != 0 => (6, 11, "Taiwan"),
+            _ => (game.region, game.language, ""),
+        };
+        if !name.is_empty() {
+            game.region = region;
+            if !told.0 {
+                game.language = language;
+            }
+            log::info!("a game for {name}, it starts on a console of its region");
+        }
+    }
+    game
+}
+
 /// the game's name, its profile's, else its title ID.
 fn game_name(profile: &profile::Profile, title_id: u64) -> String {
     if profile.name.is_empty() { format!("{title_id:016X}") } else { profile.name.clone() }
 }
 
+/// a .3ds/.cci image's title id from its header, 0 for anything else.
 fn title_id_of(path: &str) -> u64 {
     let mut header = [0u8; 0x110];
     let read = std::fs::File::open(path).and_then(|mut file| std::io::Read::read_exact(&mut file, &mut header));
@@ -215,6 +244,11 @@ const LEFT_OUT_NOTE: &str = "A code mod was left out, see log.txt";
 /// --probe, the ROM and frames. Ends the process when the game is done.
 pub fn run(mut args: Vec<String>) {
     let probing = args.first().is_some_and(|arg| arg == "--probe");
+    let building = args.first().is_some_and(|arg| arg == SHADERS);
+    if building {
+        args.remove(0);
+        zakuro_gpu::stay_off_screen();
+    }
     if probing {
         args.remove(0);
         probe::start_logging();
@@ -246,6 +280,7 @@ pub fn run(mut args: Vec<String>) {
     };
     // Download Play's folder in place of a game, the children it can start in it
     let download_play = std::path::Path::new(&path).is_dir();
+    let app = path == "--manage";
     let no_rom = !probing && !std::path::Path::new(&path).exists();
     let folders = Folders::from_env().unwrap_or_else(|| Folders::new("."));
     // the game's id as its folders go by it
@@ -256,29 +291,8 @@ pub fn run(mut args: Vec<String>) {
     let _ = std::fs::remove_file(data.join("wireless-reboot"));
     DOWNLOAD_PLAY.store(download_play || rebooted.is_some(), std::sync::atomic::Ordering::Relaxed);
     let game_path = data.join("settings.toml");
-    let mut game: GameSettings = settings::load(&game_path);
-    // a game made only for Europe or Australia starts on a console of its own
-    // region, one only for Korea, China or Taiwan in its language too
-    let told = settings::told(&game_path);
+    let mut game = game_settings(&game_path, std::path::Path::new(&path));
     layout::set_flat(game.flat == Some(true));
-    if let (false, Some(regions)) = (told.1, loader::region_lockout(&path)) {
-        let (region, language, name) = match regions {
-            _ if regions & 2 != 0 => (game.region, game.language, ""),
-            _ if regions & 0xC != 0 => (zakuro_core::services::cfg::REGION_EUROPE, game.language, "Europe"),
-            _ if regions & 1 != 0 => (game.region, game.language, ""),
-            _ if regions & 0x20 != 0 => (5, 7, "Korea"),
-            _ if regions & 0x10 != 0 => (4, 6, "China"),
-            _ if regions & 0x40 != 0 => (6, 11, "Taiwan"),
-            _ => (game.region, game.language, ""),
-        };
-        if !name.is_empty() {
-            game.region = region;
-            if !told.0 {
-                game.language = language;
-            }
-            log::info!("a game for {name}, it starts on a console of its region");
-        }
-    }
     let profile = profile::find(&profile::titles_dir(), title_id_of(&path)).unwrap_or_default();
     zakuro_gpu::title_lists(profile::titles_dir(), format!("{:016X}", title_id_of(&path)));
     let advanced = Advanced::of(&game, &profile);
@@ -299,8 +313,13 @@ pub fn run(mut args: Vec<String>) {
     }
     let (chosen, marks, crashed) = (settings.clone(), config_dir.clone(), settings::crashed() != settings::Crashed::No);
     zakuro_gpu::choose_vulkan(move |gpu| {
+        settings::set_gpu(gpu);
         let defaults = settings::Defaults::of(cfg!(target_os = "android"), gpu, crashed);
         settings::set_defaults(defaults);
+        // the app's own few boxes, whatever the games draw with
+        if app {
+            return None;
+        }
         let vulkan = chosen.vulkan(defaults);
         if vulkan.is_some() && std::env::var_os("ZAKURO_VULKAN").is_none() {
             settings::starting_in(&marks);
@@ -401,7 +420,7 @@ pub fn run(mut args: Vec<String>) {
     apply_options(&mut system, &game, &profile, &base_drops);
     let mut probe = probing.then(|| probe::Probe::new(title_id, args.get(1).and_then(|frames| frames.parse().ok()).unwrap_or(3600)));
     let looks = std::env::var_os("ZAKURO_PROBE_LOOKS").is_some();
-    if probe.is_none() {
+    if probe.is_none() && !building && !app {
         apply_power(game.power(&settings));
     }
 
@@ -414,11 +433,12 @@ pub fn run(mut args: Vec<String>) {
         Some(pad) => pad,
         None => {
             let pad = Arc::new(Mutex::new(Pad::default()));
-            match input::gamepad().filter(|_| std::env::var_os("ZAKURO_INPUT").is_none() && probe.is_none()) {
+            let pads = std::env::var_os("ZAKURO_INPUT").is_none() && probe.is_none() && !building;
+            match input::gamepad().filter(|_| pads) {
                 Some((device, name)) => input::read_pad(device, name, pad.clone()),
                 None => log::warn!("no gamepad found among {}", input::devices()),
             }
-            if std::env::var_os("ZAKURO_INPUT").is_none() && probe.is_none() {
+            if pads {
                 for (device, bottom) in input::touchscreens() {
                     input::read_touch(device, bottom, pad.clone());
                 }
@@ -477,11 +497,18 @@ pub fn run(mut args: Vec<String>) {
     amiibo::load(&folders);
 
     let font = Font::load();
-    #[cfg(target_os = "linux")]
-    if path == "--manage" {
-        manage::run(&mut system, &font, &settings, &pad, folders);
+    if building {
+        build_shaders(&mut system, &settings);
+        settings::note_built(&data, &settings);
+        settings::started_in(&config_dir);
         system.stop_gpu();
         std::process::exit(0);
+    }
+    #[cfg(target_os = "linux")]
+    if app {
+        let code = manage::run(&mut system, &font, settings, &settings_path, &pad, folders);
+        system.stop_gpu();
+        std::process::exit(code);
     }
     let mut menu = Menu::default();
     let mut joined: Option<zakuro_core::services::dlp::Session> = None;
@@ -630,7 +657,9 @@ pub fn run(mut args: Vec<String>) {
     let (save_at, load_at) = (state_at("ZAKURO_STATE_SAVE_AT"), state_at("ZAKURO_STATE_LOAD_AT"));
     // ZAKURO_SLOW_FRAMES=ms logs every frame that took longer to run
     let slow: Option<f64> = std::env::var("ZAKURO_SLOW_FRAMES").ok().and_then(|ms| ms.parse().ok());
-    prepare_shaders(&mut system, &font, &settings, &pad);
+    if prepare_shaders(&mut system, &font, &settings, &pad) && probe.is_none() {
+        settings::note_built(&data, &settings);
+    }
     zakuro_gpu::start_playing();
     let (mut counted, mut rendered, mut since) = (0u32, 0u32, Instant::now());
     // the longest of them, the stutter an average speed hides
@@ -743,16 +772,8 @@ pub fn run(mut args: Vec<String>) {
 
         zakuro_gpu::set_typing(typing.is_some());
         if let Some(open) = typing.as_mut() {
-            // a finger in the keyboard's pixels, over the bottom screen
             let areas = layout::typing(&settings);
-            let finger = match (second_touch, areas[1]) {
-                (Some((across, down)), _) if zakuro_gpu::second_window() && !settings.screens.swapped => Some((across * 640.0, down * 480.0)),
-                (_, Some(area)) => {
-                    let (left, top, scale) = zakuro_gpu::fitted(area);
-                    fingers.first().map(|&(_, x, y)| ((x - left) / scale, (y - top) / scale))
-                }
-                _ => None,
-            };
+            let finger = on_keyboard(&settings, second_touch, &fingers);
             // the pad's and a finger's, then what a desktop's keyboard typed
             let outcome = match (open.input(&keys, finger), open.typed(zakuro_gpu::typed())) {
                 (keyboard::Outcome::None | keyboard::Outcome::Redraw, typed @ (keyboard::Outcome::Answer(..) | keyboard::Outcome::Paste)) => typed,
@@ -773,53 +794,17 @@ pub fn run(mut args: Vec<String>) {
                 },
                 keyboard::Outcome::Answer(text, button) => {
                     let answered = purpose;
-                    match answered {
-                        Typing::Name if button == 1 => {
-                            system.config.user_name = text.clone();
-                            settings.name = text.clone();
-                            settings::save(&settings_path, &settings);
-                        }
-                        Typing::Player if button == 1 => {
-                            let address = text.trim().to_owned();
-                            if !settings.wireless_peers.contains(&address) {
-                                settings.wireless_peers.push(address);
-                            }
-                            settings::save(&settings_path, &settings);
-                        }
-                        Typing::RoomAddress if button == 1 => {
-                            settings.room_address = text.trim().to_owned();
-                            settings::save(&settings_path, &settings);
-                        }
-                        Typing::RoomPassword if button == 1 => {
-                            settings.room_password = text.clone();
-                            settings::save(&settings_path, &settings);
-                        }
-                        Typing::Game => {
-                            log::info!("keyboard: answered with button {button}, {} characters", text.chars().count());
-                            system.answer_keyboard(&text, button);
-                        }
-                        _ => {}
+                    if answered == Typing::Game {
+                        log::info!("keyboard: answered with button {button}, {} characters", text.chars().count());
+                        system.answer_keyboard(&text, button);
                     }
                     (typing, overlay, status, next, purpose, menu_drawn) = (None, None, None, Instant::now(), Typing::Game, false);
-                    // adding cheats: the codes, a name for ones typed alone,
-                    // then the menu's page of what goes in
-                    let touching = !fingers.is_empty();
-                    match (answered, button) {
-                        (Typing::Cheats, 1) => {
-                            let unnamed = cheats::lock().type_in(text);
-                            if unnamed {
-                                (typing, typing_drawn, purpose) = (Some(cheat_name_keyboard(&keys, touching)), false, Typing::CheatName);
-                            } else {
-                                menu.adding(&profile, &settings);
-                            }
+                    if answered != Typing::Game {
+                        if let Some(asks) = answered.take(text, button, &mut settings, &mut menu, &profile) {
+                            (typing, typing_drawn, purpose) = (Some(asks.keyboard(&settings, &keys, !fingers.is_empty())), false, asks);
                         }
-                        (Typing::Cheats, _) => cheats::lock().adding = None,
-                        (Typing::CheatName, 1) => {
-                            cheats::lock().name(&text);
-                            menu.adding(&profile, &settings);
-                        }
-                        (Typing::CheatName, _) => (typing, typing_drawn, purpose) = (Some(cheats_keyboard(cheats::lock().draft(), &keys, touching)), false, Typing::Cheats),
-                        _ => {}
+                        system.config.user_name = settings.name.clone();
+                        settings::save(&settings_path, &settings);
                     }
                 }
             }
@@ -977,46 +962,11 @@ pub fn run(mut args: Vec<String>) {
                     arranging = Some(layout::Editor::new(&mut settings));
                     continue;
                 }
-                Action::EditName => {
-                    let request = zakuro_core::services::keyboard::Request {
-                        hint: "Your name".into(),
-                        text: settings.name.clone(),
-                        max_length: 10,
-                        buttons: vec!["Cancel".into(), "OK".into()],
-                        valid: zakuro_core::services::keyboard::Valid::NotEmptyNotBlank,
-                        ..Default::default()
-                    };
-                    (typing, typing_drawn, purpose) = (Some(keyboard::Keyboard::new(request, &keys, !fingers.is_empty())), false, Typing::Name);
+                Action::Type(asks) => {
+                    (typing, typing_drawn, purpose) = (Some(asks.keyboard(&settings, &keys, !fingers.is_empty())), false, asks);
                     continue;
                 }
-                Action::AddPlayer => {
-                    let request = zakuro_core::services::keyboard::Request {
-                        hint: "Player address".into(),
-                        max_length: 64,
-                        buttons: vec!["Cancel".into(), "OK".into()],
-                        valid: zakuro_core::services::keyboard::Valid::NotEmptyNotBlank,
-                        ..Default::default()
-                    };
-                    (typing, typing_drawn, purpose) = (Some(keyboard::Keyboard::new(request, &keys, !fingers.is_empty())), false, Typing::Player);
-                    continue;
-                }
-                Action::RoomAddress | Action::RoomPassword => {
-                    let address = matches!(action, Action::RoomAddress);
-                    let request = zakuro_core::services::keyboard::Request {
-                        hint: if address { "Room address" } else { "Room password" }.into(),
-                        text: if address { settings.room_address.clone() } else { settings.room_password.clone() },
-                        max_length: 64,
-                        buttons: vec!["Cancel".into(), "OK".into()],
-                        valid: if address { zakuro_core::services::keyboard::Valid::NotEmptyNotBlank } else { zakuro_core::services::keyboard::Valid::Anything },
-                        ..Default::default()
-                    };
-                    (typing, typing_drawn, purpose) = (Some(keyboard::Keyboard::new(request, &keys, !fingers.is_empty())), false, if address { Typing::RoomAddress } else { Typing::RoomPassword });
-                    continue;
-                }
-                Action::TypeCheats => {
-                    (typing, typing_drawn, purpose) = (Some(cheats_keyboard(cheats::lock().draft(), &keys, !fingers.is_empty())), false, Typing::Cheats);
-                    continue;
-                }
+                Action::ImportMod | Action::DownloadPlay => {}
                 Action::Quit => break,
             }
             // Download Play's session goes on under its page, and once the host
@@ -1592,11 +1542,11 @@ pub fn run(mut args: Vec<String>) {
 
 /// the overlays drawn over the screens, then the touch controls. waits for the
 /// shaders the start builds, showing how far along they are. B, Start or a tap
-/// skips the rest.
-fn prepare_shaders(system: &mut System, font: &Font, settings: &Settings, pad: &Mutex<Pad>) {
+/// skips the rest, false then.
+fn prepare_shaders(system: &mut System, font: &Font, settings: &Settings, pad: &Mutex<Pad>) -> bool {
     let (total, _) = zakuro_gpu::preparing();
     if total == 0 {
-        return;
+        return true;
     }
     let started = Instant::now();
     // how far along it was a few seconds in, for the time left to go by
@@ -1622,7 +1572,7 @@ fn prepare_shaders(system: &mut System, font: &Font, settings: &Settings, pad: &
             zakuro_gpu::skip_preparing();
             let by = pressed.map_or("a tap".to_owned(), |key| format!("key {key}"));
             log::info!("shaders skipped with {left} of {total} left, after {:.1} s, by {by}", started.elapsed().as_secs_f64());
-            return;
+            return false;
         }
         // the screens go up all along, the kit's list handed out as they do
         let elapsed = started.elapsed();
@@ -1640,6 +1590,33 @@ fn prepare_shaders(system: &mut System, font: &Font, settings: &Settings, pad: &
         std::thread::sleep(Duration::from_millis(20));
     }
     log::info!("prepared {} shaders in {:.1} s", zakuro_gpu::preparing().0, started.elapsed().as_secs_f64());
+    true
+}
+
+/// the first argument for a start that only builds a game's shaders.
+pub const SHADERS: &str = "--shaders";
+
+/// builds the shaders a start would, how far along they are a line each time.
+fn build_shaders(system: &mut System, settings: &Settings) {
+    let started = Instant::now();
+    let mut said = None;
+    loop {
+        let (total, left) = zakuro_gpu::preparing();
+        if said != Some((total, left)) {
+            println!("shaders {} of {total}", total - left);
+            said = Some((total, left));
+        }
+        // what goes up nowhere hands out the kit's list, and notes it built
+        // with a few more once the last one is in
+        for _ in 0..if left == 0 { 8 } else { 1 } {
+            system.present_panel(layout::shown(settings), None, Vec::new(), settings.smooth, None, false);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        if left == 0 {
+            break;
+        }
+    }
+    log::info!("built {} shaders in {:.1} s", zakuro_gpu::preparing().0, started.elapsed().as_secs_f64());
 }
 
 /// a save state slot's file beside the game's saves, slots from 0.
@@ -1753,10 +1730,22 @@ pub static PICK_DRIVER: std::sync::OnceLock<fn() -> bool> = std::sync::OnceLock:
 pub static WIRELESS: std::sync::OnceLock<fn(bool)> = std::sync::OnceLock::new();
 pub use menu::{driver_picked, Picked};
 
-/// what the software keyboard is up for: a title, the owner's name, cheat
-/// codes, and a name for codes typed alone.
-#[derive(Clone, Copy, PartialEq)]
-enum Typing {
+/// a finger in the keyboard's pixels, over the bottom screen.
+fn on_keyboard(settings: &Settings, second_touch: Option<(f32, f32)>, fingers: &[(i32, f32, f32)]) -> Option<(f32, f32)> {
+    match (second_touch, layout::typing(settings)[1]) {
+        (Some((across, down)), _) if zakuro_gpu::second_window() && !settings.screens.swapped => Some((across * 640.0, down * 480.0)),
+        (_, Some(area)) => {
+            let (left, top, scale) = zakuro_gpu::fitted(area);
+            fingers.first().map(|&(_, x, y)| ((x - left) / scale, (y - top) / scale))
+        }
+        _ => None,
+    }
+}
+
+/// what the software keyboard is up for: a title, the owner's name, a
+/// player's or a room's address, cheat codes, and a name for codes typed alone.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Typing {
     Game,
     Name,
     Player,
@@ -1764,6 +1753,54 @@ enum Typing {
     RoomPassword,
     Cheats,
     CheatName,
+}
+
+impl Typing {
+    fn keyboard(self, settings: &Settings, keys: &HashSet<u16>, touching: bool) -> keyboard::Keyboard {
+        use zakuro_core::services::keyboard::{Request, Valid};
+        let (hint, text, max_length) = match self {
+            Typing::Cheats => return cheats_keyboard(cheats::lock().draft(), keys, touching),
+            Typing::CheatName => return cheat_name_keyboard(keys, touching),
+            Typing::Player => ("Player address", "", 64),
+            Typing::RoomAddress => ("Room address", settings.room_address.as_str(), 64),
+            Typing::RoomPassword => ("Room password", settings.room_password.as_str(), 64),
+            Typing::Name | Typing::Game => ("Your name", settings.name.as_str(), 10),
+        };
+        let valid = if self == Typing::RoomPassword { Valid::Anything } else { Valid::NotEmptyNotBlank };
+        let request = Request { hint: hint.into(), text: text.into(), max_length, buttons: vec!["Cancel".into(), "OK".into()], valid, ..Default::default() };
+        keyboard::Keyboard::new(request, keys, touching)
+    }
+
+    /// what was typed put where it goes, and what is asked next: adding
+    /// cheats takes the codes, a name for ones typed alone, then the menu's
+    /// page of what goes in.
+    fn take(self, text: String, button: usize, settings: &mut Settings, menu: &mut Menu, profile: &profile::Profile) -> Option<Typing> {
+        match (self, button) {
+            (Typing::Name, 1) => settings.name = text,
+            (Typing::Player, 1) => {
+                let address = text.trim().to_owned();
+                if !settings.wireless_peers.contains(&address) {
+                    settings.wireless_peers.push(address);
+                }
+            }
+            (Typing::RoomAddress, 1) => settings.room_address = text.trim().to_owned(),
+            (Typing::RoomPassword, 1) => settings.room_password = text,
+            (Typing::Cheats, 1) => {
+                if cheats::lock().type_in(text) {
+                    return Some(Typing::CheatName);
+                }
+                menu.adding(profile, settings);
+            }
+            (Typing::Cheats, _) => cheats::lock().adding = None,
+            (Typing::CheatName, 1) => {
+                cheats::lock().name(&text);
+                menu.adding(profile, settings);
+            }
+            (Typing::CheatName, _) => return Some(Typing::Cheats),
+            _ => {}
+        }
+        None
+    }
 }
 
 /// the mods and cheats left out of the game's code, in the log, and what

@@ -414,6 +414,14 @@ pub struct Settings {
     /// OpenGL ES with the device's own driver where the engine carries one.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub system_gl: bool,
+    /// where the app looks for games to add, none for the 3DS folder beside
+    /// Pocket Native's.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub rom_folder: Option<PathBuf>,
+    /// a game's shaders built as the app adds or updates it.
+    pub precache: bool,
+    /// a game's file left where it was once added.
+    pub keep_rom: bool,
 }
 
 impl Default for Settings {
@@ -468,6 +476,9 @@ impl Default for Settings {
             renderer: None,
             gpu_driver: None,
             system_gl: false,
+            rom_folder: None,
+            precache: true,
+            keep_rom: true,
         }
     }
 }
@@ -583,6 +594,23 @@ static DEFAULTS: std::sync::OnceLock<Defaults> = std::sync::OnceLock::new();
 /// this device's, once GL named the GPU, OpenGL ES's until then.
 pub fn defaults() -> Defaults {
     DEFAULTS.get().copied().unwrap_or_default()
+}
+
+static GPU: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+
+/// GL's name for the GPU.
+pub fn gpu() -> &'static str {
+    GPU.get().map_or("", String::as_str)
+}
+
+pub fn set_gpu(name: &str) {
+    let _ = GPU.set(name.to_owned());
+}
+
+/// what shaders built now are for: another version, GPU or driver builds
+/// its own.
+pub fn built_for(settings: &Settings) -> String {
+    format!("{VERSION} {} {} {:?}", gpu(), if settings.system_gl { "system" } else { "carried" }, settings.vulkan(defaults()))
 }
 
 /// the device's, from the GPU GL names.
@@ -1138,10 +1166,10 @@ pub fn told(path: &Path) -> (bool, bool) {
 }
 
 /// the player's own, no log's business.
-const PERSONAL: [&str; 8] = ["name", "wireless_peers", "favorites", "blocked", "wireless_mac", "room_address", "room_password", "default_screens"];
+const PERSONAL: [&str; 9] = ["rom_folder", "name", "wireless_peers", "favorites", "blocked", "wireless_mac", "room_address", "room_password", "default_screens"];
 
 /// what is set another way than usual, for the log.
-fn unusual<T: Serialize>(now: &T, usual: &T) -> Vec<String> {
+pub fn unusual<T: Serialize>(now: &T, usual: &T) -> Vec<String> {
     let table = |value: &T| toml::Table::try_from(value).unwrap_or_default();
     let usual = table(usual);
     let changed = table(now).into_iter().filter(|(key, value)| usual.get(key) != Some(value) && !PERSONAL.contains(&key.as_str()));
@@ -1166,6 +1194,24 @@ pub fn save<T: Serialize>(path: &Path, value: &T) {
     if let Err(error) = written {
         log::warn!("could not save {}, {error}", path.display());
     }
+}
+
+const BUILT: &str = "shaders-built.txt";
+
+/// the game's shaders are all built, as a start or the app left them.
+pub fn note_built(data: &Path, settings: &Settings) {
+    let now = built_for(settings);
+    if std::fs::read_to_string(data.join(BUILT)).is_ok_and(|before| before == now) {
+        return;
+    }
+    if let Err(error) = write_safely(&data.join(BUILT), now.as_bytes()) {
+        log::warn!("could not note the shaders built, {error}");
+    }
+}
+
+/// whether they are, for what draws now.
+pub fn shaders_built(data: &Path, now: &str) -> bool {
+    std::fs::read_to_string(data.join(BUILT)).is_ok_and(|built| built == now)
 }
 
 /// writes a file whole or not at all: the new one goes to the card beside

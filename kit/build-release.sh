@@ -5,7 +5,7 @@
 # build games without a container, and those programs again as the assets
 # update.sh and update.ps1 fetch. LLVM_HANDHELD names llvm-18.1.8-linux.tar.zst,
 # which kit/build-llvm.sh linux makes, for games to be updated on a handheld,
-# without it Manage Games is left out
+# without it the app is left out
 set -euo pipefail
 out="$(realpath -m "${1:?usage: kit/build-release.sh <out dir>}")"
 platform="${2:-all}"
@@ -60,7 +60,7 @@ for driver in panvk panfrost; do
     cat "$work/bin/linux/aarch64/drivers/$driver/LICENSES.txt" >> "$work/bin/linux/aarch64/THIRD_PARTY_LICENSES.txt"
     rm "$work/bin/linux/aarch64/drivers/$driver/LICENSES.txt"
 done
-# what Manage Games updates games with
+# what the app adds and updates games with
 if [ -n "${LLVM_HANDHELD:-}" ]; then
     tools="$work/bin/linux/aarch64/tools"
     mkdir -p "$work/llvm" "$tools" && tar --zstd -xf "$LLVM_HANDHELD" -C "$work/llvm"
@@ -83,6 +83,7 @@ fi
 h="$work/handheld/engine"
 rm -rf "$work/handheld" && mkdir -p "$h"
 cp "$work/bin/linux/aarch64/pocket-native" "$work/bin/linux/aarch64/pocket-native.sha256" "$work/bin/linux/aarch64/THIRD_PARTY_LICENSES.txt" "$repo/LICENSE" "$repo/CREDITS.md" "$repo/assets/fonts/OFL.txt" "$h/"
+cp "$repo/assets/logo/pocket-native.png" "$h/icon.png"
 cp -r "$repo/titles" "$h/titles"
 cp -r "$work/bin/linux/aarch64/drivers" "$h/drivers"
 [ ! -d "$work/bin/linux/aarch64/tools" ] || cp -r "$work/bin/linux/aarch64/tools" "$h/tools"
@@ -92,12 +93,12 @@ for script in run migrate power 3ds; do cp "$repo/scripts/device/$script.sh" "$h
 chmod 755 "$h/pocket-native" "$h/run" "$h/migrate" "$h/power" "$h/3ds"
 # its launcher as the kit writes it, for a card that gets this alone
 if [ -d "$h/tools" ]; then
-    cat > "$work/handheld/Manage Games.sh" <<'END'
+    cat > "$work/handheld/Pocket Native.sh" <<'END'
 #!/bin/bash
 d="$(dirname "$0")"; [ -f "$d/engine/run" ] || d="$d/Pocket Native"
 exec bash "$d/engine/run" manage
 END
-    chmod 755 "$work/handheld/Manage Games.sh"
+    chmod 755 "$work/handheld/Pocket Native.sh"
 fi
 rm -f "$out/pocket-native-handheld-$version-aarch64.zip" && (cd "$work/handheld" && find * | LC_ALL=C sort | zip -q -X -@ "$out/pocket-native-handheld-$version-aarch64.zip")
 

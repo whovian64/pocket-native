@@ -2394,6 +2394,10 @@ impl Egl {
     }
 
     pub(super) fn new_with_panel() -> Result<(Egl, glow::Context, Option<Output>), String> {
+        if OFF_SCREEN.load(std::sync::atomic::Ordering::Relaxed) {
+            let (egl, gl) = Egl::new()?;
+            return Ok((egl, gl, None));
+        }
         let window = WINDOW.load(std::sync::atomic::Ordering::Acquire);
         if !window.is_null() {
             let (egl, gl, size) = Egl::new_window(window)?;
@@ -2425,6 +2429,13 @@ impl Egl {
         let (egl, gl) = Egl::new()?;
         Ok((egl, gl, None))
     }
+}
+
+static OFF_SCREEN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// no panel or window for this process, another one has it.
+pub fn stay_off_screen() {
+    OFF_SCREEN.store(true, std::sync::atomic::Ordering::Relaxed);
 }
 
 /// what KMS says when a desktop holds the panel.

@@ -419,6 +419,7 @@ pub fn finish(kit: &Kit, prepared: &Prepared, events: &(dyn Fn(Event) + Sync)) -
         for script in ["run", "migrate", "power", "3ds"] {
             copy(&kit.kit.join("scripts").join("device").join(format!("{script}.sh")), &engine.join(script))?;
         }
+        copy(&kit.kit.join("assets").join("logo").join("pocket-native.png"), &engine.join("icon.png"))?;
         for licence in ["LICENSE", "CREDITS.md", "assets/fonts/OFL.txt", "bin/aarch64/THIRD_PARTY_LICENSES.txt"] {
             let from = kit.kit.join(licence);
             copy(&from, &engine.join(from.file_name().unwrap_or_default()))?;
@@ -456,13 +457,14 @@ pub fn finish(kit: &Kit, prepared: &Prepared, events: &(dyn Fn(Event) + Sync)) -
     std::fs::create_dir_all(&shown).and_then(|()| std::fs::write(shown.join("name.txt"), "Download Play\n")).map_err(|e| at(&shown, e))?;
     let mut launchers = vec![("Download Play".to_owned(), DOWNLOAD_PLAY.to_owned())];
     if engine.join(TOOLS).is_dir() {
-        launchers.push(("Manage Games".to_owned(), MANAGE.to_owned()));
+        launchers.push(("Pocket Native".to_owned(), MANAGE.to_owned()));
     }
     if !folders::is_child(id) {
         launchers.insert(0, (named, id.clone()));
     }
     // the player may have them beside the folder
-    let moved = top.parent().filter(|above| kit.on_card && !top.join("Manage Games.sh").is_file() && above.join("Manage Games.sh").is_file());
+    let app = |top: &Path| ["Pocket Native.sh", "Manage Games.sh"].iter().any(|name| top.join(name).is_file());
+    let moved = top.parent().filter(|above| kit.on_card && !app(&top) && app(above));
     let top = moved.unwrap_or(top);
     for (named, target) in launchers {
         let script = folders::launcher(&target);
@@ -472,10 +474,11 @@ pub fn finish(kit: &Kit, prepared: &Prepared, events: &(dyn Fn(Event) + Sync)) -
             launcher = top.join(format!("{named} ({target}).sh"));
         }
         std::fs::write(&launcher, &script).map_err(|e| at(&launcher, e))?;
-        // the one an earlier build named by the title id
-        let by_id = top.join(format!("{id}.sh"));
-        if by_id != launcher && std::fs::read(&by_id).is_ok_and(|old| old == script.as_bytes()) {
-            let _ = std::fs::remove_file(&by_id);
+        // the one an earlier build named by the title id, and the app's in 0.7.2
+        for old in [format!("{id}.sh"), "Manage Games.sh".to_owned()].map(|name| top.join(name)) {
+            if old != launcher && std::fs::read(&old).is_ok_and(|old| old == script.as_bytes()) {
+                let _ = std::fs::remove_file(&old);
+            }
         }
         #[cfg(unix)]
         {

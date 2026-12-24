@@ -1,7 +1,7 @@
 #!/bin/bash
 # engine/run <title id> [rom]: plays a game Pocket Native was built with, or with
-# manage in place of one shows the games to update and remove, from the
-# launcher scripts/build.sh puts in the Pocket Native folder this engine
+# manage in place of one shows the app, which every game it starts comes back
+# to, from the launcher scripts/build.sh puts in the Pocket Native folder this engine
 # folder is in, or from engine/3ds with the ROM it was given. EmulationStation
 # waits, stopped, while the game runs, and the game starts again when its
 # menu's Reset asks for it. The folders are as recompiler/abi/src/folders.rs
@@ -13,38 +13,71 @@ bash "$dir/migrate" "$root"
 # a copy over USB leaves them not executable (ROCKNIX)
 chmod +x "$dir/pocket-native" "$dir/power" "$dir/3ds" "$dir/tools/3dsrecomp" "$dir/tools/llvm" 2>/dev/null
 
-# a game's build folder, a Download Play child's in Download Play's
-folder() {
+# what plays, with its build folder, a Download Play child's in Download Play's
+choose() {
+    game="$root/games/$1" rom="${2:-$root/roms/$1.3ds}" data="$root/saves/$1"
     case "$1" in
-        download-play) echo "$root/games/download-play" ;;
-        00040001*) echo "$root/games/download-play/$1" ;;
-        *) echo "$root/games/$1" ;;
+        manage) game="$dir" rom=--manage data="$root/config/manage" ;;
+        # its folder has no game of its own, its children are in it
+        download-play) rom="$game" ;;
+        00040001*) game="$root/games/download-play/$1" ;;
     esac
+    mkdir -p "$data" "$root/config"
+    # an update the power went out on as it put the new build in place
+    [ -f "$game/title.so" ] || [ ! -f "$game/title.so.old" ] || mv "$game/title.so.old" "$game/title.so"
+    export ZAKURO_DATA="$data" ZAKURO_RECOMPILED="$game/title.so" ZAKURO_SHADER_MANIFEST="$data/shaders.txt" ZAKURO_VERTEX_LIST="$game/vertex/vertex.txt"
+    # draws to leave out besides the game's options, as ZAKURO_DROP_DRAWS takes them
+    unset ZAKURO_DROP_DRAWS
+    [ ! -f "$data/drops.txt" ] || export ZAKURO_DROP_DRAWS="$(cat "$data/drops.txt")"
+    cd "$game"
 }
-game="$(folder "$1")"
-rom="${2:-$root/roms/$1.3ds}"
-# Download Play's folder has no game of its own, its children are in it
-[ "$1" != download-play ] || rom="$game"
-data="$root/saves/$1"
-[ "$1" != manage ] || { game="$dir" rom=--manage data="$root/config/manage"; }
-mkdir -p "$data" "$root/config"
-# an update the power went out on as it put the new build in place
-[ -f "$game/title.so" ] || [ ! -f "$game/title.so.old" ] || mv "$game/title.so.old" "$game/title.so"
+choose "$@"
 
 # launchers an earlier build named by the title id, beside the one named as the
 # game: the ports list would have it twice. Only one as we wrote it goes
-for top in "$root" "$(dirname "$root")"; do
+above="$(dirname "$root")"
+first="#!/bin/bash"$'\n'"d=\"\$(dirname \"\$0\")\"; [ -f \"\$d/engine/run\" ] || d=\"\$d/Pocket Native\""
+for top in "$root" "$above"; do
+    # the app's in 0.7.2
+    [ -f "$top/Pocket Native.sh" ] && [ "$(cat "$top/Manage Games.sh" 2>/dev/null)" = "$first"$'\n'"exec bash \"\$d/engine/run\" manage" ] && rm -f "$top/Manage Games.sh"
     for old in "$top"/000400??????????.sh; do
         id="$(basename "$old" .sh)"
         ours="\"\$d/engine/run\" $id"
-        first="#!/bin/bash"$'\n'"d=\"\$(dirname \"\$0\")\"; [ -f \"\$d/engine/run\" ] || d=\"\$d/Pocket Native\""
         # without bash up to 0.7.1
         [ -f "$old" ] && { [ "$(cat "$old")" = "$first"$'\n'"exec bash $ours" ] || [ "$(cat "$old")" = "$first"$'\n'"exec $ours" ]; } || continue
         grep -lxF -e "exec bash $ours" -e "exec $ours" "$top"/*.sh 2>/dev/null | grep -qvxF "$old" && rm -f "$old"
     done
 done
 
-export ZAKURO_FAST=1 ZAKURO_KMS=1 ZAKURO_ROOT="$root" ZAKURO_DATA="$data" ZAKURO_RECOMPILED="$game/title.so" ZAKURO_SHADER_MANIFEST="$data/shaders.txt" ZAKURO_VERTEX_LIST="$game/vertex/vertex.txt"
+# the app's picture in the frontend's list of games: BananaOS has them in the
+# folder's media, EmulationStation goes by its gamelist
+at="./Pocket Native.sh"
+[ -f "$above/$at" ] || at="./$(basename "$root")/Pocket Native.sh"
+if [ -f "$above/$at" ] && [ -f "$dir/icon.png" ]; then
+    list="$above/gamelist.xml"
+    if [ -d /usr/libexec/banana ]; then
+        [ -f "$above/media/box/Pocket Native.png" ] || { mkdir -p "$above/media/box" && cp "$dir/icon.png" "$above/media/box/Pocket Native.png"; }
+    elif grep -q "</gameList>" "$list" 2>/dev/null; then
+        awk -v path="<path>$at</path>" -v image="<image>./$(basename "$root")/engine/icon.png</image>" '
+            /<game[ >]/ { block = ""; held = 1 }
+            held { block = block $0 "\n" }
+            held && /<\/game>/ {
+                held = 0
+                if (index(block, path)) {
+                    seen = 1
+                    if (!index(block, "<image>")) sub(/<\/game>/, "\t" image "\n\t</game>", block)
+                }
+                printf "%s", block
+                next
+            }
+            held { next }
+            /<\/gameList>/ && !seen { printf "\t<game>\n\t\t%s\n\t\t<name>Pocket Native</name>\n\t\t%s\n\t</game>\n", path, image }
+            { print }' "$list" > "$list.part" && grep -q "</gameList>" "$list.part" && ! cmp -s "$list" "$list.part" && mv -f "$list.part" "$list"
+        rm -f "$list.part"
+    fi
+fi
+
+export ZAKURO_FAST=1 ZAKURO_KMS=1 ZAKURO_ROOT="$root"
 export POCKET_NATIVE_TITLES="$dir/titles" POCKET_NATIVE_POWER="$dir/power" POCKET_NATIVE_CONFIG="$root/config"
 # BananaOS: its launcher names the top panel and keeps Mesa's shaders on the
 # card, and runs this one in its place for Download Play and for launchers it
@@ -60,8 +93,6 @@ if [ -d /usr/libexec/banana ]; then
     [ -d /data/cache/pocket-native/mesa/mesa_shader_cache ] && rm -rf /data/cache/pocket-native/mesa/mesa_shader_cache &
     [ -d /data/cache/pocket-native/mesa/mesa_shader_cache_db/part49 ] && rm -rf /data/cache/pocket-native/mesa/mesa_shader_cache_db
 fi
-# draws to leave out besides the game's options, as ZAKURO_DROP_DRAWS takes them
-[ -f "$data/drops.txt" ] && export ZAKURO_DROP_DRAWS="$(cat "$data/drops.txt")"
 
 es=$(pgrep -f "^/usr/bin/emulationstation/emulationstation( |$)" || true)
 [ -n "$es" ] && kill -STOP $es
@@ -108,30 +139,30 @@ if ! cmp -s "$dir/pocket-native.sha256" "$root/config/engine.sha256"; then
     bad="$(damaged)"
     [ -z "$bad" ] && cp "$dir/pocket-native.sha256" "$root/config/engine.sha256" 2>/dev/null
 fi
-cd "$game"
 while true; do
     # the run before, a crash's log is asked for after the next start
     [ -s "$data/log.txt" ] && mv -f "$data/log.txt" "$data/log.prev.txt"
     printf %s "${bad:+$bad$'\n'}" > "$data/log.txt"
     "$dir/pocket-native" "$rom" >> "$data/log.txt" 2>&1
     status=$?
-    # Download Play started a child, which plays from its own folder
+    # the game picked in the app, or the child Download Play started
     if [ $status -eq 4 ] && [ -f "$game/next" ]; then
         next="$(cat "$game/next")"
         rm -f "$game/next"
-        game="$(folder "$next")" rom="$root/roms/$next.3ds" data="$root/saves/$next"
-        mkdir -p "$data"
-        export ZAKURO_DATA="$data" ZAKURO_RECOMPILED="$game/title.so" ZAKURO_SHADER_MANIFEST="$data/shaders.txt" ZAKURO_VERTEX_LIST="$game/vertex/vertex.txt"
-        cd "$game"
+        choose "$next"
         continue
     fi
-    [ $status -eq 3 ] || break
+    [ $status -ne 3 ] || continue
+    if [ $status -ne 0 ]; then
+        echo "exit status $status" >> "$data/log.txt"
+        [ $status -gt 128 ] && [ -z "$bad" ] && damaged >> "$data/log.txt"
+        { dmesg | grep -iE "pocket|segv|sigsegv|fault|Oops|killed" | tail -20; dmesg | tail -10; } >> "$data/log.txt"
+    fi
+    # and back to it
+    [ "$1" = manage ] && [ "$game" != "$dir" ] || break
+    "$dir/power" normal
+    choose manage
 done
-if [ $status -ne 0 ]; then
-    echo "exit status $status" >> "$data/log.txt"
-    [ $status -gt 128 ] && [ -z "$bad" ] && damaged >> "$data/log.txt"
-    { dmesg | grep -iE "pocket|segv|sigsegv|fault|Oops|killed" | tail -20; dmesg | tail -10; } >> "$data/log.txt"
-fi
 "$dir/power" normal
 for c in $offline; do echo 0 > "$c" 2>/dev/null; done
 if [ -n "$vt" ]; then

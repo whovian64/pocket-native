@@ -37,6 +37,8 @@ impl Mods {
             .map(|path| Mod { name: path.file_name().unwrap_or_default().to_string_lossy().into_owned(), on: !path.join("off").exists(), code: root(&path, program_id).and_then(|root| code_patch(&root)).is_some(), path })
             .collect();
         list.sort_by(|a, b| a.name.cmp(&b.name));
+        // from Pocket Native's folder on
+        let folder = folders.root().parent().and_then(|above| folder.strip_prefix(above).ok()).unwrap_or(folder);
         Mods { folder: folder.to_string_lossy().into_owned(), list, program_id }
     }
 

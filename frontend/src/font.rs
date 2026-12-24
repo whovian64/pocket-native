@@ -8,6 +8,7 @@ use zakuro_gpu::{Overlay, OverlayMesh, OverlayTexture, OverlayVertex};
 
 const FONT: &[u8] = include_bytes!("../../assets/fonts/menu.font");
 const LOGO: &[u8] = include_bytes!("../../assets/logo/mono.alpha");
+const COLOR_LOGO: &[u8] = include_bytes!("../../assets/logo/colour.rgba");
 /// the overlay's textures: one white texel for the boxes, the atlas, and a
 /// white disc for round buttons.
 const WHITE: u64 = 1;
@@ -15,6 +16,8 @@ const ATLAS: u64 = 2;
 const DISC: u64 = 3;
 const DISC_SIZE: u32 = 64;
 const LOGO_ID: u64 = 4;
+/// the color logo's among the pictures, past any row's.
+const COLOR_LOGO_ID: u64 = 1 << 16;
 
 #[derive(Clone, Copy)]
 struct Glyph {
@@ -184,7 +187,31 @@ impl<'a> Canvas<'a> {
         let id = LOGO_ID + 1 + id;
         let mut mesh = OverlayMesh { texture: id, clip: self.boxes.clip, vertices: Vec::new(), indices: Vec::new() };
         quad(&mut mesh, area, [0.0, 0.0, 1.0, 1.0], [255; 4]);
-        self.pictures.push((OverlayTexture { id, offset: None, size, pixels: pixels.to_vec(), linear: false }, mesh));
+        let linear = !(area[2] - area[0]).round().rem_euclid(size[0] as f32).eq(&0.0);
+        self.pictures.push((OverlayTexture { id, offset: None, size, pixels: pixels.to_vec(), linear }, mesh));
+    }
+
+    /// the logo in its own colors, its top left at x, y. how wide it is.
+    pub fn color_logo(&mut self, x: f32, y: f32, height: f32) -> f32 {
+        let side = |at: usize| u16::from_le_bytes([COLOR_LOGO[at], COLOR_LOGO[at + 1]]) as usize;
+        let (mut across, mut down) = (side(0), side(2));
+        let width = height * across as f32 / down as f32;
+        let mut pixels: Vec<u8> = COLOR_LOGO[4..].chunks_exact(4).flat_map(|p| rgba([p[0], p[1], p[2]], p[3])).collect();
+        // halved to near its size, a texture sampled further down flickers
+        while down as f32 >= height * 1.5 {
+            let (half, rows) = (across / 2, down / 2);
+            let texel = |x: usize, y: usize, c: usize| pixels[(y * across + x) * 4 + c] as u32;
+            pixels = (0..half * rows * 4)
+                .map(|at| {
+                    let (x, y, c) = (at / 4 % half * 2, at / 4 / half * 2, at % 4);
+                    ((texel(x, y, c) + texel(x + 1, y, c) + texel(x, y + 1, c) + texel(x + 1, y + 1, c)) / 4) as u8
+                })
+                .collect();
+            (across, down) = (half, rows);
+        }
+        // one of each size
+        self.picture(COLOR_LOGO_ID + across as u64, [across as u32, down as u32], &pixels, [x, y, x + width, y + height]);
+        width
     }
 
     pub fn finish(self) -> Overlay {

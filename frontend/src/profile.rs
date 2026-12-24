@@ -14,6 +14,20 @@ pub struct Profile {
     /// the advanced settings the game needs, until the player changes them.
     #[serde(default)]
     pub advanced: Option<crate::settings::Advanced>,
+    /// what the menu is over.
+    #[serde(skip)]
+    pub under: Under,
+}
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub enum Under {
+    /// a game that runs.
+    #[default]
+    Game,
+    /// the app: what every game starts from.
+    AllGames,
+    /// the app: one game's own.
+    OneGame,
 }
 
 /// an option the menu turns on and off.

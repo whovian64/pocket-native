@@ -7,7 +7,8 @@ use std::time::{Duration, Instant};
 
 use crate::font::{rgba, Canvas};
 use crate::input::{self, Shortcut, A, B, DOWN, FN, LEFT, MAPPED, RIGHT, UP, X};
-use crate::profile::Profile;
+use crate::profile::{Profile, Under};
+use crate::Typing;
 use zakuro_core::services::dlp::{Download, Session};
 use zakuro_core::wireless::{mac_string, parse_mac, Found, Mac};
 use crate::settings::{defaults, Advanced, Aspect, Buttons, Corner, Crashed, Cursor, Dpad, GameSettings, Invert, Key, Layout, Power, Renderer, RightStick, RoomMode, Rotation, Settings, Speed, Stick, Stretch, Widescreen, CRASHED_NOTE};
@@ -120,6 +121,8 @@ enum Field {
     Restart,
     Compatible,
     Defaults,
+    /// the display's settings, or a game's own, as they come.
+    Usual,
     Back,
     /// a page this one opens.
     Open(Page),
@@ -127,6 +130,9 @@ enum Field {
     Mod(usize),
     /// where mods go, while there are none.
     NoMods,
+    /// a mod's folder put in, and the app's way into Download Play.
+    ImportMod,
+    DownloadPlay,
     /// a 3DS input on the buttons page, and clearing them, of this game or
     /// of every game.
     Map(usize),
@@ -202,7 +208,7 @@ const TOGGLES: [(&str, fn(&mut Advanced) -> &mut bool, [&str; 2], &str); 40] = [
 
 /// the paused page, the pages it opens and the pages those open.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-enum Page {
+pub enum Page {
     #[default]
     Main,
     Settings,
@@ -226,6 +232,8 @@ enum Page {
     Player,
     DownloadPlay,
     NoRom,
+    /// a game's own settings, in the app.
+    OneGame,
 }
 
 impl Page {
@@ -273,6 +281,17 @@ impl Page {
             Page::Player => ("Player", "Multiplayer"),
             Page::DownloadPlay => ("Download Play", ""),
             Page::NoRom => ("ROM not found", ""),
+            Page::OneGame => ("Settings", ""),
+        }
+    }
+
+    /// the heading in the app, whose pages hold a little else.
+    pub fn title(self, under: Under) -> &'static str {
+        match self {
+            Page::Settings if under == Under::AllGames => "Display",
+            Page::Device if under == Under::AllGames => "Graphics",
+            Page::Buttons => "Button mapping",
+            _ => self.heading().0,
         }
     }
 }
@@ -280,7 +299,7 @@ impl Page {
 impl Field {
     /// picked with A rather than changed with left and right.
     fn action(self) -> bool {
-        matches!(self, Field::Resume | Field::SaveState | Field::LoadState | Field::Reset | Field::Quit | Field::Restart | Field::SaveReport | Field::Compatible | Field::Defaults | Field::Back | Field::EditControls | Field::EditLayout | Field::BuiltIn(_) | Field::Filter(_) | Field::AboveFilters | Field::NoFilters | Field::SetDefault | Field::Name | Field::Open(_) | Field::Unmap | Field::Import | Field::NoCheats | Field::Shortcut(_) | Field::Unbind | Field::Add | Field::Adding(_) | Field::NotCode(_) | Field::Save | Field::Edit | Field::ImportDriver | Field::WirelessStatus | Field::Peer(_) | Field::AddPeer | Field::Identity | Field::Found(_) | Field::NoPlayers | Field::Favorite(_) | Field::Blocked(_) | Field::Player | Field::Invite | Field::Favorited | Field::Kick | Field::Block | Field::Session(_) | Field::NoSessions | Field::NoRom | Field::Joining | Field::Leave | Field::RoomAddress | Field::RoomPassword | Field::RoomStatus)
+        matches!(self, Field::Resume | Field::SaveState | Field::LoadState | Field::Reset | Field::Quit | Field::Restart | Field::SaveReport | Field::Compatible | Field::Defaults | Field::Usual | Field::ImportMod | Field::DownloadPlay | Field::Back | Field::EditControls | Field::EditLayout | Field::BuiltIn(_) | Field::Filter(_) | Field::AboveFilters | Field::NoFilters | Field::SetDefault | Field::Name | Field::Open(_) | Field::Unmap | Field::Import | Field::NoCheats | Field::Shortcut(_) | Field::Unbind | Field::Add | Field::Adding(_) | Field::NotCode(_) | Field::Save | Field::Edit | Field::ImportDriver | Field::WirelessStatus | Field::Peer(_) | Field::AddPeer | Field::Identity | Field::Found(_) | Field::NoPlayers | Field::Favorite(_) | Field::Blocked(_) | Field::Player | Field::Invite | Field::Favorited | Field::Kick | Field::Block | Field::Session(_) | Field::NoSessions | Field::NoRom | Field::Joining | Field::Leave | Field::RoomAddress | Field::RoomPassword | Field::RoomStatus)
     }
 }
 
@@ -300,15 +319,11 @@ pub enum Action {
     /// the touch controls to move and size.
     EditControls,
     EditLayout,
-    /// the owner's name to type.
-    EditName,
-    /// a player's address to type.
-    AddPlayer,
-    /// a room's address or password to type.
-    RoomAddress,
-    RoomPassword,
-    /// cheats to type in.
-    TypeCheats,
+    /// a name, an address, a password or cheats to type.
+    Type(Typing),
+    /// a mod's folder to pick, Download Play to start.
+    ImportMod,
+    DownloadPlay,
     /// a player asked to play this game, or sent out of its network.
     Invite(Mac),
     /// a Download Play session to join, by its host.
@@ -345,6 +360,8 @@ const REGIONS: [&str; 7] = ["Japan", "USA", "Europe", "Australia", "China", "Kor
 pub struct Menu {
     pub open: bool,
     page: Page,
+    /// the page B leaves the menu from.
+    root: Page,
     cursor: usize,
     /// Reset or Quit waiting for A again.
     confirm: Option<usize>,
@@ -383,6 +400,8 @@ const BIND_COMBO: &str = "Hold the combo, then release. B to cancel.";
 const CODE_HELP: &str = if cfg!(target_os = "android") { "Patches game code. Rebuild the game to apply." } else { "Patches game code. Rebuild on the PC to apply." };
 
 const LIVE_CODE_HELP: &str = "Applies when the game restarts. Runs faster after a rebuild.";
+
+const RESTART: &str = "Requires restart";
 
 /// whether a field does anything on this handheld, as touch controls, a second
 /// display or a driver to pick.
@@ -473,12 +492,43 @@ fn pick_driver() {
 fn every(page: Page, profile: &Profile, settings: &Settings) -> Vec<(&'static str, Vec<Field>)> {
     let toggles = |range: std::ops::RangeInclusive<usize>| range.map(Field::Toggle).collect();
     let back = ("", vec![Field::Back]);
-    let restart = "Requires restart";
+    let restart = RESTART;
     match page {
         Page::Main => vec![
             ("", vec![Field::Resume, Field::Open(Page::Settings), Field::Open(Page::Device), Field::Open(Page::Controls), Field::Open(Page::Multiplayer), Field::Open(Page::Game), Field::Open(Page::Advanced)]),
             ("", vec![Field::StateSlot, Field::SaveState, Field::LoadState]),
             ("", vec![Field::Reset, Field::Quit]),
+        ],
+        Page::OneGame => vec![
+            ("Layout and filter", vec![Field::Layout, Field::SmallCorner, Field::SmallSize, Field::SmallSolid, Field::Open(Page::Filters), Field::OwnScreens]),
+            ("Speed", vec![Field::FrameCap, Field::Toggle(36), Field::Toggle(38), Field::Power, Field::Toggle(0), Field::Toggle(29), Field::Toggle(30), Field::FrameSkip]),
+            ("Options", (0..profile.options.len()).map(Field::Option).collect()),
+            ("", vec![Field::Open(Page::Advanced), Field::Usual]),
+        ],
+        Page::Settings if profile.under == Under::AllGames => vec![
+            ("Layout and filter", vec![Field::Layout, Field::SmallCorner, Field::SmallSize, Field::SmallSolid, Field::Open(Page::Filters)]),
+            ("Screens", vec![Field::Aspect, Field::Widescreen, Field::Resolution, Field::Smooth, Field::Stretch, Field::Interpolate, Field::Rotation]),
+            ("Overlay", vec![Field::ShowFps, Field::ShowClock, Field::ShowBuilding, Field::ShowSaving]),
+            ("", vec![Field::Usual]),
+        ],
+        Page::Device if profile.under == Under::AllGames => vec![
+            ("Drawing", vec![Field::Renderer, Field::GpuDriver, Field::GlDriver]),
+            ("Speed", vec![Field::FrameCap, Field::Power, Field::FastForward]),
+        ],
+        Page::Multiplayer if profile.under == Under::AllGames => {
+            let online = [Field::Room].into_iter().chain([Field::RoomAddress, Field::RoomPassword].into_iter().filter(|_| settings.room != RoomMode::Off));
+            let peers = (0..settings.wireless_peers.len()).map(Field::Peer);
+            let mut sections = vec![("", vec![Field::DownloadPlay, Field::Name]), ("Local", vec![Field::Wireless]), ("Online", online.collect())];
+            if !settings.blocked.is_empty() {
+                sections.push(("Blocked", (0..settings.blocked.len()).map(Field::Blocked).collect()));
+            }
+            sections.push(("Connection", [Field::Port].into_iter().chain(peers).chain([Field::AddPeer, Field::Identity]).collect()));
+            sections
+        }
+        Page::Controls if profile.under == Under::AllGames => vec![
+            ("", vec![Field::Open(Page::Buttons), Field::Open(Page::Sticks), Field::Open(Page::Shortcuts), Field::Buttons]),
+            ("Touch cursor", vec![Field::TouchSpeed, Field::Cursor]),
+            ("Tilt", vec![Field::ReverseTiltX, Field::ReverseTiltY]),
         ],
         Page::Settings => vec![
             ("Layout and filter", vec![Field::Layout, Field::SmallCorner, Field::SmallSize, Field::SmallSolid, Field::EditLayout, Field::Open(Page::Filters), Field::OwnScreens, Field::SetDefault]),
@@ -585,8 +635,8 @@ fn every(page: Page, profile: &Profile, settings: &Settings) -> Vec<(&'static st
             vec![built_in, own, ("", vec![Field::Back])]
         }
         Page::Mods => match crate::mods::lock().list.len() {
-            0 => vec![("No mods yet", vec![Field::NoMods]), ("", vec![Field::Back])],
-            count => vec![("Mods", (0..count).map(Field::Mod).collect()), ("", vec![Field::Back])],
+            0 => vec![("No mods yet", vec![Field::NoMods]), ("", vec![Field::ImportMod, Field::Back])],
+            count => vec![("Mods", (0..count).map(Field::Mod).collect()), ("", vec![Field::ImportMod, Field::Back])],
         },
         Page::Adding => {
             let cheats = crate::cheats::lock();
@@ -604,11 +654,20 @@ fn every(page: Page, profile: &Profile, settings: &Settings) -> Vec<(&'static st
 /// the same with the fields that do something on this handheld, a section
 /// left with none gone.
 fn sections(page: Page, profile: &Profile, settings: &Settings) -> Vec<(&'static str, Vec<Field>)> {
+    let app = profile.under != Under::Game;
+    // with no game there is none to place screens in, to start again or to go back to
+    let fits = |field: Field| match field {
+        Field::Back | Field::EditLayout | Field::EditControls | Field::Restart => !app,
+        Field::Layer => profile.under != Under::AllGames,
+        Field::ImportMod => app,
+        _ => true,
+    };
     every(page, profile, settings)
         .into_iter()
         .filter_map(|(section, fields)| {
-            let useful: Vec<Field> = fields.iter().copied().filter(|&field| useful(field, settings)).collect();
-            (!useful.is_empty() || fields.is_empty()).then_some((section, useful))
+            let useful: Vec<Field> = fields.iter().copied().filter(|&field| useful(field, settings) && fits(field)).collect();
+            let section = if app && section == RESTART { "" } else { section };
+            (!useful.is_empty() || fields.is_empty() && !app).then_some((section, useful))
         })
         .collect()
 }
@@ -862,7 +921,9 @@ fn label(field: Field, settings: &Settings, game: &GameSettings, profile: &Profi
             let now = Advanced::of(game, profile);
             ("Most compatible", if now.clone().compatible() == now { "On".into() } else { String::new() })
         }
-        Field::Defaults => ("Reset to defaults", String::new()),
+        Field::Defaults | Field::Usual => ("Reset to defaults", String::new()),
+        Field::ImportMod => ("Import mod", "→".into()),
+        Field::DownloadPlay => ("Download Play", "→".into()),
         Field::Back => ("Back", String::new()),
         Field::Open(page) => {
             let name = match page {
@@ -1061,6 +1122,18 @@ fn change(field: Field, by: isize, settings: &mut Settings, game: &mut GameSetti
         Field::GlDriver => settings.system_gl = !settings.system_gl,
         Field::Compatible => game.advanced = Some(Advanced::compatible(Advanced::of(game, profile))),
         Field::Defaults => game.advanced = None,
+        Field::Usual if profile.under == Under::AllGames => {
+            let usual = Settings::default();
+            (settings.default_screens, settings.screens) = (None, usual.default_screens());
+            (settings.aspect, settings.widescreen, settings.resolution, settings.smooth) = (usual.aspect, usual.widescreen, usual.resolution, usual.smooth);
+            (settings.stretched, settings.interpolation, settings.rotation) = (usual.stretched, usual.interpolation, usual.rotation);
+            (settings.show_fps, settings.show_clock, settings.show_building, settings.show_saving) = (usual.show_fps, usual.show_clock, usual.show_building, usual.show_saving);
+        }
+        Field::Usual => {
+            let (buttons, cheats) = (std::mem::take(&mut game.buttons), std::mem::take(&mut game.cheats));
+            *game = GameSettings { language: game.language, region: game.region, buttons, cheats, flat: game.flat, ..GameSettings::default() };
+            settings.screens = settings.default_screens();
+        }
         Field::Map(index) => map_step(&mut game.buttons, MAPPED[index].0, by),
         Field::Unmap => game.buttons.clear(),
         Field::Unbind => settings.shortcuts.clear(),
@@ -1071,6 +1144,7 @@ fn change(field: Field, by: isize, settings: &mut Settings, game: &mut GameSetti
         }
         Field::NoCheats | Field::NoMods | Field::Add | Field::Adding(_) | Field::NotCode(_) | Field::Save | Field::Edit | Field::ImportDriver | Field::WirelessStatus | Field::Peer(_) | Field::AddPeer | Field::RoomAddress | Field::RoomPassword | Field::RoomStatus => {}
         Field::Found(_) | Field::NoPlayers | Field::Favorite(_) | Field::Blocked(_) | Field::Player | Field::Invite | Field::Kick | Field::Session(_) | Field::NoSessions | Field::NoRom | Field::Joining | Field::Leave | Field::Accept => {}
+        Field::ImportMod | Field::DownloadPlay => {}
         Field::Resume | Field::StateSlot | Field::SaveState | Field::LoadState | Field::Reset | Field::Quit | Field::Restart | Field::SaveReport | Field::Back | Field::EditControls | Field::EditLayout | Field::AboveFilters | Field::NoFilters | Field::Name | Field::Open(_) | Field::Layer | Field::Shortcut(_) => {}
     }
     settings.keep_screens(game);
@@ -1091,8 +1165,10 @@ fn help(field: Field, profile: &Profile) -> &str {
         Field::ShowBuilding => "Shows a notice while shaders build.",
         Field::ShowSaving => "Shows a notice while the game saves, so you don't power off.",
         Field::Rotation => "Rotates the picture for sideways screens. Needs a restart.",
+        Field::FrameCap if profile.under == Under::AllGames => "Max fps. Lower saves battery and runs cooler.",
         Field::FrameCap => "Max fps for this game. Lower saves battery and runs cooler.",
         Field::FastForward => "Game speed while fast forwarding.",
+        Field::Power if profile.under == Under::AllGames => "CPU and GPU speed. Saver lasts longest, Performance is fastest.",
         Field::Power => "CPU and GPU speed for this game. Saver lasts longest, Performance is fastest.",
         Field::Option(index) => &profile.options[index].help,
         Field::TouchSpeed => "How fast the stick moves the touch cursor.",
@@ -1186,7 +1262,7 @@ fn help(field: Field, profile: &Profile) -> &str {
             Page::Sticks => "Stick assignment, invert and dead zone.",
             Page::Shortcuts => "Shortcuts for the menu, quitting, screens, sticks and fast forward.",
             Page::Cheats => "Turn cheats on or off, or import more.",
-            Page::Adding | Page::Player | Page::DownloadPlay | Page::NoRom => "",
+            Page::Adding | Page::Player | Page::DownloadPlay | Page::NoRom | Page::OneGame => "",
             Page::Mods => "Turn mods on or off.",
             Page::Filters => "A look for the screens, or one of your own.",
         },
@@ -1202,6 +1278,10 @@ fn help(field: Field, profile: &Profile) -> &str {
         Field::NoCheats => "Put Citra or Azahar cheat files here, named by title ID, then import.",
         Field::Mod(index) if crate::mods::lock().list.get(index).is_some_and(|found| found.code) => if crate::cheats::lock().live { LIVE_CODE_HELP } else { CODE_HELP },
         Field::Mod(_) => "Applies when the game restarts.",
+        Field::Usual if profile.under == Under::AllGames => "Resets everything on this page.",
+        Field::Usual => "Resets this game's settings. Button mapping and cheats stay.",
+        Field::ImportMod => "Pick a mod's folder, with a romfs folder, code.ips or code.bps in it.",
+        Field::DownloadPlay => "Plays a game someone nearby shares.",
         Field::NoMods => "Put each mod in its own folder here, with its romfs folder inside.",
         Field::Add => "Type or paste Gateway codes.",
         Field::Adding(index) if !crate::cheats::lock().goes_in(index) => "Name already used, skipped.",
@@ -1292,6 +1372,13 @@ pub fn shortened(canvas: &Canvas, face: usize, text: &str, width: f32) -> String
         text.pop();
     }
     format!("{}...", text.trim_end())
+}
+
+/// the same cut at its front, a folder's end being what tells it.
+pub fn shortened_front(canvas: &Canvas, face: usize, text: &str, width: f32) -> String {
+    let mut from = text.char_indices().map(|(at, _)| at).chain([text.len()]);
+    let cut = from.find(|&at| canvas.measure(face, &text[at..]) + if at > 0 { canvas.measure(face, "...") } else { 0.0 } <= width).unwrap_or(text.len());
+    format!("{}{}", if cut > 0 { "..." } else { "" }, &text[cut..])
 }
 
 /// text broken into lines no wider than width.
@@ -1446,7 +1533,11 @@ impl Menu {
         (self.open, self.page, self.confirm, self.binding, self.said) = (true, Page::Main, None, None, None);
     }
 
-    /// whether a row waits for a key to bind, which the shortcuts leave be.
+    /// opens on a page of the app's, the keys held those it was picked with.
+    pub fn show_page(&mut self, page: Page, under: Under, held: &HashSet<u16>) {
+        *self = Menu { open: true, page, root: page, all_games: under == Under::AllGames, last: held.clone(), ..Menu::default() };
+    }
+
     /// the save state slot picked, from 0.
     pub fn slot(&self) -> usize {
         self.slot
@@ -1457,6 +1548,7 @@ impl Menu {
         self.slots = slots;
     }
 
+    /// whether a row waits for a key to bind, which the shortcuts leave be.
     pub fn binding(&self) -> bool {
         self.open && self.binding.is_some()
     }
@@ -1464,7 +1556,8 @@ impl Menu {
     /// back up a page, onto the entry that opened this one.
     fn back(&mut self, profile: &Profile, settings: &Settings) -> Action {
         let from = self.page;
-        (self.page, self.confirm) = (from.parent(), None);
+        let to = if self.root == Page::OneGame && matches!(from, Page::Filters | Page::Advanced) { self.root } else { from.parent() };
+        (self.page, self.confirm) = (to, None);
         self.cursor = fields(self.page, profile, settings).iter().position(|&field| field == Field::Open(from) || (from, field) == (Page::Adding, Field::Add)).unwrap_or(0);
         Action::Redraw
     }
@@ -1540,7 +1633,7 @@ impl Menu {
             if self.page == Page::Filters && crate::filters::lock().above().is_some() {
                 return self.above(profile, settings);
             }
-            if self.page != Page::Main {
+            if self.page != self.root {
                 return self.back(profile, settings);
             }
             self.open = false;
@@ -1580,18 +1673,20 @@ impl Menu {
                 self.open = false;
                 Action::EditLayout
             }
-            Field::Reset | Field::Quit | Field::Restart | Field::Peer(_) | Field::Identity if self.confirm != Some(self.cursor) && !self.page.alone() => {
+            Field::Reset | Field::Quit | Field::Restart | Field::Peer(_) | Field::Identity | Field::Usual if self.confirm != Some(self.cursor) && !self.page.alone() => {
                 self.confirm = Some(self.cursor);
                 Action::Redraw
             }
             Field::Reset | Field::Restart => Action::Reset,
             Field::SaveReport => Action::SaveReport,
+            Field::ImportMod => Action::ImportMod,
+            Field::DownloadPlay => Action::DownloadPlay,
             Field::SaveState => Action::SaveState,
             Field::LoadState => Action::LoadState,
-            Field::Name => Action::EditName,
-            Field::AddPeer => Action::AddPlayer,
-            Field::RoomAddress if settings.room == RoomMode::Join => Action::RoomAddress,
-            Field::RoomPassword => Action::RoomPassword,
+            Field::Name => Action::Type(Typing::Name),
+            Field::AddPeer => Action::Type(Typing::Player),
+            Field::RoomAddress if settings.room == RoomMode::Join => Action::Type(Typing::RoomAddress),
+            Field::RoomPassword => Action::Type(Typing::RoomPassword),
             Field::Found(index) | Field::Favorite(index) => {
                 let player = match field {
                     Field::Found(_) => WIRELESS.lock().unwrap_or_else(PoisonError::into_inner).found.get(index).map(|player| (player.mac, player.name.clone())),
@@ -1634,7 +1729,7 @@ impl Menu {
                 self.cursor = self.cursor.min(crate::menu::fields(self.page, profile, settings).len().saturating_sub(1));
                 Action::Changed
             }
-            Field::Peer(_) | Field::Identity => {
+            Field::Peer(_) | Field::Identity | Field::Usual => {
                 self.confirm = None;
                 self.change(field, 1, settings, game, profile);
                 Action::Changed
@@ -1657,7 +1752,7 @@ impl Menu {
                 self.binding = Some(Binding { field, since: Instant::now(), held: Vec::new(), most: Vec::new(), shown: WAIT.as_secs() });
                 Action::Redraw
             }
-            Field::Add | Field::Edit => Action::TypeCheats,
+            Field::Add | Field::Edit => Action::Type(Typing::Cheats),
             Field::ImportDriver => {
                 pick_driver();
                 Action::Redraw
@@ -1686,6 +1781,14 @@ impl Menu {
             field => change(field, by, settings, game, profile),
         }
         settings.keep_screens(game);
+        // no game's own but what every game starts from
+        if profile.under == Under::AllGames {
+            settings.frame_cap = game.frame_cap.take().unwrap_or(settings.frame_cap);
+            settings.power = game.power.take().unwrap_or(settings.power);
+            if game.screens.take().is_some() {
+                settings.default_screens = Some(settings.screens.clone());
+            }
+        }
     }
 
     /// the keys held while a row waits for its key: the first pressed binds
@@ -1801,6 +1904,9 @@ impl Menu {
     }
 
     pub fn draw(&self, canvas: &mut Canvas, settings: &Settings, game: &GameSettings, profile: &Profile, title: &str) {
+        if profile.under != Under::Game {
+            return self.draw_page(canvas, settings, game, profile, title);
+        }
         canvas.fill([0.0, 0.0, 640.0, 480.0], rgba([0, 0, 0], 150));
         let (x0, y0, x1, y1) = (120.0, 16.0, 520.0, 464.0);
         canvas.fill([x0, y0, x1, y1], rgba(PANEL, 255));
@@ -1821,45 +1927,84 @@ impl Menu {
             canvas.text(SMALL, &format!("{title}{state}"), x1 - 14.0, y0 + 9.0, rgba(DIM, 255), true);
         }
 
-        // the headings and fields from the top of the list, scrolled to keep
-        // the selected field in view
+        // two lines of help above the footer
+        let help_top = y1 - 66.0;
+        self.draw_rows(canvas, [x0, y0 + 41.0, x1, help_top - 4.0], [y1 - 21.0, ROW, ROW], settings, game, profile);
+        canvas.fill([x0 + 10.0, help_top, x1 - 10.0, help_top + 1.0], rgba([32, 48, 72], 255));
+        self.draw_help(canvas, [x0 + 14.0, help_top + 6.0, x1 - 14.0], settings, game, profile);
+        canvas.fill([x0 + 10.0, y1 - 27.0, x1 - 10.0, y1 - 26.0], rgba([32, 48, 72], 255));
+        let (keys, change) = match self.page {
+            Page::Buttons => ("A  bind    X  clear    B  back", "Left/right  change"),
+            Page::Shortcuts => ("A  bind    X  clear    B  back", ""),
+            _ => ("A  select    B  back", "Left/right  change"),
+        };
+        canvas.text(SMALL, keys, x0 + 14.0, y1 - 21.0, rgba(DIM, 255), false);
+        canvas.text(SMALL, change, x1 - 14.0, y1 - 21.0, rgba(DIM, 255), true);
+    }
+
+    /// a page of the app's, over all of the screen.
+    fn draw_page(&self, canvas: &mut Canvas, settings: &Settings, game: &GameSettings, profile: &Profile, title: &str) {
+        let (width, height) = (640.0, 480.0);
+        canvas.fill([0.0, 0.0, width, height], rgba(PANEL, 255));
+        let left = header(canvas, self.page.title(profile.under));
+        let whose = match self.page {
+            Page::Buttons if self.all_games => "All games",
+            _ if profile.under == Under::AllGames => "All games",
+            _ => title,
+        };
+        canvas.text(SMALL, &shortened(canvas, SMALL, whose, width - 20.0 - left), width - 20.0, 14.0, rgba(DIM, 255), true);
+        self.draw_rows(canvas, [0.0, 50.0, width, 404.0], [454.0, TALL, 26.0], settings, game, profile);
+        canvas.fill([0.0, 408.0, width, 409.0], rgba([32, 48, 72], 255));
+        self.draw_help(canvas, [20.0, 415.0, width - 20.0], settings, game, profile);
+        let keys = match self.page {
+            Page::Buttons => "A Bind   X Clear   Left/Right Change   B Back",
+            Page::Shortcuts => "A Bind   X Clear   B Back",
+            _ => "A Select   Left/Right Change   B Back",
+        };
+        canvas.text(SMALL, keys, width - 20.0, 454.0, rgba(DIM, 255), true);
+    }
+
+    /// the page's headings and fields in the area given, how far down the arrows
+    /// for more are and how tall a field's row and a heading's.
+    fn draw_rows(&self, canvas: &mut Canvas, [x0, top, x1, bottom]: [f32; 4], [more_at, tall, head]: [f32; 3], settings: &Settings, game: &GameSettings, profile: &Profile) {
+        // the text in its row, and the lit part of it
+        let (inset, lit) = if tall > ROW { (7.0, [0.0, tall - 2.0]) } else { (0.0, [2.0, 2.0 + tall]) };
+        // from the top of the list, scrolled to keep the selected field in view
         let mut rows = Vec::new();
         let (mut y, mut index, mut selected) = (0.0, 0, 0.0);
         for (section, fields) in sections(self.page, profile, settings) {
             y += 3.0;
             if !section.is_empty() {
                 rows.push((y, None, section));
-                y += ROW;
+                y += head;
             }
             if fields.is_empty() {
                 rows.push((y, None, "No options for this game"));
-                y += ROW;
+                y += head;
             }
             for field in fields {
                 if index == self.cursor {
                     selected = y;
                 }
                 rows.push((y, Some((index, field)), ""));
-                (y, index) = (y + ROW, index + 1);
+                (y, index) = (y + tall, index + 1);
             }
         }
-        // two lines of help above the footer
-        let help_top = y1 - 66.0;
-        let (top, height) = (y0 + 41.0, help_top - 4.0 - (y0 + 41.0));
-        let scroll = (selected + ROW - height).max(0.0);
+        let height = bottom - top;
+        let scroll = (selected + tall - height).max(0.0);
         let more = match (scroll > 0.0, y - scroll > height) {
             (true, true) => "↑ ↓",
             (true, false) => "↑",
             (false, true) => "↓",
             (false, false) => "",
         };
-        canvas.text(SMALL, more, (x0 + x1) / 2.0 + 6.0, y1 - 21.0, rgba(ACCENT, 255), false);
+        canvas.text(SMALL, more, if tall > ROW { x0 + 20.0 } else { (x0 + x1) / 2.0 + 6.0 }, more_at, rgba(ACCENT, 255), false);
         for (y, field, text) in rows {
             let y = y - scroll;
-            if y < 0.0 || y + ROW > height {
+            if y < 0.0 || y + if field.is_some() { tall } else { head } > height {
                 continue;
             }
-            let y = top + y;
+            let y = top + y + if field.is_some() { inset } else { 0.0 };
             let Some((index, field)) = field else {
                 let color = if text.starts_with("Nothing") { DIM } else { ACCENT };
                 canvas.text(SMALL, text, x0 + if color == DIM { 22.0 } else { 14.0 }, y, rgba(color, 255), false);
@@ -1867,7 +2012,7 @@ impl Menu {
             };
             let selected = index == self.cursor;
             if selected {
-                canvas.fill([x0 + 8.0, y + 2.0, x1 - 8.0, y + 2.0 + ROW], rgba(HIGHLIGHT, 255));
+                canvas.fill([x0 + 8.0, y - inset + lit[0], x1 - 8.0, y - inset + lit[1]], rgba(HIGHLIGHT, 255));
             }
             let (name, value, dim) = self.row(field, settings, game, profile);
             // a cheat's name, the file's, cut short to stay clear of its value
@@ -1881,6 +2026,7 @@ impl Menu {
                     Field::Block => "Block this player?",
                     Field::Blocked(_) => "Unblock this player?",
                     Field::Identity => "Make a new address?",
+                    Field::Usual => "Reset these settings?",
                     _ => "Reset? Unsaved progress is lost",
                 };
                 canvas.text(BIG, ask, x0 + 22.0, y, rgba(WARNING, 255), false);
@@ -1900,6 +2046,7 @@ impl Menu {
                 let color = match (selected, dim) {
                     (true, _) => TEXT,
                     (false, true) => DIM,
+                    _ if tall > ROW => TEXT,
                     (false, false) => ACCENT,
                 };
                 // a player's connection, three bars at the right
@@ -1918,7 +2065,10 @@ impl Menu {
                 canvas.text(BIG, &value, right, y, rgba(color, 255), true);
             }
         }
-        canvas.fill([x0 + 10.0, help_top, x1 - 10.0, help_top + 1.0], rgba([32, 48, 72], 255));
+    }
+
+    /// two lines on the field on.
+    fn draw_help(&self, canvas: &mut Canvas, [left, top, right]: [f32; 3], settings: &Settings, game: &GameSettings, profile: &Profile) {
         if let Some(&field) = fields(self.page, profile, settings).get(self.cursor) {
             let (text, color) = match (&self.binding, self.said) {
                 (Some(Binding { field: Field::Shortcut(_), .. }), _) => (BIND_COMBO.into(), WARNING),
@@ -1929,20 +2079,23 @@ impl Menu {
                     None => (help(field, profile).to_owned(), DIM),
                 },
             };
-            let lines = wrap(canvas, SMALL, &text, x1 - x0 - 28.0);
+            let lines = wrap(canvas, SMALL, &text, right - left);
             for (line, text) in lines.iter().take(2).enumerate() {
-                canvas.text(SMALL, text, x0 + 14.0, help_top + 6.0 + line as f32 * 16.0, rgba(color, 255), false);
+                canvas.text(SMALL, text, left, top + line as f32 * 16.0, rgba(color, 255), false);
             }
         }
-        canvas.fill([x0 + 10.0, y1 - 27.0, x1 - 10.0, y1 - 26.0], rgba([32, 48, 72], 255));
-        let (keys, change) = match self.page {
-            Page::Buttons => ("A  bind    X  clear    B  back", "Left/right  change"),
-            Page::Shortcuts => ("A  bind    X  clear    B  back", ""),
-            _ => ("A  select    B  back", "Left/right  change"),
-        };
-        canvas.text(SMALL, keys, x0 + 14.0, y1 - 21.0, rgba(DIM, 255), false);
-        canvas.text(SMALL, change, x1 - 14.0, y1 - 21.0, rgba(DIM, 255), true);
     }
+}
+
+/// a row in the app.
+pub const TALL: f32 = 36.0;
+
+/// the app's top line: the logo, then what the page is. where the line goes on.
+pub fn header(canvas: &mut Canvas, title: &str) -> f32 {
+    canvas.fill([0.0, 0.0, 640.0, 44.0], rgba(HEADER, 255));
+    canvas.color_logo(14.0, 5.0, 34.0);
+    canvas.text(BIG, title, 62.0, 10.0, rgba(TEXT, 255), false);
+    62.0 + canvas.measure(BIG, title) + 24.0
 }
 
 /// the screen a start shows while it builds the shaders the game's list
@@ -1955,20 +2108,30 @@ pub fn preparing(canvas: &mut Canvas, size: (u32, u32), done: usize, total: usiz
 
 /// how many of how many, and the time left once known.
 pub fn counted(done: usize, total: usize, remaining: Option<std::time::Duration>) -> String {
-    match remaining.map(|time| time.as_secs()) {
-        Some(seconds @ 60..) => format!("{done} of {total}, about {} min left", seconds.div_ceil(60)),
-        Some(seconds) => format!("{done} of {total}, about {} s left", seconds.max(1)),
+    match remaining {
+        Some(time) => format!("{done} of {total}, {}", time_left(time)),
         None => format!("{done} of {total}"),
+    }
+}
+
+pub fn time_left(time: std::time::Duration) -> String {
+    match time.as_secs() {
+        seconds @ 60.. => format!("about {} min left", seconds.div_ceil(60)),
+        seconds => format!("about {} s left", seconds.max(1)),
     }
 }
 
 /// a screen with a bar as far as part of 1, and lines under it, the last a
 /// button's.
 pub fn progress(canvas: &mut Canvas, (width, height): (u32, u32), title: &str, part: f32, lines: [&str; 3]) {
+    let [logo_width, logo_height] = Canvas::logo_size();
+    canvas.logo(((width as f32 - logo_width) / 2.0).round(), height as f32 / 2.0 - 52.0 - logo_height, rgba(TEXT, 255));
+    bar(canvas, (width, height), title, part, lines);
+}
+
+pub fn bar(canvas: &mut Canvas, (width, height): (u32, u32), title: &str, part: f32, lines: [&str; 3]) {
     let (width, height) = (width as f32, height as f32);
     let centred = |canvas: &mut Canvas, size: usize, text: &str, y: f32, color: [u8; 3]| canvas.text(size, text, (width - canvas.measure(size, text)) / 2.0, y, rgba(color, 255), false);
-    let [logo_width, logo_height] = Canvas::logo_size();
-    canvas.logo(((width - logo_width) / 2.0).round(), height / 2.0 - 52.0 - logo_height, rgba(TEXT, 255));
     centred(canvas, BIG, title, height / 2.0 - 40.0, TEXT);
     let (left, right, top) = (width * 0.2, width * 0.8, height / 2.0);
     canvas.fill([left, top, right, top + 10.0], rgba([32, 48, 72], 255));
@@ -2117,14 +2280,14 @@ fn clock() -> String {
 }
 
 #[cfg(test)]
-mod tests {
+pub mod tests {
     use super::*;
     use crate::font::Font;
 
     const PAGES: [Page; 19] = [Page::Main, Page::Settings, Page::Device, Page::Controls, Page::Multiplayer, Page::Game, Page::Advanced, Page::Hacks, Page::Graphics, Page::Cpu, Page::Loading, Page::System, Page::Buttons, Page::Sticks, Page::Shortcuts, Page::Cheats, Page::Adding, Page::Mods, Page::Filters];
 
     /// the tests that set the game's cheats, one at a time.
-    static CHEATS: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    pub static CHEATS: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
     /// the tests that set the drivers listed or the picker's, or read its
     /// news through the menu's input, one at a time.
@@ -2149,7 +2312,56 @@ mod tests {
 
     /// every field each page can have, on any handheld.
     fn everywhere(profile: &Profile) -> Vec<Field> {
-        PAGES.into_iter().flat_map(|page| every(page, profile, &Settings::default()).into_iter().flat_map(|(_, fields)| fields)).collect()
+        PAGES.into_iter().chain([Page::OneGame].into_iter().filter(|_| profile.under != Under::Game)).flat_map(|page| every(page, profile, &Settings::default()).into_iter().flat_map(|(_, fields)| fields)).collect()
+    }
+
+    /// the app's pages have no row for a game that runs, change what every
+    /// game starts from and nothing else, and B leaves from the one opened.
+    #[test]
+    fn the_apps_pages_are_of_every_game() {
+        let _one = CHEATS.lock().unwrap_or_else(PoisonError::into_inner);
+        let profile = Profile { under: Under::AllGames, ..Profile::default() };
+        let (mut left, mut seen) = (vec![Page::Settings, Page::Device, Page::Controls, Page::Multiplayer], Vec::new());
+        while let Some(page) = left.pop() {
+            seen.push(page);
+            for field in fields(page, &profile, &Settings::default()) {
+                assert!(!matches!(field, Field::Back | Field::Restart | Field::EditLayout | Field::EditControls | Field::Layer | Field::Resume | Field::Quit | Field::SaveState), "{page:?} {field:?}");
+                if let Field::Open(to) = field {
+                    left.push(to);
+                    continue;
+                }
+                let (mut settings, mut game) = (Settings::default(), GameSettings::default());
+                let mut menu = Menu::default();
+                menu.show_page(page, Under::AllGames, &HashSet::new());
+                menu.change(field, 1, &mut settings, &mut game, &profile);
+                assert_eq!(game, GameSettings::default(), "{page:?} {field:?}");
+                if !field.action() {
+                    assert_ne!(settings, Settings::default(), "{page:?} {field:?} does nothing");
+                }
+            }
+        }
+        assert_eq!(seen.len(), 8, "{seen:?}");
+
+        let (mut settings, mut game, profile) = (Settings::default(), GameSettings::default(), Profile { under: Under::OneGame, ..Profile::default() });
+        let mut menu = Menu::default();
+        menu.show_page(Page::OneGame, Under::OneGame, &HashSet::new());
+        for page in [Page::Filters, Page::Advanced] {
+            menu.cursor = fields(Page::OneGame, &profile, &settings).iter().position(|&field| field == Field::Open(page)).unwrap();
+            press(&mut menu, A, &mut settings, &mut game, &profile);
+            assert_eq!(menu.page, page);
+            press(&mut menu, B, &mut settings, &mut game, &profile);
+            assert_eq!((menu.page, fields(menu.page, &profile, &settings)[menu.cursor]), (Page::OneGame, Field::Open(page)));
+        }
+        // reset asks first and leaves the buttons
+        change(Field::FrameCap, 1, &mut settings, &mut game, &profile);
+        change(Field::Map(0), 1, &mut settings, &mut game, &profile);
+        menu.cursor = fields(Page::OneGame, &profile, &settings).iter().position(|&field| field == Field::Usual).unwrap();
+        press(&mut menu, A, &mut settings, &mut game, &profile);
+        assert!(game.frame_cap.is_some());
+        press(&mut menu, A, &mut settings, &mut game, &profile);
+        assert!(game.frame_cap.is_none() && game.buttons.len() == 1);
+        press(&mut menu, B, &mut settings, &mut game, &profile);
+        assert!(!menu.open);
     }
 
     /// a button pressed and let go.
@@ -2169,15 +2381,17 @@ mod tests {
     fn the_help_fits_its_two_lines() {
         let font = Font::load();
         let canvas = Canvas::new(&font, (640, 480));
-        let profile = Profile::default();
-        let long: Vec<String> = everywhere(&profile)
-            .into_iter()
-            .filter_map(|field| {
-                let lines = wrap(&canvas, SMALL, help(field, &profile), 400.0 - 28.0);
-                (lines.is_empty() || lines.len() > 2).then(|| format!("{field:?}: {lines:?}"))
-            })
-            .collect();
-        assert!(long.is_empty(), "{long:#?}");
+        for (under, wide) in [(Under::Game, 400.0 - 28.0), (Under::AllGames, 600.0), (Under::OneGame, 600.0)] {
+            let profile = Profile { under, ..Profile::default() };
+            let long: Vec<String> = everywhere(&profile)
+                .into_iter()
+                .filter_map(|field| {
+                    let lines = wrap(&canvas, SMALL, help(field, &profile), wide);
+                    (lines.is_empty() || lines.len() > 2).then(|| format!("{field:?}: {lines:?}"))
+                })
+                .collect();
+            assert!(long.is_empty(), "{under:?} {long:#?}");
+        }
     }
 
     /// every toggle is on a page, once: one added to TOGGLES needs a place
@@ -2761,7 +2975,7 @@ mod tests {
         let mut menu = Menu { page: Page::Cheats, ..Menu::default() };
         assert_eq!(fields(Page::Cheats, &profile, &settings), [Field::Cheat(0), Field::Import, Field::Add, Field::Back]);
         select(&mut menu, Field::Add, &profile);
-        assert!(matches!(press(&mut menu, A, &mut settings, &mut game, &profile), Action::TypeCheats));
+        assert!(matches!(press(&mut menu, A, &mut settings, &mut game, &profile), Action::Type(Typing::Cheats)));
         assert!(!crate::cheats::lock().type_in("[Max money]\n00000000 00000001\n[Moon jump]\n*citra_enabled\ndd000000 00000002\n10001000 0000ffff\nnot a code\n".into()));
         menu.adding(&profile, &settings);
         assert_eq!(fields(Page::Adding, &profile, &settings), [Field::Adding(0), Field::Adding(1), Field::NotCode(0), Field::Save, Field::Edit, Field::Back]);
@@ -2776,7 +2990,7 @@ mod tests {
         }
         menu.draw(&mut canvas, &settings, &game, &profile, "Game");
         select(&mut menu, Field::Edit, &profile);
-        assert!(matches!(press(&mut menu, A, &mut settings, &mut game, &profile), Action::TypeCheats));
+        assert!(matches!(press(&mut menu, A, &mut settings, &mut game, &profile), Action::Type(Typing::Cheats)));
         press(&mut menu, B, &mut settings, &mut game, &profile);
         assert_eq!((menu.page, fields(menu.page, &profile, &settings)[menu.cursor]), (Page::Cheats, Field::Add));
         menu.adding(&profile, &settings);
