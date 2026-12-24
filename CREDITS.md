@@ -32,8 +32,9 @@ pull requests:
 - **AeolusUX**: the RG52 Mini's stick and screen rotation, the RK3566
   right stick and profile names ([#31](https://github.com/whovian64/pocket-native/pull/31)),
   the battery on Knulli, the Pokémon profiles ([#9](https://github.com/whovian64/pocket-native/pull/9)),
-  README fixes ([#13](https://github.com/whovian64/pocket-native/pull/13))
-  and the Windows kit's icon ([#138](https://github.com/whovian64/pocket-native/pull/138))
+  README fixes ([#13](https://github.com/whovian64/pocket-native/pull/13)),
+  the Windows kit's icon ([#138](https://github.com/whovian64/pocket-native/pull/138))
+  and test builds for pull requests ([#139](https://github.com/whovian64/pocket-native/pull/139))
 - **iArti**: the RG DS under ROCKNIX, both panels, both touch screens and
   its pad ([#17](https://github.com/whovian64/pocket-native/pull/17)),
   every toggle shown in the advanced settings ([#16](https://github.com/whovian64/pocket-native/pull/16))
