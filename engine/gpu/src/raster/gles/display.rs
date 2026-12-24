@@ -313,15 +313,15 @@ pub(super) unsafe fn follow_window(egl: &Egl, wanted: *mut c_void) -> bool {
     true
 }
 
-/// the panel's refresh period, and how long before its refresh the last
-/// picture was handed over, in nanoseconds, 0 when not known.
+/// the panel's refresh period in nanoseconds, 0 when not known.
 pub(super) static PANEL_PERIOD: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// the panel's "panel orientation" property, how the kernel says it is
 /// mounted: 2 its left side up, 3 its right side up, as on handhelds whose
 /// panel is portrait under a mainline kernel, as ROCKNIX's are. -1 unknown.
 pub(super) static PANEL_ORIENTATION: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(-1);
-pub(super) static PANEL_SLACK: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// how many microseconds too early it was handed the last picture.
+static PANEL_OFF: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(0);
 
 /// the display's refresh rate, its highest where it can change, in
 /// thousandths of a hertz, 0 while not known.
@@ -351,12 +351,12 @@ pub fn asked_frame_rate() -> f64 {
     FRAME_RATE.load(std::sync::atomic::Ordering::Relaxed) as f64 / 1000.0
 }
 
-/// the panel's refresh period, and how long before its refresh the last
-/// picture was handed over, when one was since the last call.
-pub fn panel_timing() -> Option<(std::time::Duration, Option<std::time::Duration>)> {
+/// the panel's refresh period, and how many seconds too early the last picture
+/// was handed over, below 0 for too late, when one was since the last call.
+pub fn panel_timing() -> Option<(std::time::Duration, f64)> {
     let period = PANEL_PERIOD.load(std::sync::atomic::Ordering::Relaxed);
-    let slack = PANEL_SLACK.swap(0, std::sync::atomic::Ordering::Relaxed);
-    (period > 0).then(|| (std::time::Duration::from_nanos(period), (slack > 0).then(|| std::time::Duration::from_nanos(slack))))
+    let off = PANEL_OFF.swap(0, std::sync::atomic::Ordering::Relaxed);
+    (period > 0).then(|| (std::time::Duration::from_nanos(period), off as f64 / 1e6))
 }
 
 pub(super) fn monotonic_micros() -> u64 {
@@ -419,6 +419,10 @@ pub(super) struct Kms {
     /// counted since the last log.
     pub(super) asked: u64,
     pub(super) slack: (u64, u32),
+    /// when the picture was there, before the wait for the flip ahead of it.
+    came: u64,
+    /// how long before its refresh one is best there.
+    lead: f64,
 }
 
 macro_rules! call {
@@ -594,7 +598,7 @@ impl Kms {
         if surface.is_null() {
             return Err("no GBM surface".into());
         }
-        Ok(Kms { drm, gbm, fd, device, surface, crtc, connector, mode, second, shown: None, pending: None, set: false, held: [0; 4], held_since: std::time::Instant::now(), last_flip: 0, asked: 0, slack: (0, 0) })
+        Ok(Kms { drm, gbm, fd, device, surface, crtc, connector, mode, second, shown: None, pending: None, set: false, held: [0; 4], held_since: std::time::Instant::now(), last_flip: 0, asked: 0, slack: (0, 0), came: 0, lead: 0.0 })
     }
 
     /// the size of the picture, both panels' when there are two.
@@ -624,8 +628,16 @@ impl Kms {
                 let at = FLIPPED_AT.load(std::sync::atomic::Ordering::Relaxed);
                 let slack = FLIPPED_TIME.load(std::sync::atomic::Ordering::Relaxed).wrapping_sub(self.asked);
                 if slack < 100_000 {
-                    PANEL_SLACK.store(slack * 1000, std::sync::atomic::Ordering::Relaxed);
                     self.slack = (self.slack.0 + slack, self.slack.1 + 1);
+                    // halfway between two refreshes, where a little late or
+                    // early does not hold one up a refresh longer. sooner for
+                    // a while after the GPU wasn't done with one in time, it
+                    // draws while one waits for the flip ahead too
+                    let period = (PANEL_PERIOD.load(std::sync::atomic::Ordering::Relaxed) / 1000) as f64;
+                    let (early, missed) = (FLIPPED_TIME.load(std::sync::atomic::Ordering::Relaxed).wrapping_sub(self.came) as f64, slack as f64 > period);
+                    let early = if missed { early - period } else { early };
+                    self.lead = if missed { self.lead.max(early + 1000.0).min(period * 1.6) } else { self.lead.max(period / 2.0) * 4095.0 / 4096.0 + period / 8192.0 };
+                    PANEL_OFF.store((early - self.lead) as i64, std::sync::atomic::Ordering::Relaxed);
                 }
                 let refreshes = at.wrapping_sub(self.last_flip) as usize;
                 if self.last_flip != 0 && refreshes > 0 {
@@ -652,7 +664,9 @@ impl Kms {
     /// as many refreshes after the last as the game's frames between them, two
     /// at most.
     pub(super) fn flip(&mut self, frames: u32) -> Result<(), String> {
+        let came = monotonic_micros();
         self.settle()?;
+        self.came = came;
         let period = PANEL_PERIOD.load(std::sync::atomic::Ordering::Relaxed) / 1000;
         let mut paced = false;
         if frames > 1 && period > 0 && self.last_flip != 0 {
@@ -1282,6 +1296,7 @@ pub(super) unsafe fn draw_parts(
                         gl.viewport(area[0], height - area[1] - area[3], area[2], area[3]);
                         gl.uniform_1_i32(gl.get_uniform_location(fast, "upright").as_ref(), upright);
                         gl.uniform_4_i32(gl.get_uniform_location(fast, "screen").as_ref(), screen[0], screen[1], screen[2], screen[3]);
+                        gl.uniform_2_f32(gl.get_uniform_location(fast, "covers").as_ref(), screen[0] as f32 / area[2] as f32, screen[1] as f32 / area[3] as f32);
                         gl.bind_sampler(0, Some(linear));
                         gl.bind_texture(glow::TEXTURE_2D, Some(texture));
                         gl.draw_arrays(glow::TRIANGLES, 0, 3);
@@ -1296,7 +1311,6 @@ pub(super) unsafe fn draw_parts(
     Ok(())
 }
 
-                        gl.uniform_2_f32(gl.get_uniform_location(fast, "covers").as_ref(), screen[0] as f32 / area[2] as f32, screen[1] as f32 / area[3] as f32);
 /// a screen's picture with the present program over an area of what is bound,
 /// its bottom row first.
 unsafe fn present_one(gl: &glow::Context, program: glow::Program, texture: glow::Texture, area: [i32; 4], screen: [i32; 4], upright: i32, linear: Option<glow::Sampler>) {
@@ -1710,6 +1724,7 @@ pub(super) struct Panel {
     pub(super) output: Output,
     pub(super) program: Option<glow::Program>,
     pub(super) fast_program: Option<glow::Program>,
+    pub(super) shrink_program: Option<glow::Program>,
     pub(super) textures: [Option<(glow::Texture, u32, u32)>; 2],
     pub(super) empty: Option<glow::VertexArray>,
     /// linear filtering for the screen drawn smooth.
@@ -1724,7 +1739,6 @@ pub(super) struct Panel {
     pub(super) second: Option<(egl::types::EGLSurface, *mut c_void, (i32, i32))>,
     /// the filter over the screens by its name, none where it doesn't build,
     /// and the pictures it keeps.
-    pub(super) shrink_program: Option<glow::Program>,
     pub(super) filter: Option<(String, Option<filter::Filter>)>,
     pub(super) pictures: filter::Pictures,
 }
@@ -2433,6 +2447,16 @@ mod fast_present_tests {
 
     #[test]
     fn fast_present_matches_present_source_orientation() {
+        matches_present_source(FAST_PRESENT_FRAGMENT_SOURCE, (4, 6), [(0, [6, 4, 6, 0]), (1, [4, 6, 0, 0])], false);
+    }
+
+    #[test]
+    fn a_shrunk_screen_is_as_present_source_has_it() {
+        // a screen in a longer buffer too, whose other rows stay out of it
+        matches_present_source(SHRINK_FRAGMENT_SOURCE, (13, 23), [(0, [19, 13, 23, 2]), (1, [13, 15, 0, 0])], true);
+    }
+
+    fn matches_present_source(fragment: &str, (tw, th): (i32, i32), screens: [(i32, [i32; 4]); 2], every: bool) {
         let Ok((_egl, gl)) = Egl::new() else { return };
         // SAFETY: offscreen EGL context is current on this test thread
         unsafe {
@@ -2447,16 +2471,6 @@ mod fast_present_tests {
                 (glow::TEXTURE_WRAP_T, glow::CLAMP_TO_EDGE),
             ] {
                 gl.sampler_parameter_i32(linear, p, v as i32);
-        matches_present_source(FAST_PRESENT_FRAGMENT_SOURCE, (4, 6), [(0, [6, 4, 6, 0]), (1, [4, 6, 0, 0])], false);
-    }
-
-    #[test]
-    fn a_shrunk_screen_is_as_present_source_has_it() {
-        // a screen in a longer buffer too, whose other rows stay out of it
-        matches_present_source(SHRINK_FRAGMENT_SOURCE, (13, 23), [(0, [19, 13, 23, 2]), (1, [13, 15, 0, 0])], true);
-    }
-
-    fn matches_present_source(fragment: &str, (tw, th): (i32, i32), screens: [(i32, [i32; 4]); 2], every: bool) {
             }
             let mut src_px = vec![0u8; (tw * th * 4) as usize];
             for y in 0..th {
@@ -2498,6 +2512,7 @@ mod fast_present_tests {
                 gl.viewport(0, 0, ow, oh);
                 gl.uniform_1_i32(gl.get_uniform_location(prog_fast, "upright").as_ref(), upright);
                 gl.uniform_4_i32(gl.get_uniform_location(prog_fast, "screen").as_ref(), screen[0], screen[1], screen[2], screen[3]);
+                gl.uniform_2_f32(gl.get_uniform_location(prog_fast, "covers").as_ref(), screen[0] as f32 / ow as f32, screen[1] as f32 / oh as f32);
                 gl.bind_sampler(0, Some(linear));
                 gl.bind_texture(glow::TEXTURE_2D, Some(src));
                 gl.draw_arrays(glow::TRIANGLES, 0, 3);
@@ -2512,7 +2527,6 @@ mod fast_present_tests {
                     }
                 }
             }
-                gl.uniform_2_f32(gl.get_uniform_location(prog_fast, "covers").as_ref(), screen[0] as f32 / ow as f32, screen[1] as f32 / oh as f32);
         }
     }
 }
