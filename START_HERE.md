@@ -30,8 +30,8 @@ Before you start, check [which games work](docs/compatibility.md),
     than 8 GB a big game may not build, and on a slower phone a big game
     takes half an hour or more. The app tells you before it starts.
 - **Your own games**, dumped from your own console: a `.3ds`/`.cci` or
-  a `.cia`, also compressed as `.zcci`/`.zcia`. An encrypted one, and any
-  `.cia`, needs your console's `aes_keys.txt` too. Any region works.
+  a `.cia`, also compressed as `.zcci`/`.zcia`. An encrypted one needs
+  your console's `aes_keys.txt` too. Any region works.
 
 ## 1. Get the kit (PC)
 
@@ -58,7 +58,7 @@ Open the kit. Then:
 1. **Drop your games on the window**, or use **Add games…** or **Find
    games in a folder…**. Each game shows what the
    [compatibility list](docs/compatibility.md) says about it.
-2. **Console keys:** a `.cia` or an encrypted game needs your console's
+2. **Console keys:** an encrypted game needs your console's
    `aes_keys.txt`. **Choose…** it, or put it next to the game and the kit
    finds it.
 3. Tick what you want:
@@ -140,8 +140,7 @@ are its update and rebuild.
    installing apps from your browser or file manager.
 2. **Open Build** in the app. It checks the phone first, and says so
    if it's too weak to build or may struggle.
-3. **Add console keys** if your games need them (a `.cia`, or an
-   encrypted game).
+3. **Add console keys** if your games are encrypted.
 4. **Choose a folder** with your 3DS games. The folders inside it are
    searched too.
 5. Tick the games, and **Precache shaders** if you want it, then start.
@@ -247,6 +246,22 @@ The buttons you need right away:
   touches it. Only one stick? **Controls > Sticks > Left stick > Touch cursor**.
 
 The full list of controls is in the [README](README.md#controls).
+
+**Manage Games** in the same list updates and removes games right on the
+handheld, no PC needed. After you put a newer `engine` folder on the card,
+open it and pick **Update all**, or a single game:
+
+- Games built with 0.7.2 or newer only get the parts that changed. Mario
+  Kart 7 takes about two minutes on my R36S.
+- Older ones are built whole the first time, which can take a very long
+  time. Do those on the PC if you can.
+- Some games are too big for a handheld. It tells you, and those need the
+  PC.
+- **B** stops it, and it picks up from there the next time. Your game
+  still plays until its update is done.
+- Charge to 20% first, or plug it in.
+
+Removing a game keeps its saves unless you tell it not to.
 
 ### On Android
 

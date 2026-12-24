@@ -12,15 +12,14 @@ instead of emulated.
 [![Discord](https://img.shields.io/badge/Discord-join-5865F2?logo=discord&logoColor=white)](https://discord.gg/fZ7Q9hmWCd)
 [![Ko-fi](https://img.shields.io/badge/Ko--fi-support-FF5E5B?logo=ko-fi&logoColor=white)](https://ko-fi.com/whovian64)
 
-## New in 0.7.0
+## New in 0.7.2
 
-- **Multiplayer!** Local wireless games play between Pocket Native devices
-  on the same Wi-Fi, Download Play included!
-- **Save states**, three per game. They're experimental, so keep saving in
-  the game too.
-- **A real 60 fps** in Resident Evil: Revelations and Federation Force,
-  and 90 or 120 on screens that fast.
-- A new menu, layouts, filters, mods, cheats and amiibo.
+- **Less stutter.** More of a game's shaders are ready before you play,
+  and first starts on Vulkan are a lot quicker.
+- **Manage Games** updates and removes games right on a Linux handheld, no
+  PC needed.
+- **Fixes** for freezes, late sound, black screens and wrong graphics in a
+  lot of games.
 
 The full list is in the [release notes](https://github.com/whovian64/pocket-native/releases/latest).
 
@@ -154,6 +153,7 @@ when you need them:
 ```text
 Pocket Native/
   <game>.sh               starts a game, there's one for each
+  Manage Games.sh         updates and removes games
   engine/                 Pocket Native itself, an update replaces this folder
   games/<title id>/       what the kit built for a game
   roms/<title id>.3ds     the game's ROM
