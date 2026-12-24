@@ -837,10 +837,10 @@ mod translated {
 
     const OFFSET: u32 = 0xFA0;
 
-    fn with_module(words: &[u32]) -> Vec<(String, Program)> {
-        let mut both = programs(words, vec![(BASE, Source::Entry)]);
+    fn with_module(words: &[u32], far: bool) -> Vec<(String, Program)> {
+        let mut both = programs(words, vec![(BASE, Source::Entry)], far);
         let bytes = both[0].1.text.bytes.clone();
-        both.push(("test.cro".to_owned(), Program { text: Segment { base: OFFSET, bytes }, seeds: vec![(OFFSET, Source::Entry)], slots: None }));
+        both.push(("test.cro".to_owned(), Program { text: Segment { base: OFFSET, bytes }, seeds: vec![(OFFSET, Source::Entry)], slots: None, far: both[0].1.far }));
         both
     }
 
@@ -854,7 +854,7 @@ mod translated {
     #[test]
     fn a_module_s_piece_joined_in_a_frame_runs_where_the_module_is() {
         let _one = one();
-        let programs = with_module(&[0xE280_0001, 0xE081_1000, 0xE12F_FF1E]);
+        let programs = with_module(&[0xE280_0001, 0xE081_1000, 0xE12F_FF1E], false);
         let (path, pieces) = pieces_of("later", &programs, usize::MAX);
         assert_eq!(pieces, 2);
         let first = Library::open_most(&path, 1).unwrap();
@@ -877,7 +877,7 @@ mod translated {
         for (at, start) in [0xE3E0_1003, 0xE3E0_1CFF, 0xE3A0_1C01].into_iter().enumerate() {
             for (load, store) in [(0xE191_0F9F, 0xE181_2F93), (0xE1D1_0F9F, 0xE1C1_2F93), (0xE1F1_0F9F, 0xE1E1_2F93)] {
                 let report = runs_alike(&format!("ends-{at}-{load:x}"), &[start, 0xE3A0_3007, load, store, 0xE3E0_5801, 0xE5D5_4000, 0xE515_6003]);
-                assert_eq!(report.helped, report.tested, "{at} {load:x}");
+                assert_eq!(2 * report.helped, report.tested, "{at} {load:x}");
             }
         }
     }
@@ -903,7 +903,7 @@ mod translated {
         let mut all = Report::default();
         for seed in 0..count() / 2 {
             let _one = one();
-            let programs = with_module(&crate::codegen::a64::tests::program(seed));
+            let programs = with_module(&crate::codegen::a64::tests::program(seed), seed / 2 % 2 == 1);
             let library = library(&format!("module-{seed}"), &programs, if seed % 2 == 0 { usize::MAX } else { 1 });
             library.place(0, MODULE_BASE);
             let entries: Vec<u32> = library.starts(0).into_iter().chain(library.starts(1).into_iter().map(|at| MODULE_BASE + at)).collect();
@@ -918,9 +918,9 @@ mod translated {
         assert!(all.returned as u64 > all.tested as u64 / 4 && all.native > 100_000);
     }
 
-    fn programs(words: &[u32], seeds: Vec<(u32, Source)>) -> Vec<(String, Program)> {
+    fn programs(words: &[u32], seeds: Vec<(u32, Source)>, far: bool) -> Vec<(String, Program)> {
         let bytes = words.iter().flat_map(|word| word.to_le_bytes()).collect();
-        vec![("executable".to_owned(), Program { text: Segment { base: BASE, bytes }, seeds, slots: None })]
+        vec![("executable".to_owned(), Program { text: Segment { base: BASE, bytes }, seeds, slots: None, far })]
     }
 
     fn count() -> u64 {
@@ -928,8 +928,14 @@ mod translated {
     }
 
     fn alike(name: &str, seed: u64, words: &[u32], seeds: Vec<(u32, Source)>, size: usize) -> Report {
+        let mut both = alike_from(name, seed, words, seeds.clone(), size, false);
+        both.add(&alike_from(name, seed, words, seeds, size, true));
+        both
+    }
+
+    fn alike_from(name: &str, seed: u64, words: &[u32], seeds: Vec<(u32, Source)>, size: usize, far: bool) -> Report {
         let _one = one();
-        let programs = programs(words, seeds);
+        let programs = programs(words, seeds, far);
         let library = library(&format!("{name}-{seed}"), &programs, size);
         let text = &programs[0].1.text.bytes;
         let memory = Memory::in_view(regions((BASE, text), (0x0020_0000, &[]), (0x0030_0000, &[]), 0)).unwrap();
@@ -938,7 +944,7 @@ mod translated {
         for salt in 0..4 {
             report.add(&verify_from(seed * 8 + salt, name, &memory, &library, &entries));
         }
-        assert_eq!(report.mismatched, 0, "{name} {seed}: {words:08X?}");
+        assert_eq!(report.mismatched, 0, "{name} {seed}, far {far}: {words:08X?}");
         report
     }
 
@@ -967,7 +973,7 @@ mod translated {
         let _one = one();
         let tried = crate::codegen::a64::tests::tried();
         let (mut all, mut again) = (Report::default(), 0);
-        for (batch, tried) in tried.chunks(4000).enumerate() {
+        for ((batch, tried), far) in tried.chunks(4000).enumerate().flat_map(|batch| [(batch, false), (batch, true)]) {
             let (mut words, mut entries) = (Vec::new(), Vec::new());
             for (op, function) in tried {
                 let beside = if op >> 16 & 15 == 15 && matches!(op >> 25 & 7, 0 | 2 | 3 | 6) { 40 } else { 0 };
@@ -978,12 +984,12 @@ mod translated {
                 words.resize(words.len() + beside, 0);
             }
             let places = entries.clone();
-            let programs = programs(&words, entries.iter().map(|&entry| (entry, Source::Entry)).collect());
-            let library = library(&format!("sweep-{batch}"), &programs, usize::MAX);
+            let programs = programs(&words, entries.iter().map(|&entry| (entry, Source::Entry)).collect(), far);
+            let library = library(&format!("sweep-{batch}-{far}"), &programs, usize::MAX);
             let memory = Memory::in_view(regions((BASE, &programs[0].1.text.bytes), (0x0100_0000, &[]), (0x0110_0000, &[]), 0)).unwrap();
             for salt in 0..40 {
                 let report = verify_from(salt, "sweep", &memory, &library, &entries);
-                assert_eq!((report.mismatched, report.stuck, report.other, report.svc), (0, 0, 0, 0), "batch {batch}, salt {salt}");
+                assert_eq!((report.mismatched, report.stuck, report.other, report.svc), (0, 0, 0, 0), "batch {batch}, salt {salt}, far {far}");
                 all.add(&report);
                 entries = report.mixed;
                 again += entries.len();

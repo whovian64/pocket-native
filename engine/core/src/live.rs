@@ -286,7 +286,7 @@ impl System {
             self.newer = None;
         }
         if let Some(library) = library.filter(|_| pieces || self.newer.is_some()) {
-            let (library, patch) = (library.clone(), std::mem::take(&mut self.code.patch));
+            let (library, patch, low) = (library.clone(), std::mem::take(&mut self.code.patch), self.memory.low());
             let translator = self.config.translator.clone().filter(|_| self.newer.is_some());
             zakuro_common::behind::write(move || {
                 let path = library.with_extension("code");
@@ -296,7 +296,7 @@ impl System {
                     log::warn!("could not write {} for the translator, {error}", path.display());
                 }
                 if let Some((translator, rom)) = translator {
-                    crate::newer::translate(translator, rom, library);
+                    crate::newer::translate(translator, rom, library, low);
                 }
             });
         }
@@ -318,7 +318,7 @@ impl System {
         }
         if let Some(path) = self.config.recompiled.as_ref().filter(|_| self.config.translator.is_some() && !self.code.stays && self.code.again < AGAIN) {
             log::info!("the title's code changed while it runs: the interpreter runs it till it is translated again");
-            self.newer = crate::newer::Newer::watch(path, None);
+            self.newer = crate::newer::Newer::watch(path, None, self.memory.low());
             (self.code.started, self.code.changed, self.code.again) = (None, false, self.code.again + 1);
             return;
         }

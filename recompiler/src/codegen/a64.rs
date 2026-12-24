@@ -149,6 +149,7 @@ const EXCLUSIVE_ADDRESS: u32 = 88;
 const EXCLUSIVE_VALUE: u32 = 152;
 const TLS: u32 = 92;
 const HOST: u32 = 128;
+const VIEW: u32 = 144;
 /// the host's lookup and svc, in its table of functions.
 const LOOKUP: u32 = 56;
 const SVC: u32 = 64;
@@ -227,6 +228,8 @@ struct Writer<'a> {
     prefix: String,
     relative: bool,
     low: bool,
+    /// the game's memory is from x26 on, not at its own addresses.
+    far: bool,
     /// local labels made so far.
     made: std::cell::Cell<u32>,
     /// whether the block being written has VFP arithmetic a short vector
@@ -266,8 +269,18 @@ struct Writer<'a> {
 }
 
 impl<'a> Writer<'a> {
+    /// whether a guest address is the host's too.
+    fn at_home(&self) -> bool {
+        self.low && !self.far
+    }
+
+    /// the register with where the guest's memory starts.
+    fn view(&self) -> u32 {
+        if self.low { 26 } else { 20 }
+    }
+
     fn new(program: &'a Program, mode: Mode, entry: u32, labels: &'a BTreeSet<u32>, functions: Callees<'a>, fallback: Label, unit: u32, cold: Out) -> Self {
-        Writer { program, entry: mode.named(entry), labels, functions, text: program.text.base..program.text.end(), thumb: mode == Mode::Thumb, fallback, unit, prefix: prefix(unit), relative: unit > 0, low: matches!(functions, Callees::Pieces), made: Default::default(), vector: Default::default(), cache: Default::default(), used: Default::default(), written: Default::default(), doubles: Default::default(), seen: Default::default(), first_written: Default::default(), so_far: Default::default(), conditional: Default::default(), stale: Default::default(), steady: Default::default(), at: Default::default(), after: Default::default(), taken: Default::default(), unread: Default::default(), needs_c: Default::default(), cold: cold.into(), shared: Default::default() }
+        Writer { program, entry: mode.named(entry), labels, functions, text: program.text.base..program.text.end(), thumb: mode == Mode::Thumb, fallback, unit, prefix: prefix(unit), relative: unit > 0, low: matches!(functions, Callees::Pieces), far: program.far, made: Default::default(), vector: Default::default(), cache: Default::default(), used: Default::default(), written: Default::default(), doubles: Default::default(), seen: Default::default(), first_written: Default::default(), so_far: Default::default(), conditional: Default::default(), stale: Default::default(), steady: Default::default(), at: Default::default(), after: Default::default(), taken: Default::default(), unread: Default::default(), needs_c: Default::default(), cold: cold.into(), shared: Default::default() }
     }
 
     /// a stub shared past the end: 0 leaves, 1 hands over to the C as
@@ -398,15 +411,15 @@ fn moved(out: &mut Out, base: Reg, offset: i32) -> Reg {
 }
 
 fn reach<T: Operand + std::fmt::Display + Copy>(out: &mut Out, w: &Writer, operation: M, data: T, base: Reg, offset: i32, size: i32) {
-    if w.low && has_offset(offset, size, false) {
+    if w.at_home() && has_offset(offset, size, false) {
         emit!(out, "\t{operation} {data}, [x{}, #{offset}]", base.n);
         return;
     }
     let at = moved(out, base, offset);
-    if w.low {
+    if w.at_home() {
         emit!(out, "\t{operation} {data}, [x{}, #{}]", at.n, 0);
     } else {
-        emit!(out, "\t{operation} {data}, [x20, {at}, uxtw]");
+        emit!(out, "\t{operation} {data}, [x{}, {at}, uxtw]", w.view());
     }
 }
 
@@ -1632,13 +1645,13 @@ fn vfp_load_store(out: &mut Out, w: &Writer, a: u32, op: u32) -> Option<bool> {
     let mut i = 0;
     while i < count {
         let at = from + (i * if double { 8 } else { 4 }) as i32;
-        let (near, off) = if w.low { (base, at) } else { (moved(out, base, at), 0) };
+        let (near, off) = if w.at_home() { (base, at) } else { (moved(out, base, at), 0) };
         // as one unless the block keeps either single in a register
         let kept = |register: u32| if double { pair_singles(register).map(|single| w.cached(single, load)) } else { [None, None] };
         let pair = kept(first + i);
         if double && pair == [None, None] {
             let slot = 8 * ((first + i) & 15);
-            if w.low && i + 1 < count && (first + i) & 15 != 15 && has_offset(at, 8, true) && pair_singles(first + i + 1).iter().all(|&single| w.cached(single, load).is_none()) {
+            if w.at_home() && i + 1 < count && (first + i) & 15 != 15 && has_offset(at, 8, true) && pair_singles(first + i + 1).iter().all(|&single| w.cached(single, load).is_none()) {
                 if load {
                     emit!(out, "\tldp x16, x17, [x{}, #{at}]", base.n);
                     emit!(out, "\tstp x16, x17, [x24, #{slot}]");
@@ -1663,7 +1676,7 @@ fn vfp_load_store(out: &mut Out, w: &Writer, a: u32, op: u32) -> Option<bool> {
         for (j, (host, single)) in words.into_iter().enumerate() {
             let (near, off) = match j {
                 0 => (near, off),
-                _ if w.low => (near, off + 4),
+                _ if w.at_home() => (near, off + 4),
                 _ => {
                     emit!(out, "\tadd w22, {near}, #4");
                     (reg(22), 0)
@@ -2351,7 +2364,7 @@ fn single_transfer(out: &mut Out, w: &Writer, a: u32, op: u32) -> Option<bool> {
         reg(rn)
     };
     let into = if rd == 15 { reg(22) } else { reg(rd) };
-    if w.low && !register_offset {
+    if w.at_home() && !register_offset {
         let offset = if up { (op & 0xFFF) as i32 } else { -((op & 0xFFF) as i32) };
         let operation = [M::Str, M::Ldr, M::Strb, M::Ldrb][(byte as usize) << 1 | load as usize];
         let size = if byte { 1 } else { 4 };
@@ -2364,7 +2377,7 @@ fn single_transfer(out: &mut Out, w: &Writer, a: u32, op: u32) -> Option<bool> {
             return Some(!load || rd != 15 || loaded_pc(out, w, pop));
         }
     }
-    if w.low && register_offset && pre && up && !writeback && rn != 15 && (load || rd != 15) {
+    if w.at_home() && register_offset && pre && up && !writeback && rn != 15 && (load || rd != 15) {
         let (shift, amount) = ((op >> 5) & 3, (op >> 7) & 0x1F);
         let operation = [M::Str, M::Ldr, M::Strb, M::Ldrb][(byte as usize) << 1 | load as usize];
         match (shift, amount) {
@@ -2469,15 +2482,15 @@ fn extra_transfer(out: &mut Out, w: &Writer, a: u32, op: u32) -> Option<bool> {
             reg(rn)
         };
         let operation = if kind == 2 { M::Ldp } else { M::Stp };
-        if w.low {
+        if w.at_home() {
             emit!(out, "	{operation} w{rd}, w{}, [x{}, #{immediate}]", rd + 1, base.n);
             return Some(true);
         }
-        emit!(out, "	add x22, x20, {base}, uxtw");
+        emit!(out, "	add x22, x{}, {base}, uxtw", w.view());
         emit!(out, "	{operation} w{rd}, w{}, [x22, #{immediate}]", rd + 1);
         return Some(true);
     }
-    if w.low && !pair && op & (1 << 22) != 0 && rn != 15 && rd != 15 && !(writeback && rn == rd) {
+    if w.at_home() && !pair && op & (1 << 22) != 0 && rn != 15 && rd != 15 && !(writeback && rn == rd) {
         let offset = if op & (1 << 23) != 0 { immediate as i32 } else { -(immediate as i32) };
         let operation = if load { [M::Ldrh, M::Ldrsb, M::Ldrsh][kind as usize - 1] } else { M::Strh };
         if writeback {
@@ -2487,7 +2500,7 @@ fn extra_transfer(out: &mut Out, w: &Writer, a: u32, op: u32) -> Option<bool> {
         }
         return Some(true);
     }
-    if w.low && !pair && op & (1 << 22) == 0 && pre && !writeback && op & (1 << 23) != 0 && rn != 15 && rd != 15 && op & 0xF != 15 {
+    if w.at_home() && !pair && op & (1 << 22) == 0 && pre && !writeback && op & (1 << 23) != 0 && rn != 15 && rd != 15 && op & 0xF != 15 {
         let operation = if load { [M::Ldrh, M::Ldrsb, M::Ldrsh][kind as usize - 1] } else { M::Strh };
         emit!(out, "\t{operation} w{rd}, [x{rn}, w{}, sxtw]", op & 0xF);
         return Some(true);
@@ -2539,9 +2552,9 @@ fn extra_transfer(out: &mut Out, w: &Writer, a: u32, op: u32) -> Option<bool> {
             back(out);
         }
         (2, false) => {
-            let host = if w.low { address.n } else { 22 };
-            if !w.low {
-                emit!(out, "\tadd x22, x20, {address}, uxtw");
+            let host = if w.at_home() { address.n } else { 22 };
+            if !w.at_home() {
+                emit!(out, "\tadd x22, x{}, {address}, uxtw", w.view());
             }
             // the loaded words win over a writeback of either register
             if writeback && (rn == rd || rn == rd + 1) {
@@ -2555,9 +2568,9 @@ fn extra_transfer(out: &mut Out, w: &Writer, a: u32, op: u32) -> Option<bool> {
             }
         }
         _ => {
-            let host = if w.low { address.n } else { 22 };
-            if !w.low {
-                emit!(out, "\tadd x22, x20, {address}, uxtw");
+            let host = if w.at_home() { address.n } else { 22 };
+            if !w.at_home() {
+                emit!(out, "\tadd x22, x{}, {address}, uxtw", w.view());
             }
             emit!(out, "\tstp w{rd}, w{}, [x{host}]", rd + 1);
             back(out);
@@ -2634,7 +2647,7 @@ fn block_transfer(out: &mut Out, w: &Writer, a: u32, op: u32) -> Option<bool> {
     if op & (1 << 22) != 0 || list == 0 || rn == 15 {
         return None;
     }
-    if w.low {
+    if w.at_home() {
         return block_transfer_low(out, w, a, op);
     }
     let span = list.count_ones() * 4;
@@ -2656,17 +2669,17 @@ fn block_transfer(out: &mut Out, w: &Writer, a: u32, op: u32) -> Option<bool> {
     };
     if early && !up && pre {
         emit!(out, "\tsub {base}, {base}, #{span}");
-        emit!(out, "\tadd x17, x20, {base}, uxtw");
+        emit!(out, "\tadd x17, x{}, {base}, uxtw", w.view());
     } else {
         match lowest {
-            0 => emit!(out, "\tadd x17, x20, {base}, uxtw"),
+            0 => emit!(out, "\tadd x17, x{}, {base}, uxtw", w.view()),
             1.. => {
                 emit!(out, "\tadd w17, {base}, #{lowest}");
-                emit!(out, "\tadd x17, x20, w17, uxtw");
+                emit!(out, "\tadd x17, x{}, w17, uxtw", w.view());
             }
             _ => {
                 emit!(out, "\tsub w17, {base}, #{}", -lowest);
-                emit!(out, "\tadd x17, x20, w17, uxtw");
+                emit!(out, "\tadd x17, x{}, w17, uxtw", w.view());
             }
         }
         if early {
@@ -3429,14 +3442,14 @@ pub(crate) mod tests {
     }
 
     pub(crate) fn takes(op: u32) -> bool {
-        let program = Program { text: Segment { base: BASE, bytes: [op, 0xE12F_FF1E].iter().flat_map(|word| word.to_le_bytes()).collect() }, seeds: Vec::new(), slots: None };
+        let program = Program { text: Segment { base: BASE, bytes: [op, 0xE12F_FF1E].iter().flat_map(|word| word.to_le_bytes()).collect() }, seeds: Vec::new(), slots: None , far: false};
         let labels = BTreeSet::from([BASE]);
         let w = Writer::new(&program, Mode::Arm, BASE, &labels, Callees::Pieces, Label::Out, 0, Out::code_of(false));
         lower(&mut Out::code_of(false), &w, BASE, op).is_some()
     }
 
     pub(crate) fn takes_narrow(op: u16) -> bool {
-        let program = Program { text: Segment { base: BASE, bytes: [op, 0x4770].iter().flat_map(|half| half.to_le_bytes()).collect() }, seeds: Vec::new(), slots: None };
+        let program = Program { text: Segment { base: BASE, bytes: [op, 0x4770].iter().flat_map(|half| half.to_le_bytes()).collect() }, seeds: Vec::new(), slots: None , far: false};
         let labels = BTreeSet::from([BASE]);
         let w = Writer::new(&program, Mode::Thumb, BASE, &labels, Callees::Pieces, Label::Out, 0, Out::code_of(false));
         narrow(&mut Out::code_of(false), &w, &program, BASE).is_some()
@@ -3731,7 +3744,7 @@ pub(crate) mod tests {
         let program = Program {
             text: Segment { base: BASE, bytes: words.iter().flat_map(|w| w.to_le_bytes()).collect() },
             seeds: vec![(BASE, Source::Entry)],
-            slots: None,
+            slots: None, far: false,
         };
         let analysis = discover::analyze(&program);
         let units = [Unit { module: None, program: &program, analysis: &analysis }];
@@ -4075,7 +4088,7 @@ pub(crate) mod tests {
             let at = |base: u32| Program {
                 text: Segment { base, bytes: words.iter().flat_map(|w| w.to_le_bytes()).collect() },
                 seeds: vec![(base, Source::Entry)],
-                slots: None,
+                slots: None, far: false,
             };
             let program = at(BASE);
             let analysis = discover::analyze(&program);

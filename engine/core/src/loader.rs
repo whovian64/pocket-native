@@ -171,7 +171,7 @@ pub fn load(path: impl AsRef<std::path::Path>, mut config: Config) -> Result<Sys
     }
 
     if let Some(path) = &system.config.recompiled {
-        system.newer = crate::newer::Newer::watch(path, system.recompiled.as_deref());
+        system.newer = crate::newer::Newer::watch(path, system.recompiled.as_deref(), system.memory.low());
     }
 
     if system.config.hardware_renderer && system.config.software_draws {
@@ -477,7 +477,7 @@ mod tests {
         let mut image = bare_title();
         words.iter().enumerate().for_each(|(at, word)| image[0xC00 + 4 * at..][..4].copy_from_slice(&word.to_le_bytes()));
         std::fs::write(dir.join("game.cxi"), &image).unwrap();
-        let options = recomp3ds::bare::Options { jobs: 1, chunk: 100, piece: 100 };
+        let options = recomp3ds::bare::Options { jobs: 1, chunk: 100, piece: 100, far: false };
         recomp3ds::bare::build(&dir.join("game.cxi"), None, &dir.join("game.so"), &options, &|_| ()).unwrap();
         let system = load(dir.join("game.cxi"), Config { recompiled: Some(dir.join("game.so")), ..Config::default() }).unwrap();
         assert!(system.recompiled.is_some());
@@ -496,7 +496,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("zakuro-loader-processor-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join("game.cxi"), bare_title()).unwrap();
-        let options = recomp3ds::bare::Options { jobs: 1, chunk: 100, piece: 100 };
+        let options = recomp3ds::bare::Options { jobs: 1, chunk: 100, piece: 100, far: false };
         recomp3ds::bare::build(&dir.join("game.cxi"), None, &dir.join("game.so"), &options, &|_| ()).unwrap();
         let system = load(dir.join("game.cxi"), Config { recompiled: Some(dir.join("game.so")), ..Config::default() }).unwrap();
         assert!(dir.join("game.so").is_file() && system.recompiled.is_none());
@@ -694,7 +694,7 @@ mod tests {
         let mut system = start();
         assert_eq!((runs(&mut system), system.recompiled.is_none()), ((2, 0x11), true));
         drop(system);
-        let options = recomp3ds::bare::Options { jobs: 1, chunk: 100, piece: 100 };
+        let options = recomp3ds::bare::Options { jobs: 1, chunk: 100, piece: 100, far: false };
         recomp3ds::bare::build(&dir.join("game.cxi"), None, &dir.join("game.so"), &options, &|_| ()).unwrap();
         let mut system = start();
         assert_eq!(runs(&mut system), (2, 0x11));
@@ -714,7 +714,7 @@ mod tests {
         system.change_code(true, |code| code[0x1C..0x20].copy_from_slice(&CHANGED.2)).unwrap();
         assert_eq!((runs(&mut system), system.recompiled.is_none()), ((2, 0x11), true));
         zakuro_common::behind::finish();
-        let options = recomp3ds::bare::Options { jobs: 1, chunk: 100, piece: 100 };
+        let options = recomp3ds::bare::Options { jobs: 1, chunk: 100, piece: 100, far: false };
         recomp3ds::bare::build(&dir.join("game.cxi"), None, &dir.join("game.so"), &options, &|_| ()).unwrap();
         for _ in 0..500 {
             if system.recompiled.is_some() {

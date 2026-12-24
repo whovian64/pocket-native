@@ -93,7 +93,7 @@ impl Build {
         let mut command = Command::new(tools.join("3dsrecomp"));
         command.arg(if id.is_some() { "update" } else { "add" }).arg(folders.root()).args(id).args(of);
         if direct {
-            command.env("RECOMP_DIRECT", "1");
+            command.env("RECOMP_DIRECT", "1").env("RECOMP_FAR", if zakuro_core::low::possible() { "0" } else { "1" });
         }
         command.env("CC", &llvm).env("RECOMP_LD", &llvm).env("RECOMP_TARGET", "aarch64-linux-gnu").env("RECOMP_A64", "1");
         // no space in it, as it is split at them: from the card's folder
@@ -205,7 +205,7 @@ struct Manage {
 
 impl Manage {
     fn new(folders: Folders) -> Manage {
-        let direct = !cfg!(test) && zakuro_core::low::possible();
+        let direct = cfg!(all(target_os = "linux", target_arch = "aarch64", not(test)));
         let mut manage = Manage { folders, games: Vec::new(), found: Vec::new(), direct, free: 0, page: Page::List, cursor: 0, adds: 0, keep: true, choice: 0, delete_saves: false, queue: VecDeque::new(), queued: 0, build: None, failed: HashMap::new(), note: String::new() };
         manage.reload();
         manage

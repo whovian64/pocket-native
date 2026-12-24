@@ -25,8 +25,8 @@ pub fn whole_text(stamp: u64, count: usize) -> String {
 }
 
 const MAGIC: u64 = u64::from_le_bytes(*b"3DSPIECE");
-const VERSION: u64 = 6 | (crate::ABI as u64) << 32;
-const HEADER: usize = 11;
+const VERSION: u64 = 7 | (crate::ABI as u64) << 32;
+const HEADER: usize = 12;
 const CHECKED_FROM: usize = 3 * 8;
 const PAGE: usize = 1 << 14;
 
@@ -63,6 +63,8 @@ pub struct Unit {
 pub struct Contents {
     pub stamp: u64,
     pub title: u64,
+    /// it reaches the game's memory from its base, wherever it is.
+    pub far: bool,
     pub code: Vec<u32>,
     pub units: Vec<Unit>,
     pub wants: Vec<[u32; 2]>,
@@ -103,7 +105,7 @@ impl Contents {
         let code = out.len();
         out.reserve_exact(self.code.len() * 4);
         self.code.iter().for_each(|word| out.extend(word.to_le_bytes()));
-        let header = [MAGIC, VERSION, 0, self.stamp, out.len() as u64, code as u64, self.code.len() as u64 * 4, self.wants.len() as u64, self.units.len() as u64, self.hashes.len() as u64, self.title];
+        let header = [MAGIC, VERSION, 0, self.stamp, out.len() as u64, code as u64, self.code.len() as u64 * 4, self.wants.len() as u64, self.units.len() as u64, self.hashes.len() as u64, self.title, self.far as u64];
         for (place, word) in out.chunks_exact_mut(8).zip(header) {
             place.copy_from_slice(&word.to_le_bytes());
         }
@@ -136,7 +138,7 @@ fn tables(bytes: &[u8]) -> Result<(Contents, std::ops::Range<usize>), String> {
         Ok::<_, String>(words.chunks_exact(4).map(|word| u32::from_le_bytes(word.try_into().expect("four bytes"))).collect::<Vec<u32>>())
     };
     let pairs = |words: Vec<u32>| -> Vec<[u32; 2]> { words.chunks_exact(2).map(|pair| [pair[0], pair[1]]).collect() };
-    let mut contents = Contents { stamp: header(3)? as u64, title: header(10)? as u64, wants: pairs(take(header(7)? * 2)?), ..Contents::default() };
+    let mut contents = Contents { stamp: header(3)? as u64, title: header(10)? as u64, far: header(11)? != 0, wants: pairs(take(header(7)? * 2)?), ..Contents::default() };
     for _ in 0..header(8)? {
         let [base, size, enter, count, length] = take(5)?[..] else { return Err(cut()) };
         let blocks = pairs(take(count as usize * 2)?);
@@ -293,6 +295,7 @@ impl Table {
 pub(crate) struct Piece {
     pub(crate) stamp: u64,
     pub(crate) title: u64,
+    pub(crate) far: bool,
     code: std::ops::Range<usize>,
     units: Mutex<Vec<Unit>>,
     data: usize,
@@ -361,7 +364,7 @@ pub(crate) fn open(path: &Path) -> Result<Library, String> {
     }).collect());
     let code = at..at + code.len();
     let watched = crate::low::Watched::new(code.clone()).ok_or("there are too many pieces")?;
-    library.piece = Some(Piece { stamp: contents.stamp, title: contents.title, units: Mutex::new(contents.units), data, added: AtomicBool::new(false), tables: OnceLock::new(), _modules: modules, _names: names, _watched: watched, code, _map: map });
+    library.piece = Some(Piece { stamp: contents.stamp, title: contents.title, far: contents.far, units: Mutex::new(contents.units), data, added: AtomicBool::new(false), tables: OnceLock::new(), _modules: modules, _names: names, _watched: watched, code, _map: map });
     Ok(library)
 }
 
@@ -452,6 +455,7 @@ mod tests {
         Contents {
             stamp: 7,
             title: 9,
+            far: true,
             code: (0..5000).collect(),
             units: vec![unit("executable", 0x1000, vec![[0x1000, 16], [0x1004, 32]]), unit("a\"b", 0, vec![[0x40, 48]])],
             wants: vec![[0x2000, 0], [0x2004, 1]],

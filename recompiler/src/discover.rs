@@ -116,6 +116,8 @@ pub struct Program {
     /// exactly which ones they are. without them any literal that lands in
     /// the code is taken for a pointer.
     pub slots: Option<BTreeSet<u32>>,
+    /// pieces of it reach the game's memory from its base, wherever it is.
+    pub far: bool,
 }
 
 struct Discovery<'a> {
@@ -847,6 +849,7 @@ mod tests {
             text: Segment { base: BASE, bytes: words.iter().flat_map(|w| w.to_le_bytes()).collect() },
             seeds: vec![(BASE, Source::Entry)],
             slots: None,
+            far: false,
         }
     }
 

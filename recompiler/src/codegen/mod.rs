@@ -666,7 +666,7 @@ mod tests {
         let program = Program {
             text: Segment { base: BASE, bytes: words.iter().flat_map(|w| w.to_le_bytes()).collect() },
             seeds: vec![(BASE, Source::Entry)],
-            slots: None,
+            slots: None, far: false,
         };
         let analysis = discover::analyze(&program);
         let units = [Unit { module: None, program: &program, analysis: &analysis }];
@@ -694,7 +694,7 @@ mod tests {
         let program = Program {
             text: Segment { base: BASE, bytes: words.iter().flat_map(|w| w.to_le_bytes()).collect() },
             seeds: vec![(BASE + 8, Source::Override), (BASE, Source::Entry)],
-            slots: None,
+            slots: None, far: false,
         };
         let analysis = discover::analyze(&program);
         let units = [Unit { module: None, program: &program, analysis: &analysis }];

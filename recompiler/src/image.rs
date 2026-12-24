@@ -95,7 +95,7 @@ impl Image {
             .filter(|&(_, value)| self.text.contains(value & !1) && value & !1 < self.text_end)
             .map(|(_, value)| (value, Source::Pointer));
         let seeds = entry.chain(exports).chain(imported).chain(pointers).collect();
-        Program { text: self.text, seeds, slots: None }
+        Program { text: self.text, seeds, slots: None, far: false }
     }
 }
 
