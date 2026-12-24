@@ -37,12 +37,11 @@ installs beside the official app. Each run creates a temporary test key:
 updating a previous test APK may require uninstalling it, removing its app
 data. No release keys or other secrets are used.
 
-The APK carries what the release APK does: besides the app, the LLVM
-compiler, Turnip and libadrenotools (its library and the hooks it loads).
-These are taken from the pinned official v0.7.2 APK rather than rebuilt,
-checking that APK's digest, the compiler's digest against `Builder.java`
-and Turnip's version against `Drivers.java`. It rebuilds the app, not LLVM
-or Mesa. Bump the release URL and digest in
+The APK carries what the release APK does: besides the app, Turnip and
+libadrenotools (its library and the hooks it loads). These are taken from
+the pinned official v0.7.2 APK rather than rebuilt, checking that APK's
+digest and Turnip's version against `Drivers.java`. It rebuilds the app,
+not Mesa. Bump the release URL and digest in
 `.github/scripts/android-prebuilts.py` with each release.
 Java compilation and D8 use Java 17, matching the Android build container;
 the SDK's Build Tools 34 are not compatible with all newer javac metadata.

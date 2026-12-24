@@ -1,11 +1,11 @@
 #!/usr/bin/env python3
 """Reuse the parts the official APK carries prebuilt instead of rebuilding them.
 
-The test APK takes LLVM, Turnip and libadrenotools (its library and hooks)
-from the published release APK, as scripts/android/inside.sh packs them, so
-the test app draws with the same drivers as the real one. The release APK is
-pinned by digest; the compiler is also checked against Builder.java and
-Turnip's version against Drivers.java. Bump URL and SHA256 with each release.
+The test APK takes Turnip and libadrenotools (its library and hooks) from the
+published release APK, as scripts/android/inside.sh packs them, so the test
+app draws with the same drivers as the real one. The release APK is pinned by
+digest, and Turnip's version is checked against Drivers.java. Bump URL and
+SHA256 with each release.
 """
 import hashlib
 import json
