@@ -320,8 +320,11 @@ pub(super) static PANEL_PERIOD: std::sync::atomic::AtomicU64 = std::sync::atomic
 /// mounted: 2 its left side up, 3 its right side up, as on handhelds whose
 /// panel is portrait under a mainline kernel, as ROCKNIX's are. -1 unknown.
 pub(super) static PANEL_ORIENTATION: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(-1);
-/// how many microseconds too early it was handed the last picture.
-static PANEL_OFF: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(0);
+/// how many microseconds too early it was handed the last picture, NONE
+/// without one since, MISSED for one not done for its refresh.
+static PANEL_OFF: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(NONE);
+const NONE: i64 = i64::MAX;
+const MISSED: i64 = i64::MIN;
 
 /// the display's refresh rate, its highest where it can change, in
 /// thousandths of a hertz, 0 while not known.
@@ -351,12 +354,60 @@ pub fn asked_frame_rate() -> f64 {
     FRAME_RATE.load(std::sync::atomic::Ordering::Relaxed) as f64 / 1000.0
 }
 
-/// the panel's refresh period, and how many seconds too early the last picture
-/// was handed over, below 0 for too late, when one was since the last call.
-pub fn panel_timing() -> Option<(std::time::Duration, f64)> {
-    let period = PANEL_PERIOD.load(std::sync::atomic::Ordering::Relaxed);
-    let off = PANEL_OFF.swap(0, std::sync::atomic::Ordering::Relaxed);
-    (period > 0).then(|| (std::time::Duration::from_nanos(period), off as f64 / 1e6))
+/// how long before its refresh a picture is best there, after one came so
+/// early and was done in time or missed it: halfway between two refreshes, or
+/// sooner for a GPU not done by then. a miss moves it up from where it was,
+/// unless the picture came far too late.
+fn lead(lead: f64, early: f64, missed: bool, period: f64) -> f64 {
+    match missed {
+        true if early > lead - period / 5.0 => (lead.max(early) + 1000.0).min(period * 1.6),
+        true => lead,
+        false => lead.max(period / 2.0) * 16383.0 / 16384.0 + period / 32768.0,
+    }
+}
+
+/// moves the game's frames to when the panel is best handed its pictures.
+/// they don't come evenly, a game may draw its bottom screen every other
+/// frame, so it goes by the latest of the last PICTURES.
+#[derive(Default)]
+pub struct PanelClock {
+    /// how much too early each came, and how far the frames had moved by then.
+    came: std::collections::VecDeque<(f64, f64)>,
+    moved: f64,
+    /// how much sooner they begin of late: a GPU too slow for it would have
+    /// the game run ahead of the panel.
+    pulled: f64,
+}
+
+impl PanelClock {
+    const PICTURES: usize = 64;
+
+    /// the panel's refresh period, when it is known, and how many seconds
+    /// later the next frame begins, sooner below 0, none while the game isn't
+    /// steady.
+    pub fn next(&mut self, steady: bool) -> Option<(std::time::Duration, f64)> {
+        let period = PANEL_PERIOD.load(std::sync::atomic::Ordering::Relaxed);
+        let off = PANEL_OFF.swap(NONE, std::sync::atomic::Ordering::Relaxed);
+        (period > 0).then(|| (std::time::Duration::from_nanos(period), self.nudge(off, steady, period as f64 / 1000.0) / 1e6))
+    }
+
+    fn nudge(&mut self, off: i64, steady: bool, period: f64) -> f64 {
+        if !steady || off == MISSED {
+            self.came.clear();
+        }
+        if !steady || off == MISSED || off == NONE {
+            return 0.0;
+        }
+        if self.came.len() == Self::PICTURES {
+            self.came.pop_front();
+        }
+        self.came.push_back((off as f64, self.moved));
+        let off = self.came.iter().map(|(off, moved)| off - (self.moved - moved)).fold(f64::INFINITY, f64::min);
+        let nudge = if off < 0.0 && self.pulled >= period { 0.0 } else { (off / 4.0).clamp(-1000.0, 1000.0) };
+        self.moved += nudge;
+        self.pulled = (self.pulled - nudge).max(0.0) * 0.998;
+        nudge
+    }
 }
 
 pub(super) fn monotonic_micros() -> u64 {
@@ -635,15 +686,11 @@ impl Kms {
                 let slack = FLIPPED_TIME.load(std::sync::atomic::Ordering::Relaxed).wrapping_sub(self.asked);
                 if slack < 100_000 {
                     self.slack = (self.slack.0 + slack, self.slack.1 + 1);
-                    // halfway between two refreshes, where a little late or
-                    // early does not hold one up a refresh longer. sooner for
-                    // a while after the GPU wasn't done with one in time, it
-                    // draws while one waits for the flip ahead too
                     let period = (PANEL_PERIOD.load(std::sync::atomic::Ordering::Relaxed) / 1000) as f64;
                     let (early, missed) = (FLIPPED_TIME.load(std::sync::atomic::Ordering::Relaxed).wrapping_sub(self.came) as f64, slack as f64 > period);
                     let early = if missed { early - period } else { early };
-                    self.lead = if missed { self.lead.max(early + 1000.0).min(period * 1.6) } else { self.lead.max(period / 2.0) * 4095.0 / 4096.0 + period / 8192.0 };
-                    PANEL_OFF.store((early - self.lead) as i64, std::sync::atomic::Ordering::Relaxed);
+                    self.lead = lead(self.lead, early, missed, period);
+                    PANEL_OFF.store(if missed { MISSED } else { (early - self.lead) as i64 }, std::sync::atomic::Ordering::Relaxed);
                 }
                 let refreshes = at.wrapping_sub(self.last_flip) as usize;
                 if self.last_flip != 0 && refreshes > 0 {
@@ -2404,6 +2451,51 @@ fn wayland(force: Option<&OsStr>, session: bool) -> Wayland {
 
 fn wayland_session() -> bool {
     std::env::var_os("WAYLAND_DISPLAY").is_some() || std::env::var_os("SDL_VIDEODRIVER").is_some_and(|driver| driver == "wayland")
+}
+
+#[cfg(test)]
+mod clock_tests {
+    use super::*;
+
+    /// 3000 of a game's frames on a panel, the GL thread and the GPU: how
+    /// many pictures stay up twice and the speed, once it has settled.
+    fn play(pattern: &[f64], gpu: f64) -> (u32, f64) {
+        const PERIOD: f64 = 16_666.0;
+        // the bottom panel's refresh comes later, both are waited for
+        const BOTTOM: f64 = 4_000.0;
+        let (mut clock, mut aim) = (PanelClock::default(), 0.0);
+        let (mut next, mut game, mut thread, mut drawn, mut shown) = (0.0f64, 0.0f64, 0.0f64, 0.0f64, -PERIOD);
+        let (mut twice, mut from, mut seed) = (0, 0.0, 1u32);
+        for frame in 0..3000 {
+            seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            let uneven = (seed >> 16) as f64 / 65_536.0 * 1000.0;
+            game = next.max(game) + 5_000.0;
+            let came = game.max(thread) + pattern[frame % pattern.len()] + uneven;
+            let asked = came.max(shown + BOTTOM);
+            drawn = drawn.max(came - 3_000.0) + gpu;
+            let flip = ((drawn.max(asked) / PERIOD).floor() + 1.0) * PERIOD;
+            thread = asked;
+            let missed = flip - asked > PERIOD;
+            let early = flip - came - if missed { PERIOD } else { 0.0 };
+            aim = lead(aim, early, missed, PERIOD);
+            next += PERIOD + clock.nudge(if missed { MISSED } else { (early - aim) as i64 }, true, PERIOD);
+            if frame == 600 {
+                from = flip;
+            } else if frame > 600 && flip - shown > PERIOD * 1.5 {
+                twice += 1;
+            }
+            shown = flip;
+        }
+        (twice, 2399.0 * PERIOD / (shown - from))
+    }
+
+    #[test]
+    fn pictures_that_come_unevenly_make_their_refreshes() {
+        for (pattern, gpu) in [(&[3_000.0][..], 11_000.0), (&[1_000.0, 9_000.0], 10_000.0), (&[2_000.0, 6_000.0, 3_000.0, 8_000.0], 11_500.0), (&[3_000.0, 5_000.0], 15_500.0), (&[2_000.0, 4_000.0], 5_000.0)] {
+            let (twice, speed) = play(pattern, gpu);
+            assert!(twice <= 4 && speed > 0.997, "{pattern:?} with {gpu} us of drawing: {twice} of 2400 up twice, speed {speed:.3}");
+        }
+    }
 }
 
 #[cfg(test)]
