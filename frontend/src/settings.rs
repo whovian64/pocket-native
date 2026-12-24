@@ -13,8 +13,8 @@ use zakuro_core::services::cfg::{LANGUAGE_ENGLISH, REGION_USA};
 mod phone;
 
 /// a device with power to spare, a PC's processor or an A78's or newer
-/// with 6.5 GB or more: fewer speed hacks, twice the resolution and up to
-/// 60 pictures a second by default. ZAKURO_STRONG=0 or 1 says instead.
+/// with 6.5 GB or more: fewer speed hacks and twice the resolution by
+/// default. ZAKURO_STRONG=0 or 1 says instead.
 pub fn strong() -> bool {
     static STRONG: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *STRONG.get_or_init(|| match std::env::var("ZAKURO_STRONG").as_deref() {
@@ -29,6 +29,17 @@ pub fn strong() -> bool {
             strong
         }
     })
+}
+
+/// whether every core is an A35 or A53, too slow for 60 pictures a second.
+fn small_cores(cpuinfo: &str) -> bool {
+    let mut parts = cpuinfo.lines().filter_map(|line| line.strip_prefix("CPU part")?.split_once("0x")).map(|(_, part)| part.trim()).peekable();
+    parts.peek().is_some() && parts.all(|part| matches!(part, "d03" | "d04"))
+}
+
+fn default_cap() -> u32 {
+    static CAP: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *CAP.get_or_init(|| if !strong() && small_cores(&std::fs::read_to_string("/proc/cpuinfo").unwrap_or_default()) { 30 } else { 60 })
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -421,7 +432,7 @@ impl Default for Settings {
             show_building: true,
             show_saving: true,
             rotation: Rotation::Auto,
-            frame_cap: if strong() { 60 } else { 30 },
+            frame_cap: default_cap(),
             power: Power::Performance,
             fast_forward: 2,
             touch_speed: Speed::Normal,
@@ -1125,6 +1136,16 @@ mod tests {
 
     /// the layouts kept before there was a default: a game left in another
     /// than the last one used has it as its own, and both files read back.
+    #[test]
+    fn small_cores_start_at_30() {
+        let cpus = |parts: &[&str]| parts.iter().map(|part| format!("processor\t: 0\nCPU implementer\t: 0x41\nCPU part\t: 0x{part}\n\n")).collect::<String>();
+        assert!(small_cores(&cpus(&["d04"; 4])));
+        assert!(small_cores(&cpus(&["d03"; 4])));
+        assert!(!small_cores(&cpus(&["d05"; 4])));
+        assert!(!small_cores(&cpus(&["d03", "d03", "d09"])));
+        assert!(!small_cores("vendor_id\t: AuthenticAMD\n"));
+    }
+
     #[test]
     fn a_file_from_the_app_may_not_name_the_region() {
         let path = std::env::temp_dir().join(format!("pocket-native-told-{}.toml", std::process::id()));
