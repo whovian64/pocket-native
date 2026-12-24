@@ -679,11 +679,33 @@ fn texture_source(config: u32) -> String {
 /// times infinity = 0 each time, a third of the Mali's work in a battle. capped
 /// holds what could be infinite short of it.
 pub(super) fn plain_multiplies(source: &str) -> String {
-    source
+    let mut source = source
         .replace("    return mix(product, mix(mix(0.0, product, isnan(b)), product, isnan(a)), isnan(product));", "    return product;")
         .replace("    return mix(product, mix(mix(vec4(0.0), product, isnan(b)), product, isnan(a)), isnan(product));", "    return product;")
         .replace("    return value;\n", "    return clamp(value, vec4(-4.2535296e37), vec4(4.2535296e37));\n")
-        .replace("    return false;\n", "    return abs(value) > 1.8446744e19;\n")
+        .replace("    return false;\n", "    return abs(value) > 1.8446744e19;\n");
+    // the products written out, a call each cost the driver as much again
+    let mut from = source.find("float sum3(").unwrap_or(source.len());
+    while let Some(at) = source[from..].find("multiply4(").map(|at| from + at) {
+        let (mut open, mut comma, mut end) = (0, at, at);
+        for (i, byte) in source.bytes().enumerate().skip(at + "multiply4(".len()) {
+            match byte {
+                b'(' => open += 1,
+                b')' if open == 0 => {
+                    end = i;
+                    break;
+                }
+                b')' => open -= 1,
+                b',' if open == 0 => comma = i,
+                _ => {}
+            }
+        }
+        source.replace_range(comma..comma + 1, " *");
+        source.replace_range(at..at + "multiply4".len(), "");
+        from = at;
+        debug_assert!(end > comma && comma > at);
+    }
+    source
 }
 
 /// the six combiner stages of one combination as straight code, each

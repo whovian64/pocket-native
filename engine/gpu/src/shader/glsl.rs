@@ -187,13 +187,17 @@ struct Translator<'a> {
     /// the input registers the reachable code reads.
     read: u16,
     switches: Option<u16>,
+    /// the uniforms looked up by address in the code just before, by the
+    /// variable each is in, good until the address or the scope changes.
+    looked_up: Vec<(String, String)>,
+    lookups: usize,
 }
 
 impl<'a> Translator<'a> {
     fn new(program: &'a Program, entry: u32, switches: Option<u16>) -> Result<Translator<'a>, String> {
         let ops = &program.ops;
         let runs = runs(ops, entry, switches)?;
-        Ok(Translator { ops, temps: Temps::default(), names: 512, squares: HashMap::new(), over: HashMap::new(), roots: HashSet::new(), left: Vec::new(), packed: program.reads(entry).0, entry, runs, read: 0, switches })
+        Ok(Translator { ops, temps: Temps::default(), names: 512, squares: HashMap::new(), over: HashMap::new(), roots: HashSet::new(), left: Vec::new(), packed: program.reads(entry).0, entry, runs, read: 0, switches, looked_up: Vec::new(), lookups: 0 })
     }
 
     /// whether anything reachable is a flow instruction, which needs the
@@ -306,6 +310,7 @@ impl<'a> Translator<'a> {
     ) -> Option<u64> {
         use OpCode::*;
         let base = "    ".repeat(indent);
+        self.looked_up.clear();
         let mut cost = 0u64;
         let mut skips: Vec<(usize, u32)> = Vec::new();
         let mut jumped: Vec<(u32, Temps)> = Vec::new();
@@ -322,6 +327,7 @@ impl<'a> Translator<'a> {
             });
             let guard = skips.iter().map(|(n, _)| format!("skip{n}")).collect::<Vec<_>>().join(" || ");
             if guard != open {
+                self.looked_up.clear();
                 if !open.is_empty() {
                     let _ = writeln!(out, "{base}}}");
                 }
@@ -508,6 +514,7 @@ impl<'a> Translator<'a> {
         if !open.is_empty() {
             let _ = writeln!(out, "{base}}}");
         }
+        self.looked_up.clear();
         Some(cost)
     }
 
@@ -530,6 +537,7 @@ impl<'a> Translator<'a> {
             let (length, body, exit) = (run.length(), run.body.clone(), run.exit);
             let _ = writeln!(out, "        case {start}u:");
             let _ = writeln!(out, "            budget += {length}u;");
+            self.looked_up.clear();
             for (i, address) in (0u32..).zip(body) {
                 // shade.vert runs instruction i of the run only while the
                 // budget before the run plus i is under the limit
@@ -657,21 +665,30 @@ impl<'a> Translator<'a> {
             (_, true) => format!("capped({product}{add})"),
             _ => format!("{product}{add}"),
         };
-        let _ = writeln!(out, "{indent}{{");
-        for (name, source) in ["a", "b", "c"].iter().zip(&op.sources[..sources]) {
-            let value = self.operand(source);
-            let _ = writeln!(out, "{indent}    vec4 {name} = {value};");
+        let mut from = ["a", "b", "c"].map(str::to_owned);
+        for (from, source) in from.iter_mut().zip(&op.sources[..sources]) {
+            *from = self.operand(out, source, indent);
         }
+        // the ones that read a source once take it where they do
+        let once = matches!(op.opcode, Add | Dp3 | Dp4 | Mul | Sge | SgeI | Slt | SltI | Flr | Mov | Mad | MadI);
+        if !once {
+            let _ = writeln!(out, "{indent}{{");
+            for (name, from) in ["a", "b", "c"].iter().zip(&mut from[..sources]) {
+                let _ = writeln!(out, "{indent}    vec4 {name} = {from};");
+                *from = (*name).to_owned();
+            }
+        }
+        let [a, b, c] = &from;
         let result = match op.opcode {
-            Add => result_of("a".to_owned(), " + b"),
+            Add => result_of(a.clone(), &format!(" + {b}")),
             Dp3 | Dp4 | Dph | DphI => {
                 let count = if op.opcode == Dp4 { 4 } else { 3 };
                 // the first source's w taken as one
                 let add = if matches!(op.opcode, Dph | DphI) { " + b.w" } else { "" };
                 match (held, sum) {
-                    (true, _) => format!("capped(vec4(sum{count}(capped(multiply4(a, b))){add}))"),
-                    (_, true) => format!("capped(vec4(dot{count}(a, b){add}))"),
-                    _ => format!("vec4(dot{count}(a, b){add})"),
+                    (true, _) => format!("capped(vec4(sum{count}(capped(multiply4({a}, {b}))){add}))"),
+                    (_, true) => format!("capped(vec4(dot{count}({a}, {b}){add}))"),
+                    _ => format!("vec4(dot{count}({a}, {b}){add})"),
                 }
             }
             Dst | DstI if held => "vec4(1.0, capped(vec4(multiply(a.y, b.y))).x, a.z, b.w)".to_owned(),
@@ -683,11 +700,11 @@ impl<'a> Translator<'a> {
                 let _ = writeln!(out, "{indent}    condition = bvec2(a.x >= 0.0, a.w >= 0.0);");
                 "vec4(max(a.x, 0.0), clamp(a.y, -127.9961, 127.9961), 0.0, max(a.w, 0.0))".to_owned()
             }
-            Mul if held => "capped(multiply4(a, b))".to_owned(),
-            Mul => "multiply4(a, b)".to_owned(),
-            Sge | SgeI => "vec4(greaterThanEqual(a, b))".to_owned(),
-            Slt | SltI => "vec4(lessThan(a, b))".to_owned(),
-            Flr => "floor(a)".to_owned(),
+            Mul if held => format!("capped(multiply4({a}, {b}))"),
+            Mul => format!("multiply4({a}, {b})"),
+            Sge | SgeI => format!("vec4(greaterThanEqual({a}, {b}))"),
+            Slt | SltI => format!("vec4(lessThan({a}, {b}))"),
+            Flr => format!("floor({a})"),
             // NaN behaving as on hardware, max(0, NaN) is NaN but
             // max(NaN, 0) is 0
             Max => "vec4(a.x > b.x ? a.x : b.x, a.y > b.y ? a.y : b.y, a.z > b.z ? a.z : b.z, a.w > b.w ? a.w : b.w)"
@@ -698,8 +715,8 @@ impl<'a> Translator<'a> {
                 let over = if op.opcode == Rcp { "1.0 / a.x" } else { "1.0 / sqrt(a.x)" };
                 result_of(if vast { format!("vec4(vast(a.x) ? 0.0 : {over})") } else { format!("vec4({over})") }, "")
             }
-            Mov => "a".to_owned(),
-            Mad | MadI => result_of("multiply4(a, b)".to_owned(), " + c"),
+            Mov => a.clone(),
+            Mad | MadI => result_of(format!("multiply4({a}, {b})"), &format!(" + {c}")),
             Mova => {
                 if op.mask & 0b1000 != 0 {
                     let _ = writeln!(out, "{indent}    address.x = to_int(a.x);");
@@ -707,6 +724,7 @@ impl<'a> Translator<'a> {
                 if op.mask & 0b0100 != 0 {
                     let _ = writeln!(out, "{indent}    address.y = to_int(a.y);");
                 }
+                self.looked_up.clear();
                 let _ = writeln!(out, "{indent}}}");
                 return;
             }
@@ -720,16 +738,15 @@ impl<'a> Translator<'a> {
             _ => unreachable!("every opcode with sources has a result"),
         };
         let destination = register(op.destination);
-        if mask.len() == 4 {
-            let _ = writeln!(out, "{indent}    {destination} = {result};");
-        } else if !mask.is_empty() {
-            // a component at a time, the others keep their values
-            let _ = writeln!(out, "{indent}    vec4 result = {result};");
-            for component in mask.chars() {
-                let _ = writeln!(out, "{indent}    {destination}.{component} = result.{component};");
-            }
+        // the components it doesn't write keep their values
+        let _ = match mask.len() {
+            0 => Ok(()),
+            4 => writeln!(out, "{indent}{destination} = {result};"),
+            _ => writeln!(out, "{indent}{destination}.{mask} = ({result}).{mask};"),
+        };
+        if !once {
+            let _ = writeln!(out, "{indent}}}");
         }
-        let _ = writeln!(out, "{indent}}}");
     }
 
     /// what a source is known to hold.
@@ -856,7 +873,7 @@ impl<'a> Translator<'a> {
 
     /// a source's value with its swizzle and negation, as shade.vert's
     /// source and operand read it.
-    fn operand(&mut self, operand: &Operand) -> String {
+    fn operand(&mut self, out: &mut String, operand: &Operand, indent: &str) -> String {
         let register = operand.register;
         let value = if register < 0x10 {
             if self.packed & (1 << register) == 0 {
@@ -872,7 +889,19 @@ impl<'a> Translator<'a> {
             let uniform = register - 0x20;
             match operand.index {
                 0 => format!("floats[{uniform}]"),
-                index => format!("uniform_at({uniform} + address.{})", ["x", "y", "z"][(index as usize - 1).min(2)]),
+                index => {
+                    let value = format!("uniform_at({uniform} + address.{})", ["x", "y", "z"][(index as usize - 1).min(2)]);
+                    match self.looked_up.iter().find(|(known, _)| *known == value) {
+                        Some((_, name)) => name.clone(),
+                        None => {
+                            self.lookups += 1;
+                            let name = format!("at{}", self.lookups);
+                            let _ = writeln!(out, "{indent}vec4 {name} = {value};");
+                            self.looked_up.push((value, name.clone()));
+                            name
+                        }
+                    }
+                }
             }
         };
         let swizzled = if operand.swizzle == [0, 1, 2, 3] {
@@ -1244,7 +1273,8 @@ float dot4(vec4 a, vec4 b) {
 }
 
 vec4 uniform_at(int index) {
-    return index >= 0 && index < 96 ? floats[index] : vec4(0.0);
+    vec4 value = floats[min(uint(index), 95u)];
+    return uint(index) < 96u ? value : vec4(0.0);
 }
 
 "#;

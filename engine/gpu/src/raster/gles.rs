@@ -10024,13 +10024,16 @@ mod tests {
             let source = vertex_es(&glsl::translate(&unit.prepared().unwrap(), 0, &semantics, None).unwrap()).unwrap();
             // the exact one telling whether a NaN came up on the way, which a
             // root of less than zero makes as well
-            let mut exact = source.replace("bvec2 condition;\n", "bvec2 condition;\nfloat odd = 0.0;\nlayout(location = 7) out float out_odd;\n").replace("    run();\n", "    run();\n    out_odd = odd;\n");
-            for i in 0..4 {
-                for end in ["", ".x", ".y", ".z", ".w"] {
-                    let from = format!("temp{i}{end} = result{end};\n");
-                    exact = exact.replace(&from, &format!("{from}if (isnan(result{})) odd = 1.0;\n", if end.is_empty() { ".x" } else { end }));
+            let exact = source.replace("bvec2 condition;\n", "bvec2 condition;\nfloat odd = 0.0;\nlayout(location = 7) out float out_odd;\n").replace("    run();\n", "    run();\n    out_odd = odd;\n");
+            let checked = |line: &str| match line.trim_start().split_once(" = ").filter(|(to, _)| to.starts_with("temp")) {
+                Some((to, _)) => {
+                    let (register, mask) = to.split_once('.').unwrap_or((to, "xyzw"));
+                    let odd: Vec<String> = mask.chars().map(|component| format!("isnan({register}.{component})")).collect();
+                    format!("{line}\nif ({}) odd = 1.0;\n", odd.join(" || "))
                 }
-            }
+                None => format!("{line}\n"),
+            };
+            let exact: String = exact.lines().map(checked).collect();
             programs.push([exact, plain_multiplies(&source.replace("    out_view = ", "    out_odd = 0.0;\n    out_view = ").replace("bvec2 condition;\n", "bvec2 condition;\nlayout(location = 7) out float out_odd;\n"))]);
         }
         let number = |random: &mut Writer| [0.0f32, 0.0, 0.0, 1.0, 1.0, -1.0, 0.5, 2.0][random.below(8) as usize];
