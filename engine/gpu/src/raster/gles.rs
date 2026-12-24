@@ -3731,10 +3731,10 @@ impl Gles {
     }
 
     /// draws at scale times the console's resolution from now on, in
-    /// quarters from 1 to 10, and says what it draws at: whole times less
+    /// quarters from a half to 10, and says what it draws at: whole times less
     /// where the GPU or the memory would not take it.
     pub fn set_scale(&mut self, scale: f32) -> f32 {
-        let asked = (scale * 4.0).round().max(4.0).min(40.0) as u32;
+        let asked = (scale * 4.0).round().clamp(2.0, 40.0) as u32;
         // Vulkan's budget for the memory images go in where the driver gives
         // one, as it is what this process may take, else a quarter of it all
         #[cfg(feature = "vulkan")]
@@ -4134,7 +4134,7 @@ impl Gles {
 
     /// as many quarter steps under the set resolution as smaller() asks for.
     pub(crate) fn follow_scale(&mut self) -> Result<(), String> {
-        let quarters = self.set_quarters.saturating_sub(crate::SMALLER.load(std::sync::atomic::Ordering::Relaxed)).max(4);
+        let quarters = self.set_quarters.saturating_sub(crate::SMALLER.load(std::sync::atomic::Ordering::Relaxed)).max(self.set_quarters.min(4));
         if quarters == self.quarters {
             return Ok(());
         }
@@ -4383,7 +4383,7 @@ impl Gles {
     #[cfg(feature = "vulkan")]
     fn out_of_memory<M: GpuMemory>(&mut self, memory: &mut M) -> Result<(), String> {
         if self.scaled() && self.room_made.is_some_and(|at| self.flushes - at < RETIRE_EVERY) {
-            let quarters = ((self.quarters - 1) / 4 * 4).max(4);
+            let quarters = ((self.quarters - 1) / 4 * 4).max(self.quarters.min(4));
             log::warn!("Vulkan ran out of memory drawing at {}x, drawing at {}x from now on", self.quarters as f32 / 4.0, quarters / 4);
             self.set_quarters = quarters;
             return self.rescale(memory, quarters);

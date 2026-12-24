@@ -335,7 +335,7 @@ const LAYOUTS: [(Layout, bool, &str); 12] = [
     (Layout::Hybrid, true, "Hybrid, swapped"),
     (Layout::Custom, false, "Custom (experimental)"),
 ];
-const RESOLUTIONS: [f32; 10] = [1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0, 10.0];
+const RESOLUTIONS: [f32; 12] = [0.5, 0.75, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0, 10.0];
 /// the languages and regions in cfg's order.
 const LANGUAGES: [&str; 12] = ["Japanese", "English", "French", "German", "Italian", "Spanish", "Chinese (simplified)", "Korean", "Dutch", "Portuguese", "Russian", "Chinese (traditional)"];
 const REGIONS: [&str; 7] = ["Japan", "USA", "Europe", "Australia", "China", "Korea", "Taiwan"];
@@ -950,7 +950,7 @@ fn change(field: Field, by: isize, settings: &mut Settings, game: &mut GameSetti
         }
         Field::Aspect => settings.aspect = step(&Aspect::ALL, settings.aspect, by),
         // one saved between them, as 1.5, steps to the whole one that way
-        Field::Resolution if settings.resolution.fract() != 0.0 => settings.resolution = if by > 0 { settings.resolution.ceil() } else { settings.resolution.floor() },
+        Field::Resolution if !RESOLUTIONS.contains(&settings.resolution) => settings.resolution = if by > 0 { settings.resolution.ceil() } else { settings.resolution.floor() },
         Field::Resolution => settings.resolution = step(&RESOLUTIONS, settings.resolution, by),
         Field::Smooth => settings.smooth = !settings.smooth,
         Field::Widescreen => settings.widescreen = step(&[Widescreen::Auto, Widescreen::On, Widescreen::Off], settings.widescreen, by),

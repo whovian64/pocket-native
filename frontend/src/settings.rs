@@ -306,7 +306,7 @@ pub struct Settings {
     /// the top screen's 3D drawn wider for a screen wider than 5:3, which
     /// is 16:9 where the aspect would keep the 3DS's.
     pub widescreen: Widescreen,
-    /// how many times the console's resolution the GPU draws at, 1 to 10,
+    /// how many times the console's resolution the GPU draws at, 0.5 to 10,
     /// from the next start.
     #[serde(deserialize_with = "resolution")]
     pub resolution: f32,
@@ -981,9 +981,9 @@ pub fn config_dir() -> PathBuf {
     base.unwrap_or_else(|| ".".into()).join("pocket-native")
 }
 
-/// a resolution from the file, kept to the menu's 1 to 10 times.
+/// a resolution from the file, kept to the menu's half to 10 times.
 fn resolution<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<f32, D::Error> {
-    Ok(f32::deserialize(deserializer)?.max(1.0).min(10.0))
+    Ok(f32::deserialize(deserializer)?.max(0.5).min(10.0))
 }
 
 /// POCKET_NATIVE_DRIVERS, or drivers in the configuration directory: the
