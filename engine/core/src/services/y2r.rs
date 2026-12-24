@@ -9,7 +9,6 @@ use crate::kernel::ipc::{CommandBuffer, Descriptor, Header};
 use crate::kernel::object::ObjectId;
 use crate::kernel::sync::ResetType;
 use crate::System;
-use rayon::prelude::*;
 
 /// the coefficients of the four standard conversions, ITU-R BT.601 and 709,
 /// full range and scaled.
@@ -387,70 +386,76 @@ fn convert(system: &mut System) {
     scatter(system, output, &out);
 }
 
-/// the converted pixels eight lines at a time, their colors first, then put
-/// in place in order: in rows, or in 8x8 tiles in the order their pixels go
-/// in a texture
 #[allow(clippy::too_many_arguments)]
-fn converted(format: u32, width: usize, lines: usize, [luma, chroma_u, chroma_v, interleaved]: [&[u8]; 4], c: &[i32; 8], tiled: bool, alpha: u8, color: zakuro_gpu::format::ColorFormat) -> Vec<u8> {
+fn converted(format: u32, width: usize, lines: usize, planes: [&[u8]; 4], c: &[i32; 8], tiled: bool, alpha: u8, color: zakuro_gpu::format::ColorFormat) -> Vec<u8> {
     use zakuro_gpu::format::ColorFormat;
-    let bytes = color.bytes_per_pixel();
-    let mut tile = [(0, 0); 64];
-    for (x, y) in (0..64).map(|i| (i % 8, i / 8)) {
-        tile[zakuro_gpu::format::morton_offset(x as u32, y as u32, 8, 1) as usize] = (x, y);
+    fn encoded<const N: usize>(color: ColorFormat, [r, g, b]: [u8; 3], alpha: u8) -> [u8; N] {
+        let mut out = [0; N];
+        color.encode([r, g, b, alpha], &mut out);
+        out
     }
-    let mut out = vec![0u8; width * lines * bytes];
-    // eight lines at a time across the worker threads: on the game's
-    // alone, the conversions took a tenth of DKCR's video time
-    out.par_chunks_mut(width * 8 * bytes).enumerate().for_each(|(number, out)| {
-        // a copy the pixels written can't alias, read once instead of per pixel
-        let c = &{ *c };
-        let mut strip = vec![[0u8; 3]; width * 8];
-        let rows = out.len() / (width * bytes);
-        for (row, line) in strip.chunks_exact_mut(width).take(rows).enumerate() {
-            let at = number * 8 + row;
-            if format < 4 {
-                // 4:2:2 a chroma line each line, 4:2:0 one for two
-                let chroma = if format & 1 == 0 { at * width / 2 } else { at / 2 * width / 2 };
-                let (y, u, v) = (&luma[at * width..][..width], &chroma_u[chroma..][..width / 2], &chroma_v[chroma..][..width / 2]);
-                for ((pixels, y), (&u, &v)) in line.as_chunks_mut::<2>().0.iter_mut().zip(y.as_chunks::<2>().0).zip(u.iter().zip(v)) {
-                    let shared = self::chroma(c, u as i32, v as i32);
-                    pixels[0] = pixel(c, y[0] as i32, shared);
-                    pixels[1] = pixel(c, y[1] as i32, shared);
-                }
-            } else {
-                for (pixels, yuyv) in line.as_chunks_mut::<2>().0.iter_mut().zip(interleaved[at * width * 2..][..width * 2].as_chunks::<4>().0) {
-                    let shared = chroma(c, yuyv[1] as i32, yuyv[3] as i32);
-                    pixels[0] = pixel(c, yuyv[0] as i32, shared);
-                    pixels[1] = pixel(c, yuyv[2] as i32, shared);
-                }
-            }
-        }
-        let tile = tiled.then(|| tile.map(|(x, y)| y * width + x));
-        let tile = tile.as_ref();
-        match color {
-            ColorFormat::Rgba8 => put::<4>(out, &strip, width, tile, alpha, ColorFormat::Rgba8),
-            ColorFormat::Rgb8 => put::<3>(out, &strip, width, tile, alpha, ColorFormat::Rgb8),
-            ColorFormat::Rgb5A1 => put::<2>(out, &strip, width, tile, alpha, ColorFormat::Rgb5A1),
-            _ => put::<2>(out, &strip, width, tile, alpha, ColorFormat::Rgb565),
-        }
-    });
+    let mut out = vec![0u8; width * lines * color.bytes_per_pixel()];
+    match color {
+        ColorFormat::Rgba8 => strips::<4>(&mut out, format, width, planes, c, tiled, |pixel| encoded(ColorFormat::Rgba8, pixel, alpha)),
+        ColorFormat::Rgb8 => strips::<3>(&mut out, format, width, planes, c, tiled, |pixel| encoded(ColorFormat::Rgb8, pixel, alpha)),
+        ColorFormat::Rgb5A1 => strips::<2>(&mut out, format, width, planes, c, tiled, |pixel| encoded(ColorFormat::Rgb5A1, pixel, alpha)),
+        _ => strips::<2>(&mut out, format, width, planes, c, tiled, |pixel| encoded(ColorFormat::Rgb565, pixel, alpha)),
+    }
     out
 }
 
-/// a strip's pixels encoded one after another, or in 8x8 tiles, where in
-/// the strip each of a tile's pixels is, a format a loop of its own
-fn put<const N: usize>(out: &mut [u8], strip: &[[u8; 3]], width: usize, tile: Option<&[usize; 64]>, alpha: u8, color: zakuro_gpu::format::ColorFormat) {
-    let out = out.as_chunks_mut::<N>().0;
-    let Some(tile) = tile else {
-        for (to, &[r, g, b]) in out.iter_mut().zip(strip) {
-            color.encode([r, g, b, alpha], to);
+/// the pixels eight lines at a time, in rows, or in 8x8 tiles in the order
+/// they go in a texture. a line is a plain loop, so it comes out as vector code
+fn strips<const N: usize>(out: &mut [u8], format: u32, width: usize, [luma, chroma_u, chroma_v, interleaved]: [&[u8]; 4], c: &[i32; 8], tiled: bool, encode: impl Fn([u8; 3]) -> [u8; N]) {
+    // where in a tile each two pixels of a texture's order are, their pair and row
+    const PLACES: [(usize, usize); 32] = {
+        let mut places = [(0, 0); 32];
+        let mut i = 0;
+        while i < 32 {
+            places[zakuro_gpu::format::morton_offset(i as u32 % 4 * 2, i as u32 / 4, 8, 1) as usize / 2] = (i % 4, i / 4);
+            i += 1;
         }
-        return;
+        places
     };
-    for (tiles, left) in out.chunks_mut(64).zip((0..width).step_by(8)) {
-        for (to, &at) in tiles.iter_mut().zip(tile) {
-            let [r, g, b] = strip[left + at];
-            color.encode([r, g, b, alpha], to);
+    // a copy the pixels written can't alias, read once instead of per pixel
+    let c = *c;
+    let (mut shared, mut lumas) = ([0; 3].map(|_| vec![0i32; width / 2]), vec![[0u8; 2]; width / 2]);
+    let mut strip = vec![[0u8; N]; width * 8];
+    for (number, out) in out.as_chunks_mut::<N>().0.chunks_mut(width * 8).enumerate() {
+        for (row, line) in strip.chunks_exact_mut(width).take(out.len() / width).enumerate() {
+            let at = number * 8 + row;
+            let [r, g, b] = &mut shared;
+            let y = if format < 4 {
+                // 4:2:2 a chroma line each line, 4:2:0 one for two
+                if format & 1 == 0 || row & 1 == 0 {
+                    let chroma = if format & 1 == 0 { at * width / 2 } else { at / 2 * width / 2 };
+                    for ((((r, g), b), &u), &v) in r.iter_mut().zip(g).zip(b).zip(&chroma_u[chroma..]).zip(&chroma_v[chroma..]) {
+                        [*r, *g, *b] = self::chroma(&c, u as i32, v as i32);
+                    }
+                }
+                luma[at * width..][..width].as_chunks().0
+            } else {
+                for ((((r, g), b), y), yuyv) in r.iter_mut().zip(g).zip(b).zip(&mut lumas).zip(interleaved[at * width * 2..].as_chunks::<4>().0) {
+                    [*r, *g, *b] = chroma(&c, yuyv[1] as i32, yuyv[3] as i32);
+                    *y = [yuyv[0], yuyv[2]];
+                }
+                &lumas
+            };
+            let [r, g, b] = &shared;
+            for ((((to, y), &r), &g), &b) in line.as_chunks_mut::<2>().0.iter_mut().zip(y).zip(r).zip(g).zip(b) {
+                for (to, &y) in to.iter_mut().zip(y) {
+                    *to = encode(pixel(&c, y as i32, [r, g, b]));
+                }
+            }
+        }
+        if !tiled {
+            out.copy_from_slice(&strip[..out.len()]);
+            continue;
+        }
+        for (left, out) in out.chunks_mut(64).enumerate() {
+            let rows: [&[[u8; N]; 8]; 8] = std::array::from_fn(|y| &strip[y * width..][..width].as_chunks().0[left]);
+            let tile = PLACES.map(|(pair, y)| rows[y].as_chunks::<2>().0[pair]);
+            out.copy_from_slice(&tile.as_flattened()[..out.len()]);
         }
     }
 }
