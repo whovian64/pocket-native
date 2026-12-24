@@ -3408,6 +3408,8 @@ pub struct Gles {
     upright: Option<glow::Program>,
     packers: Option<(glow::Program, glow::Program, glow::VertexArray)>,
     copiers: Option<([glow::Program; 3], glow::VertexArray)>,
+    /// the colour and depth surfaces of the last draw's framebuffer.
+    drawn_into: Option<(usize, usize)>,
     copies: rustc_hash::FxHashMap<DrawnTexture, (glow::Texture, glow::Framebuffer, (u32, u32))>,
     copied: rustc_hash::FxHashMap<DrawnTexture, (glow::Texture, u64, u32)>,
     /// the memory rows a texture over a drawing last had, to upload them
@@ -3646,6 +3648,7 @@ impl Gles {
                 upright: None,
                 packers: None,
                 copiers: None,
+                drawn_into: None,
                 copies: Default::default(),
                 copied: Default::default(),
                 over_drawing: Default::default(),
@@ -8452,7 +8455,14 @@ impl Gles {
                 self.drew(depth, rows, Some(color));
             }
         }
-        let framebuffer = if shadow_write { self.bare_framebuffer(color)? } else { self.framebuffer(Some(color), depth)? };
+        // a draw without depth stays in the pass of those before it that had one
+        let kept = self.drawn_into.filter(|&(last, with)| {
+            let alike = |a: &Surface, b: &Surface| (a.width, a.height, a.qx, a.qy) == (b.width, b.height, b.qx, b.qy);
+            let same = self.surfaces.get(last).zip(self.surfaces.get(with)).is_some_and(|(a, b)| alike(a, b) && !sources.contains(&Some(b.texture)));
+            depth.is_none() && !shadow_write && !vulkan() && last == color && same && self.framebuffers.contains_key(&(Some(last), Some(with)))
+        });
+        self.drawn_into = depth.or(kept.map(|(_, with)| with)).map(|with| (color, with)).filter(|_| !shadow_write);
+        let framebuffer = if shadow_write { self.bare_framebuffer(color)? } else { self.framebuffer(Some(color), depth.or(kept.map(|(_, with)| with)))? };
 
         // the viewport and scissor in the surfaces' pixels
         let (kx, ky) = (qx as f32 / 4.0, qy as f32 / 4.0);
