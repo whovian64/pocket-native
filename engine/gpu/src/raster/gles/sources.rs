@@ -626,10 +626,10 @@ pub(super) fn lighting_source(shape: &[u32]) -> String {
     out
 }
 
-/// the texture units a combination reads, each as it is set up.
-fn texture_source(config: u32) -> String {
+/// the texture units a combination reads, `read` a bit each, as they are set up.
+fn texture_source(config: u32, read: u32) -> String {
     let mut out = String::new();
-    for n in 0..3 {
+    for n in (0..3).filter(|n| read & 1 << n != 0) {
         let bias = format!("float(int(units[{n}].z) >> 16) / 256.0");
         if config & 1 << n == 0 {
             out += &format!("    vec4 textures{n} = vec4(0.0, 0.0, 0.0, 1.0);\n");
@@ -667,6 +667,7 @@ fn texture_source(config: u32) -> String {
         };
     }
     match (config & 0x400 != 0, config >> 8 & 3) {
+        _ if read & 8 == 0 => {}
         (false, _) => out += "    vec4 textures3 = vec4(0.0, 0.0, 0.0, 1.0);\n",
         (true, 0) => out += "    vec4 textures3 = procedural(in_texcoords01.xy);\n",
         (true, 1) => out += "    vec4 textures3 = procedural(in_texcoords01.zw);\n",
@@ -687,23 +688,15 @@ pub(super) fn plain_multiplies(source: &str) -> String {
     // the products written out, a call each cost the driver as much again
     let mut from = source.find("float sum3(").unwrap_or(source.len());
     while let Some(at) = source[from..].find("multiply4(").map(|at| from + at) {
-        let (mut open, mut comma, mut end) = (0, at, at);
-        for (i, byte) in source.bytes().enumerate().skip(at + "multiply4(".len()) {
-            match byte {
-                b'(' => open += 1,
-                b')' if open == 0 => {
-                    end = i;
-                    break;
-                }
-                b')' => open -= 1,
-                b',' if open == 0 => comma = i,
-                _ => {}
-            }
-        }
+        let mut open = 0;
+        let comma = source[at..].find(|c| {
+            open += (c == '(') as i32 - (c == ')') as i32;
+            c == ',' && open == 1
+        });
+        let Some(comma) = comma.map(|comma| at + comma) else { break };
         source.replace_range(comma..comma + 1, " *");
         source.replace_range(at..at + "multiply4".len(), "");
         from = at;
-        debug_assert!(end > comma && comma > at);
     }
     source
 }
@@ -767,35 +760,75 @@ pub(super) fn combiner_source(constants: &[u32; FRAGMENT_CONSTANTS]) -> String {
         _ => "",
     };
     let update = constants[24] & 0xFF00;
-    let mut out = String::from("    vec4 previous = primary;\n");
+    let passes = |stage: usize| constants[stage] & 0x000F_000F == 0x000F_000F && constants[6 + stage] & 0x700F == 0 && constants[12 + stage] & 0x000F_000F == 0 && constants[18 + stage] == 0;
+    let ops = |stage: usize| ((constants[12 + stage] & 0xF).min(9), ((constants[12 + stage] >> 16) & 0xF).min(9));
+    // from the last stage back, what of each stage's result is still read, bit
+    // 0 the color and bit 1 the alpha: passes that write one of them have
+    // whole stages nothing reads, and come out as one program this way
+    let ending = if constants[27] & SHADOW_WRITE != 0 { 3 } else { !constants[27] >> 8 & 3 };
+    let (mut previous, mut held, mut next) = (ending, 0, 0);
+    let mut wanted = [(0, 0, 0); 6];
+    for stage in (0..6).rev() {
+        let copied = if stage < 4 { next & (update >> (8 + stage) & 1 | (update >> (12 + stage) & 1) << 1) } else { 0 };
+        previous |= copied;
+        next = next & !copied | held;
+        wanted[stage] = (previous, std::mem::take(&mut held), copied);
+        if passes(stage) {
+            continue;
+        }
+        let ((color_op, alpha_op), written) = (ops(stage), std::mem::take(&mut previous));
+        let mut read = |source: u32, part: u32| match source {
+            0..=6 | 0xE => {}
+            0xD => held |= part,
+            _ => previous |= part,
+        };
+        let (source, operand) = (constants[stage], constants[6 + stage]);
+        if written & 1 != 0 || written != 0 && color_op == 7 {
+            (0..inputs(color_op)).for_each(|i| read((source >> (i * 4)) & 0xF, if matches!((operand >> (i * 4)) & 0xF, 2 | 3) { 2 } else { 1 }));
+        }
+        if written & 2 != 0 && color_op != 7 {
+            (0..inputs(alpha_op)).for_each(|i| read((source >> (16 + i * 4)) & 0xF, if (operand >> (12 + i * 4)) & 0x7 < 2 { 2 } else { 1 }));
+        }
+    }
+    let mut out = String::from(if ending == 0 { "    vec4 previous = vec4(0.0);\n" } else { "    vec4 previous = primary;\n" });
     // the buffer lags a stage behind, the first stage reads zero, the second
     // the configured buffer color
-    out += "    vec4 held = vec4(0.0);\n    vec4 next_buffer = colors[6];\n";
-    for stage in 0..6 {
-        let (source, operand, combiner, scale) = (constants[stage], constants[6 + stage], constants[12 + stage], constants[18 + stage]);
-        let passes = source & 0x000F_000F == 0x000F_000F && operand & 0x700F == 0 && combiner & 0x000F_000F == 0 && scale == 0;
-        if !passes {
-            let (color_op, alpha_op) = ((combiner & 0xF).min(9), ((combiner >> 16) & 0xF).min(9));
+    if held != 0 || wanted.iter().any(|&(_, held, _)| held != 0) {
+        out += "    vec4 held = vec4(0.0);\n    vec4 next_buffer = colors[6];\n";
+    }
+    for (stage, (written, held, copied)) in wanted.into_iter().enumerate() {
+        let (source, operand, scale) = (constants[stage], constants[6 + stage], constants[18 + stage]);
+        if !passes(stage) && written != 0 {
+            let (color_op, alpha_op) = ops(stage);
             out += "    {\n";
-            for i in 0..inputs(color_op) {
-                out += &format!("        vec3 c{i} = {};\n", color(&input((source >> (i * 4)) & 0xF, stage), (operand >> (i * 4)) & 0xF));
+            if written & 1 != 0 || color_op == 7 {
+                for i in 0..inputs(color_op) {
+                    out += &format!("        vec3 c{i} = {};\n", color(&input((source >> (i * 4)) & 0xF, stage), (operand >> (i * 4)) & 0xF));
+                }
+                out += &format!("        vec3 rgb = {};\n", combine(color_op, "vec3(1.0)", "vec3(0.0)", "c"));
             }
-            out += &format!("        vec3 rgb = {};\n", combine(color_op, "vec3(1.0)", "vec3(0.0)", "c"));
-            if color_op == 7 {
+            if written & 2 != 0 && color_op == 7 {
                 out += "        float alpha = rgb.r;\n";
-            } else {
+            } else if written & 2 != 0 {
                 for i in 0..inputs(alpha_op) {
                     out += &format!("        float a{i} = {};\n", alpha(&input((source >> (16 + i * 4)) & 0xF, stage), (operand >> (12 + i * 4)) & 0x7));
                 }
                 out += &format!("        float alpha = {};\n", combine(alpha_op, "1.0", "0.0", "a"));
             }
-            out += &format!("        previous = clamp(vec4(rgb{}, alpha{}), 0.0, 1.0);\n    }}\n", factor(scale), factor(scale >> 16));
+            let (rgb, alpha) = (factor(scale), factor(scale >> 16));
+            out += &match written {
+                1 => format!("        previous.rgb = clamp(rgb{rgb}, 0.0, 1.0);\n    }}\n"),
+                2 => format!("        previous.a = clamp(alpha{alpha}, 0.0, 1.0);\n    }}\n"),
+                _ => format!("        previous = clamp(vec4(rgb{rgb}, alpha{alpha}), 0.0, 1.0);\n    }}\n"),
+            };
         }
-        out += "    held = next_buffer;\n";
-        if stage < 4 && update & (0x100 << stage) != 0 {
+        if held != 0 {
+            out += "    held = next_buffer;\n";
+        }
+        if copied & 1 != 0 {
             out += "    next_buffer.rgb = previous.rgb;\n";
         }
-        if stage < 4 && update & (0x1000 << stage) != 0 {
+        if copied & 2 != 0 {
             out += "    next_buffer.a = previous.a;\n";
         }
     }
@@ -813,8 +846,11 @@ pub(super) fn fragment_source(constants: &[u32; FRAGMENT_CONSTANTS], writes_dept
     let mut out = touched_up(out);
     // what the program can't reach, left out before the driver reads it:
     // folding a constant away still costs the driver as much as the code
-    let unit = |n: u32| dynamic || config & 1 << n != 0;
-    let (lit, proctex, fog) = (constants[26] != 0, config & 0x400 != 0, dynamic || constants[24] & 7 == 5);
+    let stages = if dynamic { String::new() } else { combiner_source(constants) };
+    let lights = if constants[26] != 0 && stages.contains("fragment_") { lighting_source(lighting) } else { String::new() };
+    let read = (0..4).filter(|n| [&stages, &lights].iter().any(|text| text.contains(&format!("textures{n}")))).fold(0, |set, n| set | 1 << n);
+    let unit = |n: u32| dynamic || config & read & 1 << n != 0;
+    let (lit, proctex, fog) = (if dynamic { constants[26] != 0 } else { !lights.is_empty() }, config & 0x400 != 0 && (dynamic || read & 8 != 0), dynamic || constants[24] & 7 == 5);
     let pairs = dynamic && crate::fast_with(crate::speedup::HALF) && !vulkan() && programs::RENDERER.get().is_some_and(|renderer| renderer.contains("Mali"));
     let on = [
         ("DYNAMIC", dynamic),
@@ -825,12 +861,12 @@ pub(super) fn fragment_source(constants: &[u32; FRAGMENT_CONSTANTS], writes_dept
         ("UNIT0", unit(0)),
         ("UNIT1", unit(1)),
         ("UNIT2", unit(2)),
-        ("BORDER", dynamic || (0..3).any(|n| config & 1 << n != 0 && config & 0x10_0000 << n == 0)),
-        ("APART", dynamic || config & 0x700_0000 != 0),
+        ("BORDER", dynamic || (0..3).any(|n| unit(n) && config & 0x10_0000 << n == 0)),
+        ("APART", dynamic || (0..3).any(|n| unit(n) && config & 0x100_0000 << n != 0)),
         ("FOG", fog),
         ("ALPHA_TEST", dynamic || constants[27] & 1 != 0),
-        ("CUBE", !dynamic && config & CUBE != 0),
-        ("SHADOW", !dynamic && config & SHADOW != 0),
+        ("CUBE", !dynamic && unit(0) && config & CUBE != 0),
+        ("SHADOW", !dynamic && unit(0) && config & SHADOW != 0),
         ("SHADOW_WRITE", shadow_write),
         ("DEPTH", writes_depth),
     ];
@@ -841,18 +877,28 @@ pub(super) fn fragment_source(constants: &[u32; FRAGMENT_CONSTANTS], writes_dept
         }
         match piece {
             Piece::Text(text) => out += text,
-            Piece::Constant(id, name) => out += &format!("const uint {name} = {}u;\n", constants[*id]),
+            // only the bits it reads there, so equal programs have equal texts
+            Piece::Constant(id, name) => {
+                let bits = match id {
+                    _ if dynamic => !0,
+                    24 if fog => 0x1_0007,
+                    26 if lit => !0,
+                    25 if config & SHADOW != 0 && unit(0) => 0x1_0000,
+                    27 => 0x300 | (constants[27] & 1) * 0x71,
+                    28 if fog || writes_depth => !0,
+                    _ => 0,
+                };
+                out += &format!("const uint {name} = {}u;\n", constants[*id] & bits);
+            }
             Piece::Combination => {
-                let mut stages = String::from("    vec4 primary = clamp(in_color, 0.0, 1.0);\n");
-                stages += &texture_source(config);
+                let mut text = String::from("    vec4 primary = clamp(in_color, 0.0, 1.0);\n");
+                text += &texture_source(config, read);
                 // without fragment lighting both are zero: Xenoblade's glow
                 // blends towards red by the primary one
-                stages += "    vec4 fragment_primary = vec4(0.0);\n    vec4 fragment_secondary = vec4(0.0);\n";
-                if lit {
-                    stages += &lighting_source(lighting);
-                }
-                stages += &combiner_source(constants);
-                out += &touched_up(stages);
+                text += "    vec4 fragment_primary = vec4(0.0);\n    vec4 fragment_secondary = vec4(0.0);\n";
+                text += &lights;
+                text += &stages;
+                out += &touched_up(text);
             }
         }
     }

@@ -410,7 +410,7 @@ impl Gles {
         (self.preloading, self.precaching) = (true, true);
         while began.elapsed() < budget {
             let Some(line) = precache.lines.pop_front() else { break };
-            PRECACHE_LEFT.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+            PRECACHE_LEFT.store(precache.lines.len(), std::sync::atomic::Ordering::Relaxed);
             if let Some(at) = line.strip_prefix('=') {
                 self.prepare_vertex(&mut precache, at, queue);
                 continue;
