@@ -52,12 +52,15 @@ by fearkov. On top of them it adds:
   for the rest
 - a frontend for handhelds with no desktop: KMS or the framebuffer for
   the screens, evdev for the buttons, ALSA for sound
-- an in-game menu for layouts, frame cap, power, controls and per-game
-  settings
+- an in-game menu for layouts, filters, controls, cheats, mods, amiibo and
+  per-game settings
+- multiplayer: local wireless and Download Play between devices, and
+  Azahar rooms
 - per-game profiles in `titles/`, and a probe mode for trying games
 - a kit with a window that builds your games on Windows or Linux with no
-  container, works out their shaders ahead of time
+  container, and works out their shaders ahead of time
 - an Android app that plays the games and can build them on the phone
+- Manage Games, which updates games right on a Linux handheld
 - a lot of performance work for low-powered handhelds and Android
 
 ## Games
@@ -75,29 +78,30 @@ one that isn't on it? Please
 [open an issue](https://github.com/whovian64/pocket-native/issues),
 working or not, with the game's `log.txt`.
 
-Played a game a while? Rebuild it with the kit, **Precache shaders**
-left ticked, and send us `Pocket Native/shaders to share/<title id>.txt`: it
-lists the shaders your play needed, with nothing of the game in it, and
-goes into the lists that ship so the next build has them ready at the
-first start.
+Played a game a while? The shaders it built can spare everyone else the
+wait: see **Share your shaders** in
+[Start here](START_HERE.md#precache-shaders).
 
 ## Handhelds
 
 | Handheld | Chip | Systems | State |
 |---|---|---|---|
-| R36S and its clones | RK3326, Mali-G31 | ArkOS, dArkOS, dArkOSRE, ArkOS and dArkOS for clones, ROCKNIX | The main target, developed and tested on an R36S with ArkOS |
-| Powkiddy RX6H | RK3326, Mali-G31 | dArkOS for clones | Played by testers. No FN button: L3 does its job. Its Mali driver crashes while building some games' shaders: the game notes the shader and gets past it on its next start |
-| Anbernic RG351P and RG351M | RK3326, Mali-G31 | ArkOS, ROCKNIX | The OSH PB board's buttons and sticks are mapped, under ROCKNIX too |
-| Anbernic H700 handhelds: RG35XX and RG40XX families, RG CubeXX | H700, Mali-G31 | Knulli, muOS | Played by testers: Super Mario 3D Land, A Link Between Worlds, Smash, Project X Zone 1 and 2, Shantae and the Pirate's Curse, Dragon Ball Z: Extreme Butoden, Kingdom Hearts 3D, Pokémon Omega Ruby, Donkey Kong Country Returns 3D, Bravely Default |
-| Anbernic RG353 and RG503 | RK3566, Mali-G52 | ArkOS, ROCKNIX | Buttons mapped, no tester report yet |
-| Miyoo Flip | RK3566, Mali-G52 | spruceOS 4.2 | Played: Ocarina of Time 3D, Majora's Mask 3D, Pokémon Omega Ruby/Sun/Y, Metroid: Samus Returns, Mario Kart 7, NSMB2, SM3DL, ALBW. Pad `MIYOO Player1`; spruce leaves two cores offline, `engine/run` wakes them |
+| R36S and its clones | RK3326, Mali-G31 | ArkOS, dArkOS, dArkOSRE, ArkOS and dArkOS for clones, ROCKNIX | My main test handheld, with ArkOS |
+| Powkiddy RX6H | RK3326, Mali-G31 | dArkOS for clones | Played by testers. No FN button: L3 does its job |
+| Anbernic RG351P and RG351M | RK3326, Mali-G31 | ArkOS, ROCKNIX | Buttons and sticks mapped, please tell me how it runs |
+| Anbernic RG34XX, RG35XX and RG40XX families, RG CubeXX | H700, Mali-G31 | Knulli, muOS, ROCKNIX | Played by testers, with a lot of games |
+| Anbernic RG353 and RG503 | RK3566, Mali-G52 | ArkOS, dArkOS, ROCKNIX | Played by testers on an RG353 with dArkOS |
+| Miniloong Pocket 1 | RK3566, Mali-G52 | dArkOS | Played by testers |
+| Miyoo Flip | RK3566, Mali-G52 | spruceOS | Played by testers |
 | Anbernic RG52 Mini | RK3562 | dArkOS | Played by testers |
-| Anbernic RG DS and RG DS Plus | RK3568, Mali-G52, two screens | ROCKNIX, BananaOS, Android | Both screens and both touch screens. Played under ROCKNIX: Pokémon Alpha Sapphire at full speed. Anbernic's own Linux not yet: one screen only, buttons not found |
-| TrimUI handhelds | PowerVR | TrimUI's own firmware | Draws on the PowerVR GPU since 0.6.0 ([#70](https://github.com/whovian64/pocket-native/pull/70), AleWiccan) |
-| MagicX Zero 40 | | | Its portrait panel is handled, both screens using the whole of it ([#88](https://github.com/whovian64/pocket-native/issues/88)) |
-| One-stick handhelds (Dgame, Miniloong Pocket 1 ...) | | | **Controls > Sticks > Left stick > Touch cursor** puts the touch cursor on the only stick |
-| AYN Thor | Snapdragon 8 Gen 2, two screens | Android | Works, both screens |
+| Anbernic RG DS and RG DS Plus | RK3568, Mali-G52, two screens | BananaOS, ROCKNIX, ArkOS, Android | My second test handheld, with BananaOS. Both screens and both touch screens work. Anbernic's own Linux doesn't yet |
+| TrimUI Brick, Brick Pro and Smart Pro | A133P, PowerVR | TrimUI's own firmware, muOS | Played by testers. OpenGL ES only, and the GPU's driver can crash in some games |
+| MagicX Zero 40 | | | Its portrait screen is handled, both 3DS screens use the whole of it |
+| AYN Thor | Snapdragon 8 Gen 2, two screens | Android | My Android test handheld, both screens work |
 | Android phones | | Android | Works, with touch controls or a gamepad |
+
+Only one stick? **Controls > Sticks > Left stick > Touch cursor** puts the
+touch cursor on it.
 
 Screens other than the R36S's 640x480 work: the layouts follow the
 panel's shape (16:9, square, portrait, 720x480, 1024x768), and **Settings >
@@ -107,19 +111,20 @@ Rotation** turns the picture for a panel mounted sideways.
 
 | System | State |
 |---|---|
-| ArkOS | The main target. Its EmulationStation lists the `Pocket Native` folder under Ports only with **Scan Ports folder on boot** on (Start > UI Settings) |
-| dArkOS, dArkOSRE, ArkOS and dArkOS for clones | Played by testers on R36S clones, the RX6H and the RG52 Mini |
-| Knulli | Played by testers on H700 handhelds. Ports run as root, with no sudo. **Power**'s Balanced and Performance hold the H700's GPU at its top speed, and the game's log says what it got |
-| muOS | Played by testers on H700 handhelds. The screens go through `/dev/fb0`, muOS having no `libgbm`, and both of muOS's pads are read: its kernel's `muOS-Keys` and the one muOS makes itself. **Power**'s Balanced and Performance raise the H700's GPU clock as well as the CPU's |
-| spruceOS 4.2 | Played on the Miyoo Flip. The TrimUI Smart Pro's pad is found under it too |
-| ROCKNIX | Played on the RG DS, with Mali's own driver. The launcher hands sway's panels to the game and back. Pads numbering their buttons the usual way are read (the R36S's `r36s_Gamepad` among them), and the PS5 pad InputPlumber stands in for the RK3566 handhelds' own from ROCKNIX 20261101 |
-| BananaOS | Played by testers on the RG DS and the RG DS Plus. Both panels are lit since 0.6.0, the picture stacked as under ROCKNIX |
-| TrimUI's own firmware | Draws on the PowerVR GPU since 0.6.0 |
-| nuubOS | Its desktop keeps the panel while a port runs, so the screens go to a Wayland window there instead, slowly so far |
-| Android 11 or newer, 64-bit | Works on phones, the AYN Thor and the RG DS, with one screen or two. The device's motion sensors stand in for the console's, and the app can build games itself on a phone with 4 GB of memory or more (8 GB for big games) |
+| ArkOS | My main test system. It lists the `Pocket Native` folder under Ports only with **Scan Ports folder on boot** on (Start > UI Settings) |
+| dArkOS, dArkOSRE, ArkOS and dArkOS for clones | Played by testers. dArkOS lists only the `.sh` files right in `ports`, [Start here](START_HERE.md#on-a-linux-handheld) says what to move |
+| Knulli | Played by testers on H700 handhelds |
+| muOS | Played by testers on H700 handhelds and the Brick Pro |
+| ROCKNIX | Played by testers on the RG DS and H700 handhelds. Its desktop should make room while you play and come back when you quit |
+| BananaOS | Played on my RG DS, and by testers on the RG DS Plus. The games are on its 3DS shelf |
+| spruceOS | Played by testers on the Miyoo Flip |
+| ArchR | Played by a tester |
+| TrimUI's own firmware | Played by testers on the Brick and Smart Pro |
+| nuubOS | Works in a window on its desktop, slowly so far |
 | AmberELEC | Not yet |
+| Android 11 or newer, 64-bit | Works on phones, the AYN Thor and the RG DS, with one screen or two. The device's motion sensors stand in for the console's, and the app can build games itself on a phone with 4 GB of memory or more (8 GB for big games) |
 
-### The RG DS under ROCKNIX
+### The RG DS
 
 The 3DS's top screen goes on the top panel and its bottom screen on the
 bottom one, which you can touch. A tap of L2 or FN + L1 swaps them.
@@ -127,12 +132,10 @@ bottom one, which you can touch. A tap of L2 or FN + L1 swaps them.
 on one screen, and **Crop** there fills the top panel with the top
 screen's 4:3 middle, its sides cut off. **Settings > Stretch** fills a
 panel instead of keeping the screen's shape.
-Sway, ROCKNIX's desktop, keeps running while you play: the launcher
-switches the console away from it, which hands the panels to the game,
-and switches back when you quit.
 
-If something comes out wrong, these go in `engine/run` (a text file, any
-text editor opens it) next to the other `export` lines:
+If something comes out wrong, add one of these to `engine/run` (a text
+file, any text editor opens it), next to the other `export` lines. An
+update replaces `engine`, so add it again after one:
 
 | Setting | Does |
 |---|---|
@@ -140,9 +143,6 @@ text editor opens it) next to the other `export` lines:
 | `ZAKURO_KMS_SINGLE=1` | Uses one panel only, as on a handheld with one screen |
 | `ZAKURO_TOUCH_BOTTOM=...` | Names the bottom panel's touch screen by its place in `/sys` (`fe5e0000.i2c` by default) |
 | `ZAKURO_TOUCH_FLIP=x`, `y` or `xy` | Mirrors the touch screens, for touches landing on the wrong side |
-
-The game's log is `log.txt` in its saves folder, `saves/<title id>/`:
-please add it to a report.
 
 ## What goes where
 
@@ -154,6 +154,7 @@ when you need them:
 Pocket Native/
   <game>.sh               starts a game, there's one for each
   Manage Games.sh         updates and removes games
+  Download Play.sh        joins a game someone hosts
   engine/                 Pocket Native itself, an update replaces this folder
   games/<title id>/       what the kit built for a game
   roms/<title id>.3ds     the game's ROM
@@ -184,7 +185,7 @@ time you start a game.
 | Right stick | Moves the touch cursor, or is the C-stick, circle pad or D-pad (**Controls > Sticks**) |
 | R2 | Touches the bottom screen under the cursor |
 | R3 | Switches the right stick to the C-stick, with L2 and R2 as ZL and ZR, and back |
-| Touch screen | Touches the bottom screen where it is shown (RG DS under ROCKNIX, Android) |
+| Touch screen | Touches the bottom screen where it is shown (RG DS, Android) |
 | L2 held + right stick | Tilts the console, for games that use motion. On Android, tilting the device does too |
 | A button of your choice | Blows into the microphone, for games that ask you to: **Controls > Buttons > Blow**. On Android the touch controls have one to **Add** |
 | Start / Select | Start / Select |
@@ -211,10 +212,9 @@ defaults, and the menu can change all of them:
   and sets how far it goes before it counts (its dead zone).
 - **Controls > Shortcuts** changes the combos above, or turns them off:
   pick one, press A, hold the new buttons and let go. A button alone works
-  on a quick tap. There are a few new ones too, with nothing on them yet:
-  the next layout, showing the fps and fast forward. A tap of FN always
-  opens the menu whatever you set, and its own shortcut can't be turned
-  off, for handhelds with no FN.
+  on a quick tap. The next layout, showing the fps and fast forward are
+  there too, with no buttons until you set some. A tap of FN always opens
+  the menu whatever you set.
 
 On Android, the touch controls cover all of this, with a Menu button in
 place of FN, and a C-stick with ZL and ZR for New 3DS games. They hide
@@ -229,47 +229,48 @@ motion controls.
 
 Every setting has a line of help at the bottom of the menu.
 
-- **Settings:** layout (big top, side by side, one screen, original size,
-  the small screen over the big one, your own and more), a **Filter** over
-  the screens, aspect ratio, render resolution (Native up to 10x), smooth
-  scaling, frame interpolation, rotation, the fps counter, clock and
-  battery, shader and saving popups, and **Speed**, kept per game: frame
-  cap (20, 30 or 60, and 90, 120 or Unlimited on a faster display),
-  power (saver, balanced, performance), skip bottom screen, skip right
-  eye, skip hidden frames and frame skip, and fast forward's speed, the
-  same for every game
-- **Device:** the touch controls on Android and **Edit touch controls**,
-  touch cursor speed, the touch cursor shown or hidden (on two screens
-  Auto shows it only while the stick moves it), Play Coins, the
-  **Graphics API** (OpenGL ES or Vulkan) and, with Vulkan on a Linux
-  handheld or an Adreno phone, the **GPU driver**, both from the next
-  start, and on an Adreno phone **Import driver**, which adds a driver
-  .zip or .so and picks it. Vulkan is the default on Adreno phones and on
-  Mali-G52 handhelds with the open driver (Panfrost), like the RG DS under
-  BananaOS. Linux handhelds with a Mali GPU get a Vulkan driver with
-  Pocket Native, others need one in their system
-- **Controls:** **Buttons** (this game's or every game's), **Sticks** (what
-  each one moves, turned the other way, dead zone, and the D-pad's job),
-  **Shortcuts**, Nintendo or Xbox A/B, and tilt directions
-- **This game:** options from the game's profile, where it has some, and
-  **Cheats**, each on or off, with **Import cheats** and **Add cheats**
-- **Advanced settings**, **Reset** and **Quit**
+- **Settings:** the layout and a **Filter** over the screens, aspect
+  ratio, widescreen, resolution (Native up to 10x), smooth scaling, frame
+  interpolation, rotation, and what's shown over the game: the fps, the
+  clock and battery, and notices while shaders build or the game saves
+- **Settings > Speed:** frame cap (20, 30 or 60, and 90, 120 or Unlimited
+  on a faster display), unlock frame rate, dynamic resolution, power
+  (saver, balanced, performance), what gets skipped to keep up, and fast
+  forward's speed. All but the last are kept per game
+- **Device:** the touch controls on Android, the touch cursor, Play Coins,
+  and the **Graphics API** and **GPU driver**, more on those below
+- **Controls:** **Buttons**, **Sticks**, **Shortcuts**, Nintendo or Xbox
+  A/B, and tilt directions
+- **Multiplayer:** local wireless, players nearby and online rooms
+- **This game:** amiibo, **Cheats**, **Mods**, and options from the game's
+  profile, where it has some
+- **Advanced settings:** the switches for a game that doesn't run or look
+  right, and **Save report** for when you report it
+- **Save state** and **Load state**, **Reset** and **Quit**
 
 The layout, which screen is on top and the filter are kept per game once
 you change them there. **Set as default** uses them in every game without
 its own, and **Save for this game** turned off goes back to that default.
 Strong devices (PCs, strong phones) start at 2x resolution and 60 fps.
 
+**Graphics API.** OpenGL ES or Vulkan, from the next start. Vulkan is the
+default on Adreno phones and on Mali-G52 handhelds with the open driver
+(Panfrost), like the RG DS under BananaOS. Everywhere else you can try it,
+and if it crashes a game goes back to OpenGL ES by itself. **GPU driver**
+picks the Vulkan driver: Pocket Native brings its own for Mali GPUs on
+Linux handhelds and for Adreno phones, where **Import driver** adds one
+from a .zip or .so too.
+
 **Advanced settings** are saved per game. They switch the engine's speed
-hacks and its graphics, CPU and loading options for a game that doesn't
-run or look right, and set the language and region the game is told,
-and **Your name**, which every game is told.
+hacks and its graphics, CPU and loading options, and set the language and
+region the game is told, and **Your name**, which every game is told.
 **Most compatible** turns off every speed hack at once: if that fixes a
-game, turn them back on one at a time to find the one it trips over.
-Settings under a "requires restart" heading need **Restart game**, and
+game, turn them back on one at a time to find the one it trips over. It's
+a lot slower, so don't leave it on for a game that runs fine without it.
+Settings under a "Requires restart" heading need **Restart game**, and
 **Reset to defaults** puts a game back to what it starts with.
 
-**Experimental cores.** **Advanced > CPU** has **3DS second core** and
+**Experimental cores.** **Advanced settings > CPU** has **3DS second core** and
 **New 3DS third core**, which run those cores on threads of their own.
 They're off by default. They can help on devices with 6 or more cores; on
 4-core handhelds like the R36S the second core is about even in my testing
@@ -281,20 +282,27 @@ top screen fills it.
 
 **Widescreen** draws the top screen's 3D wider so a 16:9 screen shows
 more of it at the sides, in any game, with the aspect ratio at 16:9 by
-itself (or 16:10, or Stretch to the panel's shape). The HUD is stretched
-a little, and things the game only draws for the 3DS's own view can pop
-in at the edges. It takes effect the next time the game starts. Auto,
-the default, turns it on for screens wider than 5:3, such as phones and
-the Thor, and leaves it off on 4:3 handhelds and for 2D games: a game
-that drew nothing in 3D the last time it ran five minutes or more starts
-at 5:3. Turn it off with a widescreen cheat, or the 3D is widened twice.
+itself (or 16:10, or Stretch to the panel's shape). On a 4:3 screen it
+shows more above and below instead. The HUD is stretched a little, and
+things the game only draws for the 3DS's own view can pop in at the
+edges. It takes effect the next time the game starts. Auto, the default,
+turns it on for screens wider than 5:3, such as phones and the Thor, and
+leaves it off on 4:3 handhelds and for 2D games. Turn it off with a
+widescreen cheat, or the 3D is widened twice.
+
+**Dynamic resolution** draws a game a bit smaller while the GPU can't keep
+up, and goes back up after. It's on by default.
 
 **Frame interpolation** draws in-between pictures for a game running
 below the frame cap: a 30 fps game at 60, or a 60 fps game at 90 or 120
 on a display that fast. With the frame cap under 60 the game is drawn at
 the cap and filled up to 60, which looks smooth while the GPU does less.
-It follows motion in 16 pixel blocks, so slow scenes come out smooth and
-fast ones can smear thin details. It's off by default.
+Slow scenes come out smooth, fast ones can smear thin details. It's off by
+default.
+
+**Unlock frame rate** lets the game itself draw up to the frame cap, so a
+30 fps game might run at a real 60. A game that counts frames runs faster
+with it, so it's off by default.
 
 **Fast forward** has no buttons until you set some under **Controls >
 Shortcuts**. It runs the game at 2x, 3x, 4x or as fast as it goes, set
@@ -304,14 +312,21 @@ under **Settings > Speed**, and the sound skips along with it.
 between Pocket Native devices on the same Wi-Fi, phones, handhelds and PCs
 mixed. Turn on **Local wireless** on the menu's **Multiplayer** page on
 each device, then host and join from the game's own menus like on a 3DS.
-The page lists everyone nearby running Pocket Native, with their game, and
-a player on another network (using a VPN/Tailscale) can be added by
-address. Everyone needs the same Pocket Native version.
+The page lists everyone nearby running Pocket Native, with their game: pick
+one to invite, favorite or block them. A player on another network (using a
+VPN/Tailscale) can be added by address. Everyone needs the same Pocket
+Native version.
+
+**Azahar rooms.** With **Local wireless** on, you can play with people on
+Azahar too. Set **Room** on the **Multiplayer** page to Join and type the
+room's address, and its password if it has one, or to Host to open one
+that Azahar players can join. Rooms are joined by address, not from
+Azahar's public list.
 
 **Download Play.** When a game hosts Download Play, the others start
-**Download Play**, which the kit puts next to every game that has it, and
-join. The host sends its copy, and it's gone once the game ends. Copies
-cannot play across CPU architectures.
+**Download Play**, in the list next to your games, and join. The host
+sends its copy, and it's gone once the game ends. Copies cannot play
+across CPU architectures.
 
 **Save states** are experimental: keep saving in the game too. **State
 slot** picks one of three, **Save state** and **Load state** use it. A
@@ -331,21 +346,23 @@ layout** moves and resizes both screens, by touch or with the buttons, for
 the way the device is held then.
 
 **Filters.** LCD grid and Scanlines are built in. Your own go in the
-`filters` folder in `Pocket Native`, in folders as their packs come: RetroArch's presets
-and shaders (`.glslp`, `.slangp`, `.glsl`, `.slang`) and the one file shaders
-of Dolphin, Citra and Azahar. In the Android app, Import filters is under
-Settings > Display. Not every shader works on OpenGL ES, the menu says "Not
-supported" for one that doesn't, and big presets are too slow for handhelds.
+`filters` folder in `Pocket Native`, in folders as their packs come:
+RetroArch's presets and shaders (`.glslp`, `.slangp`, `.glsl`, `.slang`) and
+the one file shaders of Dolphin, Citra and Azahar. In the Android app,
+**Import filters** is under **Settings > Display**. Not every shader works,
+the menu says "Not supported" for one that doesn't, and big presets are too
+slow for handhelds.
 A filter that takes a game down at the start is off the next time.
 
 **Texture packs.** A Citra or Azahar texture pack goes in
 `textures/<title id>/` in `Pocket Native`: what the pack puts in
 `load/textures/<title id>/`, its PNGs and `pack.json`. Only PNG
-pictures load for now, not DDS or KTX. It needs
-the GPU drawing, and its pictures take memory, so a big pack may be too
-much for a handheld with 1 GB. On Android these folders are in the
-app's own storage, out of a file manager's reach: Import texture pack on
-the game's page picks that folder.
+pictures load for now, not DDS or KTX. A big pack may take too much memory
+for a handheld with 1 GB. On Android, **Import texture pack** on the game's
+page picks that folder.
+
+**Game updates and DLC.** An update is built into its game, see
+[Start here](START_HERE.md#game-updates-and-mods). DLC doesn't work yet.
 
 **Mods.** A Luma3DS or Citra mod, a fan translation say, goes in a folder
 of its own in the game's mods folder:
@@ -359,20 +376,17 @@ game > Mods** turns each one on or off, from the next start of the game.
 On Android, Import mod on the game's page picks the mod's folder.
 
 A mod's `code.ips`, `code.bps` or whole `code.bin` (beside its `romfs`,
-or in `exefs/`) changes the game's code. It goes in when the game starts, with no
-rebuild: the parts it changes run interpreted and the rest stays
-recompiled. That's slower for those parts, so if a mod that changes a lot
-of code slows your game down, rebuild the game with the mod on and its
-code gets recompiled too, and so do a mod's own modules, `.cro` files in
-its `romfs`. Games built with 0.6.6 or before need one rebuild first, and
-say so at the start. A patch that doesn't fit the game, one made for
-another version of it say, is left out, and the build and `log.txt` say
-why, so you can send us that line.
+or in `exefs/`) changes the game's code. It goes in when the game starts,
+with no rebuild, but the parts it changes run slower. If a mod slows your
+game down, build the game again with the mod on and its code gets
+recompiled too, and so do a mod's own `.cro` files in its `romfs`. A patch
+that doesn't fit the game, one made for another version of it say, is left
+out, and the build and `log.txt` say why.
 
 Mods that add a lot of code of their own come with an `exheader.bin`.
-Keep it beside the patch, the mod needs it. Their code always runs
-interpreted, a rebuild doesn't change that. If a mod comes in a folder
-per version of the game, copy only the one for yours.
+Keep it beside the patch, the mod needs it. Their code runs slower either
+way, building the game again doesn't change that. If a mod comes in a
+folder per version of the game, copy only the one for yours.
 
 **amiibo.** Dumps of your own amiibo, the `.bin` files, go in the `amiibo`
 folder in `Pocket Native`, or Import amiibo on the
@@ -384,16 +398,12 @@ registered to your name, and what a game saves on it is kept in
 **Cheats.** Cheats are kept the way Citra and Azahar keep them: one file
 per game named after its title id, `cheats/<title id>.txt` in
 `Pocket Native`, with Gateway (Action Replay) codes and a `*citra_enabled`
-line on the ones that are on, so the same file should work in either, and
+line on the ones that are on. The same file should work in either, and
 Citra's whole `cheats` folder can go there as it is. To add some to a game
-that has cheats already, put Citra's or Azahar's file for the game there,
-then pick **This game > Cheats > Import cheats**. It adds the ones the game
-doesn't have yet and leaves the rest, on or off, as they are. A
-`cheats.txt` put in the game's saves folder is taken in when the game
-starts. Codes that write into the game's own code work right
-away too, also ones under a condition, like a button held. Only games
-built with 0.6.6 or before need one rebuild first; the menu marks those
-codes there.
+that has cheats already, put the other file there, then pick **This game >
+Cheats > Import cheats**. It adds the ones the game doesn't have yet and
+leaves the rest as they are. Cheats that change the game's own code work
+too, but games built with 0.6.6 or before need building again for those.
 
 A few games come with cheats Pocket Native finds by the game's own code
 rather than by address, so they should fit any region or update: **No
@@ -413,9 +423,9 @@ own **Add cheats** as well.
 
 ## Building games on a Mac
 
-There's no kit window for macOS yet, but `scripts/build.sh` should work
-from Terminal. I haven't been able to test it on a real Mac, so if it
-doesn't work for you, please
+There's no kit window for macOS yet, but `scripts/build.sh` works from
+Terminal. I don't have a Mac, but people have built games this way on
+Apple Silicon ones. If it doesn't work for you, please
 [open an issue](https://github.com/whovian64/pocket-native/issues) with
 what it printed. You need:
 
@@ -440,19 +450,20 @@ is tried again in Docker Desktop, if it's running.
 | Path | What's in it |
 |---|---|
 | `engine/` | The Zakuro emulator: CPU, GPU, file systems, system services |
-| `engine/core/src/wireless.rs` | Local wireless between devices over UDP; the 3DS's side in `services/uds.rs`, Download Play's in `services/dlp.rs` |
+| `engine/core/src/wireless.rs` | Local wireless between devices over UDP; the 3DS's side in `services/uds.rs`, Download Play's in `services/dlp.rs`, Azahar rooms in `room.rs` |
 | `engine/core/src/state.rs` | Save states |
 | `engine/gpu/src/raster.rs` | The software renderer, its vertices, textures and pixels in `raster/` |
-| `engine/gpu/src/raster/gles.rs` | The OpenGL ES renderer: surfaces, textures, draws and transfers |
-| `engine/gpu/src/raster/gles/` | Its parts: the GLSL (`sources.rs`), building programs and the compiler threads (`programs.rs`), getting pictures onto the panels (`display.rs`) |
-| `recompiler/` | 3dsrecomp, which turns a game's code into ARM64 and C, and the kit's build (`kit.rs`, `compile.rs`) |
+| `engine/gpu/src/raster/gles.rs` | The renderer for OpenGL ES and Vulkan: surfaces, textures, draws and transfers |
+| `engine/gpu/src/raster/gles/` | Its parts: the GLSL (`sources.rs`), building programs (`programs.rs`), getting them ready before the game starts (`prepare.rs`), Vulkan (`vk.rs`), getting pictures onto the panels (`display.rs`) |
+| `recompiler/` | 3dsrecomp, which turns a game's code into ARM64 and C, the kit's build (`kit.rs`, `compile.rs`) and updates on the handheld (`update.rs`) |
 | `recompiler/abi/src/folders.rs` | Where everything goes in the `Pocket Native` folder; `recompiler/src/migrate.rs` moves a folder from before 0.7.0 into it |
-| `frontend/` | The `pocket-native` program: panel, input, sound, menu, probe, Download Play (`download_play.rs`), mods, cheats and filters |
+| `frontend/` | The `pocket-native` program: panel, input, sound, menu, probe, Manage Games (`manage.rs`), Download Play (`download_play.rs`), mods, cheats and filters |
 | `android/` | The Android app: its Java (`app/java`, the launcher's pages in `Launcher.java`, the game in `Game.java`), pictures and manifest (`app/`), and its native side (`src/`), the build on the phone included |
-| `kit/` | The kit's window |
+| `kit/` | The kit's window, and the scripts that build a release |
 | `titles/` | Per-game profiles and shader lists, and the patches found by a game's code (`patches.txt`) |
-| `scripts/` | The kit's build scripts (`build.sh`, `build.ps1`, `container/`), the scripts that build the APK (`android/`) and what runs on the handheld (`device/`, `migrate.sh` moving a card from before 0.7.0) |
+| `scripts/` | The kit's build scripts (`build.sh`, `build.ps1`, `container/`), the scripts that build the APK (`android/`) and what runs on the handheld (`device/`) |
 | `tools/` | Build helpers: title IDs, `.cia` and `.3ds` decryption, the system font, licenses |
+| `web/` | An experiment: building games in a browser |
 
 Pocket Native builds and runs on a Linux PC too, with Mesa's OpenGL ES or
 Vulkan:

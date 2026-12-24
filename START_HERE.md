@@ -21,17 +21,20 @@ Before you start, check [which games work](docs/compatibility.md),
   - an Android phone or handheld with Android 11 or newer, 64-bit (almost
     any from the last few years)
 - **Something to build the games on**, one of:
-  - **a PC with Windows or Linux.** Docker or Podman aren't needed any
-    more, the kit builds by itself. Windows on Arm laptops work too in my
-    testing. Free space: two to three times each game's size for each game
-    you build, plus a small compiler the first build downloads once (44 MB
-    on Linux, 75 MB on Windows).
+  - **a PC with Windows or Linux.** The kit builds by itself, there's
+    nothing else to install. Windows on Arm laptops work too in my testing.
+    Free space: two to three times each game's size for each game you
+    build, plus a small compiler the first build downloads once (45 MB on
+    Linux, 75 MB on Windows). On a Mac there's
+    [a script](README.md#building-games-on-a-mac) for it.
   - **the Android app on a phone with 4 GB of memory or more.** With less
     than 8 GB a big game may not build, and on a slower phone a big game
     takes half an hour or more. The app tells you before it starts.
 - **Your own games**, dumped from your own console: a `.3ds`/`.cci` or
   a `.cia`, also compressed as `.zcci`/`.zcia`. An encrypted one needs
   your console's `aes_keys.txt` too. Any region works.
+- **Updates and mods** for your games, if you want them:
+  [more below](#game-updates-and-mods).
 
 ## 1. Get the kit (PC)
 
@@ -62,12 +65,13 @@ Open the kit. Then:
    `aes_keys.txt`. **Choose…** it, or put it next to the game and the kit
    finds it.
 3. Tick what you want:
-   - **Precache shaders** works out, from a game's files, the shaders its
-     3D models need, and the handheld builds them the first time the game
-     starts instead of while you play. More on it [below](#precache-shaders).
+   - **Precache shaders** has a game's shaders built before you play
+     instead of while you play, so it stutters less. More on it
+     [below](#precache-shaders).
    - **Build games only** leaves Pocket Native itself out, for a handheld
      or Android app that already has it: copy the folder it makes over the
      one you have.
+   - a game's update and mods, if the kit found some.
 4. **Build**, and wait. The window shows how far along each game is and
    keeps the log, which is also saved as `pocket-native-kit-log.txt` in
    the build folder as it goes.
@@ -87,26 +91,36 @@ your device. Building more games later adds them to the same folder.
 Windows says it protected your PC, or Linux won't open the kit? See
 [If something goes wrong](#if-something-goes-wrong).
 
+### Game updates and mods
+
+Put a game's update (a `.cia` or `.3ds`) or its mods (folders or `.zip`
+files) next to the game, or in a folder beside it like `updates` or
+`mods`. The kit and the Android app's Build page list them under the game,
+with a box for each. Updates start ticked and get built into the game,
+mods don't, and the ones you tick go into its `mods` folder. You can turn
+mods on and off later in the game's menu.
+
+DLC doesn't work yet, and an update or DLC can't be built without its
+game.
+
 ### Precache shaders
 
-With **Precache shaders** ticked, a game's first start builds its 3D
-models' shaders before the game itself, with a progress bar and the time
-left. That first start takes longer, several minutes on a Mali-G31 device
-like the R36S, and B skips the rest. It reads the 3D models of games made
-with Nintendo's own formats (NintendoWare and the SDK's H3D: Mario Kart 7,
-Super Mario 3D Land, Animal Crossing, the Pokémon X/Y and Omega
-Ruby/Alpha Sapphire games, Kirby, A Link Between Worlds and many more), and
-games the kit has a shader list for. Menus, text, effects and other
-games' shaders are built the first time they're drawn, as before.
+A 3DS game's graphics need shaders, small programs for your handheld's
+GPU, and building one while you play is what makes a game stutter. With
+**Precache shaders** ticked, the kit works out which ones a game needs from
+its files and the lists that come with Pocket Native, and your handheld
+builds them the first time the game starts. That can take several minutes
+on an R36S, but only that once. Some effects may still get built the first
+time you see them.
 
-**Share your shaders.** Each game keeps a list of the shaders it built on
+**Share your shaders.** Each game keeps a list of the shaders it needed on
 your handheld. Copy the card's `Pocket Native` folder back into the kit's
 build folder and run **Rebuild all games** with Precache shaders ticked:
-the kit builds those shaders in too, and writes `Pocket Native/shaders to
-share/<title id>.txt`. That file holds only GPU settings, no game data.
-Send it to us (a GitHub issue or the Discord) and it goes into the kit, so
-everyone's first start of that game has them, and other games' too where
-they use the same shaders.
+your own games get those shaders ready too, and the kit writes
+`Pocket Native/shaders to share/<title id>.txt`. That file holds only GPU
+settings, no game data. Send it to me (a GitHub issue or the Discord) and
+it goes into the next version, so everyone's first start of that game has
+them.
 
 ### The kit as a folder
 
@@ -128,9 +142,10 @@ or on Windows, in PowerShell, with your own files' paths:
 powershell -ExecutionPolicy Bypass -File scripts\build.ps1 C:\path\to\game.3ds -Keys C:\path\to\aes_keys.txt
 ```
 
-`--precache` (`-Precache`) and `--game-only` there do what the window's
-boxes do. `Update Pocket Native` and `Rebuild all games` (`.bat` on Windows)
-are its update and rebuild.
+Shaders are precached unless you add `--no-precache` (`-NoPrecache`), and
+`--game-only` (`-GameOnly`) does what the window's box does. `Update Pocket
+Native` and `Rebuild all games` (`.bat` on Windows) are its update and
+rebuild.
 
 ## 2b. Or build on your phone
 
@@ -142,15 +157,21 @@ are its update and rebuild.
    if it's too weak to build or may struggle.
 3. **Add console keys** if your games are encrypted.
 4. **Choose a folder** with your 3DS games. The folders inside it are
-   searched too.
-5. Tick the games, and **Precache shaders** if you want it, then start.
-   The app builds them one after the other, with a bar for the game and
-   one for all of them. You can leave the app: the progress is in the
+   searched too, and [updates and mods](#game-updates-and-mods) show up
+   under their game.
+5. Tick the games, leave **Precache shaders** on for less stutter, then
+   start. The app builds them one after the other, with a bar for the game
+   and one for all of them. You can leave the app: the progress is in the
    notification.
 
 The first build downloads a compiler once. Each game shows up in the
 list as soon as it's built, and the build's log is `build.log` beside the
 games.
+
+**Built on your phone, playing on a handheld?** Hold a game in the list to
+open its page, then **Copy to a handheld or another phone** and pick the
+card's ports folder (see [below](#on-a-linux-handheld)). It goes there with
+its saves and Pocket Native itself.
 
 ## 3. Put the games on your device
 
@@ -174,16 +195,17 @@ On ArkOS it ends up like this:
 
 ```
 roms/ports/Pocket Native/Pokémon Omega Ruby.sh
+roms/ports/Pocket Native/Manage Games.sh
 roms/ports/Pocket Native/engine/
 roms/ports/Pocket Native/games/
 roms/ports/Pocket Native/roms/
 ```
 
-The `.sh` files are the launchers, one per game, `engine` holds the
-program, `games` the games' builds and `roms` their ROMs. Playing adds
-`saves`, and you can add `mods`, `cheats`, `textures`, `amiibo` and
-`filters` (see the [README](README.md)). Copy the folder as it is and
-don't rename anything in it.
+The `.sh` files are what you start, one per game and a few of Pocket
+Native's own. `engine` holds the program, `games` the games' builds and
+`roms` their ROMs. Playing adds `saves`, and you can add `mods`, `cheats`,
+`textures`, `amiibo` and `filters` (see the [README](README.md)). Copy the
+folder as it is and don't rename anything in it.
 
 If the games don't show up under Ports (dArkOS lists only what is right
 in `ports`, ArkOS needs **Scan Ports folder on boot** for folders), move
@@ -192,6 +214,7 @@ only the `.sh` files up one level, into `ports`, and leave the rest in
 
 ```
 roms/ports/Pokémon Omega Ruby.sh
+roms/ports/Manage Games.sh
 roms/ports/Pocket Native/engine/
 ```
 
@@ -204,19 +227,24 @@ ArkOS), and your games are under Ports, or Nintendo 3DS on BananaOS.
 2. **Copy your games over.** Copy the `Pocket Native` folder from the
    kit's build folder onto the device, for example into `Download`
    over USB.
-3. **Add them in the app.** On **Games**, tap **Add game**, pick **A folder the kit
-   built**, choose that `Pocket Native` folder, tap **Use this folder**
-   and **Allow**. The app adds every game it finds in there, so one go
+3. **Add them in the app.** On **Games**, tap **Add game**, pick **A folder
+   the kit built**, choose that `Pocket Native` folder, tap **Use this
+   folder** and **Allow**. The app adds every game it finds in there, so one go
    does them all.
 
-The app keeps its own copy of each game, so you can delete the one in
-the original location afterwards.
+The app keeps its own copy of each game, so you can delete the one you
+copied over afterwards.
 
 Uninstalling the app deletes the games and saves it holds, Android
 removes an app's folder along with it. To update, install a newer
-`.apk` over the old one instead. **Settings > Games and storage > Keep
-games in a PocketNative folder** puts them on the device's storage
-instead, where a file manager can reach them and uninstalling leaves them.
+`.apk` over the old one instead. **Settings > Games and storage** has two
+settings for where games go:
+
+- **Keep games in a PocketNative folder** puts them on the device's
+  storage, where a file manager can reach them and uninstalling leaves
+  them.
+- **Storage for new games** picks the SD card or the internal storage, on a
+  device with both.
 
 ### For frontends and themes
 
@@ -228,12 +256,12 @@ jingle), and `banner.bin` and `banner.bcwav` as the game has them.
 
 ## 4. Play
 
-**The first start of each game is slow.** It builds the GPU programs
-the game needs, which can take a few minutes with a black screen or a
-stuttering title screen. Let it run. After that, each start shows
-**Preparing shaders** for a few seconds while it loads the ones it built
-before (B skips it), and any that were still missing get built as you
-play.
+**The first start of each game takes longer.** It shows **Preparing
+shaders**, with a bar and the time left, and can take several minutes on a
+handheld like the R36S. Let it finish once. B skips it, but then those
+shaders get built while you play, and that's when it stutters. After that,
+a start should only take a few seconds. An update of Pocket Native may
+need to go through it once more.
 
 ### On a Linux handheld
 
@@ -241,7 +269,7 @@ The buttons you need right away:
 
 - **A tap of FN** opens the menu and pauses the game. No FN button? Press
   **L3 and R2** together.
-- **FN + Start** quits (**L3 + Start** without FN).
+- **FN + Start** quits (**L3 + Start** without FN). Save in the game first.
 - The **right stick** moves a cursor over the bottom screen, **R2**
   touches it. Only one stick? **Controls > Sticks > Left stick > Touch cursor**.
 
@@ -273,14 +301,18 @@ you touch the screen.
 - **Device > Edit touch controls** in the menu lets you add, remove,
   move and resize every button and stick, separately for holding the
   device upright and sideways: tap one, then drag it, or its corner to
-  resize it. New 3DS games get a C-stick and ZL/ZR.
+  resize it. **Controls opacity** makes them easier to see. New 3DS games
+  get a C-stick and ZL/ZR.
+- **Hold a game** in the list to open its page: its advanced settings and
+  buttons, cheats, mods, amiibo and texture packs, **Import save**,
+  **Add to the home screen**, copying it to another device, and deleting
+  it.
 - **Settings** in the app is for every game: **Display** has the
-  orientation, aspect ratio, resolution, smooth scaling and, on a handheld
-  with two screens (AYN Thor, RG DS), whether the bottom screen goes on
-  the second one. **Device** has the touch controls and graphics, and
-  **Games and storage** has **Copy game logs to Downloads**, for reports.
-- Long-press a game to put it on your home screen, with launchers that
-  take shortcuts.
+  orientation, aspect ratio, resolution, smooth scaling, filters and, on a
+  handheld with two screens (AYN Thor, RG DS), whether the bottom screen
+  goes on the second one. **Device** has the touch controls, the graphics
+  API and the GPU driver, and **Games and storage** where games go and
+  **Copy game logs to Downloads**, for reports.
 
 ### The menu
 
@@ -296,68 +328,84 @@ worth knowing first:
   on a Linux handheld.
 - **Multiplayer:** with **Local wireless** on, games that play over the
   3DS's local wireless play with other Pocket Native devices on the same
-  Wi-Fi. More in the [README](README.md).
-- **This game:** options for that game, where it has any.
+  Wi-Fi, or with Azahar in a room. More in the
+  [README](README.md#the-menu).
+- **This game:** cheats, mods, amiibo, and options for that game where it
+  has any.
 - **Device > Graphics API:** OpenGL ES or Vulkan, from the next start.
   Vulkan may be faster on some devices. If it crashes while a game starts,
   the next start goes back to OpenGL ES by itself.
 - **Advanced settings > Most compatible:** for a game that crashes or
   looks wrong, then **Restart game**. If that fixes it, the setting
-  that broke it is one of the ones it turned off.
+  that broke it is one of the ones it turned off. It makes games slower, so
+  **Reset to defaults** if it doesn't help.
 
 ## Updating
 
-**The kit** tells you when a new version is out: click **Update to
-*version*** in its window (or, with the kit as a folder, open `Update
-Pocket Native`). It downloads the new version into the kit and builds
-every game in the build folder again from the copies the last build kept,
-so you don't need your game files for it.
+Save in your games first: save states from an older version don't load in
+a new one. The menu shows which version you're running, at the top.
 
-Then:
+### On a Linux handheld
 
-- **Linux handheld:** copy the `Pocket Native` folder onto the card
-  again, over the old one. Only `engine`, `games` and the `.sh` files
-  change, so copying those is enough. When the release notes say games
-  don't need building again, `pocket-native-handheld-*version*-aarch64.zip`
-  from the release has just the new `engine` folder to put in place of the
-  old one.
-- **Android, games built on the PC:** install the new `.apk`, then add the
-  rebuilt `Pocket Native` folder in the app again. A game added again
-  keeps its saves and settings.
+Without a PC build:
 
-0.7.0 lays the folder out anew. The kit moves your build folder over by
-itself before it builds, and a handheld moves its card the first time a
-game starts: the `pocket-native` folder's saves go to `saves`, mods to
-`mods`, cheats to `cheats`, texture packs to `textures` and the ROMs to
-`roms`, all moved, not copied. Nothing already in the new place gets
-written over: what can't move stays where it was, and `migration.txt` in
-`Pocket Native` lists everything. The old `pocket-native` folder goes once
-only the old program is left in it. If you had moved everything up out of
-`Pocket Native` before, copy the new `Pocket Native` folder in and move
-only its `.sh` files up: the old `pocket-native` folder beside them moves
-in as well. The Android app moves its own games by itself.
+1. Download `pocket-native-handheld-*version*-aarch64.zip` from the
+   [latest release](https://github.com/whovian64/pocket-native/releases/latest)
+   and put what's in it in `Pocket Native` on the card. Its `engine` folder
+   replaces the old one. If your games' `.sh` files are right in `ports`,
+   `Manage Games.sh` goes there too.
+2. Your games should run like that already. To get everything new for them,
+   open **Manage Games** and pick **Update all**, see
+   [step 4](#4-play). Games from before 0.7.2 are better built again on
+   the PC.
 
-**The Android app** looks for a new version itself and offers to download
-and install it, your games and saves stay. Games built on the phone:
-**Update games** on the **Build** tab builds them again with the new
-version, from their own copies.
+With the kit on your PC:
 
-The menu shows which version you're running, at the top.
+1. The kit tells you when a new version is out: click **Update to
+   *version*** in its window (or, with the kit as a folder, open `Update
+   Pocket Native`). It downloads the new version and builds every game in
+   the build folder again from the copies the last build kept, so you don't
+   need your game files for it.
+2. Copy the `Pocket Native` folder onto the card again, over the old one.
+   Only `engine`, `games` and the `.sh` files change, so copying those is
+   enough.
 
-A game that ran parts of itself slowly, interpreted, writes down where in
-`title.hints` in its folder in `games` on the card. Copy the `Pocket Native` folder from
-the card back over the one in the kit's build folder, then **Rebuild all
-games** in the kit, and the build makes those parts run at full speed too. Copy the
-folder onto the card again after. Games built on the phone keep their
-hints themselves, **Update games** builds them in.
+### On Android
 
-On Android with games built on the PC, the app keeps `title.hints` in the
-game's own folder, `Android/data/io.github.pocketnative/files/games/<title id>/`
-on the card (or on the phone's storage without one), or
-`PocketNative/games/<title id>/` with a PocketNative folder. Copy it into the same
-game's folder in the kit's build folder, `Pocket Native/games/<title id>/`,
-then **Rebuild all games** and add the rebuilt game in the app again: its
-saves, settings and hints stay.
+The app looks for a new version itself and offers to download and install
+it (or **Settings > About > Look for an update**). Your games and saves
+stay.
+
+- **Games built on the phone:** **Update games** on the **Build** tab
+  builds them again with the new version, from their own copies.
+- **Games built on the PC:** update the kit as above, then add the rebuilt
+  `Pocket Native` folder in the app again. A game added again keeps its
+  saves and settings.
+
+### From a version before 0.7.0
+
+The folder layout changed in 0.7.0. The kit, the handheld and the app each
+move everything over by themselves: the kit before it builds, a handheld
+the first time a game starts. Nothing already in the new place gets
+written over, and `migration.txt` in `Pocket Native` lists what moved. If
+you had moved everything up out of `Pocket Native` before, copy the new
+`Pocket Native` folder in and move only its `.sh` files up.
+
+### If a game has slow spots
+
+A game that ran parts of itself slowly writes down where, in `title.hints`
+in its folder in `games`. The next build makes those parts run at full
+speed too:
+
+- **Built on the PC:** copy the `Pocket Native` folder from the card back
+  over the one in the kit's build folder, then **Rebuild all games** in the
+  kit and copy the folder onto the card again.
+- **Built on the PC, played on Android:** `title.hints` is in
+  `PocketNative/games/<title id>/` with a PocketNative folder, else in
+  `Android/data/io.github.pocketnative/files/games/<title id>/`. Copy it
+  into the same game's folder in the kit's build folder, **Rebuild all
+  games** and add the game in the app again.
+- **Built on the phone:** **Update games** does it.
 
 ## If something goes wrong
 
@@ -402,16 +450,12 @@ the kit's window or `Build a game.bat`, or start the script with
 that won't build with the kit's own compiler falls back to Docker or
 Podman if one of them is running.
 
-**The PC slows to a crawl or freezes during a big build.** It ran out of
-memory. 0.6.5 holds a compile back when memory runs short, so update the
-kit first. If it still happens, close other programs and build that game
-on its own, and please send the kit's log.
-
-**The build stops with "Killed" (`Killed signal terminated program
-cc1`).** The PC ran out of memory while compiling. The build starts only
-as many compiles at once as memory has room for, and when one runs out
-anyway it goes again with fewer at once, so a "Killed" line on its own is
-fine. If the build stops even so, close other programs and build again.
+**The PC slows to a crawl or the build stops with "Killed".** The PC ran
+out of memory while compiling. The kit builds fewer files at once when
+memory runs short, so a "Killed" line on its own is fine. If the build
+stops even so, or the PC freezes, update the kit, close other programs and
+build that game on its own. If that doesn't help, please send the kit's
+log.
 
 **Miis have no heads, or heads with no faces (experimental).** Mii heads
 are drawn from the console's Mii parts, which are Nintendo's and can't come
@@ -474,15 +518,19 @@ Ports. It goes right back to the menu, then start your game. Games built
 with 0.7.2 or newer don't need it.
 
 **The Android app says there's no game there.** Pick the `Pocket
-Native` folder the kit made, the one with `games` inside.
-Games built with a kit from 0.3.0 or before don't load on Android:
-update the kit and build them again.
+Native` folder the kit made, the one with `games` inside. If a very old kit
+built it, update the kit and build the games again.
 
-**A black screen for minutes on the first start.** Usually the GPU
-programs being built, see step 4. If it never comes up, look in the
-game's `log.txt`. On a Linux handheld, a line with
-`could not initialize EGL` means the GPU didn't start for Pocket
+**A black screen that doesn't go away.** Games built with 0.7.0 or 0.7.1
+can do that at a few fps: build the game again with a newer version. If
+that's not it, look in the game's `log.txt`. On a Linux handheld, a line
+with `could not initialize EGL` means the GPU didn't start for Pocket
 Native, please report it.
+
+**A game stutters a lot.** If you skipped **Preparing shaders**, start the
+game again and let it finish. If you built it without **Precache shaders**,
+build it again with it ticked. Then check that **Advanced settings > Most
+compatible** isn't on, it makes a game stop for every new shader.
 
 **A game crashes, freezes or looks wrong.** Try **Advanced settings >
 Most compatible** and **Restart game** first. The
@@ -490,10 +538,9 @@ Most compatible** and **Restart game** first. The
 game.
 
 **A game that ran well is slow now.** An advanced setting may have been
-changed: **Generic lighting** On, for one, makes Pokémon Sun and Moon
-run at a fifth of their speed on an R36S. **Reset to defaults** at the
-bottom of **Advanced settings**, then **Restart game**. That also picks up
-a game's new defaults after an update, as Minecraft's in 0.6.5.
+changed: **Generic lighting** On, for one, is very slow on an R36S.
+**Reset to defaults** in **Advanced settings**, then **Restart game**. That
+also picks up a game's new defaults after an update.
 
 **A game crashes while its shaders build, with `gles-compiler` in
 `log.txt`.** That's the GPU driver's own shader compiler crashing, as
@@ -518,8 +565,8 @@ and attach the game's log:
   the last run's log too. If the game doesn't start, send
   `Pocket Native/saves/<title id>/log.txt`.
 - **Android:** **Settings > Games and storage > Copy game logs to
-  Downloads** makes a
-  `pocket-native-logs.txt` in Downloads, with the last run's log too.
+  Downloads** makes a `pocket-native-logs.txt` there, with the last run's
+  log too.
 
 Do it soon after the problem, only that game's last two runs are
 kept. For a build problem, send `pocket-native-kit-log.txt` from
