@@ -87,6 +87,13 @@ pub fn compiling() -> usize {
     BUILDING.load(std::sync::atomic::Ordering::Relaxed)
 }
 
+/// one program fewer to build, never under none: a compiler that stopped
+/// starts the count over. the count before.
+fn one_built() -> usize {
+    let less = |left: usize| Some(left.saturating_sub(1));
+    BUILDING.fetch_update(std::sync::atomic::Ordering::Relaxed, std::sync::atomic::Ordering::Relaxed, less).unwrap_or(0)
+}
+
 /// the programs the start handed out: the game's list, the vertex list's
 /// and the stand-ins.
 pub(super) static PREPARING: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
@@ -1169,7 +1176,7 @@ impl Compiler {
                         };
                         if !job.load {
                             trim_heap();
-                            BUILDING.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+                            one_built();
                         }
                         if job.key.0[29] != 0 {
                             BUILDING_STAND_INS.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
@@ -1221,7 +1228,7 @@ impl Compiler {
                     } else {
                         maker.make(&job.vertex, &job.fragment, !job.preload || job.key.0[29] != 0).and_then(|()| Err(TRANSLATED.to_owned()))
                     };
-                    if BUILDING.fetch_sub(1, std::sync::atomic::Ordering::Relaxed) == 1 {
+                    if one_built() == 1 {
                         trim_heap();
                     }
                     if job.key.0[29] != 0 {
