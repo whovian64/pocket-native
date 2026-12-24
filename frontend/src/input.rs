@@ -461,6 +461,10 @@ pub fn read_pad(path: String, name: String, pad: Arc<Mutex<Pad>>) {
             let ordered = sticks_in_order(ranges.map(|range| range.is_some()));
             log::info!("sticks from the axes it has, {ordered:?}");
             Some(ordered)
+        } else if rk3566 && std::fs::read_to_string("/proc/device-tree/compatible").is_ok_and(|names| names.contains("anbernic,rg-ds-plus")) {
+            // one stick, though its driver gives it a second one, which drifts
+            log::info!("one stick, an RG DS Plus");
+            Some([Some(0), Some(1), None, None, None, None])
         } else if rk3566 && ranges[3].is_some() && ranges[4].is_some() {
             // right stick on ABS_RX and ABS_RY, as on the RK3562 handhelds,
             // with ABS_Z and ABS_RZ left as the triggers
