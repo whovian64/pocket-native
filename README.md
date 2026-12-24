@@ -226,7 +226,7 @@ motion controls.
 Every setting has a line of help at the bottom of the menu.
 
 - **Settings:** the layout and a **Filter** over the screens, aspect
-  ratio, widescreen, resolution (Native up to 10x), smooth scaling, frame
+  ratio, widescreen, resolution (0.5x up to 10x), smooth scaling, frame
   interpolation, rotation, and what's shown over the game: the fps, the
   clock and battery, and notices while shaders build or the game saves
 - **Settings > Speed:** frame cap (20, 30 or 60, and 90, 120 or Unlimited
