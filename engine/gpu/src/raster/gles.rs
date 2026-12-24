@@ -2815,6 +2815,32 @@ thread_local! {
     static RESTING: std::cell::OnceCell<Option<glow::Program>> = const { std::cell::OnceCell::new() };
 }
 
+/// sets up a draw of nothing but a program's pixels, read from a texture, into
+/// an area of a framebuffer. whole when it covers all of it.
+///
+/// # Safety
+/// on the GL thread after disturb.
+unsafe fn pixels_into(gl: &glow::Context, program: glow::Program, source: glow::Texture, framebuffer: Option<glow::Framebuffer>, [x, y, width, height]: [i32; 4], whole: bool) {
+    thread_local! {
+        static EMPTY: std::cell::OnceCell<Option<glow::VertexArray>> = const { std::cell::OnceCell::new() };
+    }
+    gl.bind_framebuffer(glow::FRAMEBUFFER, framebuffer);
+    if whole {
+        gl.invalidate_framebuffer(glow::FRAMEBUFFER, &[glow::COLOR_ATTACHMENT0]);
+    }
+    gl.viewport(x, y, width, height);
+    for state in [glow::SCISSOR_TEST, glow::BLEND, glow::DEPTH_TEST, glow::STENCIL_TEST, glow::CULL_FACE] {
+        gl.disable(state);
+    }
+    gl.color_mask(true, true, true, true);
+    gl.bind_vertex_array(EMPTY.with(|empty| *empty.get_or_init(|| gl.create_vertex_array().ok())));
+    gl.active_texture(glow::TEXTURE0);
+    gl.bind_sampler(0, None);
+    gl.bind_texture(glow::TEXTURE_2D, Some(source));
+    gl.use_program(Some(program));
+    gl.uniform_1_i32(gl.get_uniform_location(program, "source").as_ref(), 0);
+}
+
 /// rectangles of a texture into a framebuffer, each from x and y, to x and y,
 /// width and height. one draw: Panfrost makes a pass of its own of every blit.
 /// false when there is no program for it.
@@ -2823,27 +2849,11 @@ thread_local! {
 /// on the GL thread after disturb, the rectangles inside both.
 unsafe fn draw_rects(gl: &glow::Context, source: glow::Texture, framebuffer: glow::Framebuffer, size: (i32, i32), rects: &[[i32; 6]], flipped: bool) -> bool {
     thread_local! {
-        static PROGRAM: std::cell::OnceCell<Option<(glow::Program, glow::VertexArray)>> = const { std::cell::OnceCell::new() };
+        static PROGRAM: std::cell::OnceCell<Option<glow::Program>> = const { std::cell::OnceCell::new() };
     }
-    let made = PROGRAM.with(|program| {
-        *program.get_or_init(|| {
-            let program = link(gl, RECTS_VERTEX_SOURCE, RECTS_SOURCE).map_err(|error| log::warn!("no program for tiles, {error}")).ok()?;
-            Some((program, gl.create_vertex_array().ok()?))
-        })
-    });
-    let Some((program, empty)) = made else { return false };
-    gl.bind_framebuffer(glow::FRAMEBUFFER, Some(framebuffer));
-    gl.viewport(0, 0, size.0, size.1);
-    for state in [glow::SCISSOR_TEST, glow::BLEND, glow::DEPTH_TEST, glow::STENCIL_TEST, glow::CULL_FACE] {
-        gl.disable(state);
-    }
-    gl.color_mask(true, true, true, true);
-    gl.bind_vertex_array(Some(empty));
-    gl.active_texture(glow::TEXTURE0);
-    gl.bind_sampler(0, None);
-    gl.bind_texture(glow::TEXTURE_2D, Some(source));
-    gl.use_program(Some(program));
-    gl.uniform_1_i32(gl.get_uniform_location(program, "source").as_ref(), 0);
+    let made = PROGRAM.with(|program| *program.get_or_init(|| link(gl, RECTS_VERTEX_SOURCE, RECTS_SOURCE).map_err(|error| log::warn!("no program for tiles, {error}")).ok()));
+    let Some(program) = made else { return false };
+    pixels_into(gl, program, source, Some(framebuffer), [0, 0, size.0, size.1], false);
     gl.uniform_2_i32(gl.get_uniform_location(program, "size").as_ref(), size.0, size.1);
     let place = gl.get_uniform_location(program, "rects");
     for rects in rects.chunks(32) {
@@ -3704,12 +3714,12 @@ impl Gles {
     /// compiler thread has work, or the first one needed waits for its lock.
     fn prepare_helpers(&mut self) {
         let mut build = || -> Result<(), String> {
-            self.transfer = Some(self.compute(TRANSFER_SOURCE)?);
+            self.transfer = Some(self.pixels(TRANSFER_SOURCE, TRANSFER_AT)?);
             if vulkan() {
                 return Ok(());
             }
-            self.transfer_one = Some(self.compute(TRANSFER_ONE_SOURCE)?);
-            self.reinterpreter = Some(self.compute(REINTERPRET_SOURCE)?);
+            self.transfer_one = Some(self.pixels(TRANSFER_ONE_SOURCE, TRANSFER_AT)?);
+            self.reinterpreter = Some(self.pixels(REINTERPRET_SOURCE, REINTERPRET_AT)?);
             self.upright = Some(self.compute(UPRIGHT_SOURCE)?);
             let depth = self.graphics(PACK_VERTEX_SOURCE, PACK_DEPTH_SOURCE)?;
             let stencil = self.graphics(PACK_VERTEX_SOURCE, PACK_STENCIL_SOURCE)?;
@@ -5353,7 +5363,7 @@ impl Gles {
             Some(program) => program,
             None => {
                 let worker = self.worker.clone();
-                let program = worker.run(|| self.compute(if one { TRANSFER_ONE_SOURCE } else { TRANSFER_SOURCE }))?;
+                let program = worker.run(|| self.pixels(if one { TRANSFER_ONE_SOURCE } else { TRANSFER_SOURCE }, TRANSFER_AT))?;
                 *if one { &mut self.transfer_one } else { &mut self.transfer } = Some(program);
                 program
             }
@@ -5361,7 +5371,8 @@ impl Gles {
         let gl = self.gl;
         let (t, t_height) = (t.clone(), t.output_height);
         let rows = t.copy.1 * t.scale.1;
-        let (target_texture, height) = (self.surfaces[target].texture, self.surfaces[target].height);
+        let (target_texture, height, width) = (self.surfaces[target].texture, self.surfaces[target].height, self.surfaces[target].width);
+        let framebuffer = if vulkan() { None } else { Some(self.framebuffer(Some(target), None)?) };
         // in the surfaces' pixels: the copy, the rows, and where it reads
         let up_sx = move |length: u32| length * src_q.0 / 4;
         let up_sy = move |length: u32| length * src_q.1 / 4;
@@ -5372,7 +5383,7 @@ impl Gles {
                 if count == 0 {
                     continue;
                 }
-                let groups = (up_dx(t.copy.0).div_ceil(8), up_dy(count).div_ceil(8));
+                let area = [up_dx(t.target_column) as i32, (up_dy(height) - up_dy(target_row) - up_dy(count)) as i32, up_dx(t.copy.0) as i32, up_dy(count) as i32];
                 let pairs = [("size", [up_dx(t.copy.0) as i32, up_dy(count) as i32]), ("scale", [eff_sx as i32, eff_sy as i32])];
                 let values = [
                     // a flip turns the rows read over, not the whole input
@@ -5390,7 +5401,7 @@ impl Gles {
                 #[cfg(feature = "vulkan")]
                 if vulkan() {
                     let values: Vec<(&str, &[i32])> = pairs.iter().map(|(name, pair)| (*name, &pair[..])).chain(values.iter().map(|(name, value)| (*name, std::slice::from_ref(value)))).collect();
-                    let area = [up_dx(t.target_column) as i32, (up_dy(height) - up_dy(target_row) - up_dy(count)) as i32, up_dx(t.copy.0) as i32, up_dy(count) as i32];
+                    let groups = (up_dx(t.copy.0).div_ceil(8), up_dy(count).div_ceil(8));
                     if let Err(error) = vk(|vk| vk.dispatch(program, [source, target_texture], &values, groups, area)) {
                         log::error!("Vulkan could not run a display transfer, {error}");
                     }
@@ -5399,20 +5410,18 @@ impl Gles {
                 flush_clears(Some(source));
                 flush_clears(Some(target_texture));
                 disturb();
-                // SAFETY: on the GL thread, both textures have immutable rgba8
-                // storage and the dispatch stays inside them
+                // SAFETY: on the GL thread, the framebuffer is the target's
+                // and the area stays inside it
                 unsafe {
-                    gl.use_program(Some(program));
+                    let whole = area == [0, 0, up_dx(width) as i32, up_dy(height) as i32];
+                    pixels_into(&gl, program, source, framebuffer, area, whole);
                     for (name, [x, y]) in pairs {
                         gl.uniform_2_i32(gl.get_uniform_location(program, name).as_ref(), x, y);
                     }
                     for (name, value) in values {
                         gl.uniform_1_i32(gl.get_uniform_location(program, name).as_ref(), value);
                     }
-                    gl.bind_image_texture(0, Some(source), 0, false, 0, glow::READ_ONLY, glow::RGBA8);
-                    gl.bind_image_texture(1, Some(target_texture), 0, false, 0, glow::WRITE_ONLY, glow::RGBA8);
-                    gl.dispatch_compute(groups.0, groups.1, 1);
-                    gl.memory_barrier(glow::ALL_BARRIER_BITS);
+                    gl.draw_arrays(glow::TRIANGLES, 0, 3);
                 }
             }
         });
@@ -5481,6 +5490,14 @@ impl Gles {
         let split = a_height / t.scale.1;
         self.run_transfer(t, vec![(a, a_height, 0, 0, split), (b, b_height, 0, split, t.copy.1 - split)], target, (self.quarters, self.quarters))?;
         Ok(true)
+    }
+
+    /// a program that makes a surface's pixels, drawn with but on Vulkan.
+    fn pixels(&self, source: &str, at: &str) -> Result<glow::Program, String> {
+        match vulkan() {
+            true => self.compute(source),
+            false => self.graphics(PACK_VERTEX_SOURCE, &drawn(source, at)),
+        }
     }
 
     fn compute(&self, source: &str) -> Result<glow::Program, String> {
@@ -6626,15 +6643,16 @@ impl Gles {
             Some(program) => program,
             None => {
                 let program = if self.worker.here() {
-                    self.compute(REINTERPRET_SOURCE)?
+                    self.pixels(REINTERPRET_SOURCE, REINTERPRET_AT)?
                 } else {
                     let worker = self.worker.clone();
-                    worker.run(|| self.compute(REINTERPRET_SOURCE))?
+                    worker.run(|| self.pixels(REINTERPRET_SOURCE, REINTERPRET_AT))?
                 };
                 self.reinterpreter = Some(program);
                 program
             }
         };
+        let mut framebuffer = None;
         if bigger {
             flush_clears(Some(source));
             flush_clears(Some(target));
@@ -6642,15 +6660,18 @@ impl Gles {
             // SAFETY: on the GL thread
             unsafe {
                 source = self.through_native(other, false, &[(high - read_to, read_to - read_from)])?.0;
-                target = self.native(false, target_shape[0] as u32, target_shape[1] as u32)?.0;
+                (target, framebuffer) = self.native(false, target_shape[0] as u32, target_shape[1] as u32).map(|(texture, framebuffer)| (texture, Some(framebuffer)))?;
             }
+        } else if !vulkan() {
+            framebuffer = Some(self.framebuffer(Some(index), None)?);
         }
+        let area = [0, target_shape[1] - to as i32, target_shape[0], (to - from) as i32];
         let gl = self.gl;
         self.worker.post_keeping(move || {
             #[cfg(feature = "vulkan")]
             if vulkan() {
                 let values: [(&str, &[i32]); 5] = [("target_shape", &target_shape), ("source_shape", &source_shape), ("tiled", &[target_tiled, source_tiled]), ("rows", &[from as i32, (to - from) as i32]), ("delta", &[delta])];
-                if let Err(error) = vk(|vk| vk.dispatch(program, [source, target], &values, ((target_shape[0] as u32).div_ceil(8), (to - from).div_ceil(8)), [0, target_shape[1] - to as i32, target_shape[0], (to - from) as i32])) {
+                if let Err(error) = vk(|vk| vk.dispatch(program, [source, target], &values, ((target_shape[0] as u32).div_ceil(8), (to - from).div_ceil(8)), area)) {
                     log::error!("Vulkan could not reinterpret a drawing, {error}");
                 }
                 return;
@@ -6658,20 +6679,17 @@ impl Gles {
             flush_clears(Some(source));
             flush_clears(Some(target));
             disturb();
-            // SAFETY: on the GL thread, both textures have immutable rgba8
-            // storage and every pixel read and written lies inside them
+            // SAFETY: on the GL thread, the framebuffer is the target's and
+            // every pixel read and written lies inside them
             unsafe {
-                gl.use_program(Some(program));
+                pixels_into(&gl, program, source, framebuffer, area, area[3] == target_shape[1]);
                 let location = |name: &str| gl.get_uniform_location(program, name);
                 gl.uniform_4_i32_slice(location("target_shape").as_ref(), &target_shape);
                 gl.uniform_4_i32_slice(location("source_shape").as_ref(), &source_shape);
                 gl.uniform_2_i32(location("tiled").as_ref(), target_tiled, source_tiled);
                 gl.uniform_2_i32(location("rows").as_ref(), from as i32, (to - from) as i32);
                 gl.uniform_1_i32(location("delta").as_ref(), delta);
-                gl.bind_image_texture(0, Some(source), 0, false, 0, glow::READ_ONLY, glow::RGBA8);
-                gl.bind_image_texture(1, Some(target), 0, false, 0, glow::WRITE_ONLY, glow::RGBA8);
-                gl.dispatch_compute((target_shape[0] as u32).div_ceil(8), (to - from).div_ceil(8), 1);
-                gl.memory_barrier(glow::ALL_BARRIER_BITS);
+                gl.draw_arrays(glow::TRIANGLES, 0, 3);
             }
         });
         if bigger {

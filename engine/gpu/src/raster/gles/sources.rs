@@ -175,6 +175,20 @@ void main() {
 }
 "#;
 
+/// one of the compute programs here as a fragment one, at being the pixel's
+/// place in its dispatch. a texture bound as an image once is never compressed
+/// again on Mali, and a dispatch ends every pass.
+pub(super) fn drawn(source: &str, at: &str) -> String {
+    source
+        .replace("precision highp image2D;\nlayout(local_size_x = 8, local_size_y = 8) in;\n", "#define imageLoad(image, at) texelFetch(image, at, 0)\n#define imageStore(image, at, value) color = value\n")
+        .replace("layout(binding = 0, rgba8) uniform readonly image2D source;", "uniform highp sampler2D source;")
+        .replace("layout(binding = 1, rgba8) uniform writeonly image2D target;", "layout(location = 0) out vec4 color;")
+        .replace("ivec2(gl_GlobalInvocationID.xy)", at)
+}
+
+pub(super) const TRANSFER_AT: &str = "ivec2(int(gl_FragCoord.x) - target_column, output_height - 1 - target_row - int(gl_FragCoord.y))";
+pub(super) const REINTERPRET_AT: &str = "ivec2(int(gl_FragCoord.x), target_shape.y - 1 - rows.x - int(gl_FragCoord.y))";
+
 /// a surface's pixels from another's drawn over the same memory in another
 /// format or layout, through the bytes memory would hold, as a write back
 /// and an upload would make them.
