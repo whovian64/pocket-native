@@ -19,7 +19,7 @@
 
 pub use recomp_abi as abi;
 pub mod arm;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 pub mod bare;
 pub mod build;
 pub mod codegen;

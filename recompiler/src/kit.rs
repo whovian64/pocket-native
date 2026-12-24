@@ -212,9 +212,9 @@ impl Prepared {
     }
 }
 
-/// a game put on the card by the handheld itself, translated without a
-/// compiler. gives its title id.
-#[cfg(target_os = "linux")]
+/// a game translated without a compiler, on the card by the handheld itself
+/// or as the kit builds one. gives its title id.
+#[cfg(any(target_os = "linux", target_os = "android"))]
 pub fn translated(kit: &Kit, events: &(dyn Fn(Event) + Sync)) -> Result<String, String> {
     let (game, id, update, keys) = unpack(kit, events)?;
     // one in roms already goes with it
@@ -223,6 +223,7 @@ pub fn translated(kit: &Kit, events: &(dyn Fn(Event) + Sync)) -> Result<String, 
     std::fs::create_dir_all(&dir).map_err(|e| format!("{}, {e}", dir.display()))?;
     events(Event::Note("== recompiling the game".to_owned()));
     let library = dir.join("title.so");
+    std::env::set_var("RECOMP_HINTS", kit.folders().game(&id).join("title.hints"));
     let title = crate::bare::on_card(&game, update.as_deref(), &kit.folders(), &kit.kit.join("titles"), &library, events)?;
     if let Some(parts) = title.mii_parts() {
         std::fs::write(dir.join("CFL_Res.dat"), parts).map_err(|error| format!("could not write the Mii parts, {error}"))?;
@@ -421,8 +422,13 @@ pub fn finish(kit: &Kit, prepared: &Prepared, events: &(dyn Fn(Event) + Sync)) -
         }
     }
     if !kit.on_card {
-        swap::remove_pieces(&games.join("title.so"), 1);
-        stripped(&prepared.library, &games.join("title.so"))?;
+        let library = games.join("title.so");
+        if crate::abi::pieces::whole(&prepared.library).is_file() {
+            swap::put_pieces(&prepared.library, &library)?;
+        } else {
+            swap::remove_pieces(&library, 1);
+            stripped(&prepared.library, &library)?;
+        }
     }
     copy(&font, &sysdata.join("shared_font.bin"))?;
     mii_parts_everywhere(kit, keys.as_ref(), &prepared.dir, &root, &say)?;

@@ -1,7 +1,5 @@
 //! building a game on the phone, for Builder.java in a process of its own:
-//! the kit's build of the game's folder alone, compiled by the LLVM the app
-//! downloaded, which runs through the system's loader as Android runs no
-//! program an app downloaded itself.
+//! the kit's build of the game's folder alone, translated without a compiler.
 
 use std::path::Path;
 
@@ -75,69 +73,9 @@ fn text(env: JNIEnv, text: &str) -> jstring {
     env.new_string(text).map_or(std::ptr::null_mut(), JString::into_raw)
 }
 
-/// unpacks the compiler the app came with, a tar in zstd at from, into to,
-/// its files read-only as Android runs code only from those. Answers the
-/// error, or null when it's unpacked.
-#[no_mangle]
-extern "system" fn Java_io_github_pocketnative_Builder_unpack<'a>(mut env: JNIEnv<'a>, _class: JClass<'a>, from: JString<'a>, to: JString<'a>) -> jstring {
-    let outcome = (|| -> Result<(), String> {
-        let from: String = env.get_string(&from).map_err(|e| e.to_string())?.into();
-        let to: String = env.get_string(&to).map_err(|e| e.to_string())?.into();
-        let file = std::fs::File::open(&from).map_err(|e| format!("{from}, {e}"))?;
-        let mut tar = ruzstd::decoding::StreamingDecoder::new(std::io::BufReader::new(file)).map_err(|e| e.to_string())?;
-        untar(&mut tar, Path::new(&to))
-    })();
-    match outcome {
-        Ok(()) => std::ptr::null_mut(),
-        Err(error) => text(env, &error),
-    }
-}
-
-fn untar(tar: &mut impl std::io::Read, to: &Path) -> Result<(), String> {
-    use std::os::unix::fs::PermissionsExt;
-    let failed = |e: std::io::Error| format!("unpacking the compiler, {e}");
-    fn at(path: &Path) -> impl Fn(std::io::Error) -> String + '_ {
-        move |e| format!("unpacking the compiler, {}, {e}", path.display())
-    }
-    let mut header = [0u8; 512];
-    loop {
-        tar.read_exact(&mut header).map_err(failed)?;
-        if header.iter().all(|&b| b == 0) {
-            return Ok(());
-        }
-        let field = |at: std::ops::Range<usize>| {
-            let field = &header[at];
-            String::from_utf8_lossy(&field[..field.iter().position(|&b| b == 0).unwrap_or(field.len())]).trim().to_owned()
-        };
-        let octal = |at| u64::from_str_radix(&field(at), 8).map_err(|_| "a size in the compiler's archive isn't a number".to_owned());
-        let name = match field(345..500) {
-            prefix if prefix.is_empty() => field(0..100),
-            prefix => format!("{prefix}/{}", field(0..100)),
-        };
-        if !Path::new(&name).components().all(|c| matches!(c, std::path::Component::Normal(_) | std::path::Component::CurDir)) {
-            return Err(format!("the compiler's archive names {name}, outside it"));
-        }
-        let path = to.join(Path::new(&name).components().filter(|c| matches!(c, std::path::Component::Normal(_))).collect::<std::path::PathBuf>());
-        let (size, mode) = (octal(124..136)?, octal(100..108)? as u32);
-        match header[156] {
-            b'5' => std::fs::create_dir_all(&path).map_err(at(&path))?,
-            b'0' | 0 => {
-                std::fs::create_dir_all(path.parent().unwrap_or(to)).map_err(at(&path))?;
-                let mut file = std::fs::File::create(&path).map_err(at(&path))?;
-                if std::io::copy(&mut std::io::Read::take(&mut *tar, size), &mut file).map_err(failed)? != size {
-                    return Err("the compiler's archive is cut short".to_owned());
-                }
-                std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode & 0o555)).map_err(at(&path))?;
-            }
-            kind => return Err(format!("the compiler's archive holds {name} of a kind not unpacked, {kind}")),
-        }
-        std::io::copy(&mut std::io::Read::take(&mut *tar, (512 - size % 512) % 512), &mut std::io::sink()).map_err(failed)?;
-    }
-}
-
 /// builds the game at paths[0] into paths[1]'s "Pocket Native", with the titles
-/// at paths[2], working in paths[3], the keys at paths[4] when not empty and
-/// the compiler in paths[5]. answers the error, or null when it built.
+/// at paths[2], working in paths[3], and the keys at paths[4] when not empty.
+/// answers the error, or null when it built.
 #[no_mangle]
 extern "system" fn Java_io_github_pocketnative_Builder_build<'a>(mut env: JNIEnv<'a>, _class: JClass<'a>, paths: JObjectArray<'a>, jobs: jint, precache: jboolean, listener: JObject<'a>) -> jstring {
     let outcome = (|| -> Result<(), String> {
@@ -145,24 +83,16 @@ extern "system" fn Java_io_github_pocketnative_Builder_build<'a>(mut env: JNIEnv
             let item = env.get_object_array_element(&paths, i).map_err(|e| e.to_string())?;
             env.get_string(&JString::from(item)).map(String::from).map_err(|e| e.to_string())
         };
-        let [rom, out, kit, work, keys, tools, extras] = [path(0)?, path(1)?, path(2)?, path(3)?, path(4)?, path(5)?, path(6)?];
+        let [rom, out, kit, work, keys, extras] = [path(0)?, path(1)?, path(2)?, path(3)?, path(4)?, path(5)?];
         // the updates and mods ticked, or for a game built again none given
         let picked = match extras.as_str() {
             "" => None,
             file => Some(std::fs::read_to_string(file).map(|text| zakuro_fs::extras::from_lines(&text)).map_err(|e| format!("{file}, {e}"))?),
         };
-        let tools = Path::new(&tools);
-        std::env::set_var("RECOMP_LOADER", "/system/bin/linker64");
-        std::env::set_var("CC", tools.join("bin/clang"));
-        std::env::set_var("RECOMP_LD", tools.join("bin/ld.lld"));
-        std::env::set_var("RECOMP_TARGET", "aarch64-linux-gnu");
-        std::env::set_var("RECOMP_A64", "1");
-        std::env::set_var("RECOMP_CFLAGS", format!("-DRECOMP_FASTMEM -ffreestanding -nostdlibinc -isystem {}", tools.join("include").display()));
         std::env::set_var("RECOMP_JOBS", jobs.max(1).to_string());
-        // Android has no /tmp, where clang puts an assembly file preprocessed
-        let tmp = Path::new(&work).join("tmp");
-        std::fs::create_dir_all(&tmp).map_err(|e| format!("{}, {e}", tmp.display()))?;
-        std::env::set_var("TMPDIR", &tmp);
+        std::env::set_var("RECOMP_FAR", "1");
+        // the app keeps a game's code as one file
+        std::env::set_var("RECOMP_PIECE", usize::MAX.to_string());
 
         let vm = env.get_java_vm().map_err(|e| e.to_string())?;
         let listener = env.new_global_ref(&listener).map_err(|e| e.to_string())?;
@@ -174,16 +104,10 @@ extern "system" fn Java_io_github_pocketnative_Builder_build<'a>(mut env: JNIEnv
                 }
             }
         };
-        let events = |event: Event| match event {
-            Event::Generated { files, bytes, .. } => tell(format!("wrote {files} files, {} MiB of C", bytes >> 20)),
-            Event::Note(note) => tell(note),
-            Event::Compiled { done, total } => {
-                if let Ok(mut env) = vm.attach_current_thread() {
-                    let _ = env.call_method(listener.as_obj(), "compiled", "(II)V", &[JValue::Int(done as i32), JValue::Int(total as i32)]);
-                }
+        let events = |event: Event| {
+            if let Event::Note(note) = event {
+                tell(note);
             }
-            Event::Built { took, .. } => tell(format!("compiled in {took:.0?}")),
-            Event::Installed(_) => {}
         };
         let fetch = |url: &str| -> Result<Vec<u8>, String> {
             let mut env = vm.attach_current_thread().map_err(|e| e.to_string())?;
@@ -213,10 +137,17 @@ extern "system" fn Java_io_github_pocketnative_Builder_build<'a>(mut env: JNIEnv
         };
         let read = |path: &str| std::fs::read_to_string(path).unwrap_or_default();
         tell(format!("this phone: {}", phone::judge(&read("/proc/cpuinfo"), &read("/proc/meminfo")).cores));
-        recomp3ds::kit::run(&kit, &events)
+        recomp3ds::kit::translated(&kit, &events).map(drop)
     })();
     match outcome {
         Ok(()) => std::ptr::null_mut(),
         Err(error) => text(env, &error),
     }
+}
+
+/// what a game's code doesn't have, translated beside it.
+pub fn translate(rom: &Path, library: &Path, jobs: usize, low: bool) -> Result<(), String> {
+    let update = Some(rom.with_extension("update.3ds")).filter(|update| update.is_file());
+    let options = recomp3ds::bare::Options { jobs, far: !low, ..recomp3ds::bare::Options::from_env() };
+    recomp3ds::bare::build(rom, update.as_deref(), library, &options, &|line| log::debug!("{line}"))
 }

@@ -295,8 +295,8 @@ impl System {
                 if let Err(error) = written.or_else(|error| if error.kind() == std::io::ErrorKind::NotFound { Ok(()) } else { Err(error) }) {
                     log::warn!("could not write {} for the translator, {error}", path.display());
                 }
-                if let Some((translator, rom)) = translator {
-                    crate::newer::translate(translator, rom, library, low);
+                if let Some(translator) = translator {
+                    crate::newer::translate(translator, library, low);
                 }
             });
         }

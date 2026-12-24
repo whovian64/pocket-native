@@ -33,17 +33,26 @@ pub(crate) fn watches() -> bool {
     std::env::var_os("ZAKURO_TAKE_UP").is_some()
 }
 
-/// has 3dsrecomp translate what library doesn't have, at the lowest priority.
-/// it goes on when the game ends.
-pub(crate) fn translate(translator: PathBuf, rom: PathBuf, library: PathBuf, low: bool) {
+/// translates what a library doesn't have, so many threads of it, the
+/// guest's addresses the host's too or not.
+#[derive(Clone)]
+pub struct Translate(pub Arc<Translator>);
+
+type Translator = dyn Fn(&Path, usize, bool) -> Result<(), String> + Send + Sync;
+
+impl std::fmt::Debug for Translate {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Translate")
+    }
+}
+
+pub(crate) fn translate(translator: Translate, library: PathBuf, low: bool) {
     let jobs = std::thread::available_parallelism().map_or(1, |cores| cores.get() / 2).max(1);
-    let mut command = std::process::Command::new(&translator);
-    command.arg("bare").arg(&rom).arg(&library).env("RECOMP_JOBS", jobs.to_string()).env("RECOMP_FAR", if low { "0" } else { "1" }).stdout(std::process::Stdio::null());
     log::info!("translating the game beside it");
-    let _ = std::thread::Builder::new().name("translator".into()).spawn(move || match command.status() {
-        Ok(status) if status.success() => {}
-        Ok(status) => log::warn!("the translator ended with {status}"),
-        Err(error) => log::warn!("could not run {}, {error}", translator.display()),
+    let _ = std::thread::Builder::new().name("translator".into()).spawn(move || {
+        if let Err(error) = translator.0(&library, jobs, low) {
+            log::warn!("the translator ended, {error}");
+        }
     });
 }
 

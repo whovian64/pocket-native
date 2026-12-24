@@ -11,6 +11,7 @@ pub mod kernel;
 pub mod loader;
 pub mod memory;
 #[cfg(unix)]
+pub use newer::Translate;
 pub use recomp_abi::low;
 pub use recomp_abi::{folders, found, mods, pieces};
 pub mod replay;
@@ -52,9 +53,8 @@ pub struct Config {
     /// a library 3dsrecomp built for the title, or a directory holding one
     /// named after its title id.
     pub recompiled: Option<std::path::PathBuf>,
-    /// 3dsrecomp and the game's ROM, for what a library in pieces doesn't
-    /// have to be translated beside the game.
-    pub translator: Option<(std::path::PathBuf, std::path::PathBuf)>,
+    /// has what a library in pieces doesn't have translated beside the game.
+    pub translator: Option<Translate>,
     /// recompiled code linked into the program, which comes before a
     /// library.
     pub linked: Option<recompiled::Linked>,

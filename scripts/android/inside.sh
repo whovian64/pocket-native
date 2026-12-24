@@ -14,8 +14,6 @@ cp -r titles /work/assets/
 # the licenses, as the kit puts them beside the program
 python3 tools/third_party.py /work/assets/THIRD_PARTY_LICENSES.txt pocket-native-android aarch64-linux-android >/dev/null
 cp LICENSE CREDITS.md assets/fonts/OFL.txt /work/assets/
-# the compiler a game is built with on the phone
-cp /work/llvm-*-android.tar.zst /work/assets/
 # the Turnip the app carries and libadrenotools' hooks, which the game
 # unpacks into its own storage when a game draws with them, and
 # libadrenotools as a library the engine opens, only adrenotools_* showing
