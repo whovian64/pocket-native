@@ -684,7 +684,9 @@ pub(super) fn plain_multiplies(source: &str) -> String {
         .replace("    return mix(product, mix(mix(0.0, product, isnan(b)), product, isnan(a)), isnan(product));", "    return product;")
         .replace("    return mix(product, mix(mix(vec4(0.0), product, isnan(b)), product, isnan(a)), isnan(product));", "    return product;")
         .replace("    return value;\n", "    return clamp(value, vec4(-4.2535296e37), vec4(4.2535296e37));\n")
-        .replace("    return false;\n", "    return abs(value) > 1.8446744e19;\n");
+        .replace("    return false;\n", "    return abs(value) > 1.8446744e19;\n")
+        .replace("float dot3(vec4 a, vec4 b) {\n    return sum3(multiply4(a, b));\n}\n", "#define dot3(a, b) dot((a).xyz, (b).xyz)\n")
+        .replace("float dot4(vec4 a, vec4 b) {\n    return sum4(multiply4(a, b));\n}\n", "#define dot4(a, b) dot(a, b)\n");
     // the products written out, a call each cost the driver as much again
     let mut from = source.find("float sum3(").unwrap_or(source.len());
     while let Some(at) = source[from..].find("multiply4(").map(|at| from + at) {
