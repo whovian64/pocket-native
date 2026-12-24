@@ -114,6 +114,7 @@ pub(crate) struct Book {
     keep_bottom: bool,
     top_sent: bool,
     top_sent_before: [bool; 2],
+    top_shown: u32,
     skipping: bool,
     drawing: bool,
     picture_hash: u64,
@@ -184,6 +185,7 @@ impl crate::Gpu {
             keep_bottom: self.keep_bottom.clone(),
             top_sent: self.top_sent.clone(),
             top_sent_before: self.top_sent_before.clone(),
+            top_shown: self.top_shown.clone(),
             skipping: self.skipping.clone(),
             drawing: self.drawing.clone(),
             picture_hash: self.picture_hash.clone(),
@@ -253,6 +255,7 @@ impl crate::Gpu {
         self.keep_bottom.clone_from(&book.keep_bottom);
         self.top_sent.clone_from(&book.top_sent);
         self.top_sent_before.clone_from(&book.top_sent_before);
+        self.top_shown.clone_from(&book.top_shown);
         self.skipping.clone_from(&book.skipping);
         self.drawing.clone_from(&book.drawing);
         self.picture_hash.clone_from(&book.picture_hash);

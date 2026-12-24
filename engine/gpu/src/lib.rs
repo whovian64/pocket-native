@@ -496,9 +496,10 @@ pub struct Gpu {
     /// frames between their top pictures.
     keep_bottom: bool,
     /// whether the title sent a picture to the top screen this frame, and
-    /// in the two frames before it.
+    /// in each of the two before it also showed another there.
     top_sent: bool,
     top_sent_before: [bool; 2],
+    top_shown: u32,
     skipping: bool,
     drawing: bool,
     /// in fast mode, what the command lists since the last display transfer
@@ -635,6 +636,7 @@ impl Gpu {
             keep_bottom: false,
             top_sent: false,
             top_sent_before: [false; 2],
+            top_shown: 0,
             skipping: false,
             drawing: false,
             picture_hash: 0,
@@ -1973,10 +1975,12 @@ impl Gpu {
     }
 
     /// a frame of the title's begins, skipped when the frontend is behind, or
-    /// when the panel will not show it and the title sent a top picture in each
-    /// of the two frames before.
+    /// when the panel will not show it and the title made a top picture in each
+    /// of the two frames before. one making 30 a second may send them in parts.
     pub fn next_frame(&mut self, behind: bool, unshown: bool, most: u32) {
-        self.top_sent_before = [self.top_sent_before[1], self.top_sent];
+        let shown = self.framebuffers[0].address_left();
+        self.top_sent_before = [self.top_sent_before[1], self.top_sent && shown != self.top_shown];
+        self.top_shown = shown;
         self.top_sent = false;
         self.skip_draws = behind || (unshown && self.top_sent_before == [true, true]);
         self.keep_bottom = !behind;
@@ -2740,6 +2744,21 @@ mod tests {
         assert_eq!(pixel(start), [0, 255, 0, 255], "the flipped output begins with the input's last line");
         assert_eq!(pixel(start + 2 * 3), [255, 0, 0, 255]);
         assert_eq!(&memory.0[0x200..start], &[0; 6], "nothing before where it starts");
+    }
+
+    /// a title sending something every frame but showing a new picture every
+    /// other one is drawn whole.
+    #[test]
+    fn only_a_picture_every_frame_lets_hidden_ones_go() {
+        for (every, left_out) in [(1, true), (2, false)] {
+            let mut gpu = Gpu::new();
+            for frame in 0..8 {
+                gpu.next_frame(false, frame % 2 == 1, 3);
+                assert_eq!(gpu.skip_draws, left_out && frame > 2 && frame % 2 == 1, "a picture every {every}, frame {frame}");
+                gpu.top_sent = true;
+                gpu.set_framebuffer(0, frame / every % 2, 0x10000 + frame / every % 2 * 0x60000, 0, 720, 0);
+            }
+        }
     }
 
     /// a frame skipped leaves its fills over the screens' buffers out, but
