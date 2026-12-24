@@ -671,7 +671,7 @@ pub fn run(system: &mut System, font: &Font, settings: &Settings, pad: &Mutex<Pa
             overlay = Some(Arc::new(canvas.finish()));
             (redraw, drawn) = (false, Instant::now());
         }
-        system.present_panel(crate::layout::shown(settings), None, crate::overlays(&overlay, &None), settings.smooth, None);
+        system.present_panel(crate::layout::shown(settings), None, crate::overlays(&overlay, &None), settings.smooth, None, false);
         // the compilers have the processor
         std::thread::sleep(Duration::from_millis(if manage.build.is_some() { 50 } else { 16 }));
     }

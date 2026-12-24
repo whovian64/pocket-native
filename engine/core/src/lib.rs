@@ -172,9 +172,8 @@ pub struct System {
     /// goes up at the next, once the GPU had a frame's time to draw it.
     showing: [Option<zakuro_gpu::ScreenRef>; 2],
     /// the panel's layout, cursor, blanking, filtering and overlay at the
-    /// last presentation, and the presentations since one was made whether
-    /// anything changed or not.
-    panel: (Option<([Option<[i32; 4]>; 2], Option<(i32, i32)>, bool, bool, usize)>, u32),
+    /// last presentation.
+    panel: Option<([Option<[i32; 4]>; 2], Option<(i32, i32)>, bool, bool, usize)>,
     /// the buffers the screens were given last, as virtual addresses.
     screen_buffers: Vec<u32>,
     /// what the title flushed since its last command list, an address and a
@@ -297,7 +296,7 @@ impl System {
             lcd_force_black: false,
             realtime_gpu: false,
             showing: [None, None],
-            panel: (None, 0),
+            panel: None,
             screen_buffers: Vec::new(),
             flushed: Vec::new(),
             cro: cro::CroManager::default(),
@@ -1360,7 +1359,7 @@ impl System {
         self.memory.read_bytes(source, &mut data);
         self.memory.write_bytes(dest, &data);
         // a title may copy its picture into a screen's buffer this way
-        self.gpu.pictures += 1;
+        self.gpu.sent(&GuestMemory { linear_base: self.kernel.linear_base, memory: &mut self.memory }, (dest, dest.saturating_add(size)));
         services::gsp::signal_interrupt(self, services::gsp::InterruptId::Dma);
     }
 
@@ -1467,26 +1466,29 @@ impl System {
 
     /// shows the screens on the panel the host GPU drives itself, each in its
     /// area, left, top, width and height in pixels, none for one left off, with
-    /// the overlays over them.
-    pub fn present_panel(&mut self, areas: [Option<[i32; 4]>; 2], cursor: Option<(i32, i32)>, overlays: Vec<std::sync::Arc<zakuro_gpu::Overlay>>, smooth: bool, interpolate: Option<zakuro_gpu::Timing>) {
+    /// the overlays over them. one from a skipped frame doesn't wait for the
+    /// one before.
+    pub fn present_panel(&mut self, areas: [Option<[i32; 4]>; 2], cursor: Option<(i32, i32)>, overlays: Vec<std::sync::Arc<zakuro_gpu::Overlay>>, smooth: bool, interpolate: Option<zakuro_gpu::Timing>, skipped: bool) {
         let black = self.lcd_force_black;
-        // the screens go up again when a picture reached one, the buffers
-        // shown, the layout or the overlay changed, and every sixth time
-        // anyway for a screen the CPU writes itself
+        // the screens go up again when one shows something else, the layout or
+        // the overlay changed, and after five times without anyway for a
+        // screen the CPU writes itself
         let drawn_over = overlays.iter().fold(0usize, |hash, overlay| hash.wrapping_mul(31).wrapping_add(std::sync::Arc::as_ptr(overlay) as usize));
         let layout = Some((areas, cursor, black, smooth, drawn_over));
-        let forced = self.panel.0 != layout || self.panel.1 >= 5;
-        self.panel = (layout, if forced { 0 } else { self.panel.1 + 1 });
+        let changed = self.panel != layout;
+        self.panel = layout;
         let presents = self.gpu_queue.as_ref().map(|queue| (queue.presents.clone(), queue.waiter.clone()));
         let frame = self.frames;
         if let Some((presents, waiter)) = &presents {
             let start = std::time::Instant::now();
-            waiter.wait(|| presents.load(Ordering::SeqCst) == 0);
+            if !skipped {
+                waiter.wait(|| presents.load(Ordering::SeqCst) == 0);
+            }
             PRESENT_WAITED.fetch_add(start.elapsed().as_micros() as u64, Ordering::Relaxed);
             presents.fetch_add(1, Ordering::AcqRel);
         }
         self.gpu_work(&[], move |gpu, _, guest| {
-            let state = Some((gpu.pictures, gpu.shown_address(0), gpu.shown_address(1)));
+            let state = Some(gpu.showing());
             // pictures between the new one and the one before go up until
             // the newer, which comes no later than the longest blended after
             let new = gpu.presented != state;
@@ -1496,7 +1498,8 @@ impl System {
                 }
                 timing.at - gpu.presented_new <= zakuro_gpu::Timing::LONGEST
             });
-            if !forced && !new && !again {
+            gpu.unchanged += 1;
+            if !changed && !new && !again && gpu.unchanged <= 5 {
                 if let Some((presents, waiter)) = presents {
                     if presents.fetch_sub(1, Ordering::SeqCst) == 1 {
                         waiter.wake();
@@ -1504,7 +1507,7 @@ impl System {
                 }
                 return;
             }
-            gpu.presented = state;
+            (gpu.presented, gpu.unchanged) = (state, 0);
             gpu.shown += 1;
             let frames = frame.saturating_sub(std::mem::replace(&mut gpu.presented_frame, frame)).min(2) as u32;
             let mut shown = [None, None];

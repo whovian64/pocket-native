@@ -103,7 +103,8 @@ pub(crate) struct Book {
     fills: u64,
     transfers: u64,
     pictures: u64,
-    presented: Option<(u64, u32, u32)>,
+    sent: Vec<(u32, u64)>,
+    presented: Option<[(u32, u64); 2]>,
     presented_frame: u64,
     presented_new: f64,
     shown: u64,
@@ -174,6 +175,7 @@ impl crate::Gpu {
             fills: self.fills.clone(),
             transfers: self.transfers.clone(),
             pictures: self.pictures.clone(),
+            sent: self.sent.clone(),
             presented: self.presented.clone(),
             presented_frame: self.presented_frame.clone(),
             presented_new: self.presented_new.clone(),
@@ -244,6 +246,7 @@ impl crate::Gpu {
         self.fills.clone_from(&book.fills);
         self.transfers.clone_from(&book.transfers);
         self.pictures.clone_from(&book.pictures);
+        self.sent.clone_from(&book.sent);
         self.presented.clone_from(&book.presented);
         self.presented_frame.clone_from(&book.presented_frame);
         self.presented_new.clone_from(&book.presented_new);
