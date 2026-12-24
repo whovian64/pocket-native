@@ -1273,9 +1273,16 @@ fn land(system: &mut System, read: &LateRead, data: &[u8]) {
 /// reads into dest, giving how much, and where the data comes from when the
 /// card takes longer than CARD_WAIT.
 fn read_file(system: &mut System, file_id: u32, offset: u64, size: u32, dest: u32) -> (u32, Option<Receiver<Vec<u8>>>) {
-    let Some(file) = system.services.fs.files.get(&file_id).cloned() else {
+    let Some(file) = system.services.fs.files.get(&file_id) else {
         return (0, None);
     };
+    if let FileBacking::Memory(data) = &file.backing {
+        let start = offset.min(data.len() as u64) as usize;
+        let count = (size as usize).min(data.len() - start);
+        system.memory.write_bytes(dest, &data[start..start + count]);
+        return (count as u32, None);
+    }
+    let file = file.clone();
 
     let update = matches!(file.backing, FileBacking::UpdateImage { .. });
     match file.backing {
@@ -1342,15 +1349,7 @@ fn read_file(system: &mut System, file_id: u32, offset: u64, size: u32, dest: u3
             system.memory.write_bytes(dest, &data[..count]);
             (count as u32, None)
         }
-        FileBacking::Memory(data) => {
-            if offset >= data.len() as u64 {
-                return (0, None);
-            }
-            let start = offset as usize;
-            let count = (size as usize).min(data.len() - start);
-            system.memory.write_bytes(dest, &data[start..start + count]);
-            (count as u32, None)
-        }
+        FileBacking::Memory(_) => unreachable!("read above"),
     }
 }
 
