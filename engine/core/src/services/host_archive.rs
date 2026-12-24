@@ -352,10 +352,35 @@ pub fn write_at(path: &Path, offset: u64, data: &[u8]) -> Result<(), ResultCode>
         })
 }
 
-/// makes what was written to a file reach the card.
+/// makes what was written to a file reach the card, on a thread of its own: a
+/// slow card takes up to a second, and the game stood still for it.
 pub fn flush(path: &Path) {
-    if let Err(error) = std::fs::File::open(path).and_then(|file| file.sync_all()) {
-        log::warn!("fs: flushing {path:?} failed: {error}");
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    {
+        use std::sync::mpsc::{channel, Sender};
+        static FILES: std::sync::LazyLock<Option<Sender<PathBuf>>> = std::sync::LazyLock::new(|| {
+            let (files, written) = channel::<PathBuf>();
+            let thread = std::thread::Builder::new().name("saves".into()).spawn(move || {
+                while let Ok(first) = written.recv() {
+                    let files: std::collections::BTreeSet<_> = std::iter::once(first).chain(written.try_iter()).collect();
+                    files.iter().for_each(|path| sync(path));
+                }
+            });
+            thread.ok().map(|_| files)
+        });
+        if FILES.as_ref().is_some_and(|files| files.send(path.to_owned()).is_ok()) {
+            return;
+        }
+    }
+    sync(path);
+}
+
+fn sync(path: &Path) {
+    match std::fs::File::open(path).and_then(|file| file.sync_all()) {
+        // the title deleted or renamed it since
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => log::warn!("fs: flushing {path:?} failed: {error}"),
+        Ok(()) => {}
     }
 }
 
