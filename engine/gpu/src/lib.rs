@@ -838,6 +838,8 @@ impl Gpu {
             }
         }
 
+        #[cfg(feature = "gles")]
+        let keeping = self.resources.hardware.as_ref().map_or(Vec::new(), |hardware| hardware.keeping(address, length as u32));
         // after what the drawings there wrote back, which the fill is over
         journal::note(address, length as u32);
         let pattern: Vec<u8> = match width {
@@ -847,7 +849,7 @@ impl Gpu {
         };
         #[cfg(feature = "gles")]
         if let Some(hardware) = self.resources.hardware.as_mut() {
-            match hardware.fill_only(memory, address, length as u32, &pattern) {
+            match hardware.fill_only(memory, address, length as u32, &pattern, &keeping) {
                 Ok(true) => {
                     self.fills += 1;
                     return;
