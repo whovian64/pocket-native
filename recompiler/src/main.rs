@@ -350,7 +350,7 @@ fn check(path: &str, library: &Path, count: usize) {
 
     let executable = verify::verify(
         "executable",
-        &verify::Memory::new(regions.clone()),
+        &memory_for(&library, regions.clone()),
         &library,
         &sample(&discover::analyze(&programs[0].1), 0, count),
     );
@@ -371,7 +371,7 @@ fn check(path: &str, library: &Path, count: usize) {
         library.place(index, verify::MODULE_BASE);
         let report = verify::verify(
             &module.name,
-            &verify::Memory::new(memory),
+            &memory_for(&library, memory),
             &library,
             &sample(&discover::analyze(&program), verify::MODULE_BASE, count),
         );
@@ -380,6 +380,17 @@ fn check(path: &str, library: &Path, count: usize) {
     }
     print_report("modules", &modules);
     println!("took {:.1?}", start.elapsed());
+}
+
+#[cfg(feature = "verify")]
+fn memory_for(library: &abi::Library, regions: Vec<verify::Region>) -> verify::Memory {
+    if !library.needs_fastmem() {
+        return verify::Memory::new(regions);
+    }
+    verify::Memory::in_view(regions).unwrap_or_else(|| {
+        eprintln!("the library needs a view of all of the memory, which this system has not");
+        exit(1);
+    })
 }
 
 /// up to count of the functions that became C, spread over the program, as

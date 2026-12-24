@@ -1117,6 +1117,7 @@ impl System {
     pub fn stop_gpu(&mut self) {
         self.gpu_work(&[], |gpu, _, _| gpu.stop_hardware());
         self.wait_gpu();
+        zakuro_common::behind::finish();
     }
 
     /// waits for the GPU thread to finish everything given to it, so the
@@ -1612,6 +1613,7 @@ impl Drop for System {
         }
         self.wait_gpu();
         self.save_hints();
+        zakuro_common::behind::finish();
     }
 }
 

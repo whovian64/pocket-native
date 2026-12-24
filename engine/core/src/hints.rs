@@ -63,9 +63,12 @@ impl Hints {
             text.push_str(&format!("{address:08X}\n"));
         }
         let partial = self.path.with_extension("hints.new");
-        match std::fs::write(&partial, text).and_then(|()| std::fs::rename(&partial, &self.path)) {
-            Ok(()) => self.saved = self.seen.len(),
-            Err(error) => log::warn!("could not write {}, {error}", self.path.display()),
-        }
+        let path = self.path.clone();
+        self.saved = self.seen.len();
+        zakuro_common::behind::write(move || {
+            if let Err(error) = std::fs::write(&partial, text).and_then(|()| std::fs::rename(&partial, &path)) {
+                log::warn!("could not write {}, {error}", path.display());
+            }
+        });
     }
 }
