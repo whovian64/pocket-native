@@ -44,33 +44,59 @@ fn stamp(programs: &[(String, Program)], far: bool) -> u64 {
     pieces::check(&checks)
 }
 
-extern "C" {
-    fn getrusage(who: i32, usage: *mut i64) -> i32;
-    fn setpriority(which: i32, who: u32, priority: i32) -> i32;
-    fn syscall(number: i64, ...) -> i64;
-    fn sync_file_range(file: i32, from: i64, count: i64, flags: u32) -> i32;
+#[cfg(any(target_os = "linux", target_os = "android"))]
+mod host {
+    extern "C" {
+        fn getrusage(who: i32, usage: *mut i64) -> i32;
+        fn setpriority(which: i32, who: u32, priority: i32) -> i32;
+        fn syscall(number: i64, ...) -> i64;
+        fn sync_file_range(file: i32, from: i64, count: i64, flags: u32) -> i32;
+    }
+
+    pub fn step_back() {
+        const IOPRIO_SET: i64 = if cfg!(target_arch = "aarch64") { 30 } else { 251 };
+        unsafe {
+            setpriority(0, 0, 19);
+            syscall(IOPRIO_SET, 1, 0, 3 << 13);
+        }
+    }
+
+    const WAIT_WRITE_WAIT: u32 = 7;
+
+    pub fn written(file: &std::fs::File, from: usize, length: usize) {
+        use std::os::fd::AsRawFd;
+        unsafe { sync_file_range(file.as_raw_fd(), from as i64, length as i64, WAIT_WRITE_WAIT) };
+    }
+
+    pub fn peak() -> i64 {
+        let mut usage = [0i64; 18];
+        unsafe { getrusage(0, usage.as_mut_ptr()) };
+        usage[4]
+    }
 }
 
-fn step_back() {
-    const IOPRIO_SET: i64 = if cfg!(target_arch = "aarch64") { 30 } else { 251 };
-    unsafe {
-        setpriority(0, 0, 19);
-        syscall(IOPRIO_SET, 1, 0, 3 << 13);
+/// a PC has no game beside it to leave room for.
+#[cfg(not(any(target_os = "linux", target_os = "android")))]
+mod host {
+    pub fn step_back() {}
+
+    pub fn written(_: &std::fs::File, _: usize, _: usize) {}
+
+    pub fn peak() -> i64 {
+        0
     }
 }
 
 const AT_ONCE: usize = 1 << 20;
-const WAIT_WRITE_WAIT: u32 = 7;
 
 fn put(bytes: &[u8], to: &Path) -> std::io::Result<()> {
-    use std::os::fd::AsRawFd;
     let mut name = to.as_os_str().to_owned();
     name.push(".new");
     let fresh = PathBuf::from(name);
     let mut file = std::fs::File::create(&fresh)?;
     for (n, part) in bytes.chunks(AT_ONCE).enumerate() {
         file.write_all(part)?;
-        unsafe { sync_file_range(file.as_raw_fd(), (n * AT_ONCE) as i64, part.len() as i64, WAIT_WRITE_WAIT) };
+        host::written(&file, n * AT_ONCE, part.len());
     }
     file.sync_data()?;
     std::fs::rename(&fresh, to)
@@ -93,12 +119,6 @@ impl Spent {
         let kinds = KINDS.iter().zip(&self.0).map(|(kind, spent)| format!("{kind} {:.2}", spent.load(std::sync::atomic::Ordering::Relaxed) as f64 / 1e6));
         kinds.collect::<Vec<_>>().join(", ")
     }
-}
-
-fn peak() -> i64 {
-    let mut usage = [0i64; 18];
-    unsafe { getrusage(0, usage.as_mut_ptr()) };
-    usage[4]
 }
 
 fn made_of_it(library: &Path) -> Vec<u8> {
@@ -134,7 +154,7 @@ pub fn build(rom: &Path, update: Option<&Path>, library: &Path, options: &Option
 }
 
 fn build_with(patch: &[u8], rom: &Path, update: Option<&Path>, library: &Path, options: &Options, say: &(dyn Fn(String) + Sync)) -> Result<bool, String> {
-    step_back();
+    host::step_back();
     let start = Instant::now();
     let mut steps = Vec::new();
     let mut step = |name: &str| steps.push(format!("{name} {:.2}", start.elapsed().as_secs_f64()));
@@ -272,7 +292,7 @@ fn build_with(patch: &[u8], rom: &Path, update: Option<&Path>, library: &Path, o
         done.pieces,
         done.bytes >> 10,
         start.elapsed().as_secs_f64(),
-        peak() >> 10,
+        host::peak() >> 10,
         options.jobs
     ));
     Ok(made_of_it(library) == patch)
