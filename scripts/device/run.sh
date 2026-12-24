@@ -55,7 +55,10 @@ if [ -d /usr/libexec/banana ]; then
     # a file per shader takes 128 KB each on a big exFAT card and one game
     # filled the cache: in one database
     export MESA_DISK_CACHE_DATABASE=1
+    # each look for a shader that isn't there opens every part, 50 by default
+    export MESA_DISK_CACHE_DATABASE_NUM_PARTS=8
     [ -d /data/cache/pocket-native/mesa/mesa_shader_cache ] && rm -rf /data/cache/pocket-native/mesa/mesa_shader_cache &
+    [ -d /data/cache/pocket-native/mesa/mesa_shader_cache_db/part49 ] && rm -rf /data/cache/pocket-native/mesa/mesa_shader_cache_db
 fi
 # draws to leave out besides the game's options, as ZAKURO_DROP_DRAWS takes them
 [ -f "$data/drops.txt" ] && export ZAKURO_DROP_DRAWS="$(cat "$data/drops.txt")"
