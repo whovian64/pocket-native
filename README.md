@@ -239,7 +239,7 @@ Every setting has a line of help at the bottom of the menu.
   A/B, and tilt directions
 - **Multiplayer:** local wireless, players nearby and online rooms
 - **This game:** amiibo, **Cheats**, **Mods**, and options from the game's
-  profile, where it has some
+  profile, where it has some to configure
 - **Advanced settings:** the switches for a game that doesn't run or look
   right, and **Save report** for when you report it
 - **Save state** and **Load state**, **Reset** and **Quit**
