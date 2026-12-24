@@ -1,6 +1,6 @@
 use super::*;
 use crate::codegen::words::Sub;
-use recomp_abi::pieces::{span, table_bits, BASE_FROM_TABLE};
+use recomp_abi::pieces::{span, table_bits, BASE_FROM_TABLE, LATEST};
 
 const NOWHERE: u32 = 1;
 
@@ -39,10 +39,12 @@ pub fn shared(out: &mut Out, unit: u32, program: &Program) {
     emit!(out, "\tmovz x17, #{NOWHERE}, lsl #32");
     emit!(out, "\tstp x30, x17, [sp, #-16]!");
     label(out, Sub::Go);
-    through_table(out, unit, base_at, bits);
+    go_on(out, unit, base_at, of(Sub::NewWay));
     label(out, Sub::Call);
     emit!(out, "\tstp x30, x14, [sp, #-16]!");
-    through_table(out, unit, base_at, bits);
+    go_on(out, unit, base_at, of(Sub::NewWay));
+    label(out, Sub::NewWay);
+    through_table(out, unit, bits);
 
     label(out, Sub::Svc);
     emit!(out, "\tmov x23, x30");
@@ -192,11 +194,7 @@ fn read_again(out: &mut Out) {
     emit!(out, "\tldr w28, [x25]");
 }
 
-fn through_table(out: &mut Out, unit: u32, base: u32, bits: u32) {
-    let of = |which: Sub| Label::Shared(unit, which);
-    let n = out.mark_number();
-    let (thumb, found) = (Label::Local(unit, 2 * n), Label::Local(unit, 2 * n + 1));
-    emit!(out, "\ttbnz w21, #31, {}", of(Sub::OverThere));
+fn from_base(out: &mut Out, unit: u32, base: u32) {
     if unit > 0 {
         emit!(out, "\tsub w16, w22, w27");
     } else if base & 0xFFF == 0 && base >> 24 == 0 {
@@ -205,6 +203,32 @@ fn through_table(out: &mut Out, unit: u32, base: u32, bits: u32) {
         short_constant(out, reg(16), base);
         emit!(out, "\tsub w16, w22, w16");
     }
+}
+
+/// w17 the slot of the latest ways for the offset in the register.
+fn slot(out: &mut Out, of: u32) {
+    emit!(out, "\tubfx w17, w{of}, #2, #{}", LATEST.trailing_zeros());
+    emit!(out, "\torr w17, w17, #0x{:x}", (LATEST * 2).wrapping_neg());
+}
+
+/// on to the code for w22 by one of the latest ways taken, kept close
+/// together where the table's are a cache line and often a page each.
+fn go_on(out: &mut Out, unit: u32, base: u32, other: Label) {
+    emit!(out, "\ttbnz w21, #31, {}", Label::Shared(unit, Sub::OverThere));
+    from_base(out, unit, base);
+    slot(out, 16);
+    emit!(out, "\tldr x17, [x20, w17, sxtw #3]");
+    emit!(out, "\teor x17, x17, x16");
+    emit!(out, "\tcbnz w17, {other}");
+    emit!(out, "\tadd x16, x20, x17, asr #32");
+    emit!(out, "\tbr x16");
+}
+
+fn through_table(out: &mut Out, unit: u32, bits: u32) {
+    let of = |which: Sub| Label::Shared(unit, which);
+    let n = out.mark_number();
+    let (thumb, found) = (Label::Local(unit, 2 * n), Label::Local(unit, 2 * n + 1));
+    emit!(out, "\tmov w15, w16");
     emit!(out, "\ttbnz w22, #0, {thumb}");
     emit!(out, "\tror w16, w16, #2");
     emit!(out, "\tlsr w17, w16, #{bits}");
@@ -212,6 +236,9 @@ fn through_table(out: &mut Out, unit: u32, base: u32, bits: u32) {
     emit!(out, "{found}:");
     emit!(out, "\tldr w16, [x20, w16, uxtw #2]");
     emit!(out, "\tcbz w16, {}", of(Sub::Away));
+    slot(out, 15);
+    emit!(out, "\torr x15, x15, x16, lsl #32");
+    emit!(out, "\tstr x15, [x20, w17, sxtw #3]");
     emit!(out, "\tadd x16, x20, w16, sxtw");
     emit!(out, "\tbr x16");
     emit!(out, "{thumb}:");

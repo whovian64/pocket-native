@@ -22,7 +22,7 @@ pub struct Options {
 impl Options {
     pub fn from_env() -> Options {
         let number = |name: &str, or: usize| std::env::var(name).ok().and_then(|value| value.parse().ok()).unwrap_or(or);
-        Options { jobs: number("RECOMP_JOBS", 1).max(1), chunk: number("RECOMP_CHUNK", 20_000), piece: number("RECOMP_PIECE", 160_000), far: number("RECOMP_FAR", 0) != 0 }
+        Options { jobs: number("RECOMP_JOBS", 1).max(1), chunk: number("RECOMP_CHUNK", 20_000), piece: number("RECOMP_PIECE", 2_500_000), far: number("RECOMP_FAR", 0) != 0 }
     }
 }
 
