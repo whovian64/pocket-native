@@ -249,7 +249,7 @@ fn build_with(patch: &[u8], rom: &Path, update: Option<&Path>, library: &Path, o
                 let waiting = &mut state.waiting;
                 waiting.piece.add(piece);
                 waiting.instructions += chunk.instructions;
-                (urgent || waiting.instructions >= options.piece).then(|| std::mem::take(waiting))
+                (urgent && options.piece < usize::MAX || waiting.instructions >= options.piece).then(|| std::mem::take(waiting))
             };
             if let Some(waiting) = ready {
                 finish(&mut done.lock().unwrap(), waiting)?;
