@@ -793,6 +793,9 @@ struct Ring {
     /// with a fence after each quarter: Adreno's driver waits for the GPU on
     /// every map of a buffer in use
     mapped: Option<(*mut u8, [Option<glow::Fence>; 4])>,
+    /// the quarter left without its fence yet: one in the middle of a pass
+    /// has a tiled GPU store and load the picture once more.
+    due: Option<usize>,
 }
 
 /// whether rings are mapped for good, where the driver has buffer storage,
@@ -815,7 +818,7 @@ impl Ring {
                 gl.buffer_storage(target, size as i32, None, flags);
                 let base = gl.map_buffer_range(target, 0, size as i32, flags);
                 if !base.is_null() {
-                    return Ok(Ring { buffer, size, offset: 0, align, laps: 0, mapped: Some((base, Default::default())) });
+                    return Ok(Ring { buffer, size, offset: 0, align, laps: 0, mapped: Some((base, Default::default())), due: None });
                 }
                 log::warn!("could not map a buffer for good, GL error {:#x}, written through GL instead: target {target:#x}, {} KiB", gl.get_error(), size >> 10);
                 gl.delete_buffer(buffer);
@@ -823,12 +826,30 @@ impl Ring {
                 gl.bind_buffer(target, Some(buffer));
             }
             gl.buffer_data_size(target, size as i32, glow::STREAM_DRAW);
-            Ok(Ring { buffer, size, offset: 0, align, laps: 0, mapped: None })
+            Ok(Ring { buffer, size, offset: 0, align, laps: 0, mapped: None, due: None })
         }
     }
 
     fn push(&mut self, gl: &glow::Context, target: u32, bytes: &[u8]) -> Result<usize, String> {
         self.push_aligned(gl, target, bytes, self.align)
+    }
+
+    /// whether what was pushed there is what a draw now may still read.
+    fn holds(&self, laps: u64, at: usize) -> bool {
+        let quarter = self.size / 4;
+        laps == self.laps && (self.mapped.is_none() || at / quarter == self.offset.saturating_sub(1) / quarter)
+    }
+
+    /// the fence of the quarter left last, after every draw that read it.
+    fn settle(&mut self, gl: &glow::Context) -> Result<(), String> {
+        let (Some(quarter), Some((_, fences))) = (self.due.take(), &mut self.mapped) else { return Ok(()) };
+        // SAFETY: the context is current
+        unsafe {
+            if let Some(old) = fences[quarter].replace(gl.fence_sync(glow::SYNC_GPU_COMMANDS_COMPLETE, 0)?) {
+                gl.delete_sync(old);
+            }
+        }
+        Ok(())
     }
 
     /// makes room for a push of len bytes, true where that took another buffer,
@@ -856,7 +877,7 @@ impl Ring {
         let _timed = timed(17);
         self.room(gl, target, bytes.len(), align)?;
         let mut at = self.offset.div_ceil(align) * align;
-        if let Some((base, fences)) = &mut self.mapped {
+        if self.mapped.is_some() {
             let quarter = self.size / 4;
             if bytes.is_empty() {
                 return Err(format!("{} bytes for a ring of {}", bytes.len(), self.size));
@@ -871,13 +892,15 @@ impl Ring {
                 self.laps += 1;
             }
             let (open, next) = (self.offset.saturating_sub(1) / quarter, at / quarter);
+            if next != open {
+                self.settle(gl)?;
+                self.due = Some(open);
+            }
+            let Some((base, fences)) = &mut self.mapped else { unreachable!() };
             // SAFETY: the context is current, the quarter written is one the
             // GPU is done with, and the range lies inside the mapping
             unsafe {
                 if next != open {
-                    if let Some(old) = fences[open].replace(gl.fence_sync(glow::SYNC_GPU_COMMANDS_COMPLETE, 0)?) {
-                        gl.delete_sync(old);
-                    }
                     if let Some(fence) = fences[next].take() {
                         crate::wait_for_gpu(|most| gl.client_wait_sync(fence, glow::SYNC_FLUSH_COMMANDS_BIT, most as i32) != glow::TIMEOUT_EXPIRED);
                         gl.delete_sync(fence);
@@ -1282,7 +1305,7 @@ impl DrawJob {
             // the GL thread puts them past what the draws before still read,
             // this draw and those after bind them there
             if let Some((id, bytes)) = &self.tables {
-                match local.table_sets.get(id).filter(|(laps, _)| *laps == local.tables.laps) {
+                match local.table_sets.get(id).filter(|&&(laps, at)| local.tables.holds(laps, at)) {
                     Some(&(_, at)) => local.tables_at = Some(at),
                     None => match local.tables.push(&gl, glow::SHADER_STORAGE_BUFFER, bytes) {
                         Ok(at) => {
@@ -1335,6 +1358,11 @@ impl DrawJob {
                 local.cache = Cached { uniforms: old.uniforms, shading: old.shading, tables_bound: old.tables_bound, stride: old.stride, enabled: old.enabled, constants: old.constants, resident: old.resident, ..Cached::default() };
                 if cleared {
                     local.cache.framebuffer = Some(self.framebuffer);
+                }
+            }
+            if local.cache.framebuffer != Some(self.framebuffer) {
+                for ring in [&mut local.uniforms, &mut local.shading, &mut local.inputs, &mut local.indices, &mut local.vertices, &mut local.tables] {
+                    ring.settle(&gl)?;
                 }
             }
             GAME_DRAWN.set(true);
