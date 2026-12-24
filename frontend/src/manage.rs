@@ -789,7 +789,7 @@ mod tests {
         assert_eq!((manage.page, manage.note.as_str()), (Page::Add, "Could not add a new one: Encrypted ROM"));
         let args = || std::fs::read_to_string(tools.join("args")).unwrap();
         assert!(args().starts_with("add ") && args().ends_with("a new one.3DS\n"));
-        tool(&format!("echo \"$@\" > args; mkdir -p \"$2/games/{new}\"; echo code > \"$2/games/{new}/title.so\"; echo '== done'"));
+        tool(&format!("echo \"$@\" > args; mkdir -p \"$2/games/{new}\"; echo code > \"$2/games/{new}/title.so\"; mv \"$3\" \"$2/roms/{new}.3ds\"; echo '== done'"));
         [A, DOWN, RIGHT, UP, A].iter().for_each(|&key| _ = manage.input(key));
         until(&mut manage, 20, |manage| manage.build.is_none());
         assert!(args().ends_with("a new one.3DS move\n") && manage.note == "a new one added" && manage.found.is_empty());
