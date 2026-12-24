@@ -60,7 +60,7 @@ by fearkov. On top of them it adds:
 - a kit with a window that builds your games on Windows or Linux with no
   container, and works out their shaders ahead of time
 - an Android app that plays the games and can build them on the phone
-- Manage Games, which updates games right on a Linux handheld
+- the same kind of app on Linux handhelds, made for buttons
 - a lot of performance work for low-powered handhelds and Android
 
 ## Games
@@ -150,7 +150,7 @@ games in it. You can add folders like `mods` when you need them:
 ```text
 Pocket Native/
   <game>.sh               starts a game, there's one for each
-  Manage Games.sh         updates and removes games
+  Pocket Native.sh        the app: adds, sets up and updates games
   Download Play.sh        joins a game someone hosts
   engine/                 Pocket Native itself, an update replaces this folder
   games/<title id>/       what the kit built for a game
@@ -422,7 +422,7 @@ is tried again in Docker Desktop, if it's running.
 | `engine/gpu/src/raster/gles/` | Its parts: the GLSL (`sources.rs`), building programs (`programs.rs`), getting them ready before the game starts (`prepare.rs`), Vulkan (`vk.rs`), getting pictures onto the panels (`display.rs`) |
 | `recompiler/` | 3dsrecomp, which turns a game's code into ARM64 and C, the kit's build (`kit.rs`, `compile.rs`) and updates on the handheld (`update.rs`) |
 | `recompiler/abi/src/folders.rs` | Where everything goes in the `Pocket Native` folder; `recompiler/src/migrate.rs` moves a folder from before 0.7.0 into it |
-| `frontend/` | The `pocket-native` program: panel, input, sound, menu, probe, Manage Games (`manage.rs`), Download Play (`download_play.rs`), mods, cheats and filters |
+| `frontend/` | The `pocket-native` program: panel, input, sound, menu, probe, the handhelds' app (`manage.rs`), Download Play (`download_play.rs`), mods, cheats and filters |
 | `android/` | The Android app: its Java (`app/java`, the launcher's pages in `Launcher.java`, the game in `Game.java`), pictures and manifest (`app/`), and its native side (`src/`), the build on the phone included |
 | `kit/` | The kit's window, and the scripts that build a release |
 | `titles/` | Per-game profiles and shader lists, and the patches found by a game's code (`patches.txt`) |

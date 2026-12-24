@@ -2,13 +2,15 @@
 
 Pocket Native doesn't come with games, and it doesn't play your game
 files directly. Each of your 3DS games is rebuilt into a program made for
-your device first. There are two ways to do that:
+your device first. There are three ways to do that:
 
 - **On a PC (Windows or Linux)** with the kit, a program for any device:
   drop your games on it, then copy the `Pocket Native` folder it makes to
   your handheld's card, or add it in the Android app.
 - **On an Android phone**, in the app itself: pick a folder with your
   games and it builds them right there.
+- **On the Linux handheld itself**, in its Pocket Native app: put your
+  games on the card and add them there.
 
 Before you start, check [which games work](docs/compatibility.md),
 [which handhelds](README.md#handhelds) and
@@ -39,6 +41,7 @@ Before you start, check [which games work](docs/compatibility.md),
 ## 1. Get the kit (PC)
 
 Building on your phone instead? Skip to [step 2b](#2b-or-build-on-your-phone).
+On the handheld? Skip to [step 2c](#2c-or-on-the-handheld-itself).
 
 Open the [latest release](https://github.com/whovian64/pocket-native/releases/latest)
 and download, under Assets:
@@ -167,9 +170,29 @@ open its page, then **Copy to a handheld or another phone** and pick the
 card's ports folder (see [below](#on-a-linux-handheld)). Its saves and
 Pocket Native get copied too.
 
+## 2c. Or on the handheld itself
+
+1. Download `pocket-native-handheld-*version*-aarch64.zip` from the
+   [latest release](https://github.com/whovian64/pocket-native/releases/latest)
+   and unzip it into a folder called `Pocket Native` in the folder your
+   system keeps ports in, see [the table below](#on-a-linux-handheld).
+2. Put your games on the card, in the `3ds` folder or right in `ports`.
+   Encrypted games need your console's `aes_keys.txt` beside them.
+3. Restart the handheld's frontend and open **Pocket Native** in the list.
+4. Press **R1** for **Add games**, tick your games with **A** and press
+   **Start**. Your games somewhere else? Pick the folder under **ROM
+   folder**.
+
+**Precache shaders** builds each game's shaders right after, which takes
+the longest. **Keep original ROM** off moves the ROM instead of copying it,
+so it doesn't take up space twice.
+
+Game updates and DLC still need the PC or a phone.
+
 ## 3. Put the games on your device
 
-Built on your phone? They're in the app already, skip to [step 4](#4-play).
+Built on your phone or on the handheld? They're there already, skip to
+[step 4](#4-play).
 
 ### On a Linux handheld
 
@@ -189,7 +212,7 @@ On ArkOS it ends up like this:
 
 ```
 roms/ports/Pocket Native/Pokémon Omega Ruby.sh
-roms/ports/Pocket Native/Manage Games.sh
+roms/ports/Pocket Native/Pocket Native.sh
 roms/ports/Pocket Native/engine/
 roms/ports/Pocket Native/games/
 roms/ports/Pocket Native/roms/
@@ -208,7 +231,7 @@ only the `.sh` files up one level, into `ports`, and leave the rest in
 
 ```
 roms/ports/Pokémon Omega Ruby.sh
-roms/ports/Manage Games.sh
+roms/ports/Pocket Native.sh
 roms/ports/Pocket Native/engine/
 ```
 
@@ -267,21 +290,20 @@ The buttons you need right away:
 
 The full list of controls is in the [README](README.md#controls).
 
-**Manage Games** in the same list updates and removes games right on the
-handheld, no PC needed. After you put a newer `engine` folder on the card,
-open it and pick **Update all**, or a single game:
+**Pocket Native** in the same list is the app, no PC needed:
 
-- Games built with 0.7.2 or newer only get the parts that changed. Mario
-  Kart 7 takes about two minutes on my R36S.
-- Older games are built whole the first time, which can take a very long
-  time, so better do those on the PC.
-- Some games are too big to build on a handheld and need the PC. It tells
-  you if one is.
-- **B** stops it, and you can continue later. Your game still works until
-  its update is done.
-- Charge to 20% first, or plug it in.
+- **Games** has all your games. **X** plays one, **A** opens its page:
+  settings, cheats, button mapping, mods, texture pack, **Import save** and
+  **Remove**. Removing a game keeps its saves unless you tell it not to.
+- **Add games** builds new games right there, see
+  [step 2c](#2c-or-on-the-handheld-itself).
+- **Settings** is for every game: display, controls, graphics, multiplayer
+  and where your ROMs are. **Storage > Save report** saves the last game's
+  logs for a bug report.
 
-Removing a game keeps its saves unless you tell it not to.
+After you put a newer `engine` folder on the card, pick **Update all**
+there, or a single game. **B** stops it, and your game still works until its
+update is done. Charge to 20% first, or plug it in.
 
 ### On Android
 
@@ -344,10 +366,9 @@ Without a PC build:
    [latest release](https://github.com/whovian64/pocket-native/releases/latest)
    and put what's in it in `Pocket Native` on the card. Its `engine` folder
    replaces the old one. If your games' `.sh` files are right in `ports`,
-   `Manage Games.sh` goes there too.
+   `Pocket Native.sh` goes there too.
 2. Your games should still run. To get everything new for them, open
-   **Manage Games** and pick **Update all**, see [step 4](#4-play). For
-   games built before 0.7.2, better use the PC.
+   **Pocket Native** and pick **Update all**, see [step 4](#4-play).
 
 With the kit on your PC:
 
