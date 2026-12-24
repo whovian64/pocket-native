@@ -217,6 +217,8 @@ impl Prepared {
 #[cfg(target_os = "linux")]
 pub fn translated(kit: &Kit, events: &(dyn Fn(Event) + Sync)) -> Result<String, String> {
     let (game, id, update, keys) = unpack(kit, events)?;
+    // one in roms already goes with it
+    let update = update.or_else(|| Some(kit.folders().rom(&id).with_extension("update.3ds")).filter(|update| update.is_file()));
     let dir = kit.work.join("recomp").join(&id);
     std::fs::create_dir_all(&dir).map_err(|e| format!("{}, {e}", dir.display()))?;
     events(Event::Note("== recompiling the game".to_owned()));
@@ -418,9 +420,7 @@ pub fn finish(kit: &Kit, prepared: &Prepared, events: &(dyn Fn(Event) + Sync)) -
             copy(&from, &engine.join(from.file_name().unwrap_or_default()))?;
         }
     }
-    if kit.on_card {
-        swap::put_pieces(&prepared.library, &games.join("title.so"))?;
-    } else {
+    if !kit.on_card {
         swap::remove_pieces(&games.join("title.so"), 1);
         stripped(&prepared.library, &games.join("title.so"))?;
     }
@@ -524,6 +524,14 @@ pub fn finish(kit: &Kit, prepared: &Prepared, events: &(dyn Fn(Event) + Sync)) -
     if let Some(vertex) = vertex {
         let _ = std::fs::remove_dir_all(&kept);
         keep_shaders(&vertex, &kept)?;
+    }
+    if kit.on_card {
+        // a game cut short here is one to add again: its library comes last
+        swap::sync(&target).map_err(|e| at(&target, e))?;
+        swap::sync_names(&root.roms());
+        #[cfg(unix)]
+        let _held = crate::update::held(&games, true)?;
+        swap::put_pieces(&prepared.library, &games.join("title.so"))?;
     }
     // the version, and what the library is linked from, for a handheld to
     // compile only what changes

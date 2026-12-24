@@ -80,6 +80,8 @@ pub struct Found {
     pub path: PathBuf,
     pub name: String,
     pub size: u64,
+    /// 48 by 48 pixels.
+    pub icon: Option<Vec<u8>>,
 }
 
 /// where the player's own games are: the 3DS folder beside the one Pocket
@@ -105,11 +107,13 @@ pub fn found(folders: &Folders) -> Vec<Found> {
             continue;
         }
         let id = zakuro_core::loader::title_id(&path);
-        if !packed && id.is_none_or(|id| id >> 32 != 0x0004_0000 || folders.game(&format!("{id:016X}")).join("title.so").is_file()) {
+        let built = |id: &str| folders.game(id).join("title.so").is_file() && folders.rom(id).is_file();
+        if !packed && id.is_none_or(|id| id >> 32 != 0x0004_0000 || built(&format!("{id:016X}"))) {
             continue;
         }
-        let name = zakuro_core::loader::name(&path).or_else(|| Some(path.file_stem()?.to_string_lossy().into_owned())).unwrap_or_default();
-        found.push(Found { name, size: std::fs::metadata(&path).map_or(0, |meta| meta.len()), path });
+        let (name, icon) = zakuro_core::loader::name_and_icon(&path).unwrap_or_default();
+        let name = name.or_else(|| Some(path.file_stem()?.to_string_lossy().into_owned())).unwrap_or_default();
+        found.push(Found { name, icon, size: std::fs::metadata(&path).map_or(0, |meta| meta.len()), path });
     }
     found.sort_by_key(|game| (game.name.to_lowercase(), game.path.clone()));
     found

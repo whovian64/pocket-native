@@ -521,28 +521,34 @@ impl Manage {
             let place = installed::own_roms(&self.folders);
             canvas.text(SMALL, &menu::shortened(canvas, SMALL, &format!("ROM folder: {}", place.display()), width - 40.0), 20.0, 96.0, rgba(DIM, 255), false);
         }
-        for (_, row, top) in shown(canvas, self.adds, self.found.len()) {
+        for (line, row, top) in shown(canvas, self.adds, self.found.len()) {
             let game = &self.found[row];
-            canvas.text(BIG, &menu::shortened(canvas, BIG, game.shown(canvas), width - 40.0), 20.0, top + 4.0, rgba(TEXT, 255), false);
+            if let Some(icon) = &game.icon {
+                canvas.picture(line as u64, [48, 48], icon, [20.0, top + 4.0, 64.0, top + 48.0]);
+            }
+            canvas.text(BIG, &menu::shortened(canvas, BIG, game.shown(canvas), width - 96.0), 76.0, top + 4.0, rgba(TEXT, 255), false);
             let size = size_text(game.size);
-            let file = menu::shortened(canvas, SMALL, &game.file(), width - 60.0 - canvas.measure(SMALL, &size));
-            canvas.text(SMALL, &file, 20.0, top + 28.0, rgba(DIM, 255), false);
+            let file = menu::shortened(canvas, SMALL, &game.file(), width - 116.0 - canvas.measure(SMALL, &size));
+            canvas.text(SMALL, &file, 76.0, top + 28.0, rgba(DIM, 255), false);
             canvas.text(SMALL, &size, width - 20.0, top + 28.0, rgba(DIM, 255), true);
         }
     }
 
     fn draw_found(&self, canvas: &mut Canvas) {
         let (width, Some(game)) = (PANEL.0 as f32, self.found.get(self.adds)) else { return };
-        canvas.text(BIG, &menu::shortened(canvas, BIG, game.shown(canvas), width - 40.0), 20.0, 66.0, rgba(TEXT, 255), false);
-        canvas.text(SMALL, &menu::shortened(canvas, SMALL, &game.file(), width - 40.0), 20.0, 96.0, rgba(DIM, 255), false);
+        if let Some(icon) = &game.icon {
+            canvas.picture(0, [48, 48], icon, [20.0, 60.0, 84.0, 124.0]);
+        }
+        canvas.text(BIG, &menu::shortened(canvas, BIG, game.shown(canvas), width - 120.0), 100.0, 66.0, rgba(TEXT, 255), false);
+        canvas.text(SMALL, &menu::shortened(canvas, SMALL, &format!("{}   {}", size_text(game.size), game.file()), width - 120.0), 100.0, 96.0, rgba(DIM, 255), false);
         let keep = if self.keep { "On" } else { "Off" };
         for (index, (label, value)) in [("Add", ""), ("Keep original ROM", keep), ("Back", "")].into_iter().enumerate() {
             let top = 144.0 + index as f32 * 36.0;
             if index == self.choice {
-                canvas.fill([8.0, top - 6.0, 360.0, top + 28.0], rgba(HIGHLIGHT, 255));
+                canvas.fill([84.0, top - 6.0, 400.0, top + 28.0], rgba(HIGHLIGHT, 255));
             }
-            canvas.text(BIG, label, 20.0, top, rgba(TEXT, 255), false);
-            canvas.text(BIG, value, 340.0, top, rgba(TEXT, 255), true);
+            canvas.text(BIG, label, 100.0, top, rgba(TEXT, 255), false);
+            canvas.text(BIG, value, 380.0, top, rgba(TEXT, 255), true);
         }
     }
 

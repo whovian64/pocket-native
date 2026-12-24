@@ -35,8 +35,31 @@ pub fn title_id(path: impl AsRef<std::path::Path>) -> Option<u64> {
 
 /// the game's name in its SMDH, the English one, else the Japanese one.
 pub fn name(path: impl AsRef<std::path::Path>) -> Option<String> {
+    named(Title::load(path).ok()?.exefs_file("icon")?)
+}
+
+/// its name and its large icon, 48 by 48 pixels.
+pub fn name_and_icon(path: impl AsRef<std::path::Path>) -> Option<(Option<String>, Option<Vec<u8>>)> {
     let title = Title::load(path).ok()?;
     let smdh = title.exefs_file("icon")?;
+    Some((named(smdh), smdh.get(0x24C0..0x36C0).map(icon)))
+}
+
+/// RGB565 in tiles of 8 by 8 to rows of RGBA.
+fn icon(tiles: &[u8]) -> Vec<u8> {
+    let mut out = vec![255; 48 * 48 * 4];
+    for (at, texel) in tiles.as_chunks::<2>().0.iter().enumerate() {
+        let (tile, within) = (at / 64, at % 64);
+        let bits = |from: usize| (0..3).map(|bit| (within >> (from + 2 * bit) & 1) << bit).sum::<usize>();
+        let (x, y) = (tile % 6 * 8 + bits(0), tile / 6 * 8 + bits(1));
+        let texel = u16::from_le_bytes(*texel);
+        let (red, green, blue) = ((texel >> 11) as u8, (texel >> 5 & 0x3F) as u8, (texel & 0x1F) as u8);
+        out[(y * 48 + x) * 4..][..3].copy_from_slice(&[red << 3 | red >> 2, green << 2 | green >> 4, blue << 3 | blue >> 2]);
+    }
+    out
+}
+
+fn named(smdh: &[u8]) -> Option<String> {
     [1, 0].into_iter().find_map(|language| {
         let short = smdh.get(8 + language * 0x200..)?.get(..0x80)?;
         let units: Vec<u16> = short.as_chunks::<2>().0.iter().map(|&unit| u16::from_le_bytes(unit)).take_while(|&unit| unit != 0).collect();

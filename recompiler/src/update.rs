@@ -29,13 +29,20 @@ fn most_branches(available_kib: Option<usize>) -> usize {
 /// would work in the same folder.
 #[cfg(unix)]
 fn alone(root: &Path) -> Result<std::fs::File, String> {
+    held(root, false)
+}
+
+/// a folder no other 3dsrecomp works in while the file is there, waited for
+/// or not: a game's while its library is written, also beside the game.
+#[cfg(unix)]
+pub fn held(folder: &Path, wait: bool) -> Result<std::fs::File, String> {
     use std::os::fd::AsRawFd;
     unsafe extern "C" {
         fn flock(fd: i32, operation: i32) -> i32;
     }
-    let folder = std::fs::File::open(root).map_err(|e| format!("{}, {e}", root.display()))?;
-    // SAFETY: a plain call on an open file, LOCK_EX | LOCK_NB
-    let taken = unsafe { flock(folder.as_raw_fd(), 2 | 4) } != 0 && std::io::Error::last_os_error().kind() == std::io::ErrorKind::WouldBlock;
+    let folder = std::fs::File::open(folder).map_err(|e| format!("{}, {e}", folder.display()))?;
+    // SAFETY: a plain call on an open file, LOCK_EX and LOCK_NB
+    let taken = unsafe { flock(folder.as_raw_fd(), if wait { 2 } else { 2 | 4 }) } != 0 && std::io::Error::last_os_error().kind() == std::io::ErrorKind::WouldBlock;
     if taken { Err("another update is still running".to_owned()) } else { Ok(folder) }
 }
 
@@ -91,6 +98,12 @@ pub fn add(folders: &Folders, rom: &Path, moves: bool, titles: &Path, events: &(
     let _alone = alone(folders.root())?;
     let _ = std::fs::write("/proc/self/oom_score_adj", "1000");
     let (engine, work) = (folders.engine(), folders.root().join(WORK));
+    // a copy cut short, up to a card's size
+    for entry in std::fs::read_dir(folders.roms()).into_iter().flatten().flatten() {
+        if entry.path().extension().is_some_and(|ending| ending == "part") {
+            let _ = std::fs::remove_file(entry.path());
+        }
+    }
     let keys = [rom.with_file_name("aes_keys.txt"), folders.root().join("aes_keys.txt")].into_iter().find(|keys| keys.is_file());
     let id = kit::translated(&Kit { rom, out: folders.root(), kit: &engine, work: &work, precache: true, keys: keys.as_deref(), game_only: true, fetch: None, extras: None, on_card: true, moves }, events)?;
     // one it unpacked is in roms like that, its own file left
@@ -128,6 +141,7 @@ fn translated(folders: &Folders, id: &str, titles: &Path, events: &(dyn Fn(Event
     let made = dir.join("title.so");
     drop(crate::bare::on_card(&rom, its_update.as_deref(), folders, titles, &made, events)?);
     std::fs::create_dir_all(&game).map_err(|e| format!("{}, {e}", game.display()))?;
+    let _held = held(&game, true)?;
     swap::put_pieces(&made, &game.join("title.so"))?;
     // what a compiled library is linked from
     let _ = std::fs::remove_dir_all(game.join("parts"));
