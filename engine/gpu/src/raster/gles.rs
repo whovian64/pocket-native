@@ -4996,7 +4996,7 @@ impl Gles {
     fn texture_copy_linear<M: GpuMemory>(&mut self, memory: &mut M, input: u32, output: u32, size: u32, input_lines: (u32, u32), output_lines: (u32, u32)) -> Result<bool, String> {
         // no width on either side is one run on both, as copy_lines has it
         let (input_lines, output_lines) = if input_lines.0 == 0 || output_lines.0 == 0 { ((0, 0), (0, 0)) } else { (input_lines, output_lines) };
-        let Some((addr, (width, height), format, row, column, line)) = self.surfaces.iter().find_map(|s| {
+        let source = self.surfaces.iter().find_map(|s| {
             let Kind::Color(format) = s.kind else { return None };
             let (bpp, stride) = (s.kind.bytes(), s.row_bytes());
             let line = match input_lines {
@@ -5008,6 +5008,24 @@ impl Gles {
             let (row, start) = (offset / stride, offset % stride);
             let whole = start.is_multiple_of(bpp) && line.is_multiple_of(bpp) && size.is_multiple_of(line) && start + line <= stride;
             (!s.tiled && whole && row + size / line <= s.height && drawn_over(s, row, size / line)).then_some((s.addr, (s.width, s.height), format, row, start / bpp, line))
+        });
+        // The second strip can also come from RAM. Only infer its format
+        // from the existing screen when the entire input is CPU-owned.
+        // A GPU alias always goes through the ordinary surface lookup.
+        let Some((addr, (width, height), format, row, column, line)) = source.or_else(|| {
+            if self.scaled() || (size, input_lines, output_lines) != (159_744, (384, 0), (384, 384))
+                || input.checked_add(size).is_none() || self.surfaces.iter().any(|s| s.dirty_overlaps(input, size))
+            {
+                return None;
+            }
+            let screen = self.surfaces.iter().find(|s| {
+                !s.tiled && s.kind == Kind::Color(ColorFormat::Rgb8) && (s.width, s.height) == (256, 416)
+                    && s.addr.checked_add(336) == Some(output) && s.screen_batch > 0 && s.dirty == Some((0, 416))
+            })?;
+            if self.surfaces.iter().any(|s| s.version > screen.version && s.dirty_overlaps(screen.addr, screen.size())) {
+                return None;
+            }
+            Some((input, (128, 416), ColorFormat::Rgb8, 0, 0, 384))
         }) else {
             return Ok(false);
         };
@@ -5041,6 +5059,16 @@ impl Gles {
         let end = |addr: u32, size: u32| addr as u64 + size as u64;
         if (addr as u64) < end(base, target_height * stride) && (base as u64) < end(addr, width * height * bpp) {
             return Ok(false);
+        }
+        // Start the completed second pass before assembling its two strips.
+        // send_batch queues a submit without waiting for the fence. The
+        // copies and both layout conversions still execute in queue order.
+        if vulkan() && format == ColorFormat::Rgba8 && (width, height, row, column, line, lines) == (16, 416, 0, 0, 32, 416)
+            && (stride, offset) == (512, 0) && self.surfaces.iter().any(|s| {
+                s.addr == base && s.tiled && s.kind == kind && (s.width, s.height) == (256, 416) && s.dirty.is_some()
+            })
+        {
+            self.send_batch();
         }
         self.current()?;
         let (source, target) = loop {
@@ -10657,6 +10685,97 @@ mod tests {
             let wrong = (0..expected.0.len()).find(|&at| memory.0[at] != expected.0[at]);
             assert_eq!(wrong, None, "{format:?}");
         }
+    }
+
+    fn strip_renderer() -> Gles {
+        let gles = Gles::new().expect("a working graphics context");
+        #[cfg(feature = "vulkan")]
+        if std::env::var_os("ZAKURO_VULKAN").is_some() {
+            assert!(vulkan(), "Vulkan fell back to GLES");
+        }
+        gles
+    }
+
+    fn strip_memory() -> Flat {
+        Flat((0..0x180000u32).map(|i| (i * 17 + i / 7 + 3) as u8).collect())
+    }
+
+    #[test]
+    fn lm_copy_a_e_gpu_parity_and_no_sync() {
+        let mut gles = strip_renderer();
+        let (src, dest, right) = (0x1000, 0x50000, 0x100000);
+        let mut memory = strip_memory();
+        let mut expected = Flat(memory.0.clone());
+        let kind = Kind::Color(ColorFormat::Rgb8);
+        let src_idx = gles.surface_rows(&mut memory, src, (128, 416), kind, false, None).unwrap();
+        gles.surfaces[src_idx].drew((0, 416));
+        let before = memory.0.clone();
+        for (from, to, bytes, read, write) in [
+            (src, dest, 139_776, (336, 48), (336, 432)),
+            (right, dest + 336, 159_744, (384, 0), (384, 384)),
+        ] {
+            assert!(gles.texture_copy(&mut memory, from, to, bytes, read, write).unwrap());
+            crate::copy_lines(&mut expected, from, to, bytes, read, write);
+            assert!(memory.0 == before);
+        }
+        let screen = gles.screen(dest + 0x3000, (240, 400), 256, ColorFormat::Rgb8, &memory.0[dest as usize + 0x3000..]).unwrap();
+        assert_eq!((screen.rows, screen.columns, screen.size), ((16, 400), 240, (256, 416)));
+        gles.sync(&mut memory, dest, 256 * 416 * 3).unwrap();
+        assert!(memory.0 == expected.0, "including untouched columns and padding");
+    }
+
+    #[test]
+    fn lm_copy_b_gpu_parity_and_d_sync() {
+        let mut gles = strip_renderer();
+        let mut memory = strip_memory();
+        let mut expected = Flat(memory.0.clone());
+        let (src, dst) = (0x1000, 0x50000);
+        let idx = gles.surface_rows(&mut memory, src, (128, 416), Kind::Color(ColorFormat::Rgba8), false, None).unwrap();
+        gles.surfaces[idx].drew((0, 416));
+        assert!(gles.texture_copy(&mut memory, src + 448, dst, 26_624, (64, 448), (64, 0)).unwrap());
+        assert!(memory.0 == expected.0);
+        crate::copy_lines(&mut expected, src + 448, dst, 26_624, (64, 448), (64, 0));
+        gles.sync(&mut memory, dst, 26_624).unwrap();
+        assert_eq!(gles.surfaces[idx].dirty, Some((0, 416)));
+        gles.sync(&mut memory, src, 128 * 416 * 4).unwrap();
+        assert!(memory.0 == expected.0);
+    }
+
+    #[test]
+    fn lm4_chain_matches_real_cpu_fallback() {
+        let (b, t, alias, top) = (0x1000, 0x10000, 0x50000, 0xc0000);
+        let dims = 128 | (416 << 16);
+        let mut memory = strip_memory();
+        let mut expected = Flat(memory.0.clone());
+        let mut gles = strip_renderer();
+        let rgba = Kind::Color(ColorFormat::Rgba8);
+        for (addr, width, kind, tiled) in [
+            (alias, 256, rgba, true), (b, 16, rgba, false),
+            (top, 256, Kind::Color(ColorFormat::Rgb8), false),
+        ] {
+            let idx = gles.surface_rows(&mut memory, addr, (width, 416), kind, tiled, None).unwrap();
+            gles.surfaces[idx].drew((0, 416));
+            if addr == top {
+                gles.surfaces[idx].screen_batch = 1;
+            }
+        }
+        let before = memory.0.clone();
+        let chain = |gpu: &mut crate::Gpu, mem: &mut Flat| {
+            gpu.display_transfer(mem, alias, t, 256 | (416 << 16), 256 | (416 << 16), 0x0101_0000);
+            gpu.texture_copy(mem, b, alias, 13_312, 0x0002_0002, 0x001e_0002);
+            gpu.texture_copy(mem, t, alias + 32, 199_680, 0x0002_001e, 0x0002_001e);
+            gpu.display_transfer(mem, alias, t, dims, dims, 2);
+            gpu.display_transfer(mem, t, alias, dims, dims, 0x1000);
+            gpu.texture_copy(mem, alias, top + 336, 159_744, 24, 0x0018_0018);
+        };
+        chain(&mut crate::Gpu::new(), &mut expected);
+        let mut gpu = crate::Gpu::new();
+        gpu.resources.hardware = Some(gles);
+        chain(&mut gpu, &mut memory);
+        assert!(memory.0 == before, "guest memory changed before explicit sync");
+        gpu.sync_memory(&mut memory, top, 256 * 416 * 3);
+        let range = top as usize..top as usize + 256 * 416 * 3;
+        assert!(memory.0[range.clone()] == expected.0[range], "full screen including both margins");
     }
 
     #[test]
