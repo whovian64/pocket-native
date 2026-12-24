@@ -536,6 +536,8 @@ pub fn run(mut args: Vec<String>) {
 
     let mut frame = Duration::from_secs_f64(1.0 / 60.0);
     let mut next = Instant::now();
+    // how long before its refresh the panel is handed a picture
+    let mut lead = 0.0f64;
     // ZAKURO_FPS_CAP=n shows the screens at most n times a second whatever
     // the menu says, counted in the title's 60 frames
     let fixed_cap: Option<f64> = std::env::var("ZAKURO_FPS_CAP").ok().and_then(|v| v.parse().ok()).filter(|&n: &f64| n > 0.0);
@@ -1507,11 +1509,15 @@ pub fn run(mut args: Vec<String>) {
         }
         // a frame lasts as long as the panel's refresh, and the frames move
         // to hand the panel its pictures halfway between two refreshes, where
-        // a little late or early does not hold one up a refresh longer
+        // a little late or early does not hold one up a refresh longer. sooner
+        // where the GPU isn't done with one by then, for a while
         if let Some((period, slack)) = zakuro_gpu::panel_timing() {
             frame = period;
             if let Some(slack) = slack.filter(|_| !behind && fast.is_none()) {
-                let error = slack.as_secs_f64() - period.as_secs_f64() / 2.0;
+                let (slack, period) = (slack.as_secs_f64(), period.as_secs_f64());
+                let missed = slack > period;
+                lead = if missed { lead.max(slack - period + 0.001).min(period - 0.001) } else { lead.max(period / 2.0) * 4095.0 / 4096.0 + period / 8192.0 };
+                let error = slack - lead - if missed { period } else { 0.0 };
                 let nudge = Duration::from_secs_f64((error.abs() / 4.0).min(0.001));
                 next = if error > 0.0 { next + nudge } else { next - nudge };
             }
