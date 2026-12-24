@@ -446,6 +446,11 @@ pub fn finish(kit: &Kit, prepared: &Prepared, events: &(dyn Fn(Event) + Sync)) -
     if let Some(other) = others.filter(|other| kit.on_card && other.is_file()).next() {
         copy(&other, &font)?;
     }
+    // the one with the handheld's tools, there or in the kit
+    let shipped = [kit.kit.join(TOOLS), kit.kit.join("bin").join("aarch64").join(TOOLS)].map(|tools| tools.join("shared_font.bin"));
+    if let Some(shipped) = shipped.iter().find(|shipped| !font.is_file() && shipped.is_file()) {
+        copy(shipped, &font)?;
+    }
     if !font.is_file() {
         say("== making the system font".to_owned());
         std::fs::write(&font, shared_font(&kit.get(FONT_URL)?)?).map_err(|e| at(&font, e))?;

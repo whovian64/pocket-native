@@ -69,10 +69,17 @@ if [ -n "${LLVM_HANDHELD:-}" ]; then
         python3 tools/third_party.py /work/bin/linux/aarch64/tools/LICENSES.txt recomp3ds aarch64-unknown-linux-gnu >/dev/null'
     cp "$work/llvm/bin/llvm" "$tools/" && cp -r "$work/llvm/include" "$tools/"
     cat "$work/llvm/"LICENSE-*.txt >> "$tools/LICENSES.txt"
+    # the system font, a first game added has no internet to get it from
+    font="${FONT_HEADER:-$work/shared_font.h}"
+    [ -f "$font" ] || curl -fsSL -o "$font" "$(sed -n 's/^const FONT_URL: &str = "\(.*\)";$/\1/p' "$repo/recompiler/src/kit.rs")"
+    python3 "$repo/tools/make_shared_font.py" "$font" "$tools/shared_font.bin"
+    echo 'cf8d18f3ce039383ee627d1167609c5710cadde8db4bd95caebcaefafade82cf  '"$tools/shared_font.bin" | sha256sum -c --quiet
+    { printf '\n== shared_font.bin (GPL-2.0) ==\n\n'; sed -n '/^## System font$/,/^## Rust crates$/p' "$repo/CREDITS.md" | sed '1,2d;$d'
+      printf 'Montserrat: Copyright 2011 The Montserrat Project Authors, SIL Open Font License 1.1 as in OFL.txt\n\n'; cat "$repo/assets/fonts/GPL-2.0.txt"; } >> "$tools/LICENSES.txt"
 fi
 # engine/run checks the engine against it after a crash
 (cd "$work/bin/linux/aarch64" && if [ -d tools ]; then zstd -q -19 -k tools/llvm; fi &&
-    sha256sum pocket-native $(find drivers -name "*.so*") $(ls tools/3dsrecomp tools/llvm* 2>/dev/null) > pocket-native.sha256 && rm -f tools/llvm)
+    sha256sum pocket-native $(find drivers -name "*.so*") $(ls tools/3dsrecomp tools/llvm* tools/shared_font.bin 2>/dev/null) > pocket-native.sha256 && rm -f tools/llvm)
 if [ "$platform" != linux ]; then
     cp -r "$work/bin/linux/aarch64/"* "$work/bin/windows/aarch64/"
     rm -f "$out/pocket-native-bin-$version-windows.zip" && (cd "$work/bin/windows" && zip -qr "$out/pocket-native-bin-$version-windows.zip" .)

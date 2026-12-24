@@ -21,8 +21,8 @@ The menu font is M PLUS Rounded 1c, Copyright 2016 The Rounded M+ Project
 Authors, under the SIL Open Font License 1.1 (OFL.txt beside this file),
 baked into the program.
 
-Each game's sysdata/shared_font.bin is the open-source replacement for the
-3DS's system font, made at build time from Azahar's
+Each game's sysdata/shared_font.bin, and the one in the handheld's tools, is
+the open-source replacement for the 3DS's system font, made from Azahar's
 externals/open_source_archives, which B3n30's citra_system_archives (GPL-2.0)
 generated from Montserrat (SIL Open Font License 1.1) and GNU Unifont 10.0.05
 (GPL-2.0-or-later with the GNU font embedding exception).

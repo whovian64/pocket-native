@@ -90,8 +90,10 @@ made by [citra_system_archives](https://github.com/B3n30/citra_system_archives)
 by **B3n30** (GPL-2.0), as kept in [Azahar](https://github.com/azahar-emu/azahar).
 It is drawn from [Montserrat](https://github.com/JulietaUla/Montserrat) (SIL
 Open Font License 1.1) and [GNU Unifont](https://unifoundry.com/unifont/)
-(GPL-2.0-or-later with the GNU font embedding exception). The build
-downloads it; it is not part of this repository.
+(GPL-2.0-or-later with the GNU font embedding exception). It's not part of
+this repository: the kit and the handheld's tools come with it, made from
+Azahar's file by `tools/make_shared_font.py`, with its license in
+`tools/LICENSES.txt`.
 
 ## Rust crates
 
