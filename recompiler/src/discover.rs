@@ -240,6 +240,7 @@ struct Owners {
     thumb: Vec<u32>,
     labels: Places,
     called: Places,
+    dropped: BTreeSet<u32>,
 }
 
 impl Owners {
@@ -267,7 +268,7 @@ impl<'a> Finder<'a> {
     pub fn new(program: &'a Program) -> Finder<'a> {
         let text = &program.text;
         let mut discovery = Discovery::new(program);
-        discovery.owners = Some(Owners { arm: vec![0; text.bytes.len() / 4 + 1], thumb: Vec::new(), labels: Places::new(text), called: Places::new(text) });
+        discovery.owners = Some(Owners { arm: vec![0; text.bytes.len() / 4 + 1], thumb: Vec::new(), labels: Places::new(text), called: Places::new(text), dropped: BTreeSet::new() });
         Finder { discovery, seeds: program.seeds.iter(), done: false }
     }
 
@@ -372,7 +373,7 @@ impl<'a> Discovery<'a> {
         if source != Source::Hint && source != Source::Scan {
             owners.called.put(name);
         }
-        if *owners.of(text, entry, mode) != 0 {
+        if *owners.of(text, entry, mode) != 0 || owners.dropped.contains(&name) {
             return;
         }
         let (instructions, labels) = self.function_at(entry, mode);
@@ -382,10 +383,9 @@ impl<'a> Discovery<'a> {
         }
         self.analysis.instructions += function.instructions.len();
         if misread(text, &function) {
-            for &address in &function.instructions {
-                if let Some(owners) = &mut self.owners {
-                    *owners.of(text, address, mode) = 0;
-                }
+            if let Some(owners) = &mut self.owners {
+                function.instructions.iter().for_each(|&address| *owners.of(text, address, mode) = 0);
+                owners.dropped.insert(name);
             }
             return;
         }
