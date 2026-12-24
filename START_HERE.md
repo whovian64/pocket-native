@@ -28,7 +28,8 @@ Before you start, check [which games work](docs/compatibility.md),
     Free space: two to three times each game's size for each game you
     build. On a Mac there's
     [a script](README.md#building-games-on-a-mac) for it.
-  - **the Android app** on your phone.
+  - **the Android app** on a phone with 4 GB of memory or more. The app
+    tells you before it starts if yours can't.
   - **the Linux handheld** you want to play on.
 - **Your own games**, dumped from your own console: a `.3ds`/`.cci` or
   a `.cia`, also compressed as `.zcci`/`.zcia`. An encrypted one needs
