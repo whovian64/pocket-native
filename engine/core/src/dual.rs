@@ -151,6 +151,11 @@ pub fn kicked(core: u8) -> bool {
     KICK[core as usize].load(Ordering::Relaxed)
 }
 
+#[cfg(test)]
+pub(crate) fn this_thread_is(core: u8) {
+    CORE.with(|me| me.set(core));
+}
+
 /// the part of core me in the system, the one there parked.
 fn put_in(system: &mut System, me: u8) {
     let owner = OWNER.load(Ordering::Relaxed);

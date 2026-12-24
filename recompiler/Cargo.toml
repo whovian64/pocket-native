@@ -14,12 +14,14 @@ path = "src/main.rs"
 # loading a recompiled library from Rust
 host = ["recomp-abi/load"]
 # checking recompiled code against Zakuro's interpreter, which it fetches
-verify = ["host", "dep:zakuro-cpu"]
+verify = ["host", "dep:zakuro-cpu", "dep:libc"]
 
 [dependencies]
 recomp-abi = { path = "abi", default-features = false }
+recomp-emit = { path = "emit" }
 ruzstd = "0.8"
 miniz_oxide = "0.8"
 zakuro-fs.workspace = true
 aes = "0.8"
 zakuro-cpu = { workspace = true, optional = true }
+libc = { version = "0.2", optional = true }

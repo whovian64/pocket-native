@@ -114,6 +114,11 @@ unsafe impl Send for Memory {}
 
 impl Memory {
     pub fn new(new3ds: bool, app_bytes: u32) -> Memory {
+        Memory::with_view(new3ds, app_bytes, false)
+    }
+
+    #[cfg_attr(not(any(target_os = "linux", target_os = "android")), allow(unused_variables))]
+    pub fn with_view(new3ds: bool, app_bytes: u32, low: bool) -> Memory {
         Memory {
             phys: PhysicalMemory::new(new3ds, app_bytes),
             read_table: vec![std::ptr::null_mut(); PAGE_TABLE_ENTRIES],
@@ -122,7 +127,7 @@ impl Memory {
             faults: BTreeMap::new(),
             new_fault: None,
             #[cfg(any(target_os = "linux", target_os = "android"))]
-            view: fastmem::View::new(),
+            view: fastmem::View::new(low),
             linear_base: 0,
         }
     }
@@ -148,14 +153,20 @@ impl Memory {
         }
     }
 
-    /// where the guest's address 0 is in the host's view of all of it, null
+    fn atomic_place(&self, addr: u32, size: u32) -> Option<*mut u8> {
+        let base = self.fastmem().filter(|_| addr.is_multiple_of(size))?;
+        const ENDS: u32 = 0x1_0000;
+        (!base.is_null() || (ENDS..0u32.wrapping_sub(ENDS)).contains(&addr)).then(|| base.wrapping_add(addr as usize))
+    }
+
+    /// where the guest's address 0 is in the host's view of all of it, none
     /// without one.
-    pub fn fastmem(&self) -> *mut u8 {
+    pub fn fastmem(&self) -> Option<*mut u8> {
         #[cfg(any(target_os = "linux", target_os = "android"))]
         if let (Some(view), true) = (&self.view, self.phys.backing(FCRAM_PADDR, PAGE_SIZE).is_some()) {
-            return view.base();
+            return Some(view.base());
         }
-        std::ptr::null_mut()
+        None
     }
 
     /// maps size bytes of physical memory at vaddr.
@@ -612,13 +623,10 @@ impl Bus for Memory {
     /// the view, as the recompiled code's strex.
     fn store_exclusive(&mut self, addr: u32, size: u32, expected: u64, value: u64) -> bool {
         use std::sync::atomic::{AtomicU16, AtomicU32, AtomicU64, AtomicU8, Ordering::SeqCst};
-        let base = self.fastmem();
-        if !crate::dual::any_active() || base.is_null() || addr % [4, 8, 1, 2][size as usize & 3] != 0 {
-            return zakuro_cpu::store_exclusive_plain(self, addr, size, expected, value);
-        }
+        let at = self.atomic_place(addr, [4, 8, 1, 2][size as usize & 3]).filter(|_| crate::dual::any_active());
+        let Some(at) = at else { return zakuro_cpu::store_exclusive_plain(self, addr, size, expected, value) };
         // SAFETY: an aligned guest address in the host's view of it
         unsafe {
-            let at = base.add(addr as usize);
             match size {
                 0 => AtomicU32::from_ptr(at as *mut u32).compare_exchange(expected as u32, value as u32, SeqCst, SeqCst).is_ok(),
                 1 => AtomicU64::from_ptr(at as *mut u64).compare_exchange(expected, value, SeqCst, SeqCst).is_ok(),

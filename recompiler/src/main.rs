@@ -20,6 +20,7 @@ use recomp3ds::{abi, codegen, image, imported, module_files, static_module, veri
 const USAGE: &str = "\
 usage, 3dsrecomp analyze <rom>
        3dsrecomp build <rom> [<dir>] [--overrides <file or dir>] [--mods <Pocket Native folder>] [--titles <dir>] [--update <decrypted update>]
+       3dsrecomp bare <rom> <library>, on Linux for 64-bit ARM Linux
        3dsrecomp port <rom> <dir> [--overrides <file or dir>] [--name <name>] [--zakuro <checkout>]
        3dsrecomp verify <rom> <library> [count]
        3dsrecomp shaders <rom> [<dir> [precache [<title list> [<other titles' lists>...]]]]
@@ -113,6 +114,13 @@ fn main() {
         ["analyze", rom] => analyze(rom),
         ["build", rom] => build(rom, None, &options),
         ["build", rom, dir] => build(rom, Some(Path::new(dir)), &options),
+        #[cfg(target_os = "linux")]
+        ["bare", rom, library] => {
+            if let Err(error) = recomp3ds::bare::build(Path::new(rom), Path::new(library), &recomp3ds::bare::Options::from_env(), &|line| println!("{line}")) {
+                eprintln!("{error}");
+                exit(1);
+            }
+        }
         ["port", rom, dir] => port(rom, Path::new(dir), &options),
         ["shaders", rom] => shaders(rom, None, None),
         ["shaders", rom, dir] => shaders(rom, Some(Path::new(dir)), None),
@@ -468,10 +476,10 @@ fn analyze(path: &str) {
     let names: std::collections::BTreeMap<u32, String> = analyses[0].functions.keys().map(|&entry| (entry, format!("f_{entry:08X}"))).collect();
     let (mut worth, mut covered, mut lacking) = (0, 0, std::collections::BTreeMap::<&str, usize>::new());
     for (&entry, function) in &analyses[0].functions {
-        let taken = recomp3ds::codegen::a64::coverage(&programs[0].1, entry, function, &function.labels, &names, "");
+        let taken = recomp3ds::codegen::a64::coverage(&programs[0].1, entry, function, &function.labels, &names, 0);
         covered += taken;
-        worth += recomp3ds::codegen::a64::worth(&programs[0].1, entry, function, &function.labels, &names, "") as usize;
-        for (kind, run) in recomp3ds::codegen::a64::refusals(&programs[0].1, entry, function, &function.labels, &names, "") {
+        worth += recomp3ds::codegen::a64::worth(&programs[0].1, entry, function, &function.labels, &names, 0) as usize;
+        for (kind, run) in recomp3ds::codegen::a64::refusals(&programs[0].1, entry, function, &function.labels, &names, 0) {
             *lacking.entry(kind).or_default() += run;
         }
     }

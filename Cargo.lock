@@ -2704,16 +2704,23 @@ dependencies = [
 name = "recomp-abi"
 version = "0.7.2"
 dependencies = [
+ "libc",
  "libloading",
 ]
+
+[[package]]
+name = "recomp-emit"
+version = "0.7.2"
 
 [[package]]
 name = "recomp3ds"
 version = "0.7.2"
 dependencies = [
  "aes",
+ "libc",
  "miniz_oxide 0.8.9",
  "recomp-abi",
+ "recomp-emit",
  "ruzstd",
  "zakuro-cpu",
  "zakuro-fs",
@@ -4237,6 +4244,7 @@ dependencies = [
  "log",
  "rayon",
  "recomp-abi",
+ "recomp3ds",
  "rustc-hash 1.1.0",
  "serde",
  "serde_json",
