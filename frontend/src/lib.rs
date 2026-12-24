@@ -417,7 +417,6 @@ pub fn run(mut args: Vec<String>) {
                 for (device, bottom) in input::touchscreens() {
                     input::read_touch(device, bottom, pad.clone());
                 }
-                input::read_motion(pad.clone());
             }
             pad
         }
