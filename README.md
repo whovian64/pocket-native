@@ -12,14 +12,12 @@ instead of emulated.
 [![Discord](https://img.shields.io/badge/Discord-join-5865F2?logo=discord&logoColor=white)](https://discord.gg/fZ7Q9hmWCd)
 [![Ko-fi](https://img.shields.io/badge/Ko--fi-support-FF5E5B?logo=ko-fi&logoColor=white)](https://ko-fi.com/whovian64)
 
-## New in 0.7.2
+## New in 0.7.5
 
-- **Less stutter.** More of a game's shaders are ready before you play,
-  and first starts on Vulkan are a lot quicker.
-- **Manage Games** updates and removes games right on a Linux handheld, no
-  PC needed.
-- **Fixes** for freezes, late sound, black screens and wrong graphics in a
-  lot of games.
+- **The Pocket Native app** on Linux handhelds plays, adds and sets up your
+  games with the buttons, no PC needed.
+- **Building games takes seconds** on a handheld or your phone.
+- **Smoother games**, and 60 fps is the default frame cap on most devices.
 
 The full list is in the [release notes](https://github.com/whovian64/pocket-native/releases/latest).
 

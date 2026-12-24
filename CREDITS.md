@@ -60,7 +60,12 @@ pull requests:
   vertex buffers kept alive through index uploads ([#87](https://github.com/whovian64/pocket-native/pull/87)),
   stale textures from overlapping rows ([#79](https://github.com/whovian64/pocket-native/pull/79)),
   Mario Kart 7's Time Trials ghosts ([#116](https://github.com/whovian64/pocket-native/pull/116))
-  and the guides to restoring a Pokémon save and Emerald 3DS's map tiles ([#117](https://github.com/whovian64/pocket-native/pull/117), [#118](https://github.com/whovian64/pocket-native/pull/118))
+  the guides to restoring a Pokémon save and Emerald 3DS's map tiles ([#117](https://github.com/whovian64/pocket-native/pull/117), [#118](https://github.com/whovian64/pocket-native/pull/118)),
+  and textures and files read with less copying
+- **itsaldrincr**: games translated with no compiler ([#178](https://github.com/whovian64/pocket-native/pull/178)),
+  also while they run ([#179](https://github.com/whovian64/pocket-native/pull/179)),
+  and small files written off the game's thread ([#177](https://github.com/whovian64/pocket-native/pull/177))
+- **lavilao**: games reading their DLC
 - **jacob-sl**: draws merged on Panfrost handhelds ([#151](https://github.com/whovian64/pocket-native/pull/151)),
   less memory used there ([#150](https://github.com/whovian64/pocket-native/pull/150)),
   right eye skipping that lasts a whole session ([#153](https://github.com/whovian64/pocket-native/pull/153)),
