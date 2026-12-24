@@ -968,7 +968,7 @@ pub fn run(mut args: Vec<String>) {
                 Action::EditLayout => {
                     settings::save(&settings_path, &settings);
                     (overlay, status) = (None, None);
-                    arranging = Some(layout::Editor::new(&settings));
+                    arranging = Some(layout::Editor::new(&mut settings));
                     continue;
                 }
                 Action::EditName => {

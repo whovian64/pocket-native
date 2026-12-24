@@ -6,7 +6,7 @@ use std::sync::Arc;
 
 use crate::font::{rgba, Canvas, Font};
 use crate::input;
-use crate::settings::{Aspect, Corner, Layout, Settings, Spot, Stretch, Widescreen};
+use crate::settings::{Aspect, Corner, Layout, Screens, Settings, Spot, Stretch, Widescreen};
 use zakuro_gpu::Look;
 
 /// whether a gamepad has been used, which hides the touch controls.
@@ -109,7 +109,10 @@ fn on_one(settings: &Settings, size: (u32, u32), controls: bool) -> Places {
     let (mut shown, mut look) = match settings.screens.layout {
         Layout::Overlay => overlaid(settings, room),
         Layout::Hybrid => hybrid(settings, room),
-        Layout::Custom => return placed(&spots(settings, size), size),
+        Layout::Custom => {
+            let spots = spots(settings, size);
+            return placed(&if settings.screens.swapped { traded(spots, size) } else { spots }, size);
+        }
         layout => (areas(layout, settings.screens.swapped, aspect(settings), room), Look::default()),
     };
     if controls {
@@ -263,6 +266,16 @@ fn biggest(index: usize, (width, height): (u32, u32)) -> f32 {
     (width as f32 / w).min(height as f32 / h) * w
 }
 
+/// each screen in the other's spot, as big as it fits there.
+fn traded(spots: [Spot; 2], size: (u32, u32)) -> [Spot; 2] {
+    [0, 1].map(|index| {
+        let (spot, other) = (spots[1 - index], 1 - index);
+        let ([w, h], [across, down]) = ([TOP, BOTTOM][index], [TOP, BOTTOM][other]);
+        let wide = spot.size * biggest(other, size) * (down / across * w / h).min(1.0);
+        Spot { size: wide / biggest(index, size), ..spot }
+    })
+}
+
 fn placed(spots: &[Spot; 2], size: (u32, u32)) -> Places {
     let shown = [0, 1].map(|index| {
         let (spot, shape) = (spots[index], [TOP, BOTTOM][index]);
@@ -277,7 +290,7 @@ fn placed(spots: &[Spot; 2], size: (u32, u32)) -> Places {
 /// the player placing Custom's screens, with buttons alone or with a finger.
 pub struct Editor {
     picked: usize,
-    before: (Layout, [Option<[Spot; 2]>; 2]),
+    before: Screens,
     /// frames the d-pad has been held, which moves faster after a while.
     held: u32,
     /// the finger dragging and how far off the screen's middle it is.
@@ -290,8 +303,10 @@ pub enum Editing {
 }
 
 impl Editor {
-    pub fn new(settings: &Settings) -> Editor {
-        Editor { picked: 1, before: (settings.screens.layout, [settings.screens.custom_sideways, settings.screens.custom_upright]), held: 0, drag: None }
+    pub fn new(settings: &mut Settings) -> Editor {
+        let before = settings.screens.clone();
+        settings.screens.swapped = false;
+        Editor { picked: 1, before, held: 0, drag: None }
     }
 
     /// a frame of the buttons held, pressed the ones not held the frame
@@ -300,7 +315,7 @@ impl Editor {
         let mut spots = spots(settings, size);
         let (w, h) = (size.0 as f32, size.1 as f32);
         if pressed.contains(&input::B) {
-            (settings.screens.layout, [settings.screens.custom_sideways, settings.screens.custom_upright]) = self.before;
+            settings.screens = self.before.clone();
             return Editing::Done;
         }
         if pressed.contains(&input::A) {
@@ -505,6 +520,28 @@ mod tests {
         assert_eq!(with(&mut settings, Aspect::Integer), [Some([120, 120, 400, 240]), Some([0, 480, 640, 480])]);
         assert_eq!(with(&mut settings, Aspect::Stretch), [Some([0, 0, 640, 480]), Some([0, 480, 640, 480])]);
         assert_eq!(Aspect::Crop.crop(), 0.1);
+    }
+
+    #[test]
+    fn custom_screens_swap_spots() {
+        let r36s = (640, 480);
+        let mut settings = crate::settings::Settings::default();
+        settings.screens.layout = Layout::Custom;
+        let shown = |settings: &crate::settings::Settings| on_one(settings, r36s, false).0.map(Option::unwrap);
+        let before = shown(&settings);
+        settings.screens.swapped = true;
+        let after = shown(&settings);
+        for (index, shape) in [TOP, BOTTOM].into_iter().enumerate() {
+            let ([l, t, w, h], [x, y, across, down]) = (after[index], before[1 - index]);
+            assert!(l >= x - 1 && t >= y - 1 && l + w <= x + across + 1 && t + h <= y + down + 1, "{:?} in {:?}", after[index], before[1 - index]);
+            assert!((w - across).abs() <= 1 || (h - down).abs() <= 1);
+            assert!((w as f32 * shape[1] / shape[0] - h as f32).abs() <= 1.0);
+        }
+        // placed anew they're seen in their own spots, and put back with B
+        let mut editor = Editor::new(&mut settings);
+        assert_eq!(shown(&settings), before);
+        editor.step(&mut settings, r36s, &HashSet::new(), &HashSet::from([input::B]), &[]);
+        assert_eq!(shown(&settings), after);
     }
 
     #[test]
