@@ -311,10 +311,10 @@ the screen.
 The menu has a line of help for each setting at the bottom. The ones
 worth knowing first:
 
-- **Settings > Speed > Frame cap:** 30 fps by default on handhelds, which is
-  what most 3DS games run at, kept per game. 60 is there for the games made
-  for 60. Strong devices (PCs, strong phones) start at 60, and at 2x
-  resolution.
+- **Settings > Speed > Frame cap:** 60 fps by default, or 30 on small
+  handhelds like the R36S. It's kept per game.
+- **Settings > Resolution:** strong devices (PCs, strong phones) start at
+  2x. 0.5x and 0.75x are there for games that are still slow at 1x.
 - **Settings > Layout:** both screens, one big screen, side by side and
   more. FN + R1 switches between both screens and one big one in game
   on a Linux handheld.
