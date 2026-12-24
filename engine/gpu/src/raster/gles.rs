@@ -2978,6 +2978,16 @@ fn merging() -> bool {
     })
 }
 
+fn put_indices(out: &mut Vec<u8>, indices: impl ExactSizeIterator<Item = u32>, wide: bool) {
+    let from = out.len();
+    out.resize(from + indices.len() * if wide { 4 } else { 2 }, 0);
+    if wide {
+        out[from..].as_chunks_mut::<4>().0.iter_mut().zip(indices).for_each(|(place, index)| *place = index.to_le_bytes());
+    } else {
+        out[from..].as_chunks_mut::<2>().0.iter_mut().zip(indices).for_each(|(place, index)| *place = (index as u16).to_le_bytes());
+    }
+}
+
 /// the most a run of merged draws copies, arrays and indices: Mario Kart 7's
 /// runs take 3 KB a mesh.
 const MERGED_BYTES: usize = 128 << 10;
@@ -3088,14 +3098,10 @@ fn merge(mut jobs: Vec<DrawJob>, strides: &[usize]) -> DrawJob {
                 let at = starts[index] + base * stride;
                 bytes[at..at + length].copy_from_slice(&array[..length]);
             }
-            let mut put = |index: u32| match wide {
-                false => packed.extend_from_slice(&(index as u16).to_le_bytes()),
-                true => packed.extend_from_slice(&index.to_le_bytes()),
-            };
             if mesh_indices.len() == count as usize * 2 {
-                mesh_indices.as_chunks::<2>().0.iter().for_each(|pair| put(u16::from_le_bytes(*pair) as u32 + base as u32));
+                put_indices(&mut packed, mesh_indices.as_chunks::<2>().0.iter().map(|pair| u16::from_le_bytes(*pair) as u32 + base as u32), wide);
             } else {
-                mesh_indices.as_chunks::<4>().0.iter().for_each(|quad| put(u32::from_le_bytes(*quad) + base as u32));
+                put_indices(&mut packed, mesh_indices.as_chunks::<4>().0.iter().map(|quad| u32::from_le_bytes(*quad) + base as u32), wide);
             }
             base += used;
         }
@@ -5941,20 +5947,23 @@ impl Gles {
         let line = format!("{vertex} {inputs}");
         let path = manifest_path().filter(|_| new);
         let Some(path) = path else { return Some(fnv(&[&line])) };
-        let written = path.parent().map_or(Ok(()), std::fs::create_dir_all).and_then(|()| {
-            use std::io::Write;
-            let new = !path.exists();
-            std::fs::OpenOptions::new().create(true).append(true).open(&path).and_then(|mut file| {
-                if new {
-                    writeln!(file, "{MANIFEST_HEADER}")?;
-                }
-                writeln!(file, "{line}")
-            })
+        let hash = fnv(&[&line]);
+        zakuro_common::behind::write(move || {
+            let written = path.parent().map_or(Ok(()), std::fs::create_dir_all).and_then(|()| {
+                use std::io::Write;
+                let new = !path.exists();
+                std::fs::OpenOptions::new().create(true).append(true).open(&path).and_then(|mut file| {
+                    if new {
+                        writeln!(file, "{MANIFEST_HEADER}")?;
+                    }
+                    writeln!(file, "{line}")
+                })
+            });
+            if let Err(error) = written {
+                log::warn!("could not add a shader to {}, {error}", path.display());
+            }
         });
-        if let Err(error) = written {
-            log::warn!("could not add a shader to {}, {error}", path.display());
-        }
-        Some(fnv(&[&line]))
+        Some(hash)
     }
 
     fn framebuffer(&mut self, color: Option<usize>, depth: Option<usize>) -> Result<glow::Framebuffer, String> {
@@ -8458,11 +8467,7 @@ impl Gles {
                     _ => {
                         let range = shading.indices[..kept].iter().fold((u32::MAX, 0), |(low, high), &index| (low.min(index), high.max(index)));
                         let mut indices = BYTES.take(kept * 4);
-                        if range.1 <= 0xFFFF {
-                            shading.indices[..kept].iter().for_each(|&index| indices.extend_from_slice(&(index as u16).to_le_bytes()));
-                        } else {
-                            shading.indices[..kept].iter().for_each(|&index| indices.extend_from_slice(&index.to_le_bytes()));
-                        }
+                        put_indices(&mut indices, shading.indices[..kept].iter().copied(), range.1 > 0xFFFF);
                         (indices, range, None)
                     }
                 };
@@ -8721,7 +8726,7 @@ impl Gles {
                     let file = vertex_path(&path, program.0);
                     let bytes: Vec<u8> = unit.program.iter().chain(unit.descriptors.iter()).flat_map(|word| word.to_le_bytes()).collect();
                     if std::fs::metadata(&file).map(|meta| meta.len()).ok() != Some(bytes.len() as u64) {
-                        let _ = file.parent().map_or(Ok(()), std::fs::create_dir_all).and_then(|()| std::fs::write(&file, bytes));
+                        zakuro_common::behind::write(move || drop(file.parent().map_or(Ok(()), std::fs::create_dir_all).and_then(|()| std::fs::write(&file, bytes))));
                     }
                 }
                 Some(hash)
@@ -8786,6 +8791,15 @@ impl Gles {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn indices_are_put_after_what_there_is() {
+        let mut out = vec![9];
+        put_indices(&mut out, [1u32, 0xFFFF].into_iter(), false);
+        put_indices(&mut out, [2u32, 0x1_0003].into_iter(), true);
+        put_indices(&mut out, [].into_iter(), true);
+        assert_eq!(out, [9, 1, 0, 0xFF, 0xFF, 2, 0, 0, 0, 3, 0, 1, 0]);
+    }
 
     #[test]
     fn load_rows_decodes_as_pixel_by_pixel() {
