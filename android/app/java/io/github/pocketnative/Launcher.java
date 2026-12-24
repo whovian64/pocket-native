@@ -1917,9 +1917,7 @@ public final class Launcher extends Activity {
     private static final String[] ROM_KINDS = {".3ds", ".cci", ".cia", ".zcci", ".zcia"};
     private static final int PROGRESS = 1, GAME_DONE = 2, FINISHED = 3;
     private ScrollView buildPage;
-    /** the phone check passed, or built on anyway, not asked again. */
-    private boolean buildChecked;
-    /** how many files a build compiles at once, from the phone check. */
+    /** how many threads a build takes, from the phone check. */
     private int buildJobs = 1;
     private boolean building;
     private Uri buildFolder;
@@ -1944,39 +1942,19 @@ public final class Launcher extends Activity {
     private ProgressBar currentBar, totalBar;
     private Button folderButton, selectAll, startButton;
 
-    /** the phone check, then the build page: refused on a phone too weak, warned on one that may struggle. */
+    /** the build page. */
     private void buildGames() {
         if (tab == BUILD) {
             return;
         }
-        if (buildChecked || building || busyBuilding()) {
-            showBuild();
-            return;
-        }
-        String[] verdict;
         try {
-            verdict = Builder.judge().split("\n", 3);
+            buildJobs = Integer.parseInt(Builder.judge().split("\n", 2)[1]);
         } catch (LinkageError error) {
             android.util.Log.w("PocketNative", "no building", error);
             new AlertDialog.Builder(this).setTitle("Building isn't in this version of the app").setMessage(String.valueOf(error)).setPositiveButton("OK", null).show();
             return;
         }
-        buildJobs = Integer.parseInt(verdict[1]);
-        if ("blocked".equals(verdict[0])) {
-            new AlertDialog.Builder(this).setTitle("This phone can't build games")
-                    .setMessage(verdict[2] + ".\n\nBuild them on a PC with Pocket Native's kit, with \"Build games only\" ticked, then use Add game.")
-                    .setPositiveButton("OK", null).show();
-        } else if ("warned".equals(verdict[0])) {
-            new AlertDialog.Builder(this).setTitle("This phone may struggle to build games").setMessage(verdict[2] + ".")
-                    .setPositiveButton("Build anyway", (dialog, which) -> {
-                        buildChecked = true;
-                        showBuild();
-                    })
-                    .setNegativeButton("Cancel", null).show();
-        } else {
-            buildChecked = true;
-            showBuild();
-        }
+        showBuild();
     }
 
     private void showBuild() {

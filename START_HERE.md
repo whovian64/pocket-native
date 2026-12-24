@@ -28,8 +28,7 @@ Before you start, check [which games work](docs/compatibility.md),
     Free space: two to three times each game's size for each game you
     build. On a Mac there's
     [a script](README.md#building-games-on-a-mac) for it.
-  - **the Android app** on a phone with 4 GB of memory or more. The app
-    tells you before it starts if yours can't.
+  - **the Android app** on your phone.
   - **the Linux handheld** you want to play on.
 - **Your own games**, dumped from your own console: a `.3ds`/`.cci` or
   a `.cia`, also compressed as `.zcci`/`.zcia`. An encrypted one needs
@@ -493,11 +492,6 @@ aes_keys.txt is missing keys. It needs a `generator=` line and a
 `slot0x2CKeyX=` line, and newer games need `slot0x25KeyX`, `slot0x18KeyX`
 or `slot0x1BKeyX` too. Dump it from your console again, or decrypt the game
 first (GodMode9: Decrypt file) and build it without keys.
-
-**The phone says it can't build games.** Building needs an Arm phone with
-4 GB of memory or more and a processor that isn't too slow. Build them on
-a PC with the kit instead, with **Build games only** ticked, and add them
-with **Add game**.
 
 **The update can't reach GitHub.** Check the connection and try again, or
 download the new kit by hand as in step 1.

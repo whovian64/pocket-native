@@ -9,18 +9,13 @@ use jni::JNIEnv;
 use recomp3ds::build::Event;
 use recomp3ds::phone::{self, Tier};
 
-/// whether the phone can build: its tier, how many files at once, and why
-/// not, a line each.
+/// the phone's tier and how many threads a build takes, a line each.
 #[no_mangle]
 extern "system" fn Java_io_github_pocketnative_Builder_judge(env: JNIEnv, _class: JClass) -> jstring {
     let read = |path: &str| std::fs::read_to_string(path).unwrap_or_default();
     let verdict = phone::judge(&read("/proc/cpuinfo"), &read("/proc/meminfo"));
-    let tier = match verdict.tier {
-        Tier::Blocked => "blocked",
-        Tier::Warned => "warned",
-        Tier::Fine => "fine",
-    };
-    text(env, &format!("{tier}\n{}\n{}", verdict.jobs, verdict.why))
+    let tier = if verdict.tier == Tier::Fine { "fine" } else { "weak" };
+    text(env, &format!("{tier}\n{}", verdict.jobs))
 }
 
 /// the updates and mods beside the games in a picked folder. entries a line

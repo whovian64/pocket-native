@@ -16,7 +16,7 @@ instead of emulated.
 
 - **The Pocket Native app** on Linux handhelds plays, adds and sets up your
   games with the buttons, no PC needed.
-- **Building games takes seconds** on a handheld or your phone.
+- **Building games takes seconds** now, on your PC, phone or handheld.
 - **Smoother games**, and 60 fps is the default frame cap on most devices.
 
 The full list is in the [release notes](https://github.com/whovian64/pocket-native/releases/latest).
@@ -119,7 +119,7 @@ If the picture is sideways, turn it with **Settings > Rotation**.
 | TrimUI's own firmware | Played by testers on the Brick and Smart Pro |
 | nuubOS | Works in a window on its desktop, slowly so far |
 | AmberELEC | Not yet |
-| Android 11 or newer, 64-bit | Works on phones, the AYN Thor and the RG DS, with one screen or two. Motion controls work too. The app can build games on a phone with 4 GB of memory or more (8 GB for big games) |
+| Android 11 or newer, 64-bit | Works on phones, the AYN Thor and the RG DS, with one screen or two. Motion controls work, and the app can build games too |
 
 ### The RG DS
 
