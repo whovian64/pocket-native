@@ -2693,7 +2693,7 @@ public final class Launcher extends Activity {
         List<List<Document>> found = new ArrayList<>();
         findGames(tree, DocumentsContract.getTreeDocumentId(tree), 0, found);
         for (List<Document> game : found) {
-            Document rom = null, code = null, font = null, update = null, dlc = null;
+            Document rom = null, code = null, whole = null, font = null, update = null, dlc = null;
             List<Document> mii = new ArrayList<>();
             for (Document document : game) {
                 if ("game.3ds".equals(document.name)) {
@@ -2704,6 +2704,8 @@ public final class Launcher extends Activity {
                     dlc = document;
                 } else if ("title.so".equals(document.name)) {
                     code = document;
+                } else if ("title.whole".equals(document.name)) {
+                    whole = document;
                 } else if ("shared_font.bin".equals(document.name)) {
                     font = document;
                 } else if (miiParts(document.name)) {
@@ -2713,6 +2715,9 @@ public final class Launcher extends Activity {
             File incoming = incoming();
             copy(open(tree, rom.id), new File(incoming, "game.3ds"), "game.3ds", rom.size, progress);
             copy(open(tree, code.id), new File(incoming, "title.so"), "title.so", code.size, progress);
+            if (whole != null) {
+                copy(open(tree, whole.id), new File(incoming, "title.whole"), "title.so", whole.size, progress);
+            }
             if (font != null) {
                 copy(open(tree, font.id), new File(new File(incoming, "sysdata"), "shared_font.bin"), "system font", font.size, progress);
             }
@@ -2844,6 +2849,10 @@ public final class Launcher extends Activity {
         putTree(tree, folder(tree, top, Folders.ENGINE), engine, null, progress);
         String into = folder(tree, folder(tree, top, Folders.GAMES), id);
         put(tree, into, "title.so", new FileInputStream(code), code.length(), progress);
+        File whole = new File(code.getParentFile(), id + ".whole");
+        if (whole.isFile()) {
+            put(tree, into, "title.whole", new FileInputStream(whole), whole.length(), progress);
+        }
         // what the handheld reads, and of what playing made the saves, the
         // shaders it learned and its settings, not logs or this phone's leftovers
         List<String> kept = new ArrayList<>(java.util.Arrays.asList("sysdata", "vertex", "title.hints", "name.txt", "icon.png"));
@@ -3011,6 +3020,8 @@ public final class Launcher extends Activity {
                 } else if ("title.so".equals(name)) {
                     copy(zip, new File(incoming, name), name, entry.getSize(), progress);
                     code = true;
+                } else if ("title.whole".equals(name)) {
+                    copy(zip, new File(incoming, name), "title.so", entry.getSize(), progress);
                 } else if ("shared_font.bin".equals(name)) {
                     copy(zip, new File(new File(incoming, "sysdata"), name), "system font", entry.getSize(), progress);
                 } else if (entry.getName().contains("/vertex/") && !entry.isDirectory()) {
