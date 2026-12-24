@@ -290,9 +290,8 @@ impl Default for Voice {
 }
 
 impl Voice {
-    /// what the reset flag does: the voice stops and forgets its buffers, the
-    /// settings the title made stay. Ultimate NES Remix sets the gains of the
-    /// NES games' sound once and resets the voice as each one starts.
+    /// the reset flag: the voice stops and forgets its buffers, but keeps its
+    /// settings.
     fn reset(&mut self) {
         let Voice { sync_count, rate, format, stereo, interpolation, filters, gain, coefficients, .. } = std::mem::take(self);
         *self = Voice { sync_count, rate, format, stereo, interpolation, filters, gain, coefficients, ..Voice::default() };

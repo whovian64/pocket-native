@@ -143,9 +143,8 @@ END
         ;;
     linux)
         # one static program for any ARMv8 handheld, zig's musl and libc++ in
-        # it, all of it downloaded: no unwind tables, no objcopy, of lld ELF's
-        # alone, and O2, as Os took a third longer over a game's C. linked by
-        # lld itself, zig's can't fold the functions that are the same
+        # it. O2, as Os took a third longer over a game. linked by lld itself,
+        # zig's can't fold equal functions
         zig="${ZIG_DIR:?zig 0.13.0, as kit/build-panvk.sh takes it}/zig"
         for tool in "cc:cc -target aarch64-linux-musl" "c++:c++ -target aarch64-linux-musl" "ar:ar" "ranlib:ranlib"; do
             printf '#!/bin/bash\nexec "%s" %s "$@"\n' "$zig" "${tool#*:}" > "$out/zig-${tool%%:*}" && chmod +x "$out/zig-${tool%%:*}"

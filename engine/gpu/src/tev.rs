@@ -198,9 +198,8 @@ impl TexEnv {
         env
     }
 
-    /// If every active combiner stage evaluates purely from registers/constants
-    /// (independent of primary color, textures, or lighting), returns the exact
-    /// 8-bit RGBA color produced, matching raster.frag's `floor(previous * 255.0)`.
+    /// the one color the stages give when nothing but registers and constants
+    /// goes in, as raster.frag works it out.
     pub fn constant_color(&self) -> Option<[u8; 4]> {
         let mut prev_const = false;
         let mut buf_const = true;
@@ -252,9 +251,8 @@ impl TexEnv {
         })
     }
 
-    /// the texture units a stage reads, or the lighting one does, a bit each.
-    /// games leave others on: Monster Hunter 4 Ultimate in four of five
-    /// draws, Kingdom Hearts 3D the very picture it draws to.
+    /// the texture units a stage or the lighting reads, a bit each. games leave
+    /// others on.
     pub fn units(&self, registers: &[u32]) -> u32 {
         self.textures | if self.lit { crate::lighting::units(registers) } else { 0 }
     }

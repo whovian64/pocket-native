@@ -12,11 +12,9 @@ import java.util.ArrayList;
 import java.util.List;
 
 /**
- * a settings file as the engine's toml reads it, kept line for line: a value
- * found and changed by its table and key, every other line left as it was.
- * one with anything this can't be sure of, a value over more than a line, a
- * dotted key, a key or a table twice, isn't read at all, and stays as the
- * engine left it.
+ * a settings file kept line for line: a value found and changed by its table
+ * and key, every other line left as it was. one with anything this can't be
+ * sure of isn't read at all.
  */
 final class Toml {
     /** a table: its name, null for the top, and its keys in their order. */

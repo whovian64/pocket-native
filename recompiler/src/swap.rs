@@ -1,6 +1,5 @@
-//! putting a file or a folder in the place of another on a card, whose
-//! file system keeps no journal: the old one is there whole till the new one
-//! is, whenever the power goes.
+//! putting a file or a folder in the place of another on a card: the old one is
+//! there whole till the new one is.
 
 use std::path::{Path, PathBuf};
 
@@ -86,8 +85,8 @@ fn sync_names(folder: &Path) {
     let _ = std::fs::File::open(folder).and_then(|file| file.sync_all());
 }
 
-/// what a put cut short left: the old one back where there is no new one,
-/// else gone. engine/run does the first for a game's library too.
+/// what a put cut short left: the old one back where there is no new one, else
+/// gone.
 pub fn recover(path: &Path) -> Result<(), String> {
     let old = old(path);
     if !old.exists() {

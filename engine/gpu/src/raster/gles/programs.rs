@@ -292,13 +292,9 @@ unsafe fn in_compiler(pc: u64) -> bool {
 /// the GPU and its driver as GL names them, set when drawing starts.
 pub(super) static RENDERER: std::sync::OnceLock<String> = std::sync::OnceLock::new();
 
-/// how many threads compile programs, ZAKURO_COMPILERS, 1 to 4: more build
-/// a first run's programs sooner on a driver that takes them at once, which
-/// not all do. One with the older Malis on Linux, the RX6H's having crashed
-/// with two, and on four cores; more with more cores, and at least three on
-/// Android, where the RG DS's Mali-G52 built its stand-ins in 15 s rather
-/// than 36 with them. One on Adreno, whose driver turned down one link in
-/// three with no reason and then aborted in a compiler thread with three
+/// how many threads compile programs, ZAKURO_COMPILERS, 1 to 4: more with more
+/// cores, at least three on Android. one with the older Malis on Linux, as the
+/// RX6H's crashed with two, and on Adreno, whose driver failed links with three
 /// (#108).
 pub(super) fn compilers() -> usize {
     static COUNT: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
@@ -322,9 +318,8 @@ pub(super) fn compilers() -> usize {
     })
 }
 
-/// how many threads compile before the game starts, when it needs no core
-/// itself: every core on Panfrost, whose compiler works in this process and
-/// for any number of threads, short of memory aside.
+/// how many threads compile before the game starts: every core on Panfrost,
+/// short of memory aside.
 fn compilers_before_play() -> usize {
     static COUNT: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
     *COUNT.get_or_init(|| {
@@ -386,13 +381,9 @@ pub(super) fn pipeline_fn(index: usize) -> usize {
     PIPELINE_FNS[index].load(std::sync::atomic::Ordering::Relaxed)
 }
 
-/// ZAKURO_SEPARABLE_SHADERS: each program's two stages built as programs of
-/// their own and put together at draw time in a program pipeline, as
-/// Azahar's OpenGL renderer does on desktops, rather than linked together
-/// for every pairing: a vertex stage is linked once whatever fragment
-/// stages it meets, which on Mali took 300 ms to 1.8 s a pairing, nine in
-/// ten of players' programs having a vertex stage built before. On Mali,
-/// ZAKURO_SEPARABLE_SHADERS=1 or 0 to choose.
+/// ZAKURO_SEPARABLE_SHADERS: a program's two stages built on their own and
+/// paired at draw time, as linking each pair took Mali up to 1.8 s. 1 or 0 to
+/// choose.
 pub(super) fn separable() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {
@@ -558,12 +549,9 @@ pub(super) fn stage_program(gl: &glow::Context, stage: u32, source: &str) -> Res
     Ok(program)
 }
 
-/// a vertex stage as it's built to meet a fragment stage: a separable
-/// program's stages meet as they are declared, which OpenGL ES has match in
-/// precision too: fast mode takes colors and the quaternion in at half, so
-/// the vertex stage hands them on at half, which loses nothing the fragment
-/// stage kept. Left at full, the pipeline does not validate and Mali leaves
-/// out every draw
+/// a vertex stage as it's built to meet a fragment stage: OpenGL ES has their
+/// precisions match, and fast mode takes colors and the quaternion at half.
+/// Mali leaves out every draw otherwise
 fn meeting<'a>(vertex: &'a str, fragment: &str) -> std::borrow::Cow<'a, str> {
     // among its first lines, or nowhere in tens of kilobytes
     if fragment.lines().take(8).any(|line| line == "precision mediump float;") {
@@ -585,8 +573,8 @@ pub(super) fn halves(vertex: &str, fragment: &str) -> ([u64; 2], [u64; 2]) {
     ([met, texts[1]], texts)
 }
 
-/// a program of two stages that are both built, which takes the driver
-/// nothing: a name of its own that stands for them, none if one is missing.
+/// a program of two stages that are both built, under a name of its own, none
+/// if one is missing.
 pub(super) fn put_together(group: usize, halves: [u64; 2]) -> Option<glow::Program> {
     // well above the names a driver gives its own
     static NAMES: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(1 << 30);
@@ -699,10 +687,9 @@ pub(super) fn delete_program(gl: &glow::Context, program: glow::Program) {
     }
 }
 
-/// what building programs costs, in the log every 10 the driver compiled:
-/// the wait for the compiler lock, compiling each stage and linking, and how
-/// often a stage's source was one compiled before, which a cache of compiled
-/// shaders would save. Tells where a faster compile has to come from.
+/// what building programs costs, in the log every 10 the driver compiled: the
+/// wait for the lock, compiling each stage, linking, and how often a stage was
+/// one compiled before.
 pub(super) fn count_build(vertex: &str, fragment: &str, waited: std::time::Duration, stages: [std::time::Duration; 3]) {
     struct Counts {
         built: u32,
@@ -764,10 +751,8 @@ pub(super) fn count_build(vertex: &str, fragment: &str, waited: std::time::Durat
     }
 }
 
-/// stages compiled a shader each on this thread, by stage and source, to
-/// link into the next program that has the same one: programs share their
-/// vertex stages far more than not, and each was compiled anew. The objects
-/// belong to the context, shared with the GL thread's.
+/// stages compiled a shader each on this thread, by stage and source, to link
+/// into the next program that has the same one.
 pub(super) const KEPT_SHADERS: usize = 512;
 
 /// Panfrost on a handheld of 1 GB: Mesa's compiler works in this process and
@@ -829,8 +814,8 @@ pub(super) fn keep_shader(gl: &glow::Context, stage: u32, source: &str, shader: 
     }
 }
 
-/// the stages a long list left this thread with, or all of them: Mesa has
-/// about 1 MB for each, hundreds of them for the rest of the run
+/// the stages a long list left this thread with, or all of them: Mesa keeps
+/// about 1 MB for each
 fn let_go_of_shaders(gl: &glow::Context, all: bool) {
     let kept = SHADERS.with(|shaders| shaders.borrow().len());
     if kept > 64 || all && kept > 0 {
@@ -1015,10 +1000,8 @@ fn rank(job: &Compile) -> u8 {
 }
 
 /// the programs waiting for a compiler thread: those a draw needs now first,
-/// the generic stand-ins after them, which the driver takes seconds over
-/// each and which draws only use while their own programs build, unless
-/// ZAKURO_STAND_INS has draws use them, when they come first. By rank
-/// otherwise, in arrival order within one.
+/// the generic stand-ins after them, unless ZAKURO_STAND_INS has draws use
+/// them. by rank otherwise, in arrival order within one.
 pub(super) struct Queue {
     pub(super) jobs: std::sync::Mutex<(std::collections::VecDeque<Compile>, std::collections::VecDeque<Compile>, bool)>,
     pub(super) ready: std::sync::Condvar,
@@ -1164,8 +1147,7 @@ impl Compiler {
                     }
                     let _ = ready.send(true);
                     // one job at a time off the shared queue, the lock let go
-                    // before the build. each thread has stages of its own to
-                    // let go of, a whole list built before the game all
+                    // before the build. each thread lets go of its own stages
                     while let Some(job) = received.take(|| let_go_of_shaders(&gl, !PLAYING.load(std::sync::atomic::Ordering::Relaxed))) {
                         // a skip leaves the start's builds, its loads go on
                         let result = if job.saved && job.load {

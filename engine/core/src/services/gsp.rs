@@ -681,13 +681,10 @@ mod tests {
         (system, vaddr)
     }
 
-    /// this is the exact layout recovered by scanning a running Pokémon Alpha
-    /// Sapphire's GSP shared memory for the physical addresses a real
-    /// display transfer had just written into, a title toggles is_dirty
-    /// and index in the FrameBufferInfo header instead of calling
-    /// SetBufferSwap every frame, and a vblank that does not pick this up
-    /// leaves the screen showing whatever address was configured at launch
-    /// forever, no matter how correctly the rest of the GPU pipeline renders.
+    /// the exact layout of GSP's shared memory, from Pokémon Alpha Sapphire. a
+    /// title toggles is_dirty and index in the FrameBufferInfo header instead
+    /// of calling SetBufferSwap every frame, and each vblank has to pick that
+    /// up.
     #[test]
     fn picks_up_a_swap_queued_directly_in_shared_memory() {
         let (mut system, vaddr) = system_with_mapped_gsp_shm();

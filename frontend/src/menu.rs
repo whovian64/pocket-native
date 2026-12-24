@@ -383,12 +383,8 @@ const CODE_HELP: &str = if cfg!(target_os = "android") { "Patches game code. Reb
 
 const LIVE_CODE_HELP: &str = "Applies when the game restarts. Runs faster after a rebuild.";
 
-/// whether a field does anything on this handheld: touch controls where a
-/// program around the frontend gives touches, an Android app's; filling the
-/// displays with a screen on each; turning a panel the frontend drives
-/// itself, which an Android window does on its own; and power where the
-/// launcher gives a program for it; the driver with Vulkan chosen and one
-/// to pick, on Android on an Adreno, and adding one there.
+/// whether a field does anything on this handheld, as touch controls, a second
+/// display or a driver to pick.
 fn useful(field: Field, settings: &Settings) -> bool {
     match field {
         Field::TouchControls | Field::EditControls => crate::input::shared().is_some(),
@@ -407,9 +403,8 @@ fn useful(field: Field, settings: &Settings) -> bool {
     }
 }
 
-/// whether the renderer can be changed: where the build has Vulkan and it
-/// did not fail to start, or is chosen. The row shows either way, people
-/// looked all over for which one they had.
+/// whether the renderer can be changed: the build has Vulkan and it starts, or
+/// is chosen. the row shows either way.
 fn takes_vulkan(settings: &Settings) -> bool {
     zakuro_gpu::vulkan_usable() || (zakuro_gpu::VULKAN_BUILT && settings.renderer(defaults()) == Renderer::Vulkan)
 }
@@ -2606,11 +2601,9 @@ mod tests {
         assert_eq!((menu.page, fields(menu.page, &profile, &settings)[menu.cursor]), (Page::Controls, Field::Open(Page::Buttons)));
     }
 
-    /// the page says where cheat files go while there are none, an import
-    /// adds them above it and keeps the cursor on it, a cheat switches, one
-    /// writing into the game's code says a build puts it there or, under a
-    /// condition, that it does nothing, the help fits, and back lands on
-    /// the row that opened the page.
+    /// the cheats page: an import adds files above the help and keeps the
+    /// cursor, a cheat switches, one writing into the game's code says a build
+    /// puts it there, and back lands on the row that opened it.
     #[test]
     fn the_cheats_page_imports_switches_them_and_goes_back() {
         let _one = CHEATS.lock().unwrap_or_else(std::sync::PoisonError::into_inner);

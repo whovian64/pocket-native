@@ -25,11 +25,10 @@ extern "system" fn Java_io_github_pocketnative_Builder_judge(env: JNIEnv, _class
     text(env, &format!("{tier}\n{}\n{}", verdict.jobs, verdict.why))
 }
 
-/// the updates and mods beside the games in a picked folder, the folder as
-/// Launcher lists it: roms by their paths in it, entries a line each, the
-/// path, D for a folder or F and what opens the file. Answers a line for each
-/// game's update or mod, the game's path then the kit's line for it, and
-/// "skip" and the path for an update or DLC taken for a game.
+/// the updates and mods beside the games in a picked folder. entries a line
+/// each, the path, D for a folder or F and what opens the file. answers the
+/// game's path and the kit's line for each, and "skip" and the path for an
+/// update or DLC taken for a game.
 #[no_mangle]
 extern "system" fn Java_io_github_pocketnative_Builder_extras<'a>(mut env: JNIEnv<'a>, _class: JClass<'a>, roms: JObjectArray<'a>, entries: JObjectArray<'a>) -> jstring {
     let mut strings = |array: &JObjectArray<'a>| -> Vec<String> {
@@ -136,12 +135,9 @@ fn untar(tar: &mut impl std::io::Read, to: &Path) -> Result<(), String> {
     }
 }
 
-/// builds the game at paths[0], its folder going in paths[1]'s "Pocket
-/// Native", with the kit's titles at paths[2], working in paths[3], with
-/// the keys at paths[4] when not empty and the compiler in paths[5], the
-/// shaders the game's models need listed when precache,
-/// telling listener how it goes and asking it for downloads. Answers the
-/// error, or null when it built.
+/// builds the game at paths[0] into paths[1]'s "Pocket Native", with the titles
+/// at paths[2], working in paths[3], the keys at paths[4] when not empty and
+/// the compiler in paths[5]. answers the error, or null when it built.
 #[no_mangle]
 extern "system" fn Java_io_github_pocketnative_Builder_build<'a>(mut env: JNIEnv<'a>, _class: JClass<'a>, paths: JObjectArray<'a>, jobs: jint, precache: jboolean, listener: JObject<'a>) -> jstring {
     let outcome = (|| -> Result<(), String> {

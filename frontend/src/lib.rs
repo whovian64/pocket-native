@@ -206,9 +206,8 @@ fn apply_power(power: Power) {
 /// what the player is told when the code mods on aren't those the game
 /// was built with.
 const MODS_NOTE: &str = if cfg!(target_os = "android") { "Code mods changed, rebuild the game" } else { "Code mods changed, rebuild on the PC" };
-/// and when one on changes code the game was built without, which the
-/// interpreter runs: a single screen mod took Ocarina of Time 3D from 30
-/// fps to 16 on a Helio G88 (#163).
+/// and when one on changes code the interpreter runs instead: it took Ocarina
+/// from 30 fps to 16 (#163).
 const SLOW_MODS_NOTE: &str = "Mods run faster after a rebuild";
 const LEFT_OUT_NOTE: &str = "A code mod was left out, see log.txt";
 
@@ -445,11 +444,8 @@ pub fn run(mut args: Vec<String>) {
         let built = (0..cheats.list.len()).filter(|&index| cheats.builds_code(index)).count();
         log::info!("{} cheats in {}, {on} on, {built} patching the game's code in its build, {code} writing into it with no effect", cheats.list.len(), cheats.file_name());
     }
-    // the code mods and code cheats on put in the game's code, which a
-    // library from before the engine could runs without, until it is built
-    // again with them
-    // its library there and not one that loads: the interpreter alone runs a
-    // game at a few frames a second, which looked like a hang
+    // the code mods and cheats put in the game's code, left out until it is
+    // built again with them where its library is too old to load
     let built = std::env::var_os("ZAKURO_RECOMPILED").is_some_and(|library| PathBuf::from(library).is_file());
     let damaged = built && advanced.recompiled && !download_play && !no_rom && system.recompiled.is_none();
     let mut mods_note = if damaged { Some("Build damaged. Rebuild this game.") } else { pack_note };
@@ -1589,12 +1585,9 @@ pub fn run(mut args: Vec<String>) {
     std::process::exit(exit_code);
 }
 
-/// the overlays drawn over the screens, the menu or the status line, then
-/// the touch controls.
-/// waits for the shaders the game's list and the kit's precache list have
-/// the start build, showing how far along they are when that takes a
-/// moment, so none is built in game. B, Start or a tap skips the rest, which
-/// are built as the game needs them.
+/// the overlays drawn over the screens, then the touch controls. waits for the
+/// shaders the start builds, showing how far along they are. B, Start or a tap
+/// skips the rest.
 fn prepare_shaders(system: &mut System, font: &Font, settings: &Settings, pad: &Mutex<Pad>) {
     let (total, _) = zakuro_gpu::preparing();
     if total == 0 {
@@ -1690,10 +1683,8 @@ fn overlays(overlay: &Option<Arc<Overlay>>, controls: &Option<Arc<Overlay>>) -> 
 /// ends, before the process does: an Android activity finishes with it.
 pub static BEFORE_EXIT: std::sync::OnceLock<fn(i32)> = std::sync::OnceLock::new();
 
-/// Mesa on an AMD GPU makes a shader's last form at its first draw, at every
-/// start, with LLVM a pause of a second in a new scene. its other compiler
-/// takes a tenth of that, asked for from Mesa 25 on: before, it left some
-/// chips without OpenGL. other drivers don't read this
+/// Mesa's other shader compiler for AMD, ten times quicker than LLVM. only from
+/// Mesa 25 on, before it left some chips without OpenGL
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 fn quicker_amd_shaders() {
     // SAFETY: the library OpenGL loads anyway, kept for that

@@ -218,11 +218,9 @@ struct Writer<'a> {
     used: std::cell::RefCell<BTreeMap<u32, usize>>,
     written: std::cell::RefCell<BTreeSet<u32>>,
     doubles: std::cell::Cell<bool>,
-    /// what the first writing found the block does to a single first, those
-    /// it writes before anything reads them left out of the fill at its
-    /// start; then the singles written so far, the others of those not yet
-    /// spilled, their registers holding nothing; and whether the instruction
-    /// being written is conditional.
+    /// what the first writing found the block does to a single first; the
+    /// singles written so far, the others not yet spilled; and whether the
+    /// instruction being written is conditional.
     seen: std::cell::RefCell<BTreeSet<u32>>,
     first_written: std::cell::RefCell<BTreeSet<u32>>,
     so_far: std::cell::RefCell<BTreeSet<u32>>,
@@ -1615,9 +1613,8 @@ fn shifter_operand(out: &mut String, w: &Writer, a: u32, op: u32, carry: bool) -
 }
 
 /// a shift by the bottom byte of a register, as shift_lsl and the others in
-/// recomp.h: none keeps the value and the carry, 32 and past shift it all
-/// out, ror goes round. the cases picked by branches, which leave NZCV as
-/// it is, the carry kept read first.
+/// recomp.h: none keeps the value and the carry, 32 and past shift it all out,
+/// ror goes round. picked by branches, which leave NZCV as it is.
 fn register_shift(out: &mut String, w: &Writer, op: u32, carry: bool) -> Option<Carry> {
     let (rm, rs, kind) = (op & 0xF, (op >> 8) & 0xF, (op >> 5) & 3);
     if rm == 15 || rs == 15 {
@@ -2310,9 +2307,8 @@ pub fn worth(program: &Program, entry: u32, function: &Function, labels: &BTreeS
 }
 
 /// the function's assembly, entered at its entry as the C is, the C named
-/// c_name running it from anywhere else it doesn't take: the blocks it
-/// does take, by their start, which the host may come into it at, and
-/// whether it hands over to the C at a label of its own.
+/// c_name running it from anywhere it doesn't take: the blocks it does take, by
+/// their start, and whether it hands over to the C at a label of its own.
 pub fn write(out: &mut String, program: &Program, entry: u32, function: &Function, labels: &BTreeSet<u32>, functions: &BTreeMap<u32, String>, c_name: &str, prefix: &str) -> (Vec<u32>, bool) {
     let w = Writer::new(entry, labels, functions, c_name.to_owned(), prefix);
     let name = name(prefix, entry);

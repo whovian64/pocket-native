@@ -17,12 +17,9 @@ static RUNNING: AtomicBool = AtomicBool::new(false);
 extern "C" fn sampled(_: i32, _: *mut libc::siginfo_t, context: *mut libc::c_void) {
     // SAFETY: the kernel hands the handler the interrupted context
     let (pc, lr) = unsafe {
-        // on aarch64 the registers are read where the kernel puts them:
-        // the libc crate's Android ucontext_t leaves out the padding that
-        // makes bionic's signal mask 128 bytes, as glibc's is, so its
-        // uc_mcontext is 128 bytes early and read garbage. the context
-        // starts at 176, after flags, link, stack and that mask, rounded to
-        // 16, then the fault address, x0 to x30, sp and pc
+        // on aarch64 the registers are read where the kernel puts them, as the
+        // libc crate's Android ucontext_t has uc_mcontext 128 bytes early. at
+        // 176: the fault address, x0 to x30, sp and pc
         #[cfg(target_arch = "aarch64")]
         let pair = {
             const MCONTEXT: usize = 176;

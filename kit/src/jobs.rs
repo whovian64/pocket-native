@@ -97,8 +97,8 @@ fn unpack() -> std::io::Result<PathBuf> {
     Ok(kit)
 }
 
-/// what was there goes in .old, as scripts/update.sh has it: a file a newer
-/// version no longer has, a game's override say, would stay in use
+/// what was there goes in .old, as scripts/update.sh does: a file gone since
+/// would stay in use
 fn unpack_into(mut pack: &[u8], kit: &Path) -> std::io::Result<()> {
     fn take<'a>(pack: &mut &'a [u8], n: usize) -> std::io::Result<&'a [u8]> {
         let (taken, rest) = pack.split_at_checked(n).ok_or_else(|| std::io::Error::other("the pack is cut short"))?;

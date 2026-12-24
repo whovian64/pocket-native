@@ -78,11 +78,9 @@ fn set_field(memory: &mut Memory, base: VAddr, offset: u32, value: u32) {
 // The lists the title walks
 // ---------------------------------------------------------------------------
 
-/// puts a module at the end of the list it goes in, which the title walks
-/// from the static module to find what modules export. the static module's
-/// next field heads the modules that link on their own, its previous field
-/// the others. a list's head keeps its tail in its previous field, and the
-/// tail has no next.
+/// puts a module at the end of the list it goes in. the static module's next
+/// field heads the modules that link on their own, its previous field the
+/// others. a list's head keeps its tail in its previous field.
 fn register(memory: &mut Memory, crs: VAddr, base: VAddr, auto_link: bool) {
     let head_field = if auto_link { header::NEXT_CRO } else { header::PREVIOUS_CRO };
     let head = field(memory, crs, head_field);

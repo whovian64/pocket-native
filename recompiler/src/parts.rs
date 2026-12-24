@@ -1,9 +1,6 @@
-//! what a game's library was linked from, kept beside it on the card in
-//! games/<id>/parts: the objects, packed, and a list of the functions and
-//! files in them with a hash of what each was made from. an update compiles
-//! the functions that changed and links them in front of the objects it has,
-//! whose own copies then go unused: between two releases that is a few in a
-//! hundred, where the whole game takes a handheld most of an hour.
+//! what a game's library was linked from, in games/<id>/parts: the objects,
+//! packed, and a hash of what each function was made from. an update compiles
+//! what changed and links it in front of them.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::io::{Read, Write};
@@ -80,9 +77,8 @@ pub fn tidy(folder: &Path, packs: &[(String, u64)]) {
 
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Parts {
-    /// the packs of objects, in the order they came, each with its hash: a
-    /// build or a copy to the card cut short leaves a list with packs that
-    /// aren't its own.
+    /// the packs of objects in the order they came, each with its hash, as a
+    /// copy may be cut short.
     pub packs: Vec<(String, u64)>,
     /// each generated function and what it was made from.
     pub functions: HashMap<String, u64>,
@@ -150,8 +146,8 @@ impl Parts {
     }
 }
 
-/// the objects of sources in dir as one more pack in folder, each deflated
-/// on its own, never over one there, which the list there may go by.
+/// the objects of sources in dir as one more pack in folder, never over one
+/// there.
 pub fn pack(dir: &Path, sources: &[String], folder: &Path) -> Result<(String, u64), String> {
     let there = std::fs::read_dir(folder).into_iter().flatten().flatten();
     let next = there.filter_map(|entry| entry.file_name().to_str()?.strip_suffix(".pack")?.parse::<u32>().ok()).max().map_or(0, |last| last + 1);
@@ -174,9 +170,8 @@ pub fn pack(dir: &Path, sources: &[String], folder: &Path) -> Result<(String, u6
     Ok((name, hash))
 }
 
-/// a pack's objects written into dir, but those of the sources in without,
-/// which its files compiled whole join, and where each went. one that isn't
-/// all there or not the one with that hash is damaged.
+/// a pack's objects written into dir, but those in without, and where each
+/// went. one with another hash is damaged.
 fn unpack(pack: &Path, hash: u64, dir: &Path, without: &mut BTreeSet<String>) -> Result<Vec<PathBuf>, String> {
     let damaged = || format!("{} {DAMAGED}", pack.display());
     let mut from = Hashed::new(std::io::BufReader::new(std::fs::File::open(pack).map_err(|e| format!("{}, {e}", pack.display()))?));
@@ -209,10 +204,8 @@ fn unpack(pack: &Path, hash: u64, dir: &Path, without: &mut BTreeSet<String>) ->
     }
 }
 
-/// the objects of parts in folder unpacked under dir, the newest pack's
-/// first, as the linker takes the first of a name. a file compiled whole
-/// comes once, not when fresh has it, and a table not when the library to
-/// be, now, has none.
+/// the objects of parts unpacked under dir, the newest pack's first, as the
+/// linker takes the first of a name.
 pub fn objects(folder: &Path, parts: &Parts, now: &Parts, fresh: &[String], dir: &Path) -> Result<Vec<PathBuf>, String> {
     let _ = std::fs::remove_dir_all(dir);
     let gone = SINGLE.iter().filter(|table| !now.files.contains_key(**table)).map(|table| (*table).to_owned());
@@ -399,8 +392,8 @@ mod tests {
         assert_eq!(changed("#define ONE 1\n", "#define ONE 1\n#define NEW 5\n"), [false; 4]);
     }
 
-    /// what recomp.h gives by name is found by it, or a change to it would
-    /// go unseen: only the types and the include go for everything.
+    /// what recomp.h gives by name is found by it, only the types and the
+    /// include go for everything.
     #[test]
     fn the_real_header_comes_apart() {
         let header = Header::new(&format!("{}\n{}", crate::abi::HEADER, crate::codegen::around()));

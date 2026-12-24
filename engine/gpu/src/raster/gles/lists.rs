@@ -1,6 +1,5 @@
-//! the title lists that come with the engine: what runs recorded since a
-//! game was recompiled, as its own list is as old as its files are. a line
-//! names its vertex program by a key of its words, one of the game's files.
+//! the title lists that come with the engine, for games recompiled before them.
+//! a line names its vertex program by a key of its words.
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -21,10 +20,9 @@ fn list(title: &Path) -> Option<String> {
     std::fs::read_to_string(title.join("shaders.txt")).ok().filter(|text| text.lines().next() == Some("pocket-native title shaders 1"))
 }
 
-/// a game's precache list with what the title's own list has that it lacks,
-/// first, and what other titles with its materials have, last, as the kit
-/// puts them in. one with no list at all takes those of the titles it shares
-/// its programs with, as a game's other releases do.
+/// a game's precache list with what the title's own list adds first, and what
+/// titles with its materials have last. one with no list takes those of the
+/// titles it shares programs with.
 pub(super) fn newest(text: &str, own: &str, dir: &Path) -> String {
     let others = TITLES.get().map(|(titles, id)| {
         let mut others: Vec<PathBuf> = std::fs::read_dir(titles).into_iter().flatten().flatten().map(|entry| entry.path()).filter(|path| path.file_name().is_some_and(|name| name != id.as_str())).collect();
@@ -81,8 +79,8 @@ fn material(setup: &str) -> String {
     stages.iter().map(|&(_, field)| field).collect::<Vec<_>>().join(" ")
 }
 
-/// a game's vertex programs by the key a title's list has for each: FNV-1a
-/// over its words and its descriptors, which its file has zeros after.
+/// a game's vertex programs by the key a title's list has for each, FNV-1a over
+/// its words and descriptors.
 fn programs(dir: &Path) -> HashMap<u64, usize> {
     let files = (0..).map_while(|n: usize| Some((n, std::fs::read(dir.join(format!("{n}.pica"))).ok()?)));
     files.filter_map(|(n, bytes)| Some((key(bytes.split_at_checked(super::PROGRAM_SIZE * 4)?), n))).collect()

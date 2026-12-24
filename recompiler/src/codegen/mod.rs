@@ -105,10 +105,9 @@ pub fn around() -> String {
 /// instructions per source file, so the files compile in parallel.
 const FILE_SIZE: usize = 20_000;
 
-/// the most instructions a function becomes C with: Star Fox 64 3D's European
-/// release had discovery run one to about 400,000, two million lines no C
-/// compiler got through, where the biggest in the tested games is about 22,000.
-/// a bigger one is left to the interpreter.
+/// the most instructions a function becomes C with, the biggest in the tested
+/// games is about 22,000. a bigger one is left to the interpreter, as one of
+/// 400,000 in the European Star Fox 64 3D.
 const MOST_INSTRUCTIONS: usize = 100_000;
 
 /// whether a function becomes C, which it does unless its entry turned
@@ -207,10 +206,8 @@ fn each<T: Sync, R: Send>(items: &[T], f: impl Fn(&T) -> R + Sync) -> Vec<R> {
     made.into_iter().map(|(_, made)| made).collect()
 }
 
-/// generate_with, with only the functions keep takes, asked with each one's
-/// name and text, in the code files: an update's, whose others a library
-/// has already. a module's C goes in whole when any of it does, one of its
-/// functions may be part of another.
+/// generate_with, with only the functions keep takes, by name and text: an
+/// update's. a module's C goes in whole.
 pub fn generate_some(units: &[Unit], overrides: &[Override], a64: bool, keep: &mut dyn FnMut(&str, &str) -> bool) -> Vec<(String, String)> {
     let mut files = vec![("recomp.h".to_owned(), HEADER.to_owned())];
     let mut assembly: Vec<String> = Vec::new();
@@ -561,10 +558,8 @@ fn write_function(out: &mut String, program: &Program, scope: &Scope, entry: u32
 }
 
 /// a function's body with the flags named by the F_ macros, which built with
-/// RECOMP_FLAG_LOCALS are locals the compiler keeps in registers and drops
-/// when nothing reads them before they are set again, stored to the context
-/// only where code outside the function can see them. None when the function
-/// never touches them.
+/// RECOMP_FLAG_LOCALS are locals the compiler keeps in registers. None when the
+/// function never touches them.
 fn flags_in_locals(body: &str) -> Option<String> {
     const CONDITIONS: [&str; 14] = ["C_EQ", "C_NE", "C_CS", "C_CC", "C_MI", "C_PL", "C_VS", "C_VC", "C_HI", "C_LS", "C_GE", "C_LT", "C_GT", "C_LE"];
     let mut out = String::with_capacity(body.len() + body.len() / 8);
@@ -677,9 +672,8 @@ mod tests {
         assert!(!recompiles(0x100000, &function(MOST_INSTRUCTIONS + 1)));
     }
 
-    /// a function that ends in a call that never returns runs on into the
-    /// next one here. with that one replaced its C is named, though its
-    /// assembly takes every block: 6180 the moon was built without it.
+    /// a function that ends in a call that never returns runs on into the next
+    /// one, whose C is named here.
     #[test]
     fn a_function_replaced_inside_another_keeps_its_c() {
         // cmp r0, #0; bl +16; mov r1, #1; mov r2, #2; bx lr; bx lr

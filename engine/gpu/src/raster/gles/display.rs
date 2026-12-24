@@ -243,9 +243,8 @@ pub fn set_second_stretched(stretched: bool) {
 }
 
 /// hands the renderer a second window, on a second display, for one of the
-/// screens by itself, or takes it back with null. Taking it back waits, a
-/// half second at most, for the GL thread to stop drawing into it, after
-/// which the caller may let the window go.
+/// screens by itself, or takes it back with null, waiting a half second at most
+/// for the GL thread to stop drawing into it.
 pub fn set_second_window(window: *mut c_void) {
     SECOND_WINDOW.store(window, std::sync::atomic::Ordering::Release);
     if window.is_null() {
@@ -270,12 +269,9 @@ pub fn set_second_shows_top(top: bool) {
 /// before its window may go away.
 pub(super) static WINDOW_IN_USE: std::sync::atomic::AtomicPtr<c_void> = std::sync::atomic::AtomicPtr::new(std::ptr::null_mut());
 
-/// hands the renderer a native window to show the screens in, an
-/// ANativeWindow on Android, before the title is loaded, or a new one when
-/// the activity got its window back. Null takes it back while the app is
-/// away: that waits, a half second at most, for the GL thread to let go of
-/// it, which it does at its next present, after which the caller may let the
-/// window go.
+/// hands the renderer a native window to show the screens in, before the title
+/// is loaded or when the activity got its window back. null takes it back,
+/// waiting a half second at most for the GL thread to let go.
 pub fn set_window(window: *mut c_void) {
     WINDOW.store(window, std::sync::atomic::Ordering::Release);
     if window.is_null() {
@@ -651,11 +647,10 @@ impl Kms {
         Ok(())
     }
 
-    /// queues what the context just swapped to for the panel's next
-    /// vertical blank, waiting only for a flip still queued from before.
-    /// a picture goes up no sooner than as many refreshes after the last as
-    /// the game's frames between them, two at most, so none flashes by for
-    /// one refresh and a game behind is never held up further.
+    /// queues what the context just swapped to for the panel's next vertical
+    /// blank, waiting only for a flip still queued from before. no sooner than
+    /// as many refreshes after the last as the game's frames between them, two
+    /// at most.
     pub(super) fn flip(&mut self, frames: u32) -> Result<(), String> {
         self.settle()?;
         let period = PANEL_PERIOD.load(std::sync::atomic::Ordering::Relaxed) / 1000;
@@ -777,10 +772,9 @@ impl Kms {
     }
 }
 
-/// the size the frontend lays the screens out in, the panel's shape with
-/// its long side across, 480 tall or 640 wide: 640x480 on a 4:3 panel,
-/// 853x480 on a 16:9 one, 640x640 on a square one. A window that turns
-/// with the phone changes it. Width and height packed, 0 until set.
+/// the size the frontend lays the screens out in, the panel's shape with its
+/// long side across, 480 tall or 640 wide. width and height packed, 0 until
+/// set.
 pub(super) static LAYOUT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// whether a panel has been laid out yet, layout_size a stand-in before.

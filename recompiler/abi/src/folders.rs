@@ -50,10 +50,9 @@ pub fn is_child(id: &str) -> bool {
     id.starts_with("00040001")
 }
 
-/// a handheld's launcher for a game, or for Download Play: the engine
-/// beside it, or in the Pocket Native folder beside it where only the
-/// launchers were moved up, as ArkOS lists them. Through bash, as a copy over
-/// USB leaves nothing in it marked executable (ROCKNIX).
+/// a handheld's launcher for a game: the engine beside it, or in the Pocket
+/// Native folder there. through bash, as a copy over USB leaves nothing
+/// executable (ROCKNIX).
 pub fn launcher(id: &str) -> String {
     format!("#!/bin/bash\nd=\"$(dirname \"$0\")\"; [ -f \"$d/{ENGINE}/run\" ] || d=\"$d/{FOLDER}\"\nexec bash \"$d/{ENGINE}/run\" {id}\n")
 }

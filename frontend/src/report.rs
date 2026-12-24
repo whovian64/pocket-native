@@ -1,6 +1,5 @@
-//! report.txt, what a bug report needs in one file beside the games: the
-//! game's last two logs, its shader list and the code its build missed.
-//! Nothing of the game itself, nor of its saves.
+//! report.txt, what a bug report needs in one file: the last two logs, the
+//! shader list and missing code. nothing of the game or its saves.
 
 use std::io::Write;
 use std::path::Path;

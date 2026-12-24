@@ -111,13 +111,12 @@ const FRAGMENT_CONSTANTS: usize = 30;
 const WRITES_DEPTH: u32 = 4;
 /// bit 28 of the texture configuration constant, unit 0 projected.
 const PROJECTED: u32 = 1 << 28;
-/// the pixels generic stand-ins fill before the work goes to the GPU: they
-/// cost ten times a draw's own program, and the kernel ends a job half a
-/// second long. MK7's bottom screen at 2x hung the RG DS's G52 that way.
+/// the pixels stand-ins fill before the work goes to the GPU: the kernel ends a
+/// job half a second long, and MK7 hung the RG DS that way.
 const STAND_IN_PIXELS: u32 = 1 << 18;
 
-/// what stand-ins for one program may fill before its fragment stage is
-/// waited for instead: they took the RG DS's GPU as long as building it.
+/// what stand-ins for one program may fill before its own is waited for
+/// instead.
 const STAND_IN_WORTH: u32 = 1 << 17;
 
 /// what a draw adds to those, its triangles inside the scissor box of so
@@ -242,9 +241,8 @@ struct Surface {
     upright: Option<(glow::Texture, glow::Framebuffer)>,
     packed: Option<(glow::Texture, glow::Framebuffer)>,
     version: u64,
-    /// rows of its drawing went to another or under a fill, they go up from
-    /// memory before it is drawn again. shadow still says what memory held,
-    /// for a write back of the rest to see what the CPU wrote there since.
+    /// rows of its drawing went to another or under a fill and go up from
+    /// memory before it is drawn again. shadow keeps what memory held.
     stale: bool,
     /// since they did, its rows it has not drawn may not hold memory's,
     /// which only matters once those are needed.
@@ -264,11 +262,8 @@ struct Surface {
 
 static VERSIONS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
-/// words as their bytes, which is how the GPU reads them on a little-endian
-/// host.
-/// what tells a draw's uniforms from the last one's on the GL thread, worked
-/// out on the GPU's: comparing them whole there took 3.5% of the GL thread,
-/// which the R36S's waits on.
+/// words as their bytes, how the GPU reads them on a little-endian host. what
+/// tells a draw's uniforms from the last one's, worked out on the GPU's thread.
 fn words_hash(words: &[u32]) -> u64 {
     // four lanes, whose multiplies overlap where one chain waited on each
     let step = |hash: u64, word: u64| (hash.rotate_left(5) ^ word).wrapping_mul(0x517c_c1b7_2722_0a95);
@@ -381,12 +376,9 @@ impl Drop for Timed {
     }
 }
 
-/// whether memory still holds what a surface was made from, in fast mode
-/// judged from a few spots, so a buffer the CPU rewrote whole is still seen.
-/// one in 16 that the spots find the same is compared whole too, picked by
-/// steps of the golden ratio so surfaces checked in turn all are, and once
-/// the spots missed a change at an address it is always, all of them past
-/// the third.
+/// whether memory still holds what a surface was made from, in fast mode judged
+/// from a few spots. one in 16 is compared whole too, and always once the spots
+/// missed a change, all of them past the third.
 fn same(bytes: &[u8], shadow: &[u8], addr: u32) -> bool {
     static WHOLE: std::sync::Mutex<Vec<u32>> = std::sync::Mutex::new(Vec::new());
     static SPOTTED: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
@@ -545,11 +537,8 @@ pub(crate) fn sync_why(why: &'static str) {
     SYNC_WHY.with(|cell| cell.set(why));
 }
 
-/// a copy or transfer of a drawing left to the CPU, which reads it back,
-/// in the log once each, with the drawing it reads, for telling which a
-/// game needs done on the GPU.
-/// four byte pixels, rows of width of them, drawn as many quarters as big
-/// across and down, each of theirs the nearest.
+/// a copy or transfer left to the CPU, in the log once each. pixels of four
+/// bytes, rows of width, drawn quarters as big.
 fn enlarged(pixels: Vec<u8>, width: u32, (qx, qy): (u32, u32)) -> Vec<u8> {
     if (qx, qy) == (4, 4) {
         return pixels;
@@ -661,9 +650,7 @@ fn pixel_offset(tiled: bool, x: u32, y: u32, width: u32, bpp: u32) -> usize {
 }
 
 /// the rows first..last of a picture read back from GL, bottom up in RGBA8,
-/// stored in a surface's own layout as encode makes each pixel. a tiled row
-/// goes eight pixels at a time, one row of a tile, their places in it from a
-/// table.
+/// stored in a surface's own layout, a tiled row eight pixels at a time.
 fn store_rows<const BPP: usize>(data: &[u8], out: &mut [u8], width: u32, height: u32, tiled: bool, rows: (u32, u32), encode: impl Fn([u8; 4]) -> [u8; BPP]) {
     // x's bits spread to the even places of a tile's Morton order
     const SPREAD: [usize; 8] = [0, 1, 4, 5, 16, 17, 20, 21];
@@ -802,10 +789,9 @@ struct Ring {
     offset: usize,
     align: usize,
     laps: u64,
-    /// the whole buffer mapped for good, where the driver has buffer
-    /// storage, written with no call into GL, and a fence after each
-    /// quarter, waited on before that quarter is written again: Adreno's
-    /// driver waits for the GPU on every map or update of a buffer in use
+    /// the whole buffer mapped for good, where the driver has buffer storage,
+    /// with a fence after each quarter: Adreno's driver waits for the GPU on
+    /// every map of a buffer in use
     mapped: Option<(*mut u8, [Option<glow::Fence>; 4])>,
 }
 
@@ -845,9 +831,8 @@ impl Ring {
         self.push_aligned(gl, target, bytes, self.align)
     }
 
-    /// makes room for a push of len bytes: true where that took another
-    /// buffer, bound now, which what pointed into the old one has to be
-    /// pointed at.
+    /// makes room for a push of len bytes, true where that took another buffer,
+    /// bound now.
     fn room(&mut self, gl: &glow::Context, target: u32, len: usize, align: usize) -> Result<bool, String> {
         if self.mapped.is_none() || len == 0 || len + align <= self.size / 4 {
             return Ok(false);
@@ -1019,11 +1004,8 @@ fn most_quarters(largest: u32, room_mib: Option<u64>) -> u32 {
     (fits.min(room).max(1) * 4) as u32
 }
 
-/// how many buffers of arrays stay on the GPU before the oldest go,
-/// whatever their size: the driver keeps pages and bookkeeping for each,
-/// and Ocarina of Time 3D makes some 85 small arrays a second, which, a
-/// buffer each, ran a 1 GB handheld out of memory with this cache at a
-/// tenth of its bytes.
+/// how many buffers of arrays stay on the GPU before the oldest go: the driver
+/// keeps pages for each, and Ocarina makes some 85 small ones a second.
 const RESIDENT_ARRAYS: usize = 2048;
 
 impl Resident {
@@ -1111,10 +1093,8 @@ impl Resident {
     }
 }
 
-/// buffers the GPU thread fills for a draw, handed back once the GL thread
-/// has sent them on rather than freed there: glibc frees a buffer made on
-/// another thread through its arena's lock, and the two threads spent about
-/// a fifth of their time making and freeing them.
+/// buffers the GPU thread fills for a draw, handed back once the GL thread has
+/// sent them on: freeing them there cost both threads a fifth of their time.
 struct Pool<T: 'static>(std::sync::Mutex<Vec<Vec<T>>>, &'static std::thread::LocalKey<std::cell::RefCell<Vec<Vec<T>>>>);
 
 type Stash<T> = std::cell::RefCell<Vec<Vec<T>>>;
@@ -2459,10 +2439,8 @@ struct Occlusion {
     free: Vec<glow::Query>,
 }
 
-/// a mesh's copies, the first drawn in a picture, the second and so on: a
-/// mesh the game draws in more than one place, as Super Mario 3D Land does
-/// its coins, blocks and enemies, is one mesh to the key, and one copy out
-/// of view left out all of them
+/// a mesh's copies, the first drawn in a picture, the second and so on, as
+/// Super Mario 3D Land's coins and blocks: one mesh to the key.
 #[derive(Default)]
 struct Copies {
     picture: u64,
@@ -2496,8 +2474,8 @@ struct Hidden {
     past: f32,
 }
 
-/// what becomes of a mesh in a picture: drawn or not, the query to draw it
-/// inside, and the one to look for it past the screen's edges with.
+/// what becomes of a mesh in a picture: drawn or not, and the queries to draw
+/// it in and to look for it with.
 #[derive(Default)]
 struct Sight {
     left_out: bool,
@@ -2505,8 +2483,8 @@ struct Sight {
     near: Option<(glow::Query, f32)>,
 }
 
-/// how far each of a mesh's uniforms, its place and the camera's among them,
-/// is from what it was, as a share of the register's largest value.
+/// how far each of a mesh's uniforms moved, as a share of the register's
+/// largest value.
 fn moves<'a>(before: &'a [u32], now: &'a [u32]) -> impl Iterator<Item = f32> + 'a {
     before.chunks(4).zip(now.chunks(4)).map(|(a, b)| {
         if a == b {
@@ -2521,29 +2499,26 @@ fn moves<'a>(before: &'a [u32], now: &'a [u32]) -> impl Iterator<Item = f32> + '
 /// heavy draws left out and heavy draws looked at, for ZAKURO_GLES_TIMES.
 static CULLED: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
 
-/// how many times and how long a mesh found out of view is left out at most:
-/// it is looked for again after AGAIN_TIMES, and the answer takes a few
+/// how often a mesh out of view is left out before it is looked for again, and
+/// for how long at most
 const HIDDEN_TIMES: u64 = 8;
 const HIDDEN_TIME: std::time::Duration = std::time::Duration::from_millis(200);
 const AGAIN_TIMES: u64 = 4;
-/// how far past the screen's edges a mesh is looked for, as a share of half
-/// the screen: an answer is a picture or two old when it comes, and a mesh
-/// that came into view meanwhile was drawn, left out and drawn again, a
-/// flash. half as far each time one found there was still not on screen
-/// BACK_TIMES later, slower than that would take
+/// how far past the screen's edges a mesh is looked for, in halves of the
+/// screen: answers come a picture or two late, and it would flash. half as far
+/// each time one there is still off screen BACK_TIMES later
 const NEAR_MOST: f32 = 0.3;
 const NEAR_LEAST: f32 = 0.02;
 const BACK_TIMES: u64 = 16;
-/// times one found on screen is drawn without a query: each query costs a
-/// tiled GPU's driver work, and what is on screen mostly stays there
+/// times one on screen is drawn without a query, which costs a tiled GPU's
+/// driver work
 const SEEN_TIMES: u64 = 2;
-/// a mesh's uniforms may move half of that while it is left out, a cut to
-/// another camera or a quick turn brings it into view. and each twice as far
-/// as it always does, a wind that never stands still, once found out of view
-/// this many times in a row
+/// a mesh's uniforms may move half of that while it is left out, a camera cut
+/// brings it back. twice their usual once found out of view this many times in
+/// a row
 const HIDDEN_OFTEN: u32 = 8;
-/// copies of a mesh before and after one that have to be off screen too: one
-/// more or less drawn before them and each is in another's place
+/// copies of a mesh before and after one that have to be off screen too, as
+/// their number changes
 const HIDDEN_BESIDE: usize = 2;
 
 impl Occlusion {
@@ -2840,11 +2815,9 @@ thread_local! {
     static RESTING: std::cell::OnceCell<Option<glow::Program>> = const { std::cell::OnceCell::new() };
 }
 
-/// Panfrost uploads and blits by drawing with a shader of its own, and builds
-/// the vertex program bound meanwhile once more to go with that, though
-/// nothing is drawn with it: half a second for a game's on the RG DS, in
-/// play. so one with next to nothing in it is bound before, which a draw of
-/// no vertices has the driver take up.
+/// Panfrost builds the bound vertex program again when it uploads or blits,
+/// half a second for a game's on the RG DS. so a tiny one is bound before, and
+/// a draw of no vertices has the driver take it up.
 ///
 /// # Safety
 /// on the GL thread
@@ -2886,14 +2859,11 @@ fn with_multiplies(source: String) -> String {
 
 /// what a driver draws a translated vertex program wrong without.
 ///
-/// Mesa through OpenGL ES, 25.0.7: it numbers the inputs before it drops
-/// those the fragment program has no use for, and the arrays after, so each
-/// past a dropped one reads the next one's and the last nothing. Omega
-/// Ruby's opening had no sky and no outlines on an RG DS.
+/// Mesa 25.0.7 on OpenGL ES numbers the inputs before it drops unused ones:
+/// Omega Ruby had no sky.
 ///
-/// Mali's own: it rounds the same position differently in two programs.
-/// Omega Ruby draws its models twice, the second where its depths come to
-/// the first's, and black triangles were left on an RG34XX.
+/// Mali's own rounds one position differently in two programs: black triangles
+/// in Omega Ruby.
 fn suit_driver(source: &mut String) {
     let renderer = programs::RENDERER.get().map_or("", String::as_str);
     if renderer.contains("Mesa") {
@@ -2945,10 +2915,8 @@ enum Held {
 /// the lists of draws sent over, handed back empty to be filled again.
 static DRAWN: Pool<Held> = Pool::new(&DRAWN_HELD);
 
-/// whether a draw can go in with the one before as one: alike in all but
-/// their meshes, whose arrays are read the same way. Mario Kart 7 draws
-/// nearly half its draws so, runs of tiny meshes, and each draw costs the
-/// R36S's driver some 55 us however small.
+/// whether a draw can go in with the one before: alike in all but their meshes,
+/// whose arrays are read the same way, as nearly half of Mario Kart 7's.
 fn mergeable(a: &DrawJob, b: &DrawJob) -> bool {
     let (
         Submit::Shaded { viewport, cull, uniforms_hash, attributes: Attributes::Resident { arrays, slots, streamed: 0 }, count, .. },
@@ -2978,9 +2946,9 @@ fn alike(a: &DrawJob, b: &DrawJob) -> bool {
         && a.uniforms_hash == b.uniforms_hash
 }
 
-/// triangles shaded on the CPU added to the draw before them, where that is
-/// alike: Monster Hunter 4 Ultimate draws what a geometry shader makes of
-/// one vertex at a time, hundreds a frame. given back where it can't be.
+/// triangles shaded on the CPU join the draw before them where that is alike,
+/// Monster Hunter 4 draws hundreds of single ones. given back where it can't
+/// be.
 fn join(held: &mut [Held], item: Held) -> Option<Held> {
     let (Some(Held::Draw(last, _)), Held::Draw(draw, _)) = (held.last_mut(), &item) else { return Some(item) };
     let joins = last.stand_in == 0 && draw.stand_in == 0 && alike(last, draw);
@@ -2994,9 +2962,7 @@ fn join(held: &mut [Held], item: Held) -> Option<Held> {
 }
 
 /// runs of draws alike made one on Mali, whose drivers take the longest over
-/// each draw: Mario Kart 7 in a race +23-36% on the R36S, from 15-20 fps to 30
-/// on an RG DS Plus with Panfrost. on the S25 it gained nothing, a draw
-/// costing Adreno little. ZAKURO_MERGE_DRAWS=1 or 0 to choose.
+/// each. nothing gained on Adreno. ZAKURO_MERGE_DRAWS=1 or 0 to choose.
 fn merging() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {
@@ -3352,8 +3318,8 @@ pub struct Gles {
     translated: rustc_hash::FxHashMap<(VertexProgram, Option<u16>), Option<u64>>,
     /// how many sets of on/off uniforms each vertex program was built for.
     switch_variants: rustc_hash::FxHashMap<VertexProgram, u8>,
-    /// the programs that whole would be a dispatch loop, which a phone takes
-    /// seconds to build and is slow to run: only built for a draw's switches.
+    /// the programs that whole would be a dispatch loop, slow to build and run:
+    /// only built for a draw's switches.
     never_whole: rustc_hash::FxHashSet<VertexProgram>,
     /// programs whose SPIR-V a translator saved, made at the next draw
     spirv_ready: rustc_hash::FxHashSet<ProgramKey>,
@@ -3476,7 +3442,8 @@ pub struct Gles {
     /// textures and framebuffers the console's size, by depth or not and
     /// size, which a surface drawn bigger goes through to and from memory.
     natives: rustc_hash::FxHashMap<(bool, u32, u32), (glow::Texture, glow::Framebuffer)>,
-    /// learned PICA200 hardware AA downscale factors (sx, sy) keyed by (addr, width, height).
+    /// how much smaller hardware AA draws a buffer (sx, sy), by its (addr,
+    /// width, height).
     aa_div: rustc_hash::FxHashMap<(u32, u32, u32), (u32, u32)>,
     /// surfaces that must stay at uniform (quarters, quarters) scale.
     aa_forbidden: rustc_hash::FxHashSet<(u32, u32, u32)>,
@@ -3686,9 +3653,7 @@ impl Gles {
     }
 
     /// builds the programs copies, transfers and read backs use before the
-    /// compiler thread has work, rather than the first one a game needs
-    /// waiting on the GL thread for the compiler's lock while it builds the
-    /// game's own, which stopped everything for half a minute on a first run.
+    /// compiler thread has work, or the first one needed waits for its lock.
     fn prepare_helpers(&mut self) {
         let mut build = || -> Result<(), String> {
             self.transfer = Some(self.compute(TRANSFER_SOURCE)?);
@@ -3995,16 +3960,10 @@ impl Gles {
         (!self.surfaces.iter().enumerate().any(other)).then_some((index, lead))
     }
 
-    /// a texture inside rows drawings of other widths drew, as Moon's bloom
-    /// samples the smaller buffers it drew into the bigger one's memory, and
-    /// Kingdom Hearts 3D a 256x512 texture over its picture and the glow
-    /// drawn below it: each drawing, how many tiles past the texture's start
-    /// it starts, and the texture's tiles it holds, or none for whole rows of
-    /// tiles no drawing holds, which come from memory at the console's size.
-    /// the copy takes the drawings' tiles over a run at a time on the GPU
-    /// rather than reading them back. RGBA8 alone, which a blit leaves as it
-    /// is. drawings of other kinds inside the rows from memory are written
-    /// back first, those alone.
+    /// a texture inside rows drawings of other widths drew, as Moon's bloom and
+    /// Kingdom Hearts 3D's glow: each drawing, how many tiles past the
+    /// texture's start it starts, and the tiles it holds, none for rows that
+    /// come from memory. taken over on the GPU, RGBA8 alone.
     fn retiled_sources(&self, texture: &DrawnTexture) -> Option<(Vec<(Option<usize>, i64, i64, i64)>, Vec<usize>)> {
         let kind = Kind::Color(ColorFormat::Rgba8);
         if texture.format != ColorFormat::Rgba8 || !texture.width.is_multiple_of(8) || !texture.height.is_multiple_of(8) {
@@ -4155,11 +4114,9 @@ impl Gles {
         Ok((copiers, (copy, framebuffer)))
     }
 
-    /// lets go of the surfaces nothing drew into or read for a while, what
-    /// they drew written back first, with their framebuffers and the copies
-    /// made from them. a title drawing into new places scene after scene
-    /// would fill a handheld's memory otherwise, Mario Kart 7 sixty-four at
-    /// a time. no surface index is held between draws, so they can move.
+    /// lets go of the surfaces nothing drew into or read for a while, written
+    /// back first, with their framebuffers and copies. no surface index is held
+    /// between draws, so they can move.
     fn retire<M: GpuMemory>(&mut self, memory: &mut M) -> Result<(), String> {
         self.retire_at = self.flushes + RETIRE_EVERY;
         let flushes = self.flushes;
@@ -4513,10 +4470,8 @@ impl Gles {
         Ok(())
     }
 
-    /// the drawing a texture is read from takes the tiles others have
-    /// there, where they are its own kind. in fast mode only those over what
-    /// it drew itself: Resident Evil keeps smaller pictures in the rows its
-    /// 256x512 one has nothing in, never read as part of it.
+    /// the drawing a texture is read from takes the tiles others have there. in
+    /// fast mode only over what it drew itself, for Resident Evil.
     fn take_others<M: GpuMemory>(&mut self, memory: &mut M, texture: &DrawnTexture) -> Result<(), String> {
         let Some((index, row)) = self.texture_source(texture) else { return Ok(()) };
         let s = &self.surfaces[index];
@@ -4855,11 +4810,9 @@ impl Gles {
         Ok(copy)
     }
 
-    /// a texture copy of whole rows of tiles of a picture the GPU drew and
-    /// has not written to memory, done on the GPU as a display transfer that
-    /// keeps the layout and format: done on the CPU, the picture would have
-    /// to be read back first, which stalls the GPU every time. false leaves
-    /// it to the CPU. widths and skips are in bytes, as the copy gives them.
+    /// a texture copy of whole rows of tiles the GPU drew, done there as a
+    /// display transfer that keeps the layout and format. false leaves it to
+    /// the CPU. widths and skips are in bytes.
     pub(crate) fn texture_copy<M: GpuMemory>(&mut self, memory: &mut M, input: u32, output: u32, size: u32, input_lines: (u32, u32), output_lines: (u32, u32)) -> Result<bool, String> {
         let done = self.texture_copy_on_gpu(memory, input, output, size, input_lines, output_lines)?;
         if !done {
@@ -4943,10 +4896,8 @@ impl Gles {
         self.display_transfer_on_gpu(memory, &transfer)
     }
 
-    /// a texture copy of rows, or of part of each, of a picture an earlier
-    /// transfer left linear, into another: Luigi's Mansion 2 puts its
-    /// screens together out of strips 128 wide, some twenty copies a frame,
-    /// each of which read the picture back (#121).
+    /// a texture copy of rows from one linear picture into another, as Luigi's
+    /// Mansion 2 puts its screens together (#121).
     fn texture_copy_linear<M: GpuMemory>(&mut self, memory: &mut M, input: u32, output: u32, size: u32, input_lines: (u32, u32), output_lines: (u32, u32)) -> Result<bool, String> {
         // no width on either side is one run on both, as copy_lines has it
         let (input_lines, output_lines) = if input_lines.0 == 0 || output_lines.0 == 0 { ((0, 0), (0, 0)) } else { (input_lines, output_lines) };
@@ -5427,13 +5378,9 @@ impl Gles {
         Ok(())
     }
 
-    /// a display transfer whose input starts with rows nothing drew and
-    /// goes on into a drawing to its end, as Fire Emblem Awakening shrinks
-    /// its picture for an effect, or goes on past a drawing into rows nothing
-    /// drew, as Metroid Samus Returns shrinks its 400 rows as 512: the rows
-    /// from memory and the drawing each go through the transfer on the GPU,
-    /// into their parts of the output, rather than the drawing being read
-    /// back for the CPU.
+    /// a display transfer whose input is part drawing, part rows nothing drew,
+    /// as Fire Emblem Awakening and Metroid Samus Returns shrink their
+    /// pictures: each goes through it on the GPU, into its part of the output.
     fn transfer_below_memory<M: GpuMemory>(&mut self, memory: &mut M, t: &Transfer) -> Result<bool, String> {
         if t.flip || t.input_linear || t.column != 0 {
             return Ok(false);
@@ -5810,11 +5757,9 @@ impl Gles {
         self.together(&key)
     }
 
-    /// with split shaders, what a draw goes with while its own program
-    /// builds: its vertex program whole with its own fragment stage, which
-    /// draws the same, else with the generic one, else its own vertex stage
-    /// with that, asked for. the generic one takes a handheld's GPU many
-    /// times as long, so a draw that may be left out is.
+    /// with split shaders, what a draw goes with while its own program builds:
+    /// its vertex program whole, else the generic one. that takes a handheld's
+    /// GPU many times as long, so a draw that may be left out is.
     fn meanwhile(&mut self, constants: &[u32; FRAGMENT_CONSTANTS], writes_depth: bool, lighting: &[u32], vertex: u64, whole: Option<u64>, skippable: bool, fills: u32) -> Option<(glow::Program, bool)> {
         let own = (*constants, writes_depth, lighting.to_vec(), vertex);
         let own_stage = |this: &mut Self| whole.and_then(|whole| this.ready((*constants, writes_depth, lighting.to_vec(), whole))).map(|program| (program, false));
@@ -5824,8 +5769,7 @@ impl Gles {
         if skippable {
             return None;
         }
-        // stand-ins would cost as much as the wait with this draw's: a lit
-        // one over all of a screen hung the RG DS's GPU by itself
+        // a lit stand-in over all of a screen hung the RG DS's GPU by itself
         while self.stood_in.get(&own).map_or(0, |&pixels| pixels) + fills > STAND_IN_WORTH && self.compiler.as_ref().is_some_and(|compiler| compiler.pending.contains(&own)) {
             std::thread::sleep(std::time::Duration::from_millis(1));
             self.take_compiled(false);
@@ -6279,11 +6223,8 @@ impl Gles {
     }
 
     /// of the others drawn over a surface's memory, those it leaves as they
-    /// are. a depth buffer a colour buffer is drawn over is another buffer's
-    /// memory by now, as one a fill runs over is: Kid Icarus draws a small
-    /// colour buffer where its scene's depth was, every frame. and a
-    /// colour buffer inside a depth buffer drawn over it, shown by then:
-    /// Smash draws its top screen's depth where its bottom screen was
+    /// are: a depth buffer under a newer colour buffer, as in Kid Icarus, and a
+    /// colour buffer inside a newer depth buffer, as in Smash.
     fn drop_gone<M: GpuMemory>(&mut self, memory: &mut M, index: usize, others: Vec<usize>) -> Vec<usize> {
         if others.is_empty() || !crate::fast_with(crate::speedup::CLEARS) {
             return others;
@@ -6301,9 +6242,8 @@ impl Gles {
         kept
     }
 
-    /// the rows of a surface a draw into some of them needs right, all of
-    /// them without: those between them and what is drawn already count as
-    /// drawn once it did.
+    /// the rows of a surface a draw needs right, all of them without: what lies
+    /// between counts as drawn after it.
     fn rows_needed(&self, index: usize, rows: Option<(u32, u32)>) -> (u32, u32) {
         let s = &self.surfaces[index];
         let Some((from, to)) = rows else { return (0, s.height) };
@@ -6335,9 +6275,8 @@ impl Gles {
         }
     }
 
-    /// the surfaces drawn over the rows a surface needs whose tiles could
-    /// not come over, for memory to take them, with itself where one drew
-    /// over a row of its drawing since.
+    /// the surfaces drawn over these rows whose tiles could not come over, for
+    /// memory to take them.
     fn adopt_all<M: GpuMemory>(&mut self, memory: &mut M, index: usize, rows: Option<(u32, u32)>) -> Result<Vec<usize>, String> {
         let needed = self.rows_needed(index, rows);
         let s = &self.surfaces[index];
@@ -6395,13 +6334,9 @@ impl Gles {
         s.kind == o.kind && (s.qx, s.qy) == (o.qx, o.qy) && whole(s) && whole(o) && s.addr.abs_diff(o.addr) % (64 * s.kind.bytes()) == 0 && crate::exact_with(crate::speedup::TILES)
     }
 
-    /// the tiles others of a surface's kind drew over its memory come over
-    /// on the GPU, all of theirs at once, each from the newest drawing of
-    /// it: Kid Icarus draws its bottom screen at 240 wide where it draws a
-    /// 256 wide picture, Resident Evil halves of its picture over one
-    /// another. a row they fill in part, or none of between two a draw goes
-    /// over, has the rest from memory first. a row of another they take in
-    /// part stays drawn in both, this one's the newer.
+    /// the tiles others drew over a surface's memory come over on the GPU, each
+    /// from the newest drawing of it, as Kid Icarus and Resident Evil draw
+    /// theirs. a row they fill in part has the rest from memory first.
     fn adopt_tiles<M: GpuMemory>(&mut self, memory: &mut M, index: usize, others: &[usize], rows: Option<(u32, u32)>) -> Result<bool, String> {
         if others.is_empty() {
             return Ok(true);
@@ -6565,10 +6500,9 @@ impl Gles {
         Ok(())
     }
 
-    /// where a target lies in the middle of another's drawn rows, the rows
-    /// past it, their address and size: a surface of their own takes them, as
-    /// the other can only keep the ones before. Paper Mario draws its bottom
-    /// screen and its depth in the middle of its top screen's.
+    /// where a target lies in the middle of another's drawn rows, the rows past
+    /// it: they get a surface of their own. Paper Mario draws its bottom screen
+    /// in its top one's.
     fn past_middle(&self, (addr, size, kind): (u32, u32, Kind), other: usize) -> Option<(u32, (u32, u32))> {
         let o = &self.surfaces[other];
         let (first, last) = o.dirty?;
@@ -6583,12 +6517,9 @@ impl Gles {
         (first < from && to < last).then(|| (o.addr + to * o.row_bytes(), (o.width, o.height - to)))
     }
 
-    /// the rows another colour surface drew over this one's memory in
-    /// another format or layout, as Kingdom Hearts 3D draws the same 128 KiB
-    /// as RGBA4 and as RGBA8 in turn: its pixels go through memory's bytes
-    /// into this one's on the GPU rather than being read back, at the
-    /// console's size as they would be there. whole rows of this one, a row
-    /// of the other taken in part stays drawn in both, this one's the newer.
+    /// the rows another colour surface drew over this one's memory in another
+    /// format, as Kingdom Hearts 3D does: converted on the GPU through memory's
+    /// bytes, at the console's size.
     fn reinterpret(&mut self, index: usize, other: usize) -> Result<bool, String> {
         let (s, o) = (&self.surfaces[index], &self.surfaces[other]);
         if !matches!((s.kind, o.kind), (Kind::Color(_), Kind::Color(_))) || s.kind == o.kind && s.tiled == o.tiled || !crate::exact_with(crate::speedup::TILES) {
@@ -6765,10 +6696,9 @@ impl Gles {
                     }
                     return self.up_from_native(index, ranges);
                 }
-                // Panfrost copies these through a buffer of its own and reads a
-                // little past its end: a 240 wide one that fills its last page
-                // has nothing after it and the GPU's job fails (Mesa 25.0.7,
-                // Minecraft's menu). its last row goes by itself
+                // Panfrost reads a little past the end of its own copy, which
+                // fails where a 240 wide one fills its last page (Mesa 25.0.7).
+                // the last row goes by itself
                 let panfrost = RENDERER.get().is_some_and(|renderer| renderer.contains("Panfrost"));
                 let apart = |&(from, to): &(u32, u32)| {
                     let cut = if panfrost && (to - from) * width * 4 % 4096 == 0 { to - 1 } else { to };
@@ -6897,8 +6827,7 @@ impl Gles {
     }
 
     /// memory under a surface as it is now, once the surface is drawn whole:
-    /// what the CPU wrote there before is older than the drawing, a write back
-    /// took it for newer and let the drawing go.
+    /// what the CPU wrote there before is older.
     fn remember<M: GpuMemory>(&mut self, memory: &mut M, index: usize) {
         let (now, flushes) = (crate::journal::now(), self.flushes);
         let s = &mut self.surfaces[index];
@@ -6970,14 +6899,9 @@ impl Gles {
             memory.read(s.addr, &mut s.shadow);
             (s.dirty, s.checked, s.picture) = (None, false, None);
         }
-        // a fill takes the first or last rows of a drawing it runs over from
-        // it, rather than the drawing going to memory first: Smash clears a
-        // 256x320 buffer over its top picture's first 160 rows each frame
-        // after a Final Smash. one memory gets leaves those rows to go up
-        // from it, even where memory held the same before, as Federation
-        // Force clears its bottom screen over its top picture. the row a fill
-        // ends in the middle of goes too: Kid Icarus clears 240x320 over
-        // 256x512, every picture
+        // a fill takes the first or last rows of a drawing from it, instead of
+        // sending the drawing to memory, as Smash and Kid Icarus clear theirs.
+        // the row it ends in the middle of goes too.
         let gpu_only = crate::fast_with(crate::speedup::CLEARS) && self.surfaces.iter().find(|s| s.addr == addr && s.size() == len).is_some_and(|s| s.kind.bytes().is_multiple_of(width));
         partial.retain(|&index| {
             let took = self.fill_takes_rows(index, addr, end, crate::fast_with(crate::speedup::CLEARS));
@@ -6994,12 +6918,9 @@ impl Gles {
         Ok(())
     }
 
-    /// rows of a surface a transfer or a draw is about to fill, every pixel
-    /// of them: what is there now needn't come over first, nor what other
-    /// drawings have there go to memory. Paper Mario converts its top picture
-    /// four times over one another, each output starting inside the last.
-    /// torn takes the rows of others they cover in part too. rows apart from
-    /// what the surface has drawn are left as any draw's.
+    /// rows a transfer or a draw is about to fill: nothing there has to come
+    /// over or go to memory first, as in Paper Mario's top picture. torn takes
+    /// rows covered in part too.
     fn takes_rows(&mut self, start: u32, (width, height): (u32, u32), kind: Kind, tiled: bool, rows: (u32, u32), torn: bool) {
         let own = |s: &Surface| s.addr == start && s.width == width && s.height == height && s.kind == kind && s.tiled == tiled;
         let merged = match self.surfaces.iter().find(|s| own(s)).map(|s| s.dirty) {
@@ -7031,9 +6952,8 @@ impl Gles {
         }
     }
 
-    /// a drawing's dirty rows without those a fill from addr to end covers,
-    /// when they are whole rows (of tiles) at the start or end of them. torn
-    /// takes the rows it covers in part too.
+    /// a drawing's dirty rows without the whole ones at their start or end that
+    /// a fill covers. torn takes rows covered in part too.
     fn fill_takes_rows(&mut self, index: usize, addr: u32, end: u64, torn: bool) -> bool {
         let s = &mut self.surfaces[index];
         let Some((first, last)) = s.dirty else { return false };
@@ -7181,11 +7101,9 @@ impl Gles {
         }
     }
 
-    /// lets go of what the driver holds that can be made again when it
-    /// could not build a program or memory runs low, on a handheld: the
-    /// textures, the vertex arrays kept on the GPU and the programs nothing
-    /// drew with for a while, rather than every draw after it going to the
-    /// CPU. Once a batch at most.
+    /// lets go of what the driver holds that can be made again when a build
+    /// failed or memory runs low: textures, vertex arrays and programs not
+    /// drawn with for a while. once a batch at most.
     fn make_room(&mut self, why: &str) {
         if self.room_made == Some(self.flushes) {
             return;
@@ -7458,10 +7376,8 @@ impl Gles {
         Ok(())
     }
 
-    /// whether memory the CPU wrote since the GPU last looked is newer than
-    /// the drawing, as when a draw finds it changed, a title that freed the
-    /// buffer may keep its heap there: the rows that would go out are the
-    /// ones compared.
+    /// whether the CPU wrote here since the GPU last looked: a title may keep
+    /// its heap in a freed buffer, so the rows that would go out are compared.
     fn written_over<M: GpuMemory>(&self, memory: &mut M, index: usize) -> bool {
         let s = &self.surfaces[index];
         let Some((from, to)) = s.drawn().filter(|_| s.shadow.len() == s.size() as usize) else { return false };
@@ -7940,8 +7856,8 @@ impl Gles {
         bytes
     }
 
-    /// Verifies that a 6-vertex draw's clip-space triangles form an unclipped,
-    /// non-culled axis-aligned quad covering [-1, 1] x [-1, 1] matching the scissor.
+    /// whether a 6 vertex draw is a quad over all of the screen and of its
+    /// scissor box, nothing of it clipped or culled.
     fn covers_scissor_quad(draw: &Draw, [left, bottom, right, top]: [i32; 4], flip: bool) -> bool {
         let (sc_x, sc_y, sc_w, sc_h) = (left as f32, bottom as f32, (right - left) as f32, (top - bottom) as f32);
         match draw.geometry {
@@ -8176,10 +8092,8 @@ impl Gles {
                 }
             }
         }
-        // nothing older of the target is needed then, unless the draw reads
-        // it. nor of the rows of one it covers from their left past half, as
-        // a 240 wide picture in 256: what drawings of another shape left
-        // right of it was never part of this one
+        // nothing older of the target is needed then, unless the draw reads it,
+        // nor the rest of a row it covers more than half of
         let kind = Kind::Color(draw.format);
         let covered = match covers && left == 0 && right as u32 * 2 > draw.width {
             _ if whole => (0, height),
@@ -8316,12 +8230,9 @@ impl Gles {
                 true => Ok(self.programs.get(&(constants, writes_depth, lighting.clone(), vertex)).copied()),
                 false => self.program(&constants, writes_depth, &lighting, vertex, draw.small && !separable() || shadow_write, Some(&inputs)),
             };
-            // one saved before is there in a few milliseconds, with nothing
-            // building ahead of it: waited for by a draw that can't be left
-            // out, where the generic one can hold a small GPU for a second.
-            // one that takes longer is missing from the driver's own cache
-            // and built again, and so are the next ones, six seconds of them
-            // in a frame of 3D Land on the RG DS: those go as new ones do
+            // a saved one is there in a few milliseconds and worth the wait.
+            // one that takes longer is missing from the driver's cache, and so
+            // are the next, which go as new ones do
             let built = match built {
                 Ok(None) if !draw.skippable && BUILDING.load(std::sync::atomic::Ordering::Relaxed) == 0 && self.late_load.is_none_or(|at| at.elapsed() > std::time::Duration::from_secs(10)) => {
                     let key = (constants, writes_depth, lighting.clone(), vertex);
@@ -8702,10 +8613,8 @@ impl Gles {
     }
 
     /// a draw's vertex program with the on/off uniforms it reads set as the
-    /// draw has them, which leaves out what they turn off and is often far
-    /// shorter to build. one built whole already, from an earlier run or a
-    /// list that has it only whole, or built with eight sets of them, from
-    /// the lists or drawn, is used whole.
+    /// draw has them, often far shorter to build. one built whole already, or
+    /// with eight sets of them, is used whole.
     fn drawn_vertex_stage(&mut self, unit: &ShaderUnit, semantics: [u32; SEMANTICS]) -> Result<u64, String> {
         let read = unit.switches_read();
         // generic shaders: one program a vertex shader, as their list has it
@@ -8751,9 +8660,8 @@ impl Gles {
         self.vertex_stage(unit, semantics, switches)
     }
 
-    /// a vertex program whole beside those built for sets of on/off
-    /// uniforms, for draws whose own is still to build: its draws don't take
-    /// it for good, as they do one a list has only whole.
+    /// a vertex program whole beside those built for sets of on/off uniforms,
+    /// for draws whose own is still to build.
     fn whole_stage(&mut self, unit: &ShaderUnit, semantics: [u32; SEMANTICS]) -> Option<u64> {
         let program = (unit.fingerprint(), unit.entry_point, semantics);
         if let Some(&whole) = self.wholes.get(&program) {
@@ -9223,9 +9131,7 @@ mod tests {
     }
 
     /// the copy of a drawn texture as the GPU holds it, RGBA rows from the
-    /// texture's first.
-    /// a texture's copy at the console's size, each of its pixels the same
-    /// all over where it is whole times bigger.
+    /// first, at the console's size.
     fn read_copy(gles: &mut Gles, texture: &DrawnTexture) -> Vec<u8> {
         let ((copy, framebuffer, _), q) = (gles.copies[texture], gles.quarters);
         let across = texture.width * q / 4;
@@ -9517,8 +9423,8 @@ mod tests {
         }
     }
 
-    /// a drawing's tiles, from and to across and down, painted on the GPU as
-    /// a draw would leave them, and into the bytes memory should come to.
+    /// a drawing's tiles painted as a draw would leave them, and into the bytes
+    /// memory should come to.
     fn paint(gles: &mut Gles, memory: &mut Flat, model: &mut [u8], (addr, size, kind): (u32, (u32, u32), Kind), [x0, x1, y0, y1]: [u32; 4], seed: u32) {
         let Kind::Color(format) = kind else { unreachable!() };
         let (rows, bpp) = ((y0 * 8, y1 * 8), kind.bytes());
@@ -10002,9 +9908,8 @@ mod tests {
         assert_eq!(order, ["3", "5", "6", "2", "4", "1"]);
     }
 
-    /// plain vertex maths never makes an infinity or a NaN of 0 times one,
-    /// over programs of every arithmetic and flow instruction dividing by
-    /// zeros and normalising nothing, run here on the GPU both ways.
+    /// plain vertex maths never makes an infinity or a NaN of 0 times one, run
+    /// on the GPU both ways.
     #[test]
     fn plain_vertex_maths_stays_finite_and_gives_what_the_exact_gives() {
         let gles = match Gles::new() {
@@ -10235,7 +10140,7 @@ mod tests {
     }
 
     /// a program only a dispatch loop does whole is built for a draw's
-    /// switches though a list had it whole, and past eight sets of them.
+    /// switches, though a list had it whole.
     #[test]
     fn a_vertex_program_that_would_loop_is_never_built_whole() {
         let mut gles = match Gles::new() {
@@ -10498,9 +10403,8 @@ mod tests {
 
     #[test]
     fn strips_of_a_linear_picture_are_put_together_on_the_gpu() {
-        // as Luigi's Mansion 2 does, its sizes but the height: the left 112 of
-        // a strip's columns, then all 128 of it, into a screen 256 wide, 16
-        // columns packed away, and the strip moved over by 8
+        // as Luigi's Mansion 2 does: a strip's left 112 columns, then all 128,
+        // packed into a screen 256 wide
         let (source, height) = (0x1000u32, 16u32);
         for (format, copies) in [
             (ColorFormat::Rgb8, &[(0u32, 0x20010u32, 336u32, (336u32, 48u32), (336u32, 432u32)), (0, 0x20010 + 336, 384, (384, 0), (384, 384))][..]),
@@ -10570,8 +10474,8 @@ mod tests {
         gles.surfaces[index].drew((16, 416));
         assert!(gles.texture_copy(&mut memory, 0x8d00, 0x80000, 256, (256, 0), (256, 0)).unwrap());
         assert!(gles.surfaces[index].dirty.is_some());
-        // Compare with the renderer's full writeback of the same drawing.
-        // A depth upload and scale round-trip can change low depth bits.
+        // against the renderer's full write back of the same drawing, low depth
+        // bits may differ.
         memory.0[0x8d00..0x8e00].fill(0);
         gles.surfaces[index].shadow.fill(0);
         gles.write_back(&mut memory, vec![index]).unwrap();

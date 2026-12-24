@@ -167,10 +167,9 @@ fn emit(batch: &Batch, program: &Program, active: u8, emitters: &mut Emitters) {
     }
 }
 
-/// runs the program over the batch from pc on, for the lanes in active,
-/// which all go the same way. at a branch they part at, the ones going the
-/// other way carry on in a copy of the batch, whose outputs go in forks.
-/// the lanes still here at the end come back.
+/// runs the program over the batch from pc on, for the lanes in active. at a
+/// branch they part at, the ones going the other way carry on in a copy of the
+/// batch, whose outputs go in forks.
 #[allow(clippy::too_many_arguments)]
 fn execute(
     unit: &ShaderUnit,

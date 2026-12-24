@@ -72,10 +72,9 @@ pub(super) fn material(setup: &str) -> String {
     stages.iter().map(|&(_, field)| field).collect::<Vec<_>>().join(" ")
 }
 
-/// whether what a run played was among what the models give, one in twenty at
-/// least, and whether the title draws its models as their files have it, its
-/// code may have their materials with other vertex programs. a run too short
-/// to tell says yes to both.
+/// whether what a run played was among what the models give, and whether the
+/// title draws its models as their files have it. a run too short to tell says
+/// yes to both.
 pub(super) fn models_drawn<'a>(played: impl Iterator<Item = &'a str>, models: impl Iterator<Item = &'a str>) -> (bool, bool) {
     let drawn = |line: &'a str| {
         let (vertex, setup) = line.split_once(' ').filter(|&(vertex, _)| vertex != "0")?;
@@ -96,11 +95,9 @@ pub(super) fn shares_materials<'a>(ours: &HashSet<String>, theirs: impl Iterator
     ours.is_empty() || theirs.iter().filter(|material| ours.contains(*material)).count() * 4 >= theirs.len()
 }
 
-/// a list line's vertex program by the number of its file, as the vertex
-/// list has them: a binary's by its key, then its entry, one with no DVLB
-/// by where its words are, one joined from several by their keys, then its
-/// entry and output map. the on/off uniforms it was built with, last, go
-/// along.
+/// a list line's vertex program by the number of its file: by its binary's key,
+/// by where its words are, or by the keys it was joined from, then its entry
+/// and output map.
 pub(super) fn numbered(vertex: &str, own: bool, files: &HashMap<String, usize>, raw: &HashMap<String, usize>) -> Option<String> {
     match vertex.split_once(':') {
         None if vertex == "0" && own => Some("0".to_owned()),
@@ -178,12 +175,9 @@ fn joined_programs(found: &[Shbin], dir: &Path, lists: &[&Path], out: &mut HashM
     Ok(())
 }
 
-/// a run's shaders.txt, with the vertex programs it kept beside it, as a
-/// title's list: each line's vertex program found among the title's shader
-/// binaries and named by its key, or joined from some and named by theirs,
-/// else among the words of its files, named by where they are and a key of
-/// them, both with the output map the run saw. the lines and how many had a
-/// program none of these is.
+/// a run's shaders.txt as a title's list: each line's vertex program named by
+/// its key where a binary has it, else by where its words are. the lines, and
+/// how many had none of these.
 pub fn learn(files: &Files, found: &[Shbin], recorded: &Path) -> std::io::Result<(BTreeSet<String>, usize)> {
     let text = std::fs::read_to_string(recorded)?;
     let mut vertex_dir = recorded.as_os_str().to_owned();
@@ -194,9 +188,8 @@ pub fn learn(files: &Files, found: &[Shbin], recorded: &Path) -> std::io::Result
     let mut raw: Vec<(String, String, String)> = Vec::new();
     let (mut lines, mut unknown) = (BTreeSet::new(), 0);
     let uploaded: HashMap<u64, u64> = found.iter().flat_map(|shbin| [(raw_key(shbin.uploaded(), &shbin.descriptors), shbin.key()), (shbin.key(), shbin.key())]).collect();
-    // one that starts where its binary's table has no shader, as Federation
-    // Force's all do, or draws with another output map than the vertex list
-    // gives it, goes with the one the run saw
+    // one its binary's table doesn't have, as Federation Force's, goes with the
+    // output map the run saw
     let listed: HashSet<(u64, u32, [u32; 24])> = found.iter().flat_map(|shbin| shbin.entries.iter().filter(|entry| !entry.geometry).filter_map(|entry| Some((shbin.key(), entry.main, shaders::semantics(entry.outmap)?)))).collect();
     let named = |key: u64, vertex: &str| {
         let fields: Vec<&str> = vertex.split(':').skip(1).collect();

@@ -140,12 +140,9 @@ pub fn handle(system: &mut System, buffer: &CommandBuffer, header: Header) -> bo
     }
 }
 
-/// gives a module memory of its own at the address the title wants to run
-/// it from, a copy of its buffer, and returns that address. ldr:ro takes the
-/// buffer's pages away from the title while the module is loaded, what the
-/// title writes to the buffer meanwhile, like a module's data it puts back
-/// on unloading, must not reach a module running from memory the title
-/// has since given to another.
+/// gives a module memory of its own at the address the title wants to run it
+/// from, a copy of its buffer, and returns that address. ldr:ro takes the
+/// buffer away from the title while the module is loaded.
 fn copy_in(system: &mut System, address: u32, source: u32, size: u32) -> u32 {
     use crate::memory::{MemoryRegion, MemoryState, Permission};
     if address == 0 || address == source {

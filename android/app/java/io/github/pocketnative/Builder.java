@@ -36,11 +36,9 @@ import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
 
 /**
- * Builds a game on the phone from a ROM, in a process of its own kept up by
- * a notification: the C compiler downloaded once, the kit's build of the
- * game through libpocketnative.so, and the game's folder left as
- * games/.built-<title id> for the launcher to take in, its ROM in it as
- * game.3ds.
+ * Builds a game on the phone from a ROM, in a process of its own kept up by a
+ * notification. The game is left as games/.built-<title id> for the launcher to
+ * take in.
  */
 public final class Builder extends Service {
     static {

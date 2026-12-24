@@ -82,9 +82,8 @@ fn launches(text: &str, id: &str) -> bool {
     text == now || text == now.replace("\nexec bash ", "\nexec ")
 }
 
-/// takes a game off the card: its launchers, its ROM and its build, last, so
-/// that one cut short is still listed to take off again. its saves and what
-/// the player put in for it stay, the saves unless told otherwise.
+/// takes a game off the card: launchers, ROM, then its build. its saves and
+/// what the player put in stay, the saves unless told otherwise.
 pub fn remove(folders: &Folders, id: &str, saves: bool) -> std::io::Result<()> {
     if !is_id(id) {
         return Err(std::io::Error::other(format!("{id:?} is no title id")));

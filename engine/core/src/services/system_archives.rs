@@ -48,10 +48,9 @@ pub fn region_manifest() -> Vec<u8> {
     romfs_build::build(&files)
 }
 
-/// builds the profanity filter archive, a version file and one word list
-/// per language, which titles read as %d.txt. a missing list makes the
-/// filter refuse every name, so each holds a single word nobody types, an
-/// empty one could read as a pattern matching anything.
+/// builds the profanity filter archive, a version file and one word list per
+/// language. a missing list makes the filter refuse every name, so each holds a
+/// word nobody types.
 pub fn bad_word_list() -> Vec<u8> {
     let mut files = vec![BuildFile {
         path: "badwordlist_ver.txt".into(),
@@ -78,10 +77,8 @@ const MII_RESOURCE_PATHS: &[&str] = &["sysdata/CFL_Res.dat", "CFL_Res.dat"];
 /// heads with no faces.
 const MII_PLACEHOLDER_PATHS: &[&str] = &["sysdata/CFL_Res.placeholder.dat", "CFL_Res.placeholder.dat"];
 
-/// builds the Mii data archive, which holds the models and textures Miis
-/// are drawn from, the user's own when dumped. titles load it whole while
-/// starting up and give up when it is missing, an empty resource file lets
-/// them start, with nothing to draw a Mii from.
+/// builds the Mii data archive, the user's own when dumped. titles give up when
+/// it is missing, an empty resource file lets them start.
 pub fn mii_data(data_dir: Option<&std::path::Path>) -> Vec<u8> {
     let find = |paths: &[&str]| {
         paths

@@ -45,9 +45,9 @@ pub fn load(path: &Path) -> Result<Vec<File>, String> {
         .collect()
 }
 
-/// the runtime's own routines, the same in many titles, each C that
-/// overrides ADDRESS with the routine's words in a comment, a Thumb one's
-/// halves. in a module ADDRESS becomes where the routine is loaded.
+/// the runtime's own routines, the same in many titles, each C with the
+/// routine's words in a comment. in a module ADDRESS becomes where it is
+/// loaded.
 const BUILTINS: &[(&str, &str)] = &[
     ("memcpy_w", include_str!("builtins/memcpy_w.c")),
     ("memcpy", include_str!("builtins/memcpy.c")),
@@ -93,9 +93,8 @@ const BUILTINS: &[(&str, &str)] = &[
     ),
 ];
 
-/// the words a builtin's source gives, or its halves for a Thumb one, each
-/// with the bits that have to match, a ? for a digit that may be anything,
-/// and whether it is Thumb.
+/// the words a builtin's source gives, halves for Thumb, each with the bits
+/// that have to match, a ? for any digit.
 fn words(source: &str) -> (Vec<(u32, u32)>, bool) {
     let comment = source.split("*/").next().unwrap_or("");
     let (thumb, list) = match comment.split_once("halves:") {

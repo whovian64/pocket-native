@@ -32,9 +32,8 @@ const DISABLE: [u32; 6] = [20, 21, 22, 16, 17, 19];
 /// the scene's fog, which the titles set from their own code.
 const FOG_MODES: [u32; 2] = [0, 5];
 const ETC1A4: u32 = 13;
-/// at most this many shaders, the lists' first, then those the most materials
-/// share: hardly one further down is ever drawn, and a Mali-G31 takes about a
-/// third of a second a program the first time.
+/// at most this many shaders, hardly one further down is ever drawn and a
+/// Mali-G31 takes a third of a second for each.
 const MOST: usize = 1000;
 
 /// a line's rank counts the materials that give it, one likely drawn that way
@@ -50,12 +49,10 @@ struct Found {
     bch: bch::Models,
 }
 
-/// writes precache.txt into dir, each line a vertex shader of the list
-/// write_vertex_list made from found, file:entry, and a setup as the
-/// engine's own list keeps them: the title's own list first, then the lines
-/// of the other titles' lists whose shaders this one has too, then what its
-/// models need, the most shared first. how many lines, none for a title with
-/// none of them, which writes nothing.
+/// writes precache.txt into dir, each line a vertex shader, file:entry, and a
+/// setup as the engine's own list keeps them: the title's own list first, then
+/// other titles' lines for shaders this one has too, then what its models need.
+/// how many lines.
 pub fn write(title: &Title, found: &[Shbin], dir: &Path, lists: &[&Path]) -> std::io::Result<usize> {
     let mut seen = Found::default();
     shaders::files(title, &mut |data, source| {
@@ -106,10 +103,8 @@ fn once(lines: HashMap<String, usize>) -> Vec<(String, usize)> {
     sorted(kept)
 }
 
-/// gives the whole lines of a program the lists have with its on/off
-/// uniforms those too, which the engine would leave out otherwise: the set
-/// drawn with the same material, as it all but always goes by that, else
-/// the one most lines have.
+/// gives the whole lines of a program the on/off uniforms the lists have for
+/// it: those drawn with the same material, else the commonest.
 fn fold(lines: &mut HashMap<String, usize>) {
     let mut sets: HashMap<(String, Option<String>), BTreeMap<String, usize>> = HashMap::new();
     for line in lines.keys() {

@@ -1,6 +1,5 @@
-//! the shader programs a title carries, DVLB binaries or the GPU commands
-//! that upload one, in its code and its RomFS: loose, compressed, or inside
-//! archives.
+//! the shader programs a title carries in its code and its RomFS: loose,
+//! compressed, or inside archives.
 
 use std::collections::{HashMap, HashSet};
 
@@ -39,10 +38,9 @@ impl Shbin {
     }
 }
 
-/// a program and its descriptors as the 3DS's graphics library makes them of
-/// several binaries loaded together: one after the other, their jumps moved
-/// along, each descriptor numbered when first used, from 16 on but for a
-/// multiply-add's, which has the 16 before.
+/// a program and its descriptors as the 3DS's graphics library joins several
+/// binaries: one after the other, descriptors numbered when first used, from 16
+/// on but for a multiply-add's.
 pub fn join(parts: &[&Shbin]) -> Option<(Vec<u32>, Vec<u32>)> {
     let (mut code, mut low, mut high) = (Vec::new(), Vec::new(), Vec::new());
     for part in parts {
@@ -87,9 +85,8 @@ pub fn joined<'a>(program: &[u32], descriptors: &[u32], found: &'a [Shbin]) -> O
     (parts.len() > 1 && descriptors.starts_with(&join(&parts)?.1)).then_some(parts)
 }
 
-/// the output map a game sets for an entry, worked out from its table of
-/// outputs, kind, register and component mask, as libctru's shader programs
-/// do.
+/// the output map a game sets for an entry, from its table of outputs, as
+/// libctru does.
 fn outmap(outputs: &[(u16, u16, u32)]) -> (u32, u32, [u32; 7]) {
     let mut map = [0x1F1F_1F1Fu32; 7];
     let mut mask = 0u32;
@@ -121,10 +118,9 @@ fn outmap(outputs: &[(u16, u16, u32)]) -> (u32, u32, [u32; 7]) {
     (mask, mask.count_ones(), map)
 }
 
-/// an output map as a run's lines have it: where the shader leaves each part
-/// of position, color, texture coordinates 0, 1 and 2, quaternion, view and
-/// texture coordinate 0's w, register times four plus component. none for a
-/// map with no position, which the engine makes up one for.
+/// an output map as a run's lines have it: where the shader leaves each part of
+/// position, color, texture coordinates, quaternion and view, register times
+/// four plus component. none without a position.
 pub fn semantics((mask, total, map): (u32, u32, [u32; 7])) -> Option<[u32; 24]> {
     const ORDER: [u32; 22] = [0, 1, 2, 3, 8, 9, 10, 11, 12, 13, 14, 15, 22, 23, 4, 5, 6, 7, 18, 19, 20, 16];
     let registers: Vec<u32> = (0..16).filter(|register| mask == 0 || mask >> register & 1 != 0).collect();
@@ -203,8 +199,8 @@ pub fn find(title: &Title) -> Vec<Shbin> {
     found
 }
 
-/// where a word is next, at a multiple of step bytes from at: a block at a
-/// time, which the compiler does many bytes at once.
+/// where a word is next, at a multiple of step bytes from at, a block at a
+/// time.
 fn word_at(data: &[u8], mut at: usize, word: [u8; 4], step: usize) -> Option<usize> {
     const BLOCK: usize = 4096;
     while let Some(block) = data.get(at..at + BLOCK + 3) {

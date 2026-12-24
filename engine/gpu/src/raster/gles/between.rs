@@ -170,10 +170,8 @@ impl Between {
         }
     }
 
-    /// how far from the earlier picture to the newer a present that long
-    /// after the newer came shows, none once it is the newer: a present
-    /// ahead when the presents fall evenly between the two, else the time
-    /// between them behind, where both are there for every present.
+    /// how far from the earlier picture to the newer a present that long after
+    /// the newer came shows, none once it is the newer.
     fn along(since: f64, step: f64, span: f64) -> Option<f32> {
         let presents = span / step;
         let ahead = if (presents - presents.round()).abs() < 0.01 { step } else { 0.0 };
@@ -237,9 +235,8 @@ impl Between {
     }
 
     /// draws the picture that far between the two kept into an area of the
-    /// panel's framebuffer, from its bottom left as GL counts, only the part
-    /// of it in clip when given, filtered when linear is given, the motion
-    /// found once for the two. the caller binds the panel's program again.
+    /// panel's framebuffer, from its bottom left, only the part of it in clip
+    /// when given. the caller binds the panel's program again.
     #[allow(clippy::too_many_arguments)]
     pub(super) unsafe fn draw(&mut self, gl: &glow::Context, panel: Option<glow::Framebuffer>, area: [i32; 4], clip: Option<[i32; 4]>, linear: Option<glow::Sampler>, at: f32) -> Result<(), String> {
         let ([luma_program, search, blend], Some(luma), Some(motion), [Some(earlier), Some(newer)]) = (self.programs.ok_or("no programs")?, self.luma, self.motion, self.pictures) else {

@@ -363,11 +363,9 @@ impl CodeMods {
         CodeMods { modules, ..self }
     }
 
-    /// those of a game a build can put in, its mods and
-    /// cheats/<title id>.txt, the found ones where the code has them, and the
-    /// tested ones, on where the file has no word of them yet. a mod
-    /// with an exheader.bin has its code beside the game's, which the host
-    /// lays out and runs as the game starts.
+    /// the mods and cheats a build can put in, the found patches too, the
+    /// tested ones on. a mod with an exheader.bin has its own code, which the
+    /// host runs.
     pub fn find(folders: &Folders, program_id: u64, text: &Range<u32>, code: &[u8], tested: &[(String, String)]) -> Result<CodeMods, String> {
         let file = folders.cheats(&folders::id(program_id));
         let mut cheats = match std::fs::read(&file) {

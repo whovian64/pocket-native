@@ -25,10 +25,9 @@ import org.json.JSONException;
 import org.json.JSONObject;
 
 /**
- * The Vulkan drivers a game may draw with: the device's own, the Turnip the
- * app carries, and those the player added, a folder each in drivers/ as
- * adrenotools packs them, meta.json naming the library beside it. The game
- * unpacks the Turnip it carries the first time a game starts with it.
+ * The Vulkan drivers a game may draw with: the device's own, the Turnip the app
+ * carries, and those the player added, a folder each in drivers/ as adrenotools
+ * packs them.
  */
 final class Drivers {
     /** the Turnip in the app, its folder in drivers/ */
@@ -164,10 +163,9 @@ final class Drivers {
     }
 
     /**
-     * a driver from a zip as adrenotools packs them, meta.json and the
-     * library at its root or in one folder, or from a bare libvulkan_*.so,
-     * into drivers/; its folder's name. A zip with a path out of its folder,
-     * or a library that isn't 64-bit ARM, is turned down.
+     * a driver from a zip as adrenotools packs them, or from a bare
+     * libvulkan_*.so, into drivers/; its folder's name. A zip with a path out
+     * of its folder, or a library that isn't 64-bit ARM, is turned down.
      */
     static String install(Context context, Uri uri) throws IOException {
         InputStream in = context.getContentResolver().openInputStream(uri);

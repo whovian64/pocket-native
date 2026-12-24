@@ -406,10 +406,8 @@ fn assemble(topology: u32, count: usize) -> Vec<(usize, usize, usize)> {
     }
 }
 
-/// the vertices up to which a draw waits for its own program, as Azahar's
-/// Vulkan renderer has draws of six or fewer wait while larger ones go
-/// without: two triangles, a quad, are the screens' panels, fades and HUD
-/// pieces, missed at once when left out, and their programs build quickly.
+/// the vertices up to which a draw waits for its own program, as in Azahar: two
+/// triangles are the panels, fades and HUD, missed at once when left out.
 #[cfg(feature = "gles")]
 const SMALL_DRAW: usize = 6;
 
@@ -1140,9 +1138,8 @@ mod tests {
         }
     }
 
-    /// window y counts up from the bottom of the buffer, whose rows are
-    /// both of its corners are drawn, its rows counted from the bottom as the
-    /// viewport's are.
+    /// window y counts up from the bottom of the buffer, as the viewport's
+    /// does.
     #[test]
     fn a_scissor_box_keeps_the_drawing_inside_it() {
         let mut registers = target_registers();

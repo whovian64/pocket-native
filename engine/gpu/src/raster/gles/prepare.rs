@@ -34,9 +34,8 @@ impl Precache {
             })
             .collect();
         let mut lines: std::collections::VecDeque<String> = text.lines().skip(1).map(str::to_owned).collect();
-        // with split shaders the vertex stages first, those of the vertex
-        // list no line has last, for a draw of the game to wait for no more
-        // than its own fragment stage, if that
+        // with split shaders the vertex stages first, so that a draw waits for
+        // no more than its own fragment stage
         if separable() {
             let mut seen = std::collections::HashSet::new();
             let mut stages: Vec<&str> = text.lines().skip(1).filter_map(|line| line.split_whitespace().next()).filter(|&at| at != "0" && seen.insert(at)).collect();
@@ -251,10 +250,9 @@ impl Gles {
         log::info!("{count} generic programs for {shaders} vertex shaders from {} to prepare, handed out in {:.1} s", list.display(), started.elapsed().as_secs_f64());
     }
 
-    /// the shaders the kit worked out from the game's files, the list beside
-    /// the vertex list (3dsrecomp shaders with precache writes it): each line
-    /// one of the vertex list's shaders, file:entry, and a setup as the
-    /// manifest keeps them. what it missed is built as the game needs it.
+    /// the shaders the kit worked out from the game's files: each line one of
+    /// the vertex list's shaders, file:entry, and a setup as the manifest keeps
+    /// them.
     pub(super) fn preload_precache(&mut self) {
         let prewarm = std::env::var_os("ZAKURO_SHADER_MANIFEST").is_some();
         let Some(list) = std::env::var_os("ZAKURO_VERTEX_LIST").map(std::path::PathBuf::from).filter(|_| prewarm && !self.generic) else { return };
@@ -268,11 +266,8 @@ impl Gles {
         if text.lines().next() != Some("pocket-native precache 1") || vertices.lines().next() != Some("pocket-native vertex 1") {
             return;
         }
-        // built at an earlier start, its programs still saved: the manifest
-        // has those the game used, the rest load as it needs them. only by
-        // this version, with the settings that change the shaders' text or
-        // how they're built and, through Vulkan, its driver, as what OpenGL
-        // built is no use there
+        // built at an earlier start and still saved. only by this version, with
+        // these settings and, through Vulkan, this driver
         #[cfg(feature = "vulkan")]
         let driver = if vulkan() { self.worker.run_keeping(|| vk(|vk| vk.shaders_for())) } else { String::new() };
         #[cfg(not(feature = "vulkan"))]
@@ -479,8 +474,8 @@ impl Gles {
     }
 
     /// with split shaders, a listed vertex program's stage with the generic
-    /// fragment stage, and the program whole, which any on/off uniforms go
-    /// with: kept, for a draw to show whatever is new about it.
+    /// fragment stage, and the program whole, for a draw to show whatever is
+    /// new about it.
     fn prepare_vertex(&mut self, precache: &mut Precache, at: &str, queue: bool) {
         let own = switched(at).is_some_and(|(_, switches)| switches.is_some()).then(|| self.precache_stage(precache, at, false)).flatten();
         let whole = switched(at).and_then(|(at, _)| self.precache_stage(precache, at, true));

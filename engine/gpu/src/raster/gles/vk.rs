@@ -142,8 +142,7 @@ impl Doomed {
     }
 }
 
-/// how long the GPU was at work, from when each submission reached it and
-/// when its sync file says it was done, the one before done by then.
+/// how long the GPU was at work, by the submissions' sync files.
 struct Clock {
     semaphore: vk::Semaphore,
     free: u64,
@@ -221,8 +220,8 @@ struct VkResidentSlab {
     filled: usize,
 }
 
-/// Resident slab cache for static vertex and index arrays in Vulkan,
-/// avoiding per-draw ring copies just as GLES's Resident does.
+/// vertex and index arrays that don't change, kept in slabs rather than copied
+/// for each draw.
 struct VkResident {
     buffers: rustc_hash::FxHashMap<(usize, usize), (vk::Buffer, usize, Arc<[u8]>, u64)>,
     slabs: Vec<VkResidentSlab>,
@@ -468,9 +467,8 @@ struct VkRing {
 
 impl VkRing {
     /// whether what went in at `at` on lap `laps` can be used again: only in
-    /// the quarter being filled, whose serial is set as it is left. one used
-    /// again further back held its quarter to the open commands, and the ring
-    /// doubled each time it came round to it, 8 MiB to 512 in a minute
+    /// the quarter being filled. further back it held its quarter, and the ring
+    /// grew without end
     fn holds(&self, laps: u64, at: usize) -> bool {
         let quarter = self.buffer.size as usize / 4;
         laps == self.laps && at / quarter == self.offset.saturating_sub(1) / quarter
@@ -533,8 +531,8 @@ pub(super) struct VkExec {
     passes: HashMap<(Option<vk::Format>, Option<vk::Format>), vk::RenderPass>,
     /// the same passes starting with the colour or depth cleared
     resident: VkResident,
-    /// Render pass variants keyed by `(base_pass, [color_load, depth_load], depth_ro)` where
-    /// load op is `0 = LOAD`, `1 = CLEAR`, `2 = DONT_CARE`, and `depth_ro = true` uses `STORE_OP_NONE`.
+    /// render passes by their base, the load op of color and depth (0 load, 1
+    /// clear, 2 don't care) and whether depth is only read.
     clearing: HashMap<(vk::RenderPass, [u8; 2], bool), vk::RenderPass>,
     /// Most recent depth texture paired with a given color texture.
     partner_depth: HashMap<NonZeroU32, NonZeroU32>,
@@ -1295,8 +1293,8 @@ impl VkExec {
             | match (attachment, depth) {
                 (false, _) => vk::ImageUsageFlags::empty(),
                 (true, true) => vk::ImageUsageFlags::DEPTH_STENCIL_ATTACHMENT,
-                // Drivers that paint copies with fragment shaders (e.g. PanVK) do not need
-                // STORAGE on colour attachments; omitting it lets the driver enable AFBC/UBWC.
+                // without STORAGE the driver may compress it (AFBC, UBWC), for
+                // those that paint copies with fragment shaders, as PanVK.
                 (true, false) if format == vk::Format::R8G8B8A8_UNORM && !self.device.paints => vk::ImageUsageFlags::COLOR_ATTACHMENT | vk::ImageUsageFlags::STORAGE,
                 (true, false) => vk::ImageUsageFlags::COLOR_ATTACHMENT,
             };
@@ -1318,8 +1316,8 @@ impl VkExec {
         Ok(())
     }
 
-    /// upgrades a colour image created without STORAGE (for AFBC/UBWC) if a compute
-    /// fallback ever needs to bind it as a STORAGE_IMAGE.
+    /// gives a colour image made without STORAGE the use, once a compute copy
+    /// needs it.
     fn ensure_storage(&mut self, texture: NonZeroU32) -> Result<(), String> {
         self.flush_clears(|pending| pending == texture);
         let old = self.images.get(texture).ok_or("no such image for storage")?;
@@ -1716,8 +1714,8 @@ void main() {{
         let value = |name: &str| values.iter().find(|(known, _)| *known == name).map_or(&[0, 0][..], |(_, value)| value);
         let (scale, [flip, input, output]) = (value("scale"), ["flip", "input_format", "output_format"].map(|name| value(name)[0]));
         let [x, y, w, h] = area;
-        // Origin-aligned 1:1 transfer where the two row inversions cancel.
-        // Covers RGBA8/RGB8 inputs into RGBA8 (0), RGB8 (1), RGB565 (2), RGB5A1 (3), RGBA4 (4).
+        // a whole transfer at one to one whose two flips cancel, from RGBA8 or
+        // RGB8 into any of the five formats.
         let src_row = value("source_row")[0];
         let src_col = value("source_column")[0];
         let tgt_row = value("target_row")[0];
@@ -1885,10 +1883,8 @@ void main() {
 
     /// rectangles of an image scaled into another of its format, the nearest
     /// texel, each from x0, y0, x1, y1 into x0, y0, x1, y1 as GL's blits:
-    /// blitted when scaled up a whole number of times, or through a compute
-    /// shader and a copy, as when down a blit's texel centres land on texel
-    /// edges and drivers round them either way, or the format can't be
-    /// blitted, as depth can't on RADV.
+    /// blitted when scaled up a whole number of times, else through a compute
+    /// shader, as drivers round differently.
     pub(super) fn blit(&mut self, source: glow::Texture, target: glow::Texture, rects: &[[i32; 8]]) -> Result<(), String> {
         self.flush_clears(|pending| pending == source.0 || pending == target.0);
         self.recorder.end_pass(&self.device);
@@ -2478,9 +2474,8 @@ void main() {
     }
 
     /// a draw, held back while a pass into another target is open that it has
-    /// nothing to do with: games draw into one eye's picture and the other's
-    /// in turns, and each pass is loaded and stored whole by GPUs that draw
-    /// in tiles. anything that depends on the order has those held drawn first.
+    /// nothing to do with, as games draw both eyes in turns. anything that
+    /// depends on the order has those held drawn first.
     fn draw(&mut self, job: DrawJob) -> Result<(), String> {
         let target = job.framebuffer.0;
         let attachments = |exec: &VkExec, target| exec.targets.get(target).map_or([None; 2], |target| [target.color, target.depth]);
@@ -2817,8 +2812,8 @@ void main() {
             },
         };
 
-        // Keep an open (color, depth) pass alive when a color-only draw arrives
-        // on the same color buffer without touching or sampling depth.
+        // a pass with depth stays open for a draw into the same colors that
+        // leaves depth alone.
         let mut merged_into_open = false;
         if let Some(open_id) = self.recorder.pass {
             if open_id != target_id && orig_color.is_some() && job.shadow.is_none() && orig_depth.is_none() && job.depth.is_none() && !writes_ds && job.stencil.is_none() {
@@ -2836,9 +2831,8 @@ void main() {
             }
         }
 
-        // Adaptive partner-depth promotion: if (color, None) is repeatedly followed
-        // by (color, depth) on the same color buffer, open (color, depth) directly
-        // so consecutive post-processing / particle / HUD draws stay in one pass.
+        // colors drawn without depth and then with it, again and again: opened
+        // with it from the start, to stay in one pass.
         let mut promoted_pair: Option<(NonZeroU32, NonZeroU32)> = None;
         if !merged_into_open && self.recorder.pass.is_none_or(|open| open != target_id)
             && !job.overwrite_scissor && job.shadow.is_none()
@@ -2936,8 +2930,8 @@ void main() {
                     }
                 }
             }
-            // Tile-aligned (16x16) render_area on non-clearing passes for full-width sub-screens
-            // (e.g. 480x640 bottom screen inside 480x800) or overwrite_scissor passes; adaptive ban on area_miss.
+            // only the tiles drawn to are loaded, for a screen inside a bigger
+            // picture. not again where a draw went past them.
             let render_area = if cleared == [false, false] && !area_miss && job_sc.extent.width > 0 && job_sc.extent.height > 0 {
                 let ax0 = (job_sc.offset.x as u32) & !15;
                 let ay0 = (job_sc.offset.y as u32) & !15;
@@ -3284,8 +3278,7 @@ impl Drop for VkExec {
     }
 }
 
-/// ADD with ONE and ZERO copies the source for both RGB and alpha.
-/// Fold it into None so opaque passes reuse the unblended pipeline.
+/// ADD with ONE and ZERO is a plain copy, drawn with the unblended pipeline.
 fn pipeline_blend(blend: Option<u32>) -> Option<u32> {
     blend.filter(|&config| (config & 0xFFFF_0707) != 0x0101_0000)
 }

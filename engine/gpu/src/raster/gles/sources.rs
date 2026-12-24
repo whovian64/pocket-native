@@ -7,9 +7,7 @@ use super::*;
 pub(super) const FRAGMENT_SOURCE: &str = include_str!("../../../shaders/raster.frag");
 
 /// the alpha test's compare as raster.frag has it, and as Adreno's compiler
-/// takes it: it fails to link the switch where it folds to a constant
-/// function with a discard after it. Only Adreno gets the second, so other
-/// GPUs keep the programs they have cached.
+/// takes it, which fails to link the switch where it folds to a constant.
 pub(super) const SWITCH_COMPARE: &str = "    switch (function) {
         case 0u: return false;
         case 1u: return true;
@@ -628,12 +626,9 @@ pub(super) fn lighting_source(shape: &[u32]) -> String {
     out
 }
 
-/// a vertex program multiplying as the host does rather than working out the
-/// PICA's 0 times infinity = 0 for every product, a third of what the Mali
-/// spent on a battle. the translation knows where infinities could come
-/// from, and capped holds what is worked out there far short of them, so
-/// that a sum of four stays finite too and 0 times it still comes to 0.
-/// past the PICA's largest float it is an infinity still to divide by.
+/// a vertex program multiplying as the host does, not working out the PICA's 0
+/// times infinity = 0 each time, a third of the Mali's work in a battle. capped
+/// holds what could be infinite short of it.
 pub(super) fn plain_multiplies(source: &str) -> String {
     source
         .replace("    return mix(product, mix(mix(0.0, product, isnan(b)), product, isnan(a)), isnan(product));", "    return product;")
@@ -780,8 +775,8 @@ pub(super) fn fragment_source(constants: &[u32; FRAGMENT_CONSTANTS], writes_dept
     out
 }
 
-/// raster.frag cut where the fragment stages differ: gone over line by line
-/// for each, it held up a scene's first frame longer than its draws did
+/// raster.frag cut where the fragment stages differ, going over it line by line
+/// held up new scenes
 enum Piece {
     Text(String),
     Constant(usize, &'static str),

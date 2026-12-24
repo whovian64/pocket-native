@@ -21,9 +21,8 @@ use super::{Op, Operand, Ops, Program, ShaderUnit, PROGRAM_SIZE};
 pub(crate) const SEMANTICS: usize = 24;
 
 /// executed instructions after which shade.vert gives up on a program. the
-/// translation counts a run's at its start, and stops a run that crosses
-/// the limit before it writes an output shade.vert would not have, what it
-/// ran past the limit until then only touching what no one reads after.
+/// translation stops a run that crosses it before it writes an output
+/// shade.vert would not have.
 const BUDGET: u32 = 0x10000;
 
 /// the address an end sends execution to, past any block's end.
@@ -57,10 +56,8 @@ impl ShaderUnit {
 }
 
 /// a program from an entry point as a GLSL vertex shader with shade.vert's
-/// interface, its outputs going where semantics says, the output register
-/// times four plus the component for each, or MISSING or ZERO as
-/// hardware.rs has them. with switches, the on/off uniforms are those
-/// values, and what they turn off is left out.
+/// interface, its outputs going where semantics says, as hardware.rs has them.
+/// with switches, what those on/off uniforms turn off is left out.
 pub(crate) fn translate(program: &Program, entry_point: u32, semantics: &[u32; SEMANTICS], switches: Option<u16>) -> Result<String, String> {
     let translator = Translator::new(program, entry_point, switches)?;
     let length: usize = translator.runs.values().map(|run| run.length() as usize).sum();
@@ -137,9 +134,8 @@ impl Run {
     }
 }
 
-/// what is known of a number a program works out: which one it is, 0 for
-/// any, and whether it can be as far above or below zero as what divides by
-/// zero, takes a logarithm of it or raises to a power gives.
+/// what is known of a number a program works out: which one it is, 0 for any,
+/// and whether it can be as large as what dividing by zero gives.
 #[derive(Clone, Copy, PartialEq, Default)]
 struct Known {
     id: u32,
@@ -752,13 +748,10 @@ impl<'a> Translator<'a> {
         })
     }
 
-    /// notes what an instruction leaves in its temporary, and tells whether
-    /// its products, and then its result, could go past the largest float
-    /// and have to be held short of it: with nothing infinite, a plain
-    /// multiply never makes the NaN of 0 times infinity, which the PICA
-    /// takes as 0. only what comes of one over something, a logarithm or a
-    /// power is that large, and not a vector by one over its own length. an
-    /// output register's are left, nothing reads them again.
+    /// notes what an instruction leaves in its temporary, and whether its
+    /// products or its result could go past the largest float and have to be
+    /// held short of it. only one over something, a logarithm or a power is
+    /// that large.
     fn hold(&mut self, op: &Op, sources: usize) -> (bool, bool) {
         use OpCode::*;
         let none = [Known::default(); 4];
@@ -923,9 +916,8 @@ fn starts(ops: &Ops, entry: u32, flows: impl IntoIterator<Item = u32>) -> BTreeS
 
 /// the runs execution can reach from an entry point.
 fn runs(ops: &Ops, entry: u32, switches: Option<u16>) -> Result<BTreeMap<u32, Run>, String> {
-    // split where any word could send execution, find what is reachable,
-    // then split again only where the reachable flow sends it, which
-    // words of earlier programs left in memory no longer cut up
+    // split where any word could send execution, then again only where the
+    // reachable flow does, without earlier programs' leftovers
     let everywhere = starts(ops, entry, 0..ops.len() as u32);
     let first = reachable(ops, &everywhere, entry, switches)?;
     let flows: Vec<u32> = first
@@ -994,10 +986,9 @@ struct Open {
     is_loop: bool,
 }
 
-/// the runs execution can reach from the entry, following it with the
-/// blocks it has open, the way shade.vert does, every way a condition or
-/// a loop's count could send it. a block's end is only an end with the
-/// block open, so the code a subroutine runs into at its end is not run.
+/// the runs execution can reach from the entry, following it with the blocks it
+/// has open, every way a condition or a loop's count could send it. a block's
+/// end is only an end with the block open.
 fn reachable(ops: &Ops, starts: &BTreeSet<u32>, entry: u32, switches: Option<u16>) -> Result<BTreeMap<u32, Run>, String> {
     let mut runs = BTreeMap::new();
     let mut seen = HashSet::new();
@@ -1404,9 +1395,8 @@ mod tests {
         unit
     }
 
-    /// the words an earlier program left past a program's end, with inputs
-    /// and on/off uniforms of their own, leave its text and what it is drawn
-    /// with as they are.
+    /// words an earlier program left past a program's end change nothing about
+    /// it.
     #[test]
     fn leftover_words_change_nothing() {
         let mut clean = ShaderUnit::new();

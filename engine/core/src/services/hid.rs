@@ -240,10 +240,9 @@ const TOUCH: usize = 1;
 const ACCELEROMETER: usize = 2;
 const GYROSCOPE: usize = 3;
 
-/// writes the header every HID section starts with, the ticks its ring last
-/// started over at, the latest then the one before, and the index of the
-/// sample just written. readers count new samples by the index and take a
-/// changed tick as the ring having come round, so it moves only then.
+/// writes the header every HID section starts with: the ticks its ring last
+/// started over at, latest first, and the index of the sample just written.
+/// readers count by the index, the tick moves only when the ring comes round.
 fn write_section_header(system: &mut System, section: u32, which: usize, index: u32, tick: u64) {
     let ticks = &mut system.services.hid.reset_ticks[which];
     if index == 0 {

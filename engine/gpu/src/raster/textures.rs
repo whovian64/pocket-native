@@ -40,10 +40,8 @@ pub(super) struct BoundTexture {
 }
 
 /// how a unit goes between a texture's sizes, from GPUREG_TEXUNITi_LOD and
-/// the filters in GPUREG_TEXUNITi_PARAM: the bias in 256ths, the smallest
-/// and largest level the unit allows, 0 being the largest size, bilinear
-/// sampling when minifying, and blending the two sizes about the level
-/// rather than taking the nearer.
+/// GPUREG_TEXUNITi_PARAM: the bias in 256ths, the smallest and largest level, 0
+/// the largest size, bilinear when minifying, and blending two sizes.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub(crate) struct Lod {
     pub(crate) bias: i16,
@@ -92,10 +90,9 @@ pub struct TextureCache {
     pack: Option<Arc<crate::pack::Pack>>,
     rows: Vec<u8>,
     /// textures found changed though the journal had no write over them,
-    /// checked every list from then on; those still unwritten a while later,
-    /// the list, stamp, address and length, as a title flushing everything
-    /// may flush just after, and the 64 KiB blocks they were in, the title
-    /// writing them without a flush, all checked every list past the third.
+    /// checked every list from then on; those still unwritten a while later;
+    /// and the 64 KiB blocks they were in, all checked every list past the
+    /// third.
     unflushed: rustc_hash::FxHashSet<u32>,
     suspects: Vec<(u64, u64, u32, u32)>,
     regions: Vec<u32>,
@@ -195,10 +192,8 @@ impl TextureCache {
     }
 
     /// the texture, when nothing wrote over it since it was checked, in this
-    /// list, or in fast mode in one of the last few hundred: the journal has
-    /// the memory a title's CPU, its services and the GPU write, and the
-    /// texture is read again now and then all the same in case a write went
-    /// past it.
+    /// list, or in fast mode in one of the last few hundred. it is read again
+    /// now and then in case a write went past the journal.
     pub(super) fn checked(&mut self, key: TextureKey, size: u32) -> Option<Found> {
         let (list, written) = (self.list, &self.written);
         let decoded = self.entries.get_mut(&key)?;
@@ -284,11 +279,9 @@ impl TextureCache {
             self.entries.clear();
             self.texels = 0;
         }
-        // a GPU that samples the PICA's smaller formats gets them as they
-        // are, ETC1 compressed, ETC1A4 so with its alpha a byte a texel
-        // apart, and the rest at 1 or 2 bytes a texel, where RGBA8 is 2 to 8
-        // times the memory, here and on the GPU
-        // each size packed or decoded, one after the other
+        // a GPU that samples the PICA's smaller formats gets them as they are,
+        // as RGBA8 is 2 to 8 times the memory. each size packed or decoded, one
+        // after the other
         let packed = packs
             .then(|| {
                 let mut sizes = texture_levels(format, width, height, levels).map(|(w, h, offset)| crate::texture::pack_texels(&data[offset..], format, w, h));
@@ -487,12 +480,9 @@ pub(super) fn color_words(r: &[u32]) -> impl Iterator<Item = u32> + '_ {
 }
 
 /// reads the configuration of one texture unit and copies its image out of
-/// guest memory, or None when the unit is disabled or unusable.
-/// what a unit that is on but points at no texture samples: transparent
-/// black. the PICA gives the last color it fetched there, which drawing
-/// can't follow, and transparent comes closest. Pokémon X and Y draw the
-/// male player's cheeks with no texture, squares that an alpha test drops
-/// instead of showing them black.
+/// guest memory, or None when the unit is disabled or unusable. a unit that
+/// points at no texture samples transparent black, as Pokémon X and Y draw the
+/// male player's cheeks.
 fn empty_texture() -> BoundTexture {
     static EMPTY: std::sync::OnceLock<(Arc<[[u8; 4]]>, Arc<()>)> = std::sync::OnceLock::new();
     let (texels, token) = EMPTY.get_or_init(|| (Arc::from([[0u8; 4]].as_slice()), Arc::new(()))).clone();

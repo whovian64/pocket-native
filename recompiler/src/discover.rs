@@ -192,11 +192,9 @@ pub fn analyze(program: &Program) -> Analysis {
         (analysis.indirect_sites, analysis.jump_tables, analysis.svc_sites, analysis.dead_ends) = counts;
         discovery.run();
     }
-    // Thumb read as ARM, from a pointer into it and the calls out of that,
-    // is conditional instructions of every kind where an ARM function's
-    // nearly all run always: a big one like that is left to the
-    // interpreter, should it ever run. Star Fox 64 3D had a hundred,
-    // each a whole program's worth of branches
+    // Thumb read as ARM is conditional instructions of every kind, where an ARM
+    // function's nearly all run always: a big one like that is left to the
+    // interpreter.
     let text = discovery.text;
     discovery.analysis.functions.retain(|_, function| {
         let guessed = matches!(function.source, Source::Call | Source::Pointer | Source::Scan);
@@ -216,12 +214,9 @@ impl Discovery<'_> {
         }
     }
 
-    /// a word only Thumb loads that reads as an ARM instruction run always,
-    /// as nearly all of an ARM function's are: Thumb read out of ARM code
-    /// by mistake loads those. what real Thumb code loads, addresses and
-    /// numbers, hardly ever does, and ARM going on through those ran into
-    /// the Thumb after them, Star Fox 64 3D's functions ten times their
-    /// size
+    /// a word only Thumb loads that reads as an ARM instruction run always:
+    /// Thumb read out of ARM code by mistake loads those, real Thumb hardly
+    /// ever does.
     fn thumb_literal_instruction(&self, address: u32) -> bool {
         self.thumb_literals.contains(&(address & !3)) && self.text.read32(address & !3).is_some_and(|word| word >> 28 == 0xE)
     }
@@ -253,13 +248,11 @@ impl Discovery<'_> {
         self.analysis.map[(address - self.text.base) as usize]
     }
 
-    /// likely ARM functions in the text nothing reached, the first word of
-    /// each gap when it is an unconditional instruction, and every push of
-    /// registers onto the stack, one register pushed alone with str too, or
-    /// the few ordinary instructions before one when data comes before them.
-    /// Thumb only where a gap right after Thumb code pushes lr, or follows a
-    /// return and is not padding, too much data looks like Thumb otherwise.
-    /// an ARM push wins over Thumb, Thumb over the first word of a gap.
+    /// likely ARM functions in the text nothing reached: the first word of each
+    /// gap when it is an unconditional instruction, and every push of
+    /// registers. Thumb only where a gap right after Thumb code pushes lr, or
+    /// follows a return. an ARM push wins over Thumb, Thumb over the first word
+    /// of a gap.
     fn gap_starts(&mut self) -> Vec<(u32, Mode)> {
         let mut starts = Vec::new();
         let mut thumb_starts = BTreeSet::new();
@@ -352,10 +345,8 @@ impl Discovery<'_> {
         }
     }
 
-    /// whether the word at address and six of the eight from it read as ARM
-    /// run always: Thumb-1, all the 3DS runs, has only branches and the
-    /// second half of blx up there, a pointer to Thumb in ARM code is a
-    /// number. a bx pc veneer's own word is not
+    /// whether the word at address and six of the eight from it read as ARM run
+    /// always. a bx pc veneer's own word is not
     fn arm_around(&self, address: u32) -> bool {
         let always = |at: u32| self.text.read32(at).is_some_and(|word| word >> 28 == 0xE);
         always(address & !3) && (0..8).filter(|i| always((address & !3) + i * 4)).count() >= 6
@@ -529,10 +520,9 @@ impl Discovery<'_> {
         }
     }
 
-    /// add pc, rt, rb with rt loaded from [rb, ri lsl 2] and rb set pc
-    /// relative jumps through a table of offsets from rb, as the MobiClip
-    /// video decoder most titles carry does. the entries go on while they
-    /// land a little way ahead in the code.
+    /// add pc, rt, rb with rt loaded from [rb, ri lsl 2] and rb set pc relative
+    /// jumps through a table of offsets from rb, as the MobiClip decoder does.
+    /// the entries go on while they land a little way ahead.
     fn offset_table(&mut self, address: u32, mode: Mode, blocks: &mut Vec<u32>) {
         let Some(word) = self.text.read32(address).filter(|word| mode == Mode::Arm && word & 0xFFF0_FFF0 == 0xE080_F000) else { return };
         let operands = [(word >> 16) & 0xF, word & 0xF];

@@ -605,9 +605,8 @@ impl Device {
     }
 
     /// a colour image in a new hardware buffer, which GL takes in through an
-    /// EGL image. Turnip reads the layout from the buffer's handle, and takes
-    /// one it doesn't know, as Samsung's on Android 17, for compressed tiles:
-    /// there the memory goes under an image of ours in plain rows as long.
+    /// EGL image. Turnip doesn't know the layout of Samsung's on Android 17,
+    /// there the memory goes under an image of ours in plain rows.
     #[cfg(target_os = "android")]
     pub(crate) fn buffer_image(&self, (width, height): (u32, u32)) -> Result<(Image, HardwareBuffer), String> {
         let loader = self.hardware_buffers.as_ref().ok_or("no hardware buffers")?;

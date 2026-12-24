@@ -386,12 +386,9 @@ impl Lan {
         self.port
     }
 
-    /// everyone a broadcast might reach: the LAN on the first port, where
-    /// each device listens, this machine on every port of the range, and
-    /// the devices its broadcasts don't reach and the peers named, one by
-    /// one.
-    /// a broadcast to each port of the range was 16 for every beacon, slow
-    /// air on wifi and held back by a handheld saving power.
+    /// everyone a broadcast might reach: the LAN on the first port, this
+    /// machine on every port of the range, and the peers its broadcasts don't
+    /// reach, one by one.
     fn everywhere(&self) -> Vec<SocketAddr> {
         let mut targets: Vec<SocketAddr> = std::iter::once(SocketAddrV4::new(Ipv4Addr::BROADCAST, self.first_port))
             .chain((self.first_port..self.first_port.saturating_add(PORTS)).filter(|&port| port != self.port).map(|port| SocketAddrV4::new(Ipv4Addr::LOCALHOST, port)))

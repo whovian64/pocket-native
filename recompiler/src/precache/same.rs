@@ -1,8 +1,7 @@
 //! which setups are one shader, for a list to have each once.
 
-/// what the engine makes a setup's fragment program from, without the
-/// registers of what is off: two setups with the same are one shader. what
-/// it doesn't look into keeps two apart that needn't be.
+/// what the engine makes a setup's fragment program from, without the registers
+/// of what is off: two setups with the same are one shader.
 pub(super) fn shader(setup: &str) -> Vec<u32> {
     let mut fields = setup.split(' ');
     let hex = |text: &str| u32::from_str_radix(text, 16).ok();

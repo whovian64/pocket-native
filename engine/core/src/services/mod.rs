@@ -260,11 +260,9 @@ pub(crate) mod tests {
     use super::*;
     use crate::Config;
 
-    /// a system with one running thread, whose TLS holds the command buffer
-    /// a request is read from and replied into.
-    /// no library applet is there until the title prepares one, a title
-    /// told one is there cancels it and waits for it to close, Yo-kai Watch
-    /// 2 as it started. the applets a title names are there.
+    /// a system with one running thread, whose TLS holds the command buffer a
+    /// request is read from and replied into. the library applets a title names
+    /// are there, no others.
     #[test]
     fn a_library_applet_is_there_only_once_prepared() {
         let (mut system, buffer) = system_with_thread();

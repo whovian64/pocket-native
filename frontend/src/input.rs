@@ -617,9 +617,8 @@ impl MotionSensor {
     }
 }
 
-/// what a gyroscope reads lying still, over a degree a second on the RG DS,
-/// which would turn the aim on its own: the mean of a second of rotations
-/// that hardly change, taken off all that follow.
+/// what a gyroscope reads lying still, the mean of a second of steady
+/// rotations, taken off all that follow.
 #[derive(Default)]
 struct Rest {
     rest: [f32; 3],
@@ -683,10 +682,9 @@ fn has_bit(mask: &str, bit: u16) -> bool {
     words.get(bit as usize / bits).and_then(|word| u64::from_str_radix(word, 16).ok()).is_some_and(|word| word >> (bit as usize % bits) & 1 == 1)
 }
 
-/// reads a touch screen's fingers into the pad, where they are in the
-/// layout: over all of it, or over its half when the two panels of a
-/// dual-screen handheld are stacked. ZAKURO_TOUCH_FLIP=x, y or xy mirrors
-/// them, for a touch screen mounted the other way round.
+/// reads a touch screen's fingers into the pad, over all of the layout, or its
+/// half when the two panels of a dual-screen handheld are stacked.
+/// ZAKURO_TOUCH_FLIP=x, y or xy mirrors them.
 pub fn read_touch(path: String, bottom: bool, pad: Arc<Mutex<Pad>>) {
     log::info!("touch from {path}{}", if bottom { ", the bottom panel's" } else { "" });
     let flip = std::env::var("ZAKURO_TOUCH_FLIP").unwrap_or_default();
@@ -816,12 +814,9 @@ fn rk3566_button(code: u16) -> u16 {
     }
 }
 
-/// an RK3562 handheld's button as the R36S numbers it: select, start, home
-/// and the sticks' buttons have the usual gamepad codes (314 to 318), as on
-/// the RK3566 handhelds, and the extra FN or back button the first
-/// trigger-happy code (704), which the R36S numbers select, so it is
-/// another FN here. The face buttons, shoulders, triggers and d-pad already
-/// have the R36S's numbers.
+/// an RK3562 handheld's button as the R36S numbers it: select, start, home and
+/// the sticks' buttons have the usual gamepad codes, and the extra FN or back
+/// button (704) is another FN here.
 fn rk3562_button(code: u16) -> u16 {
     match code {
         314 => SELECT,
@@ -978,10 +973,8 @@ static HELD: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
 /// whose gate falls short; every other stick is read per axis as before.
 static RADIAL: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
-/// the left stick as a circle pad position, the dead zone and the reach
-/// taken on the whole vector rather than each axis, so that a diagonal held
-/// against the gate counts as far as a cardinal, and the position never
-/// leaves the unit circle the console's pad is confined to.
+/// the left stick as a circle pad position, the dead zone and the reach taken
+/// on the whole vector, so that a diagonal counts as far as a cardinal.
 pub fn circle(x: i32, y: i32, dead: i32) -> (f32, f32) {
     use std::sync::atomic::Ordering::Relaxed;
     let (x, y) = (x as f32 / STICK, y as f32 / STICK);

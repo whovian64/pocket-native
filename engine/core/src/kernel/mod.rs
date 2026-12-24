@@ -337,9 +337,8 @@ impl Kernel {
         }
         let mut next = self.pick_next();
         // a thread back at the same registers time after time is spinning on
-        // work another does, as one on the console's other core can: the
-        // others ready go first, with none the core idles to the next event,
-        // and the spinner gets one turn in SPIN_SHARE to see what changed
+        // another's work: the others ready go first, and it gets one turn in
+        // SPIN_SHARE
         if let Some(chosen) = next.filter(|&id| self.threads[id as usize].spin.1 >= SPIN_SAMPLES) {
             self.spin_turns = self.spin_turns.wrapping_add(1);
             if !self.spin_turns.is_multiple_of(SPIN_SHARE) {
@@ -347,11 +346,9 @@ impl Kernel {
             }
         }
         self.all_blocked = next.is_none();
-        // the console runs strictly by priority, but its threads wait on the
-        // hardware, and on services for as long as their work takes, where
-        // ours wait the same short while for any request, so a thread
-        // spinning on work another does would hang. one that runs this long
-        // without waiting shares the core with the others ready.
+        // the console runs strictly by priority, but its threads wait longer
+        // than ours, so one spinning on another's work would hang here. one
+        // that runs this long shares the core with the others ready.
         if let Some(chosen) = next {
             let thread = &mut self.threads[chosen as usize];
             if thread.waited {
@@ -448,10 +445,9 @@ impl Kernel {
         self.live.iter().filter(|id| **id >= start).find(ready).or_else(|| self.live.iter().find(ready)).copied()
     }
 
-    /// fires the timers whose time has come, once however many periods went
-    /// by, and arms the periodic ones again for their first period after
-    /// tick, counted from when they came due as the console counts. a pulse
-    /// releases what waits on it then, and clears after. whether any fired.
+    /// fires the timers whose time has come, once however many periods went by,
+    /// and arms the periodic ones again, counted from when they came due.
+    /// whether any fired.
     fn fire_timers(&mut self, tick: u64) -> bool {
         let mut fired = false;
         // a timer closed for good leaves the list, its slot may hold another
@@ -513,10 +509,9 @@ impl Kernel {
         threads.chain(timers).min()
     }
 
-    /// what running code on needs to know, in one pass over the threads
-    /// rather than four: the next tick a blocked thread or a timer one waits
-    /// on is due, as next_event, and whether another thread of this core, one
-    /// of the second core's and one of the third's are ready.
+    /// in one pass over the threads: the next tick a blocked thread or a timer
+    /// one waits on is due, and whether another thread of this core, the second
+    /// and the third is ready.
     pub fn outlook(&self) -> Outlook {
         let key = (self.threads.changes, self.current_thread, self.core, self.two_cores, self.live.len(), crate::dual::active(2), self.timer_changes, self.timers.len());
         let reuse = !crate::dual::any_active();
@@ -704,11 +699,8 @@ impl Kernel {
         self.priorities_stale = true;
     }
 
-    /// a thread holding a mutex runs at the priority of the most urgent
-    /// thread waiting on it when that is higher than its own, as on the
-    /// console, so a low priority thread holding a lock a high one waits on
-    /// gets the core to give it back. lent on along a chain of holders that
-    /// wait in turn.
+    /// a thread holding a mutex runs at the priority of the most urgent thread
+    /// waiting on it, as on the console, lent on along a chain of holders.
     fn lend_priorities(&mut self) {
         for &id in &self.live {
             let thread = &mut self.threads[id as usize];
@@ -827,11 +819,9 @@ impl Kernel {
         }
     }
 
-    /// ends a thread, which gives back every mutex it holds, all the way
-    /// down, the way the console's kernel does. one held by a dead thread
-    /// would block whoever waits on it next forever.
-    /// a thread waiting no longer than tick, which the next schedule wakes
-    /// once it passes.
+    /// ends a thread, which gives back every mutex it holds, as the console's
+    /// kernel does. a thread waiting no longer than tick, which the next
+    /// schedule wakes once it passes.
     pub(crate) fn timeout_at(&mut self, tick: u64) {
         self.swept.1 = self.swept.1.min(tick);
     }

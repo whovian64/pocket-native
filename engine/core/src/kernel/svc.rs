@@ -1018,13 +1018,9 @@ fn send_sync_request(system: &mut System) {
 
     system.cpu.regs[0] = 0;
     crate::services::handle_request(system, target);
-    // on the console a service runs in a process of its own and the thread
-    // waits for its reply, while the threads below it run. Star Fox 64 3D
-    // marks a job running once the more urgent thread doing it is made,
-    // which has to be waiting on its first request by then, or the job is
-    // done before it is marked and stays running forever. With none ready
-    // the reply is there at once: an idle core waits for the GPU to finish
-    // everything it was given, on every request
+    // on the console the thread waits for the service's reply while the threads
+    // below it run, and Star Fox 64 3D counts on it. with none ready the reply
+    // is there at once
     if system.kernel.current().is_some_and(|thread| thread.status == ThreadStatus::Running) && system.kernel.others_ready() {
         let tick = system.cpu.cycles;
         system.kernel.sleep_current(REQUEST_TICKS, tick);

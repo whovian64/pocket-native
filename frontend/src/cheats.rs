@@ -240,10 +240,9 @@ impl Cheats {
         !self.live && self.list.get(index).is_some_and(|cheat| !mods::writes(cheat, &self.code).is_empty())
     }
 
-    /// the shipped patches found in the game's code, a cheat each, off
-    /// unless tested on the game, and those found before as the code has
-    /// them now, gone where it has no place for them. patches of one name
-    /// are one cheat, the first that fits the code.
+    /// the shipped patches found in the game's code, a cheat each, off unless
+    /// tested on the game. patches of one name are one cheat, the first that
+    /// fits.
     pub fn found(&mut self, shipped: &[(String, String)], code: &[u8], rate: u32) {
         let before = self.list.clone();
         for cheat in self.list.iter_mut().filter(|cheat| found::patch_of(cheat).is_some()) {
@@ -282,10 +281,8 @@ impl Cheats {
         (std::mem::take(&mut self.changed) && self.live).then(|| CodeMods::new(self.patches.clone(), &self.list, &self.code))
     }
 
-    /// the cheats that are on, run once. what they put in the code is left
-    /// to the build where the engine can't change it: the game started with
-    /// what its build has, and the rest would go in half, its words read as
-    /// data and not as code.
+    /// the cheats that are on, run once. one that changes code the engine can't
+    /// is left to the build whole, or it would go in half.
     fn run(&self, space: &mut dyn Space, pad: u32) {
         for cheat in self.list.iter().filter(|cheat| cheat.enabled) {
             if self.live {

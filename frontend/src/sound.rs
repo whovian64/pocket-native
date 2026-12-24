@@ -119,12 +119,9 @@ impl Pacer {
         if behind > self.over {
             self.dropped += self.stretch.skip((behind - self.to) as usize);
         }
-        // short, by what the device holds, harder the emptier it is: a title
-        // kept slow, a video, settles at a steady ratio with the device over
-        // half full. over, by all that's behind, what the stretcher holds
-        // back too. between, the sound goes out as it came: every stretched
-        // segment is a splice, and a steady one every 23 ms made a game's
-        // square waves choppy
+        // short, by what the device holds, harder the emptier it is. over, by
+        // all that's behind. between, the sound goes out as it came, as every
+        // stretched segment is a splice one can hear
         let (low, high) = (self.target * 0.6, self.target * 1.5 + (SEGMENT + SEEK) as f64);
         let wanted = if queued < low {
             1.0 + 4.0 * (low - queued) / self.target
@@ -179,8 +176,8 @@ struct Alsa {
     target: f64,
 }
 
-/// a bit more than a tenth of a second, which the RG52 Mini's device needs to
-/// play without gaps, as upstream found, or all that the device holds.
+/// a bit more than a tenth of a second, which the RG52 Mini needs, or all that
+/// the device holds.
 #[cfg(not(target_os = "android"))]
 fn alsa_target(buffer: u64) -> f64 {
     (buffer as f64 / AUDIO_SAMPLE_RATE).min(0.15)
@@ -540,11 +537,9 @@ mod tests {
         }
     }
 
-    /// minutes of a title making its sound on its own thread at speed
-    /// times real time, a frame's worth at a time into a channel, while play
-    /// takes it to a device of capacity frames: how far behind the sound
-    /// ends, in seconds, counting what waits in the channel, in the pacer and
-    /// in the device.
+    /// minutes of a title making its sound at speed times real time while play
+    /// takes it to a device of capacity frames: how far behind the sound ends,
+    /// in seconds.
     fn run((capacity, period, target): (usize, usize, f64), speed: f64, minutes: f64, all_at_once: bool) -> (f64, usize) {
         let (behind, dry, _) = run_counted((capacity, period, target), speed, minutes, all_at_once);
         (behind, dry)
@@ -611,8 +606,8 @@ mod tests {
         assert!(behind < 0.2, "{:.0} ms behind after five minutes", behind * 1000.0);
     }
 
-    /// a device with a clock of its own, which plays on a period at a time
-    /// while the title makes its next sound, as the real ones do.
+    /// a device with a clock of its own, playing a period at a time, as the
+    /// real ones do.
     struct Timed {
         capacity: f64,
         period: f64,
@@ -653,9 +648,8 @@ mod tests {
         }
     }
 
-    /// a device that holds less than the target, 3039 frames on dArkOS's
-    /// RK3566 handhelds, is not taken for a short one: stretched all the
-    /// time, the sound ran over a second late and a sixth of it was left out
+    /// a device that holds less than the target, as dArkOS's RK3566 ones, isn't
+    /// taken for a short one and stretched
     #[test]
     fn a_device_under_the_target_keeps_up() {
         for (capacity, period) in [(3039, 759), (4909, 1227), (2048, 512)] {

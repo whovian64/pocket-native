@@ -204,9 +204,8 @@ impl ShaderUnit {
         mixed(self.program.as_chunks().0.iter().chain(self.descriptors.as_chunks().0), 0)
     }
 
-    /// a hash of the program and its descriptors up to the last word that
-    /// isn't zero: tells programs apart as well as the fingerprint, in a
-    /// part of the time, for titles that switch hundreds of times a frame.
+    /// a hash of the program and its descriptors up to the last word that isn't
+    /// zero, quicker than the fingerprint.
     fn words_hash(&self) -> u64 {
         let program = self.program.as_chunks::<16>().0;
         let used = program.iter().rposition(|words| words.iter().fold(0, |any, word| any | word) != 0).map_or(0, |last| last + 1);
@@ -500,9 +499,8 @@ impl Program {
         }
     }
 
-    /// the inputs and on/off uniforms read where execution gets to from an
-    /// entry point. the memory has words of earlier programs too, and what
-    /// those read would make one program another after each of them.
+    /// the inputs and on/off uniforms read from an entry point on, earlier
+    /// programs' leftovers not counted.
     #[cfg(feature = "gles")]
     fn reads(&self, entry: u32) -> (u16, u16) {
         let mut known = self.reads.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -542,8 +540,8 @@ impl std::ops::Index<usize> for Ops {
     }
 }
 
-/// the most vertices or primitives that go one by one, where a batch works
-/// for all its lanes: Monster Hunter draws hundreds of lone ones a frame.
+/// the most vertices or primitives that go one by one, a batch works for all
+/// its lanes
 const FEW: usize = 4;
 
 /// runs the vertex shader over many vertices, a batch of them at a time,
@@ -589,9 +587,8 @@ pub fn run(unit: &ShaderUnit, state: &mut ShaderState) {
     }
 }
 
-/// runs a geometry shader over many primitives' inputs, a batch of them
-/// at a time, handing over the triangles in order, what running it on
-/// each would give.
+/// runs a geometry shader over many primitives' inputs a batch at a time, the
+/// triangles in order.
 pub fn run_geometry_many(unit: &ShaderUnit, inputs: &[[Vec4; INPUT_REGISTERS]], mut take: impl FnMut(&batch::Triangle)) {
     let decoded;
     let program = match &unit.decoded {

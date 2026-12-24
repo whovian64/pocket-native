@@ -523,11 +523,9 @@ impl Settings {
     }
 }
 
-/// what draws where nothing was chosen: in the Android app on an Adreno
-/// Turnip draws on, Vulkan with the built-in Turnip, on Linux on a GPU the
-/// carried PanVK draws better on, Vulkan with it, unless Vulkan crashed
-/// there before; else OpenGL ES, and the system's driver, on Linux on a
-/// Mali the carried PanVK.
+/// what draws where nothing was chosen: Vulkan with the built-in Turnip on an
+/// Adreno in the Android app, or with the carried PanVK where it draws better
+/// on Linux, unless Vulkan crashed there before; else OpenGL ES.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Defaults {
     pub renderer: Renderer,
@@ -821,10 +819,9 @@ pub struct Advanced {
     /// while its own program builds, rather than left out: no pop-in, the
     /// frame slower for it, which a faster GPU than the R36S's can take.
     pub stand_ins: bool,
-    /// each shader's two halves built on their own and put together when
-    /// drawn, a vertex half once whatever it meets, where the engine finds
-    /// the driver gains from it: Mali's. off on Android, where a phone's
-    /// slowed down over time with it (#42).
+    /// each shader's two halves built once and paired when drawn, where the
+    /// driver gains from it: Mali's. off on Android, a phone slowed down with
+    /// it (#42).
     pub shared_shaders: bool,
     /// the same on any driver, an experiment.
     pub separable_shaders: bool,

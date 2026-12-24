@@ -53,9 +53,8 @@ impl ReadAhead {
         ReadAhead { path, earlier, saved: 0, saving: None }
     }
 
-    /// saves the blocks this run read first, then the earlier ones it did not,
-    /// off the game's thread, as a card takes its time to write. nothing new
-    /// read, or the last save still going, waits for the next.
+    /// saves the blocks this run read first, then earlier ones, off the game's
+    /// thread.
     pub fn save(&mut self) {
         let now = zakuro_core::services::fs::rom_blocks();
         if now.len() == self.saved || self.saving.as_ref().is_some_and(|saving| !saving.is_finished()) {

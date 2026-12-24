@@ -248,10 +248,8 @@ fn id(data: &Path) -> String {
     data.file_name().unwrap_or_default().to_string_lossy().into_owned()
 }
 
-/// the Turnip the app carries, and libadrenotools' hooks, out of the APK
-/// into the app's own storage, where a driver loads from, the first time a
-/// game may draw with a driver of its own: by default on a Qualcomm GPU, as
-/// its kernel driver shows before GL names it.
+/// the Turnip the app carries and libadrenotools' hooks, out of the APK into
+/// the app's own storage, where a driver loads from.
 fn unpack_drivers(app: &AndroidApp, own: &Path) {
     let (Some(folder), drivers) = pocket_native::vulkan_driver(Path::new("/dev/kgsl-3d0").exists()) else { return };
     let hooks = own.join("adrenotools");
@@ -751,9 +749,8 @@ fn display_refresh(app: &AndroidApp) -> f32 {
     rate.unwrap_or(0.0)
 }
 
-/// the device's accelerometer and gyroscope into the pad, on the 3DS's axes,
-/// while the game has one on: its motion sensors read them in place of
-/// tilting with L2 and the right stick. Nothing happens on a device without.
+/// the device's motion sensors into the pad, on the 3DS's axes, while the game
+/// uses them.
 fn read_motion(pad: &std::sync::Mutex<Pad>) {
     use android_activity::ndk_sys as sys;
     // SAFETY: the NDK's sensor calls on a looper of this thread's own, the

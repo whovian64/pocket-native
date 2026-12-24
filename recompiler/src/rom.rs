@@ -394,8 +394,8 @@ impl Title {
         self.read(romfs.data + file.data_offset + offset, len).ok()
     }
 
-    /// calls with with a whole RomFS file, a big one mapped rather than
-    /// read: Omega Ruby has one of a gigabyte, more than a handheld has free.
+    /// calls with with a whole RomFS file, a big one mapped: Omega Ruby has one
+    /// of a gigabyte.
     pub fn with_romfs(&self, file: &FileEntry, with: impl FnOnce(&[u8])) {
         const BIG: u64 = 32 << 20;
         if file.data_size < BIG {

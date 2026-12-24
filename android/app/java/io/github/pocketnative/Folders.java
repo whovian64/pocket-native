@@ -13,11 +13,8 @@ import java.util.Set;
 
 /**
  * where things are in a storage's folder, the root, as
- * recompiler/abi/src/folders.rs names them: a game's build in games/<id>,
- * Download Play's children in games/download-play/<id>, the ROM in
- * roms/<id>.3ds, and what playing made in saves/, mods/, cheats/ and
- * textures/, for an update to leave alone. the code stays in the app's
- * own code/<id>.so.
+ * recompiler/abi/src/folders.rs names them. the code stays in the app's own
+ * code/<id>.so.
  */
 final class Folders {
     static final String ENGINE = "engine";
@@ -99,10 +96,9 @@ final class Folders {
     // ---- the layout before 0.7.0
 
     /**
-     * a root's games from before 0.7.0 laid out anew, renamed only: a game's
-     * data/ to saves/<id>, its textures, mods, cheats and game.3ds to theirs.
-     * nothing there already is replaced, what can't go stays and is noted in
-     * migration.txt, so it is safe to run again and cut short.
+     * a root's games from before 0.7.0 laid out anew, renamed only. nothing
+     * there already is replaced, what can't go stays and is noted in
+     * migration.txt.
      */
     static void migrate(File root) {
         Migration log = new Migration(root);

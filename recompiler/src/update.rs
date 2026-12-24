@@ -1,8 +1,6 @@
-//! a game built again on the handheld it is played on, from its ROM on the
-//! card: only the functions this version makes otherwise than the library
-//! there are compiled, and linked with the objects kept in parts. the old
-//! library plays till the new one is whole on the card, and a build stopped
-//! goes on where it was.
+//! a game built again on the handheld from its ROM on the card: only what
+//! changed is compiled and linked with the objects in parts. the old library
+//! plays till the new one is whole, a build stopped goes on where it was.
 
 use std::path::Path;
 use std::process::Command;
@@ -12,8 +10,8 @@ use crate::build::{self, Event};
 use crate::parts::{self, Parts};
 use crate::{compile, kit, swap};
 
-/// the share of a whole build from which all of it is built anew: what the
-/// new functions take the place of stays in the library, unused.
+/// the share of a whole build from which all of it is built anew, as what is
+/// replaced stays in the library.
 const MOST: f64 = 0.7;
 /// the branches of a function too big for a handheld's compiler: 7,505 took
 /// clang 3.4 GB and two minutes of a fast PC.
@@ -153,9 +151,7 @@ fn built(folders: &Folders, id: &str, titles: &Path, events: &(dyn Fn(Event) + S
         }
         let _ = std::fs::remove_dir_all(&link);
         parts.library = swap::checked(&linked)?;
-        // the library first: with the list from before it, the next update
-        // makes the same again, where a list alone would pass the old one
-        // for the new
+        // the library first: the list alone would pass the old one for the new
         std::fs::create_dir_all(&game).map_err(|e| format!("{}, {e}", game.display()))?;
         swap::put(&linked, &library)?;
         if !made.sources.is_empty() {

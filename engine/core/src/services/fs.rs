@@ -318,9 +318,7 @@ fn open_host_archive(system: &System, archive_id: u32, path: &[u8]) -> Result<Ho
 const PLAY_COINS: u32 = 0xF000_000B;
 
 /// the Mii database with the console's Mii, when there is none: Mario Kart 7
-/// stops at "There are currently no Mii characters" without one. one with no
-/// Mii in any of its hundred places is the title's own, from versions that
-/// had none to give it.
+/// stops without one.
 fn make_mii_database(archive: &HostArchive, name: &str) -> Result<(), ResultCode> {
     let file = archive.resolve("CFL_DB.dat")?;
     let empty = match std::fs::read(&file) {
@@ -1220,9 +1218,7 @@ fn note_rom_blocks(start: usize, count: usize) {
     }
 }
 
-/// how long the game's thread waits on the card before a read goes on beside
-/// it, the rest of the game running as on the console: most of a frame's
-/// room, as loads made of many reads wait less this way.
+/// how long a thread waits on the card before its read goes on beside the game.
 const CARD_WAIT: std::time::Duration = std::time::Duration::from_millis(6);
 
 /// has every read end where it was asked for, for runs to compare.

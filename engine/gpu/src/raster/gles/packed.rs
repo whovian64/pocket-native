@@ -1,6 +1,5 @@
-//! a folder's saved shaders in one file, and where each is in another: a big
-//! exFAT card gives every file 128 KB and looks through the whole folder for
-//! a name. files older builds saved one by one are still found, and move in.
+//! a folder's saved shaders in one file, as a big exFAT card gives every file
+//! 128 KB. files older builds saved one by one are still found, and move in.
 
 use rustc_hash::FxHashMap;
 use std::fs::File;
@@ -15,8 +14,8 @@ pub(super) fn fnv_bytes(bytes: &[u8]) -> u64 {
     bytes.iter().fold(0xcbf2_9ce4_8422_2325, |hash, &byte| (hash ^ byte as u64).wrapping_mul(0x0100_0000_01b3))
 }
 
-/// where a file is, as the index keeps it in 32 bytes: the name's hash, the
-/// offset, the length, the day it was last used and the contents' hash
+/// where a file is, 32 bytes in the index: the name's hash, offset, length, day
+/// last used and the contents' hash
 #[derive(Clone, Copy)]
 struct Entry {
     at: u64,
@@ -141,9 +140,8 @@ pub(super) fn holds(path: &Path) -> bool {
     pack.entries.contains_key(&name) || pack.loose && path.exists()
 }
 
-/// notes in path which of these names its folder has saved, for
-/// `still_holds` at the next start: trim lets them go, and one the driver
-/// turned down never was.
+/// notes in path which of these names are saved, for `still_holds` at the next
+/// start.
 pub(super) fn note_held(path: &Path, names: &rustc_hash::FxHashSet<u64>) -> std::io::Result<()> {
     let held: Vec<u8> = pack(path).map_or(Vec::new(), |pack| {
         let pack = lock(&pack);
@@ -185,9 +183,8 @@ pub(super) fn gather(dir: &Path, pause: std::time::Duration) {
     log::info!("{moved} saved shaders moved into one file, {left} left");
 }
 
-/// keeps a folder's pack to what `most` says of its size, the ones used
-/// longest ago going first. copied with the pack let go of: the game may
-/// ask for a shader meanwhile
+/// keeps a folder's pack to what `most` says, the ones used longest ago going
+/// first. copied unlocked, the game may ask for a shader meanwhile
 pub(super) fn trim(dir: &Path, most: impl Fn(u64) -> u64) {
     let Some(pack) = pack(&dir.join("saved.data")) else { return };
     let (data, mut kept) = {

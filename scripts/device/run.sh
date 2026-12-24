@@ -52,8 +52,8 @@ export POCKET_NATIVE_TITLES="$dir/titles" POCKET_NATIVE_POWER="$dir/power" POCKE
 if [ -d /usr/libexec/banana ]; then
     export ZAKURO_KMS_TOP=${ZAKURO_KMS_TOP:-${BANANA_TOP:-DSI-2}} HOME=/data/home MESA_SHADER_CACHE_DIR=/data/cache/pocket-native/mesa MESA_SHADER_CACHE_MAX_SIZE=512M
     mkdir -p "$HOME" "$MESA_SHADER_CACHE_DIR"
-    # a file per shader takes 128 KB each on a big exFAT card, one game's 8 MB
-    # filled those 512 and the next game threw its shaders out: in one database
+    # a file per shader takes 128 KB each on a big exFAT card and one game
+    # filled the cache: in one database
     export MESA_DISK_CACHE_DATABASE=1
     [ -d /data/cache/pocket-native/mesa/mesa_shader_cache ] && rm -rf /data/cache/pocket-native/mesa/mesa_shader_cache &
 fi
@@ -93,8 +93,8 @@ for c in /sys/devices/system/cpu/cpu[1-9]/online; do
     [ -f "$c" ] && [ "$(cat "$c")" = 0 ] && { offline="$offline $c"; echo 1 > "$c" 2>/dev/null; }
 done
 if [ "$(id -u)" = 0 ]; then echo 1 > /proc/sys/debug/exception-trace 2>/dev/null; else sudo -n sh -c "echo 1 > /proc/sys/debug/exception-trace" 2>/dev/null; fi
-# what in engine isn't as it was built: copied onto the card cut short, or
-# written over there. After each new engine, and after a crash
+# what in engine isn't as it was built, a copy cut short. after each new engine,
+# and after a crash
 damaged() {
     [ -f "$dir/pocket-native.sha256" ] && command -v sha256sum >/dev/null && (cd "$dir" && while read -r sum file; do
         [ ! -f "$file" ] || [ "$(sha256sum "$file" | cut -c1-64)" = "$sum" ] || echo "engine/$file is damaged, copy the engine folder onto the card again"

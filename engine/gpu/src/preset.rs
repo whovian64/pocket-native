@@ -274,10 +274,8 @@ fn bare(source: &str) -> String {
     out + rest
 }
 
-/// what OpenGL ES has no short way to write, written out: lists in braces,
-/// and a number in each part of a vector, `a.xx`. Constants some sources
-/// turn into variables are constants again, and the one word it keeps for
-/// itself that Vulkan doesn't is another.
+/// what OpenGL ES has no short way to write, written out: lists in braces, a
+/// number in each part of a vector, constants some sources turn into variables.
 fn eased(source: &str) -> String {
     let source: String = bare(source).split_inclusive('\n').filter(|line| directive(line, &["extension"]).is_none() && directive(line, &["define", "const"]).is_none_or(|rest| !rest.is_empty())).collect();
     let source = source.replace(" packed", " packed_").replace("(packed", "(packed_");

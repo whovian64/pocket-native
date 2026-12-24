@@ -72,11 +72,9 @@ impl TextureFormat {
     }
 }
 
-/// reads one texel as straight RGBA8.
-/// an ETC1 texture as the standard blocks a GPU samples itself, row by row
-/// of blocks in the order the texels are decoded, each big-endian. the PICA
-/// keeps them four to an 8x8 tile, little-endian, an ETC1A4 block after its
-/// alpha, which follows the blocks here a byte a texel, row by row.
+/// reads one texel as straight RGBA8. an ETC1 texture as the standard blocks a
+/// GPU samples itself, each big-endian, where the PICA keeps them four to an
+/// 8x8 tile, little-endian, an ETC1A4 block after its alpha.
 pub fn etc1_blocks(data: &[u8], width: u32, height: u32, alpha: bool) -> Vec<u8> {
     let size = if alpha { 16 } else { 8 };
     let mut out = Vec::with_capacity((width * height / 2) as usize);
@@ -105,10 +103,9 @@ pub fn etc1_blocks(data: &[u8], width: u32, height: u32, alpha: bool) -> Vec<u8>
     out
 }
 
-/// how a texture goes to a GPU at a size of its own rather than four bytes
-/// a texel: ETC1 as its blocks, the PICA's 16-bit formats as they are, and
-/// its luminance and alpha formats as one or two 8-bit channels the GPU
-/// spreads over RGBA itself, as decode_texels does.
+/// how a texture goes to a GPU at a size of its own rather than four bytes a
+/// texel: ETC1 as its blocks, 16-bit formats as they are, luminance and alpha
+/// as one or two 8-bit channels.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Packing {
     Etc1,

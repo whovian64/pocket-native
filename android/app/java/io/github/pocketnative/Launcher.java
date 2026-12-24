@@ -77,19 +77,12 @@ import org.json.JSONArray;
 import org.json.JSONObject;
 
 /**
- * Pocket Native's launcher: Games, the games added to it, each with a page of
- * its own for its settings, and Add game for one the PC kit built (its
- * folder, or a pack file); Build for building one on the phone; Settings for
- * how games show, where they're kept, and Update for a newer release from
- * GitHub. A game plays in Game, in a process of its own.
+ * Pocket Native's launcher: Games, Build for building one on the phone, and
+ * Settings. A game plays in Game, in a process of its own.
  *
- * Each storage's folder, on a removable card when there is one, else on
- * shared storage, is laid out as Folders names it: a game's build in
- * games/<title id> (sysdata/, name.txt and icon.png from the game's own
- * banner), its ROM in roms/<title id>.3ds, its saves and log in
- * saves/<title id>, and its mods, cheats and texture pack beside them. Its
- * recompiled code goes in code/ in the app's own storage, read only, where
- * Android lets an app load code from.
+ * Each storage's folder is laid out as Folders names it. A game's code goes in
+ * code/ in the app's own storage, read only, where Android lets an app load
+ * code from.
  */
 public final class Launcher extends Activity {
     private static final int GREY = 0xFF3A3A3A;
@@ -336,10 +329,8 @@ public final class Launcher extends Activity {
 
     /**
      * the folders games are in on each storage volume, the one with the most
-     * room first, which new games go on: a card's small boot partition is
-     * mounted as a card too. once the app may manage all files, a
-     * PocketNative folder a file manager reaches comes before the app's own
-     * on the same volume, where games from before stay until moved.
+     * room first, which new games go on. once the app may manage all files,
+     * PocketNative comes before the app's own on the same volume.
      */
     private List<File> volumes() {
         List<File> found = new ArrayList<>(), own = new ArrayList<>();
@@ -471,10 +462,9 @@ public final class Launcher extends Activity {
     }
 
     /**
-     * a game's parts moved from one root to another, each named in the
-     * journal .moved-<id> before it goes in, the old ones gone once all are
-     * there. false where the other root has parts of its own: what one added
-     * again there built replaces this one's build and ROM, its saves stay.
+     * a game's parts moved from one root to another, each named in the journal
+     * .moved-<id> before it goes in, the old ones gone once all are there.
+     * false where the other root has parts of its own.
      */
     private static boolean moveGame(File from, File to, String id, Progress progress) throws IOException {
         File journal = new File(to, ".moved-" + id);
@@ -831,10 +821,8 @@ public final class Launcher extends Activity {
     }
 
     /**
-     * the game in a task of its own on the main display, wherever the
-     * launcher was opened, its second screen going on the other one: Cocoon
-     * opens apps on the Thor's bottom display. Fresh, any task left from a
-     * game before is cleared, else the one held in the background comes back.
+     * the game in a task of its own on the main display, wherever the launcher
+     * was opened: Cocoon opens apps on the Thor's bottom display.
      */
     private void start(File folder, boolean fresh) {
         Intent intent = new Intent(this, Game.class);
@@ -1400,9 +1388,7 @@ public final class Launcher extends Activity {
 
     /**
      * why a game's own settings can't be changed here now, or null when they
-     * can: while it plays it saves its own over them as it ends, and the
-     * first time a game for another region than the USA's starts, it picks
-     * its console's region where it has no settings yet.
+     * can: while it plays it saves its own over them as it ends.
      */
     private String locked(File game) {
         if (playing(game)) {
@@ -2191,9 +2177,8 @@ public final class Launcher extends Activity {
 
     /**
      * the updates and mods in the games' folders and the folders in those, as
-     * the kit finds them, its scan reading the folders listed and the files it
-     * opens through their descriptors. An update or DLC taken for a game is
-     * taken out of the games.
+     * the kit finds them. An update or DLC taken for a game is taken out of the
+     * games.
      */
     private Map<Document, List<Extra>> findExtras(Uri tree, List<Document> roms, Map<String, List<Document>> listed) {
         Map<Document, List<Extra>> extras = new HashMap<>();
@@ -2411,8 +2396,10 @@ public final class Launcher extends Activity {
         return false;
     }
 
-    /** whether a .cia's game can't be read without the console's keys: its first content, after the
-     * header, certificates, ticket and TMD, each on 64 bytes, isn't an NCCH partition. */
+    /**
+     * whether a .cia needs the console's keys: its first content isn't a plain
+     * NCCH.
+     */
     private boolean encrypted(Uri cia) {
         try (java.io.DataInputStream in = new java.io.DataInputStream(new java.io.BufferedInputStream(getContentResolver().openInputStream(cia)))) {
             int[] sizes = new int[8];
@@ -2846,12 +2833,9 @@ public final class Launcher extends Activity {
     }
 
     /**
-     * a game laid out as the kit lays it out: Pocket Native/<name>.sh beside
-     * Pocket Native/engine, this version's Pocket Native for handhelds, the
-     * game's build with its code in games, its ROM in roms and its saves in
-     * saves. A handheld runs it from its ports, another phone adds it as a
-     * folder the kit built. The code is in the app's own storage, a copy of
-     * the game's folder alone never ran
+     * a game laid out as the kit lays it out, with this version's Pocket Native
+     * for handhelds: a handheld runs it from its ports, another phone adds it
+     * as a folder the kit built.
      */
     private String exportGame(Uri tree, File game, Progress progress) throws IOException {
         String id = game.getName();
@@ -4066,10 +4050,8 @@ public final class Launcher extends Activity {
     }
 
     /**
-     * the last played game's logs, this run's and the one before, its shader
-     * list and the code its build missed, with why
-     * Android ended the app's processes lately, into Downloads as
-     * pocket-native-logs.txt, to send from there.
+     * the last game's logs, shader list and missing code, and why Android ended
+     * the app lately, into Downloads as pocket-native-logs.txt.
      */
     private void copyLogs() {
         new Thread(() -> {

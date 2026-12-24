@@ -228,10 +228,8 @@ pub fn plan(dir: &Path, sources: &[String], library: &Path) -> (Vec<Vec<Command>
 }
 
 /// compiles sources, file names inside dir, each into an object beside it,
-/// stopping when progress says so. another file starts only while memory
-/// has room for it, and one that fails beside others, gcc killed for
-/// memory, or the newest when memory runs short, goes again with fewer at
-/// once until a file done leaves room for two more.
+/// stopping when progress says so. another file starts only while memory has
+/// room, and one that fails beside others goes again with fewer at once.
 pub fn objects(dir: &Path, sources: &[String], progress: Progress, say: Say) -> Result<Vec<PathBuf>, String> {
     let compiler = compiler();
     let jobs = jobs();
@@ -485,8 +483,8 @@ pub fn shared(objects: &[PathBuf], library: &Path) -> Result<(), String> {
     linked(link_command(objects, library))
 }
 
-/// links objects into a shared library, stripped, the first of them to have
-/// a function giving it: an update's go before those they take the place of.
+/// links objects into a shared library, stripped, the first of them to have a
+/// function giving it.
 pub fn shared_over(objects: &[PathBuf], library: &Path) -> Result<(), String> {
     let mut command = link_command(objects, library);
     let alone = std::env::var_os("RECOMP_LD").is_some_and(|ld| !ld.is_empty());

@@ -56,12 +56,10 @@ pub fn rate(cap: u32, interpolation: bool) -> u32 {
     if to_cap(cap, interpolation) { cap } else { cap.clamp(20, 60) }
 }
 
-/// the game's speed for its pictures to come as often as the cap shows them,
-/// counted every so many frames. it goes faster once the game takes the same
-/// 2 to 4 vblanks a picture twice in a row, a 30 fps game twice as fast at
-/// 60, and back to its own speed as soon as that changes: a loading screen,
-/// a menu at 60, or a game timing its frames by the clock. one that changes
-/// at once is left at its own speed longer each time.
+/// the game's speed for its pictures to come as often as the cap shows them: a
+/// 30 fps game twice as fast at 60, back at its own speed as soon as it takes
+/// other vblanks a picture, a loading screen say. one that changes at once is
+/// left there longer each time.
 pub struct ToCap {
     pub speed: f64,
     from: (u64, u64),
@@ -151,10 +149,9 @@ impl Skipping {
     }
 }
 
-/// how many quarter steps under the set resolution to draw, by how long the
-/// GPU was at work: one more when it falls behind, one less once there is
-/// time for it or it was a while, longer each time that brings it straight
-/// back.
+/// how many quarter steps under the set resolution to draw: one more when the
+/// GPU falls behind, one less once there is time, later each time that brings
+/// it straight back.
 pub struct Smaller {
     pub steps: u32,
     /// the game's time goes on while the GPU draws, so nothing is ever late
@@ -182,10 +179,9 @@ impl Default for Smaller {
 impl Smaller {
     const WAIT: f64 = 30.0;
 
-    /// a frame done at so many seconds, late or not, with the GPU at work
-    /// for so many microseconds so far, the share of the time the game waits
-    /// on it, drawing at so many quarters. a game and a GPU that wait for
-    /// each other in turn run late with neither busy all the time.
+    /// a frame done at so many seconds, the GPU at work for so many
+    /// microseconds so far, the share the game waits on it, drawing at so many
+    /// quarters.
     pub fn frame(&mut self, now: f64, late: bool, busy: u64, waiting: f64, quarters: u32) {
         let (start, before) = *self.from.get_or_insert((now, busy));
         self.late += u32::from(late);
@@ -246,8 +242,8 @@ mod tests {
 
     #[test]
     fn a_game_and_a_gpu_taking_turns_draw_smaller() {
-        // 13 ms of the game's own, then 5.5 ms a picture at 1x that it waits
-        // for: late at 1.75x with the GPU busy for under 60% of the time
+        // 13 ms of the game's own, then 5.5 ms a picture at 1x: late at 1.75x
+        // with the GPU busy for under 60%
         let run = |waiting: f64| {
             let (mut smaller, mut clock) = (Smaller::default(), (0.0, 0.0));
             for _ in 0..600 {

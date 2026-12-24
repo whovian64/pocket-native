@@ -355,11 +355,9 @@ pub fn finish(kit: &Kit, prepared: &Prepared, events: &(dyn Fn(Event) + Sync)) -
         say("== no icon or banner taken from the game".to_owned());
     }
 
-    // the handheld's ports list shows the game by its launcher beside
-    // Pocket Native, named as its profile, else its HOME Menu name, which
-    // FAT cards and Windows take, and with nothing a frontend's quoting
-    // trips on: Adventure Time's "DON'T KNOW!" opened and closed on ROCKNIX
-    // with no log
+    // the handheld's ports list shows the game by its launcher, named as its
+    // profile, else its HOME Menu name, without what FAT cards, Windows or a
+    // frontend's quoting trip on.
     let name = std::fs::read_to_string(kit.kit.join("titles").join(id).join("profile.toml"))
         .ok()
         .and_then(|profile| profile.lines().find_map(|line| line.strip_prefix("name = \"")?.strip_suffix('"').map(str::to_owned)))
@@ -442,8 +440,8 @@ pub fn finish(kit: &Kit, prepared: &Prepared, events: &(dyn Fn(Event) + Sync)) -
     let kept = games.join("vertex");
     let _ = std::fs::remove_dir_all(&kept);
     keep_shaders(&vertex, &kept)?;
-    // the version for a handheld to say whether there is a newer one, and
-    // what the library is linked from, for it to compile only what changes
+    // the version, and what the library is linked from, for a handheld to
+    // compile only what changes
     std::fs::write(games.join(BUILT), concat!(env!("CARGO_PKG_VERSION"), "\n")).map_err(|e| at(&games, e))?;
     let parts = games.join("parts");
     let _ = std::fs::remove_dir_all(&parts);
@@ -465,9 +463,8 @@ pub fn finish(kit: &Kit, prepared: &Prepared, events: &(dyn Fn(Event) + Sync)) -
 pub fn shaders(game: &Path, id: &str, titles: &Path, root: &Folders, work: &Path, precache: bool, say: &(dyn Fn(String) + Sync)) -> Result<PathBuf, String> {
     let at = |path: &Path, error: std::io::Error| format!("{}, {error}", path.display());
     say("== finding the game's shaders".to_owned());
-    // the title's own list first, with what the handheld built while it
-    // played, then every other title's, whose lines count for the shaders
-    // this one shares
+    // the title's own list first, with what the handheld built, then every
+    // other title's
     let mut lists = Vec::new();
     if precache {
         let mut own = titles.join(&id).join("shaders.txt");

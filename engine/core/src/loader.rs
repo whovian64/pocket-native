@@ -56,10 +56,8 @@ pub fn load(path: impl AsRef<std::path::Path>, mut config: Config) -> Result<Sys
         MemoryType::Base => memory::MemoryRegion::Base,
     };
 
-    // a title marked New3DS-only has to run as one, one with a New3DS
-    // system mode runs as one with that mode's memory when the player asks,
-    // and the rest as on an Old 3DS, as their linear heap is where an Old
-    // 3DS has it; a New 3DS is one all the way through
+    // a title marked New3DS-only runs as one, one with a New3DS system mode
+    // when the player asks, and the rest as on an Old 3DS
     let n3ds_memory = zakuro_fs::n3ds_application_memory(exheader.n3ds_system_mode);
     // the New 3DS's own games have their unique ids from 0xF7000, as
     // Xenoblade Chronicles 3D, whose header still says Old 3DS, or a KTR

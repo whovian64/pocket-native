@@ -123,9 +123,8 @@ pub(super) struct Stencil {
 
 impl Stencil {
     /// the stencil test, none when it does nothing. with bit 0 of
-    /// GPUREG_STENCIL_TEST clear it passes always, as the depth test does,
-    /// but its operations still change the buffer where it may be written:
-    /// Star Fox 64 3D counts its shadow volumes into the stencil that way.
+    /// GPUREG_STENCIL_TEST clear it always passes, but still changes the
+    /// buffer: Star Fox 64 3D counts its shadow volumes that way.
     pub(super) fn read(registers: &[u32], writable: bool) -> Option<Stencil> {
         let test = registers[REG_STENCIL_TEST];
         let op = registers[REG_STENCIL_OP];

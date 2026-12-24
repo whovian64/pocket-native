@@ -361,11 +361,9 @@ fn read_output_map(registers: &[u32]) -> OutputMap {
     map
 }
 
-/// runs the vertex shader over one vertex's inputs and returns the
-/// attributes it outputs, packed as the rest of the pipeline sees them.
-/// a stage's output attributes are the output registers its mask enables, in
-/// order, attribute 2 is the third enabled register, which is not necessarily
-/// o2.
+/// runs the vertex shader over one vertex's inputs and returns the attributes
+/// it outputs: the output registers its mask enables, in order, so attribute 2
+/// is the third enabled one, not always o2.
 fn pack_outputs(outputs: &[Vec4; shader::OUTPUT_REGISTERS], mask: u32) -> [Vec4; 16] {
     // a mask of zero is a stage nobody configured, take the registers as
     // they are rather than dropping everything.
@@ -821,11 +819,9 @@ pub(crate) fn upside_down(registers: &[u32]) -> bool {
     registers[REG_FRAMEBUFFER_DIMENSIONS] & (1 << 24) == 0
 }
 
-/// the buffer's real width and height, which the tile addressing uses. it
-/// is often padded past the viewport, and tiling at the viewport's width
-/// instead reads back as the image repeating down the screen. a viewport
-/// reaching past it is cut off there: Art of Balance draws its reflection
-/// 256 wide into a buffer of 240.
+/// the buffer's real width and height, which the tile addressing uses, often
+/// padded past the viewport. a viewport reaching past it is cut off there, as
+/// in Art of Balance.
 pub(super) fn buffer_size(registers: &[u32]) -> (u32, u32) {
     let dimensions = registers[REG_FRAMEBUFFER_DIMENSIONS];
     ((dimensions & 0x7FF).max(1), ((dimensions >> 12) & 0x3FF) + 1)
@@ -866,10 +862,8 @@ fn inside(vertex: &Vertex) -> bool {
     CLIP_PLANES.iter().all(|plane| plane(vertex) >= 0.0)
 }
 
-/// a vertex with z on an end of the range the PICA draws when it misses
-/// one only by rounding. the PICA works positions out in 24-bit floats,
-/// which land on 0 and -w, singles can miss them by a little, and 2D drawn
-/// on the near or far plane, a title's video say, lost triangles to it.
+/// a vertex with z on an end of the range the PICA draws when it misses one
+/// only by rounding, as its 24-bit floats land on 0 and -w and singles don't.
 fn held_in_range(mut vertex: Vertex) -> Vertex {
     let [_, _, z, w] = vertex.clip;
     let z_over_w = z / w;

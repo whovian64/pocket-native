@@ -14,11 +14,8 @@ import java.util.List;
 import java.util.Map;
 
 /**
- * a game's cheats as the engine keeps them: Citra's and Azahar's file a
- * title, cheats/<title id>.txt in its storage's folder, "*citra_enabled" on
- * the ones that are on. the cheats.txt before, in its saves, and the
- * switches its settings kept go into it as the engine takes them in when
- * the game starts.
+ * a game's cheats as the engine keeps them, Citra's and Azahar's file a title,
+ * cheats/<title id>.txt, "*citra_enabled" on the ones that are on.
  */
 final class Cheats {
     static final class Cheat {

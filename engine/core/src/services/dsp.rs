@@ -96,11 +96,8 @@ pub struct DspState {
 /// the most output kept for a frontend that is not taking it, a second.
 const MAX_OUTPUT: usize = 32_768;
 
-/// the DSP's mixing on a thread of its own, as the console's DSP mixes
-/// beside its CPU: a frame goes out to it once the voices played it, which
-/// is all a title reads back, and comes back mixed by the next.
-/// a frame's voices, what the title made of the mixes it processes, and the
-/// mixer's levels.
+/// the DSP's mixing on a thread of its own, as on the console: a frame goes out
+/// once the voices played it, and comes back mixed by the next.
 type Job = (Vec<super::dsp_voices::VoiceMix>, [Option<super::dsp_voices::QuadFrame>; 2], super::dsp_mixer::Levels);
 
 struct SoundThread {

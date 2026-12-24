@@ -107,11 +107,8 @@ pub fn update_datetime(page: &mut [u8], boot_clock: u64, tick: u64) {
     for slot in [0x20usize, 0x40] {
         write_u64(page, slot, date_time);
         write_u64(page, slot + 0x08, tick);
-        // the rate of the ticks, which the SDK divides the ticks since the
-        // update by to get the milliseconds since, as PTM sets it. anything
-        // else makes the clock jump ahead within a frame and back at the
-        // next update, and a title that keeps a daily limit sees its clock
-        // set back
+        // the rate of the ticks, as PTM sets it. anything else makes the clock
+        // jump within a frame, and a title with a daily limit sees it set back
         write_u32(page, slot + 0x10, CPU_CLOCK_HZ as u32);
         write_u32(page, slot + 0x14, 0);
         write_u64(page, slot + 0x18, 0);

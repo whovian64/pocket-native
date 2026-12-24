@@ -155,11 +155,9 @@ fn shared_font(system: &mut System) -> Option<(u32, u32)> {
     Some((address, handle))
 }
 
-/// moves a dumped font's pointers to where it is mapped, the way the system
-/// relocates it before a title maps it. a dump's pointers count from its
-/// header, and a title reading it as it is drew glyph sheets from nowhere,
-/// Kid Icarus: Uprising's text white boxes. the base the pointers assume
-/// comes from FINF's pointer to TGLP, the magic stays CFNU.
+/// moves a dumped font's pointers to where it is mapped, as the system does, or
+/// Kid Icarus: Uprising's text is white boxes. the base they assume comes from
+/// FINF's pointer to TGLP, the magic stays CFNU.
 fn relocate_font(data: &mut [u8], address: u32) {
     let read = |data: &[u8], at: usize| data.get(at..at + 4).map_or(0, |b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]));
     let start = 0x80 + data.get(0x86..0x88).map_or(0, |b| u16::from_le_bytes([b[0], b[1]])) as usize;
@@ -264,12 +262,9 @@ pub fn handle(system: &mut System, buffer: &CommandBuffer, header: Header) -> bo
             );
             true
         }
-        // IsRegistered(app id) -> true, so a title believes the applet it
-        // asked about exists. a library applet is there only while the
-        // title prepares or runs it: a title told one is there cancels it
-        // and waits for it to close, Yo-kai Watch 2 as it starts, and one
-        // told its applet is there already skips preparing it and waits
-        // for an answer, Kirby: Triple Deluxe and the Mii selector
+        // IsRegistered(app id) -> true. a library applet is there only while
+        // the title prepares or runs it: Yo-kai Watch 2 would cancel it and
+        // wait, Kirby: Triple Deluxe skip preparing it
         0x0009 => {
             let applet = buffer.get(&mut system.memory, 1);
             let apt = &system.services.apt;
@@ -365,10 +360,9 @@ pub fn handle(system: &mut System, buffer: &CommandBuffer, header: Header) -> bo
             true
         }
         // StartLibraryApplet(applet id, size, handle, buffer). the keyboard
-        // stays open until the frontend answers for it, the Mii selector
-        // picks the console's Mii and any other applet closes as soon as it
-        // starts and hands back a blank result the size of what it was
-        // given, which is what Citra's applets do.
+        // stays open until the frontend answers, the Mii selector picks the
+        // console's Mii, any other closes at once with a blank result, as in
+        // Citra.
         0x001E => {
             let applet = buffer.get(&mut system.memory, 1);
             let size = buffer.get(&mut system.memory, 2);
@@ -405,9 +399,8 @@ pub fn handle(system: &mut System, buffer: &CommandBuffer, header: Header) -> bo
             buffer.reply(&mut system.memory, command, &[]);
             true
         }
-        // CancelLibraryApplet(exiting): the applet closes and the title is told
-        // so. Bravely Second has the keyboard prepared while its menu is open,
-        // cancels it as the menu closes and waits for that
+        // CancelLibraryApplet(exiting): the applet closes and the title hears
+        // of it, Bravely Second waits for that
         0x003B => {
             let apt = &mut system.services.apt;
             let keyboard = apt.keyboard.take().map(|pending| (super::keyboard::APPLET_ID, pending.config));
@@ -582,10 +575,9 @@ pub fn handle(system: &mut System, buffer: &CommandBuffer, header: Header) -> bo
 
 const WRAP_FAILED: u32 = zakuro_common::result::ResultCode::new(zakuro_common::result::Level::Status, zakuro_common::result::Summary::WrongArgument, zakuro_common::result::Module::Ps, 1).0;
 
-/// AES-CCM as the console seals with it, a 12-byte nonce and a 16-byte MAC,
-/// the first block giving the length rounded up to a whole block. the key
-/// is the console's own, all zeroes here as Azahar has it without one, so
-/// what one Pocket Native device wraps another unwraps.
+/// AES-CCM as the console seals with it, a 12-byte nonce and a 16-byte MAC, the
+/// first block giving the length rounded up to a whole block. the key is all
+/// zeroes, as Azahar has it without one.
 fn ccm(nonce: &[u8; 12], plain: &[u8]) -> (Vec<u8>, [u8; 16]) {
     let sealed = ccm_counter(nonce, plain);
     let mac = ccm_mac(nonce, plain);
