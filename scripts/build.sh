@@ -73,8 +73,9 @@ if [ "$(uname -s)" = Darwin ]; then
         (cd "$repo" && cargo build -q --release --locked -p recomp3ds --bin 3dsrecomp); then
         recomp="$repo/target/release/3dsrecomp"
     fi
-    if [ -n "$recomp" ] && [ ! -f "$repo/bin/aarch64/pocket-native" ]; then
-        version=$(sed -n 's/^version = "\(.*\)"$/\1/p' "$repo/Cargo.toml" | head -1)
+    version=$(sed -n 's/^version = "\(.*\)"$/\1/p' "$repo/Cargo.toml" | head -1)
+    # again after a git pull
+    if [ -n "$recomp" ] && ! grep -qa "Pocket Native $version, " "$repo/bin/aarch64/pocket-native" 2>/dev/null; then
         echo "== downloading the handhelds' engine, Pocket Native $version, once"
         mkdir -p "$repo/bin" && curl -fsSL "https://github.com/whovian64/pocket-native/releases/download/v$version/pocket-native-bin-$version-linux.tar.gz" | tar xz -C "$repo/bin" ||
             echo "could not get it"
