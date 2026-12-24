@@ -345,7 +345,7 @@ pub fn run(mut args: Vec<String>) {
     }
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
     quicker_amd_shaders();
-    if let Some(dir) = settings::carried_gl().filter(|_| !settings.system_gl) {
+    if let Some(dir) = settings::carried_gl().filter(|_| settings.carried_gl) {
         carried_gl(dir, &config_dir);
     }
     // the mods that are on, laid over the game's RomFS

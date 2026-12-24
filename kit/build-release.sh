@@ -53,7 +53,7 @@ fi
 # Device > Graphics, and Mesa's license beside the engine's others
 bash "$repo/kit/build-panvk.sh" "$work/panvk" >/dev/null
 mkdir -p "$work/bin/linux/aarch64/drivers" && cp -r "$work/panvk/out/panvk" "$work/bin/linux/aarch64/drivers/"
-# and Mesa's OpenGL ES for the same GPUs, which draws in place of the device's
+# and Mesa's OpenGL ES for the same GPUs, to pick there too
 bash "$repo/kit/build-panfrost.sh" "$work/panvk" >/dev/null
 cp -r "$work/panvk/out/panfrost" "$work/bin/linux/aarch64/drivers/"
 for driver in panvk panfrost; do

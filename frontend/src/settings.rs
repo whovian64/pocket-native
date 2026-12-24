@@ -411,9 +411,9 @@ pub struct Settings {
     /// the drivers folder, as adrenotools packs them.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub gpu_driver: Option<String>,
-    /// OpenGL ES with the device's own driver where the engine carries one.
+    /// OpenGL ES with the driver the engine carries, where it has one.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
-    pub system_gl: bool,
+    pub carried_gl: bool,
     /// where the app looks for games to add, none for the 3DS folder beside
     /// Pocket Native's.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -475,7 +475,7 @@ impl Default for Settings {
             play_coins: None,
             renderer: None,
             gpu_driver: None,
-            system_gl: false,
+            carried_gl: false,
             rom_folder: None,
             precache: true,
             keep_rom: true,
@@ -610,7 +610,7 @@ pub fn set_gpu(name: &str) {
 /// what shaders built now are for: another version, GPU or driver builds
 /// its own.
 pub fn built_for(settings: &Settings) -> String {
-    format!("{VERSION} {} {} {:?}", gpu(), if settings.system_gl { "system" } else { "carried" }, settings.vulkan(defaults()))
+    format!("{VERSION} {} {} {:?}", gpu(), if settings.carried_gl { "carried" } else { "system" }, settings.vulkan(defaults()))
 }
 
 /// the device's, from the GPU GL names.

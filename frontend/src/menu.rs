@@ -900,7 +900,7 @@ fn label(field: Field, settings: &Settings, game: &GameSettings, profile: &Profi
         Field::Identity => ("This device", settings.wireless_mac.as_deref().map_or("", |mac| mac.get(9..).unwrap_or(mac)).into()),
         Field::Amiibo => ("amiibo", crate::amiibo::label()),
         Field::Renderer => ("Graphics API", if settings.renderer(defaults()) == Renderer::Vulkan { "Vulkan" } else { "OpenGL ES" }.into()),
-        Field::GlDriver => ("GPU driver", if settings.system_gl { "System" } else { "Built in" }.into()),
+        Field::GlDriver => ("GPU driver", if settings.carried_gl { "Built in" } else { "System" }.into()),
         Field::GpuDriver => {
             let driver = settings.gpu_driver(defaults());
             ("GPU driver", drivers().iter().find(|(name, _)| name == driver).map_or_else(|| driver.to_owned(), |(_, label)| label.clone()))
@@ -1119,7 +1119,7 @@ fn change(field: Field, by: isize, settings: &mut Settings, game: &mut GameSetti
         Field::Renderer if !takes_vulkan(settings) => {}
         Field::Renderer => settings.renderer = Some(step(&[Renderer::Gles, Renderer::Vulkan], settings.renderer(defaults()), by)),
         Field::GpuDriver => settings.gpu_driver = Some(step(&drivers().iter().map(|(name, _)| name.as_str()).collect::<Vec<_>>(), settings.gpu_driver(defaults()), by).to_owned()),
-        Field::GlDriver => settings.system_gl = !settings.system_gl,
+        Field::GlDriver => settings.carried_gl = !settings.carried_gl,
         Field::Compatible => game.advanced = Some(Advanced::compatible(Advanced::of(game, profile))),
         Field::Defaults => game.advanced = None,
         Field::Usual if profile.under == Under::AllGames => {
