@@ -565,7 +565,7 @@ impl App {
             Job::Add(rom) => {
                 use std::os::unix::fs::MetadataExt;
                 let disk = |path: &Path| std::fs::metadata(path).ok().map(|meta| meta.dev());
-                let copies = self.settings.keep_rom || disk(rom) != disk(self.folders.root());
+                let copies = !rom.starts_with(self.folders.roms()) && (self.settings.keep_rom || disk(rom) != disk(self.folders.root()));
                 NEEDS + if copies { std::fs::metadata(rom).map_or(0, |meta| meta.len()) } else { 0 }
             }
             Job::Update(id) if !self.direct => self.games.iter().find(|game| game.id == *id).map_or(0, |game| game.needs),
@@ -1494,6 +1494,13 @@ mod tests {
         assert_eq!((app.page, app.found.iter().map(|game| game.name.as_str()).collect::<Vec<_>>()), (Page::Add, vec!["a new one", "b new one"]));
         press(&mut app, &[START]);
         assert!(app.build.is_none() && app.note == "Pick a game first");
+        // what it takes up: nothing twice from roms, or moved there
+        let size = std::fs::metadata(dir.join("a new one.3DS")).unwrap().len();
+        assert_eq!(app.needs(&Job::Add(dir.join("a new one.3DS"))), NEEDS + size);
+        assert_eq!(app.needs(&Job::Add(folders.rom(TWO))), NEEDS);
+        app.settings.keep_rom = false;
+        assert_eq!(app.needs(&Job::Add(dir.join("a new one.3DS"))), NEEDS);
+        app.settings.keep_rom = true;
 
         tool(recompiler_of(&folders), "echo \"$@\" > args; echo '== failed the .cia is encrypted'; exit 1");
         press(&mut app, &[A, START]);
