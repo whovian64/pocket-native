@@ -33,16 +33,12 @@ def digest(path):
 
 def main():
     root = Path(__file__).resolve().parents[2]
-    builder = (root / JAVA / "Builder.java").read_text()
     drivers = (root / JAVA / "Drivers.java").read_text()
-    llvm, llvm_sha256 = constant(builder, "String LLVM"), constant(builder, "LLVM_SHA256")
     turnip = constant(drivers, "String TURNIP")
     assets, libs = Path(sys.argv[1]), Path(sys.argv[2])
-    compiler = f"assets/llvm-{llvm}-android.tar.zst"
     # Where inside.sh puts each part, relative to the APK and to the assets
     # and library folders the test build packs.
     parts = {
-        compiler: assets / Path(compiler).name,
         "assets/drivers/turnip/meta.json": assets / "drivers/turnip/meta.json",
         "assets/drivers/turnip/libvulkan_freedreno.so": assets / "drivers/turnip/libvulkan_freedreno.so",
         "assets/adrenotools/libhook_impl.so": assets / "adrenotools/libhook_impl.so",
@@ -60,8 +56,6 @@ def main():
                 target.parent.mkdir(parents=True, exist_ok=True)
                 with archive.open(name) as source, target.open("wb") as dest:
                     shutil.copyfileobj(source, dest)
-    if digest(parts[compiler]) != llvm_sha256:
-        raise ValueError("published compiler differs from Builder.java; update the source APK")
     meta = json.loads(parts["assets/drivers/turnip/meta.json"].read_text())
     if meta.get("driverVersion") != turnip:
         raise ValueError("published Turnip differs from Drivers.java; update the source APK")

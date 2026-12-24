@@ -2528,7 +2528,6 @@ dependencies = [
  "log",
  "pocket-native",
  "recomp3ds",
- "ruzstd",
  "zakuro-fs",
  "zakuro-gpu",
 ]

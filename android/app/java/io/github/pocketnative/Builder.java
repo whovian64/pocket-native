@@ -16,9 +16,6 @@ import android.os.PowerManager;
 import android.os.ResultReceiver;
 import android.os.StatFs;
 import android.provider.DocumentsContract;
-import android.system.ErrnoException;
-import android.system.Os;
-import java.io.BufferedInputStream;
 import java.io.File;
 import java.io.FileOutputStream;
 import java.io.FileWriter;
@@ -31,9 +28,6 @@ import java.net.URL;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Locale;
-import java.security.DigestInputStream;
-import java.security.MessageDigest;
-import java.security.NoSuchAlgorithmException;
 
 /**
  * Builds a game on the phone from a ROM, in a process of its own kept up by a
@@ -50,14 +44,9 @@ public final class Builder extends Service {
 
     /** the error, or null when it built. */
     private static native String build(String[] paths, int jobs, boolean precache, Builder listener);
-    /** the error, or null when it unpacked. */
-    private static native String unpack(String from, String to);
     /** the updates and mods beside games, from a folder listed: see builder.rs. */
     static native String extras(String[] roms, String[] entries);
 
-    static final String LLVM = "18.1.8";
-    /** the archive's SHA-256, it being a program the app runs, packed in the app. */
-    private static final String LLVM_SHA256 = "4231acf7da2a290502cf2296f16fb27bb45531be0f692c9a91536a595b6b0116";
     private static final String CHANNEL = "build";
     private static final int SHOWN = 1;
     private static final long LOG_LIMIT = 4 << 20;
@@ -114,18 +103,9 @@ public final class Builder extends Service {
                 log = new FileWriter(new File(games, "build.log"));
             } catch (IOException ignored) {
             }
-            File tools = null;
-            try {
-                tools = toolchain();
-            } catch (IOException | ErrnoException error) {
-                note(error.toString());
-                name = "The C compiler";
-                failed.append(name).append(": ").append(error.getMessage()).append('\n');
-                Bundle done = said();
-                done.putString("error", error.getMessage());
-                tell(GAME_DONE, done);
-            }
-            for (index = 0; tools != null && index < count; index++) {
+            // the compiler games were built with before
+            Launcher.deleteAll(new File(getFilesDir(), "llvm-18.1.8"));
+            for (index = 0; index < count; index++) {
                 name = names.get(index);
                 shown.setContentTitle("Building " + name + (count > 1 ? " (" + (index + 1) + " of " + count + ")" : ""));
                 note("== " + name);
@@ -135,7 +115,7 @@ public final class Builder extends Service {
                 String home = roots == null || index >= roots.size() ? "" : roots.get(index);
                 File there = own == null || home.isEmpty() ? null : new File(home);
                 String picked = picks == null || index >= picks.size() ? null : picks.get(index);
-                String error = run(rom, name, picked, tools, keys, jobs, there, there != null && there.getUsableSpace() > own.length() + (512L << 20) ? there : root);
+                String error = run(rom, name, picked, keys, jobs, there, there != null && there.getUsableSpace() > own.length() + (512L << 20) ? there : root);
                 if (error == null) {
                     built++;
                 } else {
@@ -193,7 +173,7 @@ public final class Builder extends Service {
     }
 
     /** a game built onto a root, a game built again from home, the root it is on. */
-    private String run(Uri rom, String name, String picked, File tools, String keys, int jobs, File home, File root) {
+    private String run(Uri rom, String name, String picked, String keys, int jobs, File home, File root) {
         File work = new File(getNoBackupFilesDir(), "build");
         File games = Folders.games(root);
         File out = new File(games, ".building");
@@ -222,19 +202,19 @@ public final class Builder extends Service {
                         }
                     }
                 }
-                if (new StatFs(work.getPath()).getAvailableBytes() + kept < (3L << 30) + game.length()) {
-                    return "not enough free storage, building it again needs " + ((3L << 30) + game.length()) / (1 << 30) + " GB";
+                if (new StatFs(work.getPath()).getAvailableBytes() + kept < (1L << 30) + game.length()) {
+                    return "not enough free storage, building it again needs " + ((1L << 30) + game.length()) / (1 << 30) + " GB";
                 }
             } else {
                 try (ParcelFileDescriptor fd = getContentResolver().openFileDescriptor(rom, "r")) {
                     if (fd == null) {
                         return "could not open the game";
                     }
-                    // the game copied in, the C and what it compiles to, and
+                    // the game copied in, what is made of it, and
                     // the game decrypted when it is encrypted, besides the
                     // game copied out
                     long size = fd.getStatSize();
-                    long needed = 2 * size + (3L << 30);
+                    long needed = 2 * size + (1L << 30);
                     if (new StatFs(work.getPath()).getAvailableBytes() + kept < needed || new StatFs(out.getPath()).getAvailableBytes() < size) {
                         return "not enough free storage, building it needs " + (needed + size) / (1 << 30) + " GB";
                     }
@@ -258,7 +238,7 @@ public final class Builder extends Service {
             // the updates and mods ticked, none ticked too; a game built
             // again takes the update beside it
             String extras = picked == null ? "" : takeExtras(picked, work).getPath();
-            String[] paths = {game.getPath(), out.getPath(), getFilesDir().getPath(), new File(work, "kit").getPath(), keys == null ? "" : keys, tools.getPath(), extras};
+            String[] paths = {game.getPath(), out.getPath(), getFilesDir().getPath(), new File(work, "kit").getPath(), keys == null ? "" : keys, extras};
             String error = build(paths, jobs, precache, this);
             if (error != null) {
                 note(error);
@@ -297,7 +277,7 @@ public final class Builder extends Service {
 
     /**
      * work emptied but for kit/recomp, what a build the app was stopped in
-     * compiled, for the kit to take up where it was; its size, which the
+     * translated, for the kit to take up where it was; its size, which the
      * build takes again or frees.
      */
     private static long keepCompiled(File work) {
@@ -418,62 +398,6 @@ public final class Builder extends Service {
         }
     }
 
-    /** the compiler the app came with, unpacked and checked the first time. */
-    private File toolchain() throws IOException, ErrnoException {
-        File dir = new File(getFilesDir(), "llvm-" + LLVM);
-        if (new File(dir, "bin/llvm").isFile()) {
-            return dir;
-        }
-        File part = new File(getFilesDir(), "llvm.part");
-        File packed = new File(getFilesDir(), "llvm.tar.zst");
-        Launcher.deleteAll(part);
-        packed.delete();
-        note("== unpacking the C compiler, LLVM " + LLVM + ", once");
-        shown.setContentText("Unpacking the C compiler, once");
-        getSystemService(NotificationManager.class).notify(SHOWN, shown.build());
-        MessageDigest digest;
-        try {
-            digest = MessageDigest.getInstance("SHA-256");
-        } catch (NoSuchAlgorithmException error) {
-            throw new IOException(error);
-        }
-        InputStream source;
-        try {
-            source = getAssets().open("llvm-" + LLVM + "-android.tar.zst");
-        } catch (IOException error) {
-            throw new IOException("this app was built without the C compiler, so it can't build games");
-        }
-        try (InputStream raw = new DigestInputStream(new BufferedInputStream(source), digest);
-             OutputStream file = new FileOutputStream(packed)) {
-            byte[] buffer = new byte[1 << 16];
-            int read;
-            while ((read = raw.read(buffer)) > 0) {
-                file.write(buffer, 0, read);
-            }
-        }
-        StringBuilder hex = new StringBuilder();
-        for (byte b : digest.digest()) {
-            hex.append(String.format("%02x", b));
-        }
-        if (!hex.toString().equals(LLVM_SHA256)) {
-            packed.delete();
-            throw new IOException("the compiler packed in this app isn't the one it expects");
-        }
-        String error = unpack(packed.getPath(), part.getPath());
-        packed.delete();
-        if (error != null) {
-            Launcher.deleteAll(part);
-            throw new IOException(error);
-        }
-        for (String alias : new String[] {"clang", "ld.lld", "llvm-strip"}) {
-            Os.symlink("llvm", new File(part, "bin/" + alias).getPath());
-        }
-        if (!part.renameTo(dir)) {
-            throw new IOException("could not put the compiler in place");
-        }
-        return dir;
-    }
-
     /** the build's log copied into Downloads as pocket-native-build.log, to send from there. */
     private void shareLog(File built) {
         if (!built.isFile()) {
@@ -517,11 +441,6 @@ public final class Builder extends Service {
         if (line.startsWith("== ")) {
             show(line.substring(3), 0, 0);
         }
-    }
-
-    synchronized void compiled(int done, int total) {
-        // the longest files are started first and are done last
-        show("Compiling, " + done + " of " + total + " files" + (done < total && done * 10 >= total * 9 ? ". The last files take longest." : ""), done, total);
     }
 
     private void show(String text, int done, int total) {

@@ -330,10 +330,7 @@ pub fn run(mut args: Vec<String>) {
     let mods = mods::Mods::load(&folders, title_id_of(&path));
     let (romfs_mods, exheader) = (mods.romfs(), zakuro_core::mods::exheader(&folders, title_id_of(&path)));
     mods::set(mods);
-    #[cfg(target_os = "linux")]
     let translator = translator(&folders, std::path::Path::new(&path));
-    #[cfg(not(target_os = "linux"))]
-    let translator = None;
     let config = Config {
         translator,
         romfs_mods,
@@ -1753,16 +1750,32 @@ fn left_out(lines: Vec<String>) -> Option<&'static str> {
     (!lines.is_empty()).then_some(LEFT_OUT_NOTE)
 }
 
+/// the translator a program around the frontend carries: a ROM, its library,
+/// how many threads, and whether the guest's addresses are the host's too.
+pub static TRANSLATE: std::sync::OnceLock<fn(&std::path::Path, &std::path::Path, usize, bool) -> Result<(), String>> = std::sync::OnceLock::new();
+
 /// what translates the game beside it, for a library in pieces.
-#[cfg(target_os = "linux")]
-fn translator(folders: &Folders, rom: &std::path::Path) -> Option<(PathBuf, PathBuf)> {
+fn translator(folders: &Folders, rom: &std::path::Path) -> Option<zakuro_core::Translate> {
     let tool = folders.engine().join(zakuro_core::folders::TOOLS).join("3dsrecomp");
     let library = PathBuf::from(std::env::var_os("ZAKURO_RECOMPILED")?);
-    if !tool.is_file() || !rom.is_file() || library.is_file() && !zakuro_core::pieces::is(&library) {
+    let carried = TRANSLATE.get();
+    if carried.is_none() && !tool.is_file() || !rom.is_file() || library.is_file() && !zakuro_core::pieces::is(&library) {
         return None;
     }
     std::env::set_var("ZAKURO_TAKE_UP", "1");
-    Some((tool, rom.to_owned()))
+    let rom = rom.to_owned();
+    Some(zakuro_core::Translate(Arc::new(move |library, jobs, low| {
+        if let Some(translate) = carried {
+            return translate(&rom, library, jobs, low);
+        }
+        let mut command = std::process::Command::new(&tool);
+        command.arg("bare").arg(&rom).arg(library).env("RECOMP_JOBS", jobs.to_string()).env("RECOMP_FAR", if low { "0" } else { "1" });
+        match command.stdout(std::process::Stdio::null()).status() {
+            Ok(status) if status.success() => Ok(()),
+            Ok(status) => Err(status.to_string()),
+            Err(error) => Err(format!("{}, {error}", tool.display())),
+        }
+    })))
 }
 
 /// puts the code mods and cheats in now into the game's code: what the

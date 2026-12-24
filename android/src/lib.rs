@@ -104,6 +104,7 @@ fn android_main(app: AndroidApp) {
     VM.store(app.vm_as_ptr(), Ordering::Relaxed);
     let _ = pocket_native::BEFORE_EXIT.set(finish);
     let _ = pocket_native::CLIPBOARD.set(clipboard);
+    let _ = pocket_native::TRANSLATE.set(builder::translate);
     let _ = pocket_native::WIRELESS.set(wireless);
     match register_picker(&app) {
         Ok(()) => {
