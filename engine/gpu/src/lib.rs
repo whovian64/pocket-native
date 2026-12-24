@@ -76,6 +76,9 @@ pub fn set_wide((wide, tall): (f32, f32)) {
     TALL.store(tall.to_bits(), std::sync::atomic::Ordering::Relaxed);
 }
 
+/// set by the app, which has no game to build programs for.
+pub static NO_GAME: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 /// where the titles' shader lists are and the game's title id, before the
 /// panel starts.
 pub fn title_lists(titles: std::path::PathBuf, id: String) {

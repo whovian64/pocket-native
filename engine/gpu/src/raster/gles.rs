@@ -3730,11 +3730,13 @@ impl Gles {
                 aa_div: Default::default(),
                 aa_forbidden: Default::default(),
             };
-            gles.prepare_helpers();
-            gles.preload();
-            gles.preload_precache();
-            gles.preload_vertex_list();
-            gles.prepare_stand_ins();
+            if !crate::NO_GAME.load(std::sync::atomic::Ordering::Relaxed) {
+                gles.prepare_helpers();
+                gles.preload();
+                gles.preload_precache();
+                gles.preload_vertex_list();
+                gles.prepare_stand_ins();
+            }
             PREPARING.store(compiling() + PRECACHE_LEFT.load(std::sync::atomic::Ordering::Relaxed) + PIPELINES_LEFT.load(std::sync::atomic::Ordering::Relaxed), std::sync::atomic::Ordering::Relaxed);
             Ok(gles)
         }

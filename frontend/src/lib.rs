@@ -281,6 +281,7 @@ pub fn run(mut args: Vec<String>) {
     // Download Play's folder in place of a game, the children it can start in it
     let download_play = std::path::Path::new(&path).is_dir();
     let app = path == "--manage";
+    zakuro_gpu::NO_GAME.store(app, std::sync::atomic::Ordering::Relaxed);
     let no_rom = !probing && !std::path::Path::new(&path).exists();
     let folders = Folders::from_env().unwrap_or_else(|| Folders::new("."));
     // the game's id as its folders go by it
