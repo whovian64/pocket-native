@@ -2,8 +2,10 @@
 //! compressed, or inside archives.
 
 use std::collections::{HashMap, HashSet};
+use std::ops::Range;
+use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 
-use crate::rom::{DirEntry, Title};
+use crate::rom::{DirEntry, FileEntry, Title};
 
 /// one DVLB: its program, its operand descriptors and the shaders that
 /// start in it.
@@ -182,18 +184,30 @@ const LARGEST: u64 = 2 << 30;
 const PACK: usize = 16 << 20;
 const MEMBER: usize = 64 << 20;
 
+/// files from this size are shared out by their parts, which with_romfs maps.
+const SHARED: u64 = 32 << 20;
+const BLOCK: usize = 1 << 20;
+/// video, sound and music, about half of most games, by how their files start.
+const MEDIA: [&[u8]; 6] = [b"L2\xAA\xAB", b"CSTM", b"CSAR", b"CWAR", b"NUS3", b"MADP"];
+
 pub fn find(title: &Title) -> Vec<Shbin> {
-    let mut found = Vec::new();
-    files(title, &mut |data, source| {
-        let mut at = 0;
-        while let Some(next) = word_at(data, at, *b"DVLB", 1) {
-            if let Some(shbin) = dvlb(&data[next..], source) {
-                found.push(shbin);
-            }
-            at = next + 4;
+    once(gather(title, &|_| true, &binaries))
+}
+
+/// a file's shader binaries.
+pub(crate) fn binaries(data: &[u8], source: &str, found: &mut Vec<Shbin>) {
+    let mut at = 0;
+    while let Some(next) = word_at(data, at, *b"DVLB", 1) {
+        if let Some(shbin) = dvlb(&data[next..], source) {
+            found.push(shbin);
         }
-        uploads(data, source, &mut found);
-    });
+        at = next + 4;
+    }
+    uploads(data, source, found);
+}
+
+/// each binary the first time it is there.
+pub(crate) fn once(mut found: Vec<Shbin>) -> Vec<Shbin> {
     let mut seen = HashSet::new();
     found.retain(|shbin| seen.insert((shbin.code.clone(), shbin.descriptors.clone())));
     found
@@ -268,27 +282,143 @@ fn uploads(data: &[u8], source: &str, found: &mut Vec<Shbin>) {
 /// every file a title has, its code first, each unpacked from the
 /// compressions and archives titles keep them in, with where it came from.
 pub fn files(title: &Title, file: &mut dyn FnMut(&[u8], &str)) {
-    if let Ok(code) = title.code() {
-        visit(&code, "code", file, 0);
-    }
-    if let Some(romfs) = &title.romfs {
-        if let Ok(root) = romfs.root() {
-            walk(title, &root, String::new(), file);
-        }
+    let next = AtomicUsize::new(1);
+    let mut share = Share::new(&next, 0, &|_| true);
+    share.title(title, &mut |data, source, _| file(data, source));
+    for (_, entry, source) in share.without_streams() {
+        title.with_romfs(&entry, |data| file(data, &source));
     }
 }
 
-fn walk(title: &Title, dir: &DirEntry, path: String, file: &mut dyn FnMut(&[u8], &str)) {
-    let Some(romfs) = &title.romfs else { return };
-    for (_, entry) in romfs.files(dir) {
-        if entry.data_size > LARGEST {
-            continue;
+/// what file takes from each of a title's files that are wanted, in the files'
+/// order, as many looked through at a time as there are cores.
+pub fn gather<T: Send>(title: &Title, wanted: &(dyn Fn(&str) -> bool + Sync), file: &(dyn Fn(&[u8], &str, &mut Vec<T>) + Sync)) -> Vec<T> {
+    let next = AtomicUsize::new(0);
+    let work = || {
+        let mut share = Share::new(&next, next.fetch_add(1, Relaxed), wanted);
+        let (mut taken, mut some) = (Vec::new(), Vec::new());
+        share.title(title, &mut |data, source, at| {
+            file(data, source, &mut some);
+            taken.extend(some.drain(..).map(|one| (at, one)));
+        });
+        (taken, share.streams, share.whole)
+    };
+    let (mut taken, streams, whole) = std::thread::scope(|scope| {
+        let others: Vec<_> = (1..std::thread::available_parallelism().map_or(1, |cores| cores.get())).map(|_| scope.spawn(work)).collect();
+        let mut all = work();
+        for other in others {
+            let (taken, streams, whole) = other.join().unwrap_or_else(|panic| std::panic::resume_unwind(panic));
+            all.0.extend(taken);
+            all.1.extend(streams);
+            all.2.extend(whole);
         }
-        title.with_romfs(&entry, |data| visit(data, &format!("{path}/{}", entry.name), file, 0));
+        all
+    });
+    for (at, entry, source) in (Share { streams, whole, ..Share::new(&next, 0, wanted) }).without_streams() {
+        let mut some = Vec::new();
+        title.with_romfs(&entry, |data| file(data, &source, &mut some));
+        taken.extend(some.into_iter().map(|one| (at, one)));
     }
-    for (_, sub) in romfs.subdirs(dir) {
-        let name = format!("{path}/{}", sub.name);
-        walk(title, &sub, name, file);
+    taken.sort_by_key(|(at, _)| *at);
+    taken.into_iter().map(|(_, one)| one).collect()
+}
+
+/// one core's share of a title's files: every core goes over them all the same
+/// way, counting, and looks at those whose turn it took.
+struct Share<'a> {
+    next: &'a AtomicUsize,
+    turn: usize,
+    at: usize,
+    wanted: &'a dyn Fn(&str) -> bool,
+    /// the shared files zlib streams were in, and those looked through for
+    /// them, with their turn.
+    streams: Vec<String>,
+    whole: Vec<(usize, FileEntry, String)>,
+}
+
+impl<'a> Share<'a> {
+    fn new(next: &'a AtomicUsize, turn: usize, wanted: &'a dyn Fn(&str) -> bool) -> Share<'a> {
+        Share { next, turn, at: 0, wanted, streams: Vec::new(), whole: Vec::new() }
+    }
+
+    fn mine(&mut self) -> bool {
+        let mine = self.at == self.turn;
+        if mine {
+            self.turn = self.next.fetch_add(1, Relaxed);
+        }
+        self.at += 1;
+        mine
+    }
+
+    fn title(&mut self, title: &Title, file: &mut dyn FnMut(&[u8], &str, usize)) {
+        if (self.wanted)("code") && self.mine() {
+            if let Ok(code) = title.code() {
+                visit(&code, "code", &mut |data, source| file(data, source, 0), 0);
+            }
+        }
+        if let Some(root) = title.romfs.as_ref().and_then(|romfs| romfs.root().ok()) {
+            self.walk(title, &root, String::new(), file);
+        }
+    }
+
+    fn walk(&mut self, title: &Title, dir: &DirEntry, path: String, file: &mut dyn FnMut(&[u8], &str, usize)) {
+        let Some(romfs) = &title.romfs else { return };
+        for (_, entry) in romfs.files(dir) {
+            let source = format!("{path}/{}", entry.name);
+            if entry.data_size > LARGEST || !(self.wanted)(&source) {
+                continue;
+            } else if entry.data_size >= SHARED {
+                let mut large = None;
+                title.with_romfs(&entry, |data| large = self.parts(data, &source, file));
+                self.whole.extend(large.map(|at| (at, entry, source)));
+            } else if self.mine() && !(entry.data_size >= 1 << 16 && title.read_romfs(&entry, 0, 4).is_some_and(|head| MEDIA.contains(&&head[..]))) {
+                let at = self.at - 1;
+                title.with_romfs(&entry, |data| visit(data, &source, &mut |data, source| file(data, source, at), 0));
+            }
+        }
+        for (_, sub) in romfs.subdirs(dir) {
+            let name = format!("{path}/{}", sub.name);
+            self.walk(title, &sub, name, file);
+        }
+    }
+
+    /// a large file as visit goes over it, an archive's files and the places
+    /// streams start at shared out. the turn it is looked at whole, if no
+    /// streams are in it.
+    fn parts(&mut self, data: &[u8], source: &str, file: &mut dyn FnMut(&[u8], &str, usize)) -> Option<usize> {
+        if MEDIA.iter().any(|kind| data.starts_with(kind)) {
+            return None;
+        }
+        if matches!(data[0], 0x10 | 0x11 | 0x13) || data.starts_with(b"Yaz0") || data.starts_with(b"0TSR") {
+            if self.mine() {
+                let at = self.at - 1;
+                visit(data, source, &mut |data, source| file(data, source, at), 0);
+            }
+            return None;
+        }
+        if let Some(members) = members(data) {
+            for (index, (start, end)) in members.into_iter().enumerate() {
+                if self.mine() {
+                    let at = self.at - 1;
+                    member(data, start..end, &format!("{source}#{index}"), &mut |data, source| file(data, source, at), 0);
+                }
+            }
+            return None;
+        }
+        for from in (0..data.len() - 1).step_by(BLOCK) {
+            if self.mine() {
+                let at = self.at - 1;
+                if packed(data, from..(from + BLOCK).min(data.len() - 1), source, &mut |data, source| file(data, source, at), 0) {
+                    self.streams.push(source.to_owned());
+                }
+            }
+        }
+        self.mine().then(|| self.at - 1)
+    }
+
+    fn without_streams(self) -> impl Iterator<Item = (usize, FileEntry, String)> {
+        let streams: HashSet<String> = self.streams.into_iter().collect();
+        self.whole.into_iter().filter(move |(.., source)| !streams.contains(source))
     }
 }
 
@@ -316,24 +446,9 @@ fn visit(data: &[u8], source: &str, file: &mut dyn FnMut(&[u8], &str), depth: u3
         visit(&plain, &format!("{source} ({how})"), file, depth + 1);
         return;
     }
-    let members = match &data[0..4] {
-        b"SARC" => sarc(data),
-        b"darc" => darc(data),
-        b"CRAG" => garc(data),
-        b"NARC" => narc(data),
-        b"ARC0" => arc0(data),
-        b"XPCK" => xpck(data),
-        _ => mini(data),
-    };
-    if let Some(members) = members {
+    if let Some(members) = members(data) {
         for (index, (start, end)) in members.into_iter().enumerate() {
-            if let Some(member) = data.get(start..end) {
-                visit(member, &format!("{source}#{index}"), file, depth + 1);
-                // Level-5's have no magic to go by
-                if let Some(plain) = matches!(&data[0..4], b"ARC0" | b"XPCK").then(|| level5(member)).flatten() {
-                    visit(&plain, &format!("{source}#{index} (level5)"), file, depth + 1);
-                }
-            }
+            member(data, start..end, &format!("{source}#{index}"), file, depth);
         }
         return;
     }
@@ -345,18 +460,40 @@ fn visit(data: &[u8], source: &str, file: &mut dyn FnMut(&[u8], &str), depth: u3
             }
         }
     }
-    if (data.len() >= PACK || data[0] == 0x78) && packed(data, source, file, depth) {
+    if (data.len() >= PACK || data[0] == 0x78) && packed(data, 0..data.len() - 1, source, file, depth) {
         return;
     }
     file(data, source);
 }
 
-/// the zlib streams a large file none of the above holds, each a file of
-/// its own named by where it starts, as Smash keeps its files in dt.
-/// whether it held any.
-fn packed(data: &[u8], source: &str, file: &mut dyn FnMut(&[u8], &str), depth: u32) -> bool {
+/// where an archive's files are in it.
+fn members(data: &[u8]) -> Option<Vec<(usize, usize)>> {
+    match &data[0..4] {
+        b"SARC" => sarc(data),
+        b"darc" => darc(data),
+        b"CRAG" => garc(data),
+        b"NARC" => narc(data),
+        b"ARC0" => arc0(data),
+        b"XPCK" => xpck(data),
+        _ => mini(data),
+    }
+}
+
+fn member(data: &[u8], at: Range<usize>, source: &str, file: &mut dyn FnMut(&[u8], &str), depth: u32) {
+    let Some(member) = data.get(at) else { return };
+    visit(member, source, file, depth + 1);
+    // Level-5's have no magic to go by
+    if let Some(plain) = matches!(&data[0..4], b"ARC0" | b"XPCK").then(|| level5(member)).flatten() {
+        visit(&plain, &format!("{source} (level5)"), file, depth + 1);
+    }
+}
+
+/// the zlib streams that start there in a large file none of the above holds,
+/// each a file of its own named by where it starts, as Smash keeps its files
+/// in dt. whether there were any.
+fn packed(data: &[u8], from: Range<usize>, source: &str, file: &mut dyn FnMut(&[u8], &str), depth: u32) -> bool {
     let mut any = false;
-    for at in (0..data.len() - 1).step_by(4) {
+    for at in from.step_by(4) {
         if data[at] != 0x78 || (u16::from(data[at]) << 8 | u16::from(data[at + 1])) % 31 != 0 {
             continue;
         }
@@ -936,6 +1073,49 @@ mod tests {
         assert_eq!(seen, ["/dt"]);
     }
 
+    /// several cores' shares of a large file are what one finds in it, in its
+    /// order, with or without streams, and of an archive.
+    #[test]
+    fn a_large_file_is_shared_out_whole() {
+        let mut streams = vec![0xCC; 3 * BLOCK + 40];
+        for (n, at) in [0x40, BLOCK - 8, BLOCK + 40, 3 * BLOCK].into_iter().enumerate() {
+            let stream = miniz_oxide::deflate::compress_to_vec_zlib(format!("file {n}, long").as_bytes(), 6);
+            streams[at..at + stream.len()].copy_from_slice(&stream);
+        }
+        let mut narc = b"NARC\xFE\xFF\x00\x01\0\0\0\0\x10\0\x03\0BTAF\x1C\0\0\0\x02\0\0\0".to_vec();
+        narc.extend([0u32, 14, 14, 29].into_iter().flat_map(u32::to_le_bytes));
+        narc.extend(b"BTNF\x08\0\0\0GMIF\x25\0\0\0the first filethe second file");
+        for (name, data) in [("/dt", &streams), ("/none", &vec![0xCC; 2 * BLOCK]), ("/a/0", &narc)] {
+            let mut one = Vec::new();
+            let mut take = |file: &[u8], source: &str| one.push((source.to_owned(), file.to_vec()));
+            // as one of that size is gone over by itself
+            if members(data).is_some() || !packed(data, 0..data.len() - 1, name, &mut take, 0) {
+                visit(data, name, &mut take, 0);
+            }
+            let next = AtomicUsize::new(0);
+            let shares: Vec<_> = std::thread::scope(|scope| {
+                let work = || {
+                    let mut share = Share::new(&next, next.fetch_add(1, Relaxed), &|_| true);
+                    let mut taken = Vec::new();
+                    let whole = share.parts(data, name, &mut |file, source, at| taken.push((at, source.to_owned(), file.to_vec())));
+                    (taken, whole, share.streams.len())
+                };
+                let cores: Vec<_> = (0..4).map(|_| scope.spawn(work)).collect();
+                cores.into_iter().map(|core| core.join().unwrap()).collect()
+            });
+            let whole: Vec<usize> = shares.iter().filter_map(|(_, whole, _)| *whole).collect();
+            let some = shares.iter().any(|(.., streams)| *streams > 0);
+            let mut taken: Vec<_> = shares.into_iter().flat_map(|(taken, ..)| taken).collect();
+            if !some {
+                taken.extend(whole.iter().map(|&at| (at, name.to_owned(), data.clone())));
+            }
+            taken.sort();
+            assert_eq!(whole.len(), members(data).is_none() as usize, "{name}");
+            assert_eq!(taken.into_iter().map(|(_, source, file)| (source, file)).collect::<Vec<_>>(), one, "{name}");
+            assert_eq!(one.len(), [4, 1, 2][["/dt", "/none", "/a/0"].iter().position(|&each| each == name).unwrap()], "{name}");
+        }
+    }
+
     #[test]
     fn lz11_unpacks_literals_and_copies() {
         // "abcabcabc": three literals, then a copy of six from three back
@@ -949,7 +1129,8 @@ mod tests {
 /// lists the shaders its models need to precache.
 pub fn extract(rom: &std::path::Path, dir: Option<&std::path::Path>, precache: Option<&[&std::path::Path]>, say: &dyn Fn(String)) -> Result<(), String> {
     let title = Title::load(rom).map_err(|e| format!("{}: {e}", rom.display()))?;
-    let found = find(&title);
+    // the models with the binaries, when there is a list to make of them
+    let (found, models) = if precache.is_some() { crate::precache::search(&title) } else { (find(&title), Default::default()) };
     let mut index = String::new();
     for (n, shbin) in found.iter().enumerate() {
         let entries: Vec<String> = shbin.entries.iter().map(|e| format!("{}{:x}-{:x}", if e.geometry { "g" } else { "v" }, e.main, e.end)).collect();
@@ -968,7 +1149,7 @@ pub fn extract(rom: &std::path::Path, dir: Option<&std::path::Path>, precache: O
             Err(error) => say(format!("could not write the vertex list: {error}")),
         }
         if let Some(lists) = precache {
-            match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| crate::precache::write(&title, &found, dir, lists))) {
+            match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| crate::precache::write(&title, &found, models, dir, lists))) {
                 Ok(Ok(0)) => say("no shaders to precache, they get built as the game needs them".to_owned()),
                 Ok(Ok(count)) => say(format!("{count} shaders to precache listed in {}", dir.join("precache.txt").display())),
                 Ok(Err(error)) => say(format!("could not write the precache list, the shaders get built as the game needs them: {error}")),

@@ -30,6 +30,14 @@ pub(super) struct Models {
     light_counts: BTreeSet<u32>,
 }
 
+impl Models {
+    pub(super) fn add(&mut self, next: Models) {
+        self.materials.extend(next.materials);
+        self.shaders.extend(next.shaders);
+        self.light_counts.extend(next.light_counts);
+    }
+}
+
 /// the materials' lines into lines, each with every shader of the name it
 /// gives, which the game binds as it loads them.
 pub(super) fn lines(seen: &Found, found: &[Shbin], lines: &mut HashMap<String, usize>) {

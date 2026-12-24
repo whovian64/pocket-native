@@ -42,29 +42,64 @@ const LIKELY: usize = 1 << 20;
 
 /// what a title's files hold.
 #[derive(Default)]
-struct Found {
+pub struct Found {
     /// textures' formats by name.
     formats: HashMap<String, u32>,
     cgfx: cgfx::Models,
     bch: bch::Models,
 }
 
+impl Found {
+    /// what a file after these holds.
+    fn add(&mut self, next: Found) {
+        self.formats.extend(next.formats);
+        self.cgfx.add(next.cgfx);
+        self.bch.add(next.bch);
+    }
+}
+
+enum Part {
+    Binary(Shbin),
+    Models(Box<Found>),
+}
+
+/// a title's shader binaries, as shaders::find has them, and its models.
+pub fn search(title: &Title) -> (Vec<Shbin>, Found) {
+    let parts = shaders::gather(title, &|_| true, &|data, source, parts| {
+        let mut binaries = Vec::new();
+        shaders::binaries(data, source, &mut binaries);
+        parts.extend(binaries.into_iter().map(Part::Binary));
+        let read = match data.get(..4) {
+            Some(b"CGFX") => cgfx::read,
+            Some(b"BCH\0") => bch::read,
+            _ => return,
+        };
+        // one it can't make out leaves the others
+        let models = std::panic::catch_unwind(|| {
+            let mut models = Box::<Found>::default();
+            read(data, source, &mut models);
+            models
+        });
+        parts.extend(models.ok().map(Part::Models));
+    });
+    let (mut binaries, mut models) = (Vec::new(), Found::default());
+    for part in parts {
+        match part {
+            Part::Binary(binary) => binaries.push(binary),
+            Part::Models(next) => models.add(*next),
+        }
+    }
+    (shaders::once(binaries), models)
+}
+
 /// writes precache.txt into dir, each line a vertex shader, file:entry, and a
 /// setup as the engine's own list keeps them: the title's own list first, then
 /// other titles' lines for shaders this one has too, then what its models need.
 /// how many lines.
-pub fn write(title: &Title, found: &[Shbin], dir: &Path, lists: &[&Path]) -> std::io::Result<usize> {
-    let mut seen = Found::default();
-    shaders::files(title, &mut |data, source| {
-        if data.starts_with(b"CGFX") {
-            cgfx::read(data, source, &mut seen);
-        } else if data.starts_with(b"BCH\0") {
-            bch::read(data, source, &mut seen);
-        }
-    });
+pub fn write(title: &Title, found: &[Shbin], models: Found, dir: &Path, lists: &[&Path]) -> std::io::Result<usize> {
     let named: HashSet<Vec<u8>> = title.code().map(|code| code.split(|&byte| byte == 0).map(<[u8]>::to_vec).collect()).unwrap_or_default();
-    let mut lines = cgfx::lines(&seen, found, &named);
-    bch::lines(&seen, found, &mut lines);
+    let mut lines = cgfx::lines(&models, found, &named);
+    bch::lines(&models, found, &mut lines);
     lists::add(title, found, dir, lists, &mut lines)?;
     fold(&mut lines);
     let mut lines = once(lines);

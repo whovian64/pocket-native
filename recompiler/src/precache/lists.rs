@@ -127,15 +127,15 @@ fn raw_programs(title: &Title, found: usize, dir: &Path, lists: &[&Path]) -> std
     if wanted.is_empty() {
         return Ok(out);
     }
-    let sources: HashSet<String> = wanted.values().map(|(source, ..)| source.clone()).collect();
-    let mut programs: BTreeMap<String, Vec<u32>> = BTreeMap::new();
-    shaders::files(title, &mut |data, source| {
+    let sources: HashSet<&str> = wanted.values().map(|(source, ..)| source.as_str()).collect();
+    // a source goes on from its file's path
+    let programs = shaders::gather(title, &|path| sources.iter().any(|source| source.starts_with(path)), &|data, source, programs| {
         if !sources.contains(source) {
             return;
         }
         for (key, (from, code, length, at, count, hash)) in &wanted {
             let words = |at: usize, count: usize| (0..count).map(|k| u32_at(data, at + 4 * k)).collect::<Option<Vec<u32>>>();
-            if from != source || programs.contains_key(key) {
+            if from != source {
                 continue;
             }
             let (Some(code_words), Some(descriptor_words)) = (words(*code, *length), words(*at, *count)) else { continue };
@@ -143,10 +143,11 @@ fn raw_programs(title: &Title, found: usize, dir: &Path, lists: &[&Path]) -> std
                 let mut memory = vec![0u32; 4096 + 128];
                 memory[..code_words.len()].copy_from_slice(&code_words);
                 memory[4096..4096 + descriptor_words.len()].copy_from_slice(&descriptor_words);
-                programs.insert(key.clone(), memory);
+                programs.push((key.clone(), memory));
             }
         }
     });
+    let programs: BTreeMap<String, Vec<u32>> = programs.into_iter().rev().collect();
     for (key, memory) in programs {
         let n = found + out.len();
         shaders::write_program(&memory[..4096], &memory[4096..], dir, n)?;

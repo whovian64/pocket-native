@@ -44,6 +44,18 @@ pub(super) struct Models {
     w_buffer: bool,
 }
 
+impl Models {
+    pub(super) fn add(&mut self, next: Models) {
+        self.materials.extend(next.materials);
+        for (table, bits) in next.absolute {
+            self.absolute.entry(table).or_default().extend(bits);
+        }
+        self.shaders.extend(next.shaders);
+        self.light_counts.extend(next.light_counts);
+        self.w_buffer |= next.w_buffer;
+    }
+}
+
 /// each line, and how many materials give it.
 pub(super) fn lines(seen: &Found, found: &[Shbin], named: &HashSet<Vec<u8>>) -> HashMap<String, usize> {
     let models = &seen.cgfx;
