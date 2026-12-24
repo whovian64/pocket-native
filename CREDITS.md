@@ -65,8 +65,10 @@ pull requests:
   right eye skipping that lasts a whole session ([#153](https://github.com/whovian64/pocket-native/pull/153)),
   Mario Kart 7's lens flare without reading back the whole depth buffer ([#154](https://github.com/whovian64/pocket-native/pull/154)),
   copies and depth reads that stay small and on the GPU at 2x ([#165](https://github.com/whovian64/pocket-native/pull/165), [#166](https://github.com/whovian64/pocket-native/pull/166)),
-  screens found again after a cropped copy ([#167](https://github.com/whovian64/pocket-native/pull/167))
-  and no waiting on the GPU to drop shaders that aren't there ([#168](https://github.com/whovian64/pocket-native/pull/168))
+  screens found again after a cropped copy ([#167](https://github.com/whovian64/pocket-native/pull/167)),
+  no waiting on the GPU to drop shaders that aren't there ([#168](https://github.com/whovian64/pocket-native/pull/168)),
+  a toggle for lighter upscaling in games with anti-aliasing ([#169](https://github.com/whovian64/pocket-native/pull/169))
+  and lighter Vulkan drawing on Mali ([#171](https://github.com/whovian64/pocket-native/pull/171))
 
 ## Menu font
 
