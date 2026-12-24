@@ -400,6 +400,9 @@ impl App {
             plays: None,
         };
         app.reload();
+        if app.games.is_empty() && app.direct {
+            app.go(Page::Add);
+        }
         let last = std::fs::read_to_string(app.own().join(LAST)).unwrap_or_default();
         app.show(&last);
         app

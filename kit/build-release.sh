@@ -78,9 +78,9 @@ if [ "$platform" != linux ]; then
     rm -f "$out/pocket-native-bin-$version-windows.zip" && (cd "$work/bin/windows" && zip -qr "$out/pocket-native-bin-$version-windows.zip" .)
 fi
 [ "$platform" = windows ] || tar -czf "$out/pocket-native-bin-$version-linux.tar.gz" -C "$work/bin/linux" .
-# the handhelds' engine alone, a card's Pocket Native/engine folder, with
-# what BananaOS's Store puts in its app folder
-h="$work/handheld/engine"
+# the handhelds' app alone, unzipped into the ports folder: its launcher and
+# the Pocket Native folder with the engine
+h="$work/handheld/Pocket Native/engine"
 rm -rf "$work/handheld" && mkdir -p "$h"
 cp "$work/bin/linux/aarch64/pocket-native" "$work/bin/linux/aarch64/pocket-native.sha256" "$work/bin/linux/aarch64/THIRD_PARTY_LICENSES.txt" "$repo/LICENSE" "$repo/CREDITS.md" "$repo/assets/fonts/OFL.txt" "$h/"
 cp "$repo/assets/logo/pocket-native.png" "$h/icon.png"
@@ -89,13 +89,14 @@ cp -r "$work/bin/linux/aarch64/drivers" "$h/drivers"
 [ ! -d "$work/bin/linux/aarch64/tools" ] || cp -r "$work/bin/linux/aarch64/tools" "$h/tools"
 echo "$version" > "$h/VERSION"
 echo "Pocket Native $version (github.com/whovian64/pocket-native, MIT, its multiplayer code GPL-3.0-or-later, see LICENSE), commit $(git -C "$repo" rev-parse HEAD)" > "$h/SOURCE.txt"
-for script in run migrate power 3ds; do cp "$repo/scripts/device/$script.sh" "$h/$script"; done
-chmod 755 "$h/pocket-native" "$h/run" "$h/migrate" "$h/power" "$h/3ds"
-# its launcher as the kit writes it, for a card that gets this alone
+for script in run migrate power 3ds store; do cp "$repo/scripts/device/$script.sh" "$h/$script"; done
+chmod 755 "$h/pocket-native" "$h/run" "$h/migrate" "$h/power" "$h/3ds" "$h/store"
+# its launcher takes the folder beside it over an older engine it was
+# unzipped next to
 if [ -d "$h/tools" ]; then
     cat > "$work/handheld/Pocket Native.sh" <<'END'
 #!/bin/bash
-d="$(dirname "$0")"; [ -f "$d/engine/run" ] || d="$d/Pocket Native"
+d="$(dirname "$0")"; [ ! -f "$d/Pocket Native/engine/run" ] || d="$d/Pocket Native"
 exec bash "$d/engine/run" manage
 END
     chmod 755 "$work/handheld/Pocket Native.sh"

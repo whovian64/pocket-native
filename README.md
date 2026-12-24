@@ -166,8 +166,8 @@ A game needs both its folder in `games` and its ROM in `roms` to start. If
 you copy things over by hand, don't replace `saves`, your progress is in
 there.
 
-This is the layout since 0.7.0. Older folders are moved into it the first
-time you start a game.
+This is the layout since 0.7.0. Folders from any older version are moved into
+it the first time you open **Pocket Native**.
 
 ## Controls
 

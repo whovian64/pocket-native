@@ -379,6 +379,20 @@ fn extras(kit: &Kit, id: &str, root: &Folders, keys: Option<&Keys>, say: &dyn Fn
     unpacked(&update.path, &work, keys, say).map(Some)
 }
 
+/// where a launcher goes: where the player has it, else beside the folder on
+/// a card with the app's there.
+fn launchers_in(top: &Path, on_card: bool, target: &str) -> PathBuf {
+    let has = |place: &Path, target: &str| {
+        let ending = format!("/{}/run\" {target}\n", folders::ENGINE);
+        std::fs::read_dir(place).into_iter().flatten().flatten().any(|entry| {
+            let path = entry.path();
+            path.extension().is_some_and(|extension| extension == "sh") && std::fs::read(path).is_ok_and(|text| text.ends_with(ending.as_bytes()))
+        })
+    };
+    let above = top.parent().filter(|_| on_card && top.ends_with(folders::FOLDER));
+    above.filter(|above| !has(top, target) && !has(top, MANAGE) && has(above, MANAGE)).unwrap_or(top).to_owned()
+}
+
 /// what comes after the compile: the shaders, the font, and Pocket Native
 /// put together around the game.
 pub fn finish(kit: &Kit, prepared: &Prepared, events: &(dyn Fn(Event) + Sync)) -> Result<(), String> {
@@ -474,11 +488,8 @@ pub fn finish(kit: &Kit, prepared: &Prepared, events: &(dyn Fn(Event) + Sync)) -
     if !folders::is_child(id) {
         launchers.insert(0, (named, id.clone()));
     }
-    // the player may have them beside the folder
-    let app = |top: &Path| ["Pocket Native.sh", "Manage Games.sh"].iter().any(|name| top.join(name).is_file());
-    let moved = top.parent().filter(|above| kit.on_card && !app(&top) && app(above));
-    let top = moved.unwrap_or(top);
     for (named, target) in launchers {
+        let top = launchers_in(top, kit.on_card, &target);
         let script = folders::launcher(&target);
         // two games of one name, a USA and a European copy, each keep their own
         let mut launcher = top.join(format!("{named}.sh"));
@@ -1195,6 +1206,26 @@ fn copy_tree(from: &Path, to: &Path) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_launcher_goes_where_the_player_has_them() {
+        let ports = std::env::temp_dir().join(format!("pocket-native-launchers-{}", std::process::id()));
+        let top = ports.join(folders::FOLDER);
+        std::fs::create_dir_all(&top).unwrap();
+        let (one, two) = ("0004000000AA0100", "0004000000AA0200");
+        assert_eq!(launchers_in(&top, true, one), top);
+        std::fs::write(ports.join("Pocket Native.sh"), folders::launcher(MANAGE)).unwrap();
+        std::fs::write(top.join("One.sh"), folders::launcher(one)).unwrap();
+        assert_eq!((launchers_in(&top, true, one), launchers_in(&top, true, two)), (top.clone(), ports.clone()));
+        assert_eq!(launchers_in(&top, false, two), top, "the kit's own folder");
+        // a folder of another name isn't found from beside it
+        let other = ports.join("Mine");
+        std::fs::create_dir_all(&other).unwrap();
+        assert_eq!(launchers_in(&other, true, two), other);
+        std::fs::write(top.join("Pocket Native.sh"), folders::launcher(MANAGE)).unwrap();
+        assert_eq!(launchers_in(&top, true, two), top);
+        std::fs::remove_dir_all(&ports).unwrap();
+    }
 
     #[test]
     fn a_github_file_comes_from_jsdelivr_when_github_is_out_of_reach() {

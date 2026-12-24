@@ -172,14 +172,15 @@ Pocket Native get copied too.
 
 1. Download `pocket-native-handheld-*version*-aarch64.zip` from the
    [latest release](https://github.com/whovian64/pocket-native/releases/latest)
-   and unzip it into a folder called `Pocket Native` in the folder your
-   system keeps ports in, see [the table below](#on-a-linux-handheld).
+   and unzip it right into the folder your system keeps ports in, see
+   [the table below](#on-a-linux-handheld). It's a `Pocket Native` folder
+   and `Pocket Native.sh`, keep them side by side.
 2. Put your games on the card, in the `3ds` folder or right in `ports`.
    Encrypted games need your console's `aes_keys.txt` beside them.
-3. Restart the handheld's frontend and open **Pocket Native** in the list.
-4. Press **R1** for **Add games**, tick your games with **A** and press
-   **Start**. Your games somewhere else? Pick the folder under **ROM
-   folder**.
+3. Put the card back, start the handheld and open **Pocket Native** in the
+   list. It opens on **Add games** with the games it found.
+4. Tick them with **A** and press **Start**. Your games somewhere else?
+   Pick the folder under **ROM folder**.
 
 **Precache shaders** builds each game's shaders right after, which takes
 the longest. **Keep original ROM** off moves the ROM instead of copying it,
@@ -299,8 +300,8 @@ The full list of controls is in the [README](README.md#controls).
   and where your ROMs are. **Storage > Save report** saves the last game's
   logs for a bug report.
 
-After you put a newer `engine` folder on the card, pick **Update all**
-there, or a single game. **B** stops it, and your game still works until its
+After you put a newer version on the card, pick **Update all** there, or a
+single game. **B** stops it, and your game still works until its
 update is done. Charge to 20% first, or plug it in.
 
 ### On Android
@@ -362,11 +363,12 @@ Without a PC build:
 
 1. Download `pocket-native-handheld-*version*-aarch64.zip` from the
    [latest release](https://github.com/whovian64/pocket-native/releases/latest)
-   and put what's in it in `Pocket Native` on the card. Its `engine` folder
-   replaces the old one. If your games' `.sh` files are right in `ports`,
-   `Pocket Native.sh` goes there too.
-2. Your games should still run. To get everything new for them, open
-   **Pocket Native** and pick **Update all**, see [step 4](#4-play).
+   and unzip it into the folder your system keeps ports in, over what's
+   there.
+2. Open **Pocket Native**. It finds your games and saves, from any older
+   version, and they should still run.
+3. Pick **Update all** to get everything new for them, see
+   [step 4](#4-play).
 
 With the kit on your PC:
 
@@ -390,14 +392,13 @@ stay.
   `Pocket Native` folder in the app again. A game added again keeps its
   saves and settings.
 
-### From a version before 0.7.0
+### From an old version
 
-The folder layout changed in 0.7.0. The kit, the handheld and the app each
-move your games and saves over by themselves, the handheld does it the
-first time you start a game. Nothing gets written over, and `migration.txt`
-in `Pocket Native` lists what moved. If you moved everything up out of
-`Pocket Native` before, copy the new `Pocket Native` folder in and move only
-its `.sh` files up.
+It's the same steps, whatever version you have. The folders changed in
+0.7.0, and Pocket Native moves your games and saves into the new ones by
+itself: the kit when it builds, the Android app when it opens, and the
+handheld when you open **Pocket Native** the first time. Nothing gets written
+over, and `migration.txt` in `Pocket Native` lists what moved.
 
 ### If a game has slow spots
 
