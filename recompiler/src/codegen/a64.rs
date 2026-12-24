@@ -256,6 +256,10 @@ struct Writer<'a> {
     steady: std::cell::Cell<bool>,
     at: std::cell::Cell<u32>,
     after: std::cell::Cell<u32>,
+    /// the condition and end of the branch the last instruction went under,
+    /// left open for more of the same condition, and the next instruction.
+    under: std::cell::Cell<Option<(u32, Label)>>,
+    follows: std::cell::Cell<u32>,
     taken: std::cell::Cell<bool>,
     unread: std::cell::Cell<bool>,
     /// whether the function hands over to the C at a label of its own,
@@ -280,7 +284,7 @@ impl<'a> Writer<'a> {
     }
 
     fn new(program: &'a Program, mode: Mode, entry: u32, labels: &'a BTreeSet<u32>, functions: Callees<'a>, fallback: Label, unit: u32, cold: Out) -> Self {
-        Writer { program, entry: mode.named(entry), labels, functions, text: program.text.base..program.text.end(), thumb: mode == Mode::Thumb, fallback, unit, prefix: prefix(unit), relative: unit > 0, low: matches!(functions, Callees::Pieces), far: program.far, made: Default::default(), vector: Default::default(), cache: Default::default(), used: Default::default(), written: Default::default(), doubles: Default::default(), seen: Default::default(), first_written: Default::default(), so_far: Default::default(), conditional: Default::default(), stale: Default::default(), steady: Default::default(), at: Default::default(), after: Default::default(), taken: Default::default(), unread: Default::default(), needs_c: Default::default(), cold: cold.into(), shared: Default::default() }
+        Writer { program, entry: mode.named(entry), labels, functions, text: program.text.base..program.text.end(), thumb: mode == Mode::Thumb, fallback, unit, prefix: prefix(unit), relative: unit > 0, low: matches!(functions, Callees::Pieces), far: program.far, made: Default::default(), vector: Default::default(), cache: Default::default(), used: Default::default(), written: Default::default(), doubles: Default::default(), seen: Default::default(), first_written: Default::default(), so_far: Default::default(), conditional: Default::default(), stale: Default::default(), steady: Default::default(), at: Default::default(), after: Default::default(), under: Default::default(), follows: Default::default(), taken: Default::default(), unread: Default::default(), needs_c: Default::default(), cold: cold.into(), shared: Default::default() }
     }
 
     /// a stub shared past the end: 0 leaves, 1 hands over to the C as
@@ -786,6 +790,10 @@ fn sign_extend_24(value: u32) -> u32 {
 /// on to the next one, or None when the translator doesn't take it.
 fn lower(out: &mut Out, w: &Writer, address: u32, op: u32) -> Option<bool> {
     let condition = op >> 28;
+    let under = w.under.get().filter(|&(open, _)| open == condition && keeps_flags(op));
+    if under.is_none() {
+        close(out, w);
+    }
     match condition {
         0xF => return unconditional(out, w, address, op),
         0xE => return instruction(out, w, address, op),
@@ -794,16 +802,87 @@ fn lower(out: &mut Out, w: &Writer, address: u32, op: u32) -> Option<bool> {
     if w.low && op & 0x0F00_0000 == 0x0A00_0000 && direct::branch(out, w, Cond(condition), (address + 8).wrapping_add(sign_extend_24(op & 0x00FF_FFFF) << 2)) {
         return Some(true);
     }
+    if w.low && under.is_none() && select(out, op, w.follows.get()) {
+        return Some(true);
+    }
     let mut body = out.like();
     w.conditional.set(true);
     let continues = instruction(&mut body, w, address, op);
     w.conditional.set(false);
     continues?;
-    let skip = w.local();
-    emit!(out, "\tb.{} {skip}", Cond(condition ^ 1));
+    if under.is_none() {
+        let skip = w.local();
+        emit!(out, "\tb.{} {skip}", Cond(condition ^ 1));
+        w.under.set(Some((condition, skip)));
+    }
     out.append(&body);
-    emit!(out, "{skip}:");
+    if !w.low || !keeps_flags(op) {
+        close(out, w);
+    }
     Some(true)
+}
+
+/// the end of the branch left open.
+fn close(out: &mut Out, w: &Writer) {
+    if let Some((_, skip)) = w.under.take() {
+        emit!(out, "{skip}:");
+    }
+}
+
+/// whether an instruction leaves the flags as they are and goes on to the
+/// next, so that one of the same condition can share its branch.
+fn keeps_flags(op: u32) -> bool {
+    let (rd, extra) = ((op >> 12) & 0xF, op & 0x90 == 0x90);
+    match (op >> 25) & 7 {
+        0 if extra => op & 0x60 != 0 && rd != 15,
+        0 | 1 => op & (1 << 20) == 0 && !(8..=11).contains(&((op >> 21) & 0xF)) && rd != 15,
+        3 if op & (1 << 4) != 0 => false,
+        2 | 3 => rd != 15,
+        4 => op & (1 << 15) == 0,
+        6 => (op >> 9) & 7 == 5,
+        7 => op & 0x0100_0010 == 0 && (op >> 9) & 7 == 5,
+        _ => false,
+    }
+}
+
+/// a conditional move or sum as a select, the small cores foretell short
+/// branches badly: where that does alone, or one word makes the value and
+/// nothing else of the condition comes next.
+fn select(out: &mut Out, op: u32, follows: u32) -> bool {
+    let (opcode, rn, rd) = ((op >> 21) & 0xF, (op >> 16) & 0xF, (op >> 12) & 0xF);
+    let immediate = op & (1 << 25) != 0;
+    if op & 0x0C10_0000 != 0 || !immediate && op & (1 << 4) != 0 || matches!(opcode, 3 | 5..=11) || rd == 15 {
+        return false;
+    }
+    let (d, when, not) = (reg(rd), Cond(op >> 28), Cond(op >> 28 ^ 1));
+    let (moves, invert, m) = (matches!(opcode, 13 | 15), opcode == 15, reg(op & 0xF));
+    match op & 0xFFF {
+        0 if moves && immediate && !invert => emit!(out, "\tcsel {d}, wzr, {d}, {when}"),
+        0 if moves && immediate => emit!(out, "\tcsinv {d}, {d}, wzr, {not}"),
+        0..=14 if moves && !immediate && !invert => emit!(out, "\tcsel {d}, {m}, {d}, {when}"),
+        0..=14 if moves && !immediate => emit!(out, "\tcsinv {d}, {d}, {m}, {not}"),
+        1 if opcode == 4 && immediate && rn == rd => emit!(out, "\tcsinc {d}, {d}, {d}, {not}"),
+        _ if follows >> 28 == op >> 28 && keeps_flags(follows) => return false,
+        _ if moves && immediate => {
+            let value = (op & 0xFF).rotate_right(((op >> 8) & 0xF) * 2);
+            short_constant(out, reg(16), if invert { !value } else { value });
+            emit!(out, "\tcsel {d}, w16, {d}, {when}");
+        }
+        _ => {
+            let (Some(b), false) = (direct_operand(op, opcode), moves || rn == 15) else { return false };
+            let first = reg(rn);
+            match opcode {
+                0 => emit!(out, "\tand w16, {first}, {b}"),
+                1 => emit!(out, "\teor w16, {first}, {b}"),
+                2 => emit!(out, "\tsub w16, {first}, {b}"),
+                4 => emit!(out, "\tadd w16, {first}, {b}"),
+                12 => emit!(out, "\torr w16, {first}, {b}"),
+                _ => emit!(out, "\tbic w16, {first}, {b}"),
+            }
+            emit!(out, "\tcsel {d}, w16, {d}, {when}");
+        }
+    }
+    true
 }
 
 fn narrow(out: &mut Out, w: &Writer, program: &Program, address: u32) -> Option<(bool, u32)> {
@@ -2793,6 +2872,7 @@ fn block_text(program: &Program, w: &Writer, instructions: &[u32], run: usize) -
     w.vector.set(false);
     w.taken.set(false);
     let mut falls = false;
+    w.under.set(None);
     for (j, &address) in instructions[..run].iter().enumerate() {
         w.at.set(address);
         let op = if w.thumb { 0 } else { program.text.read32(address).unwrap_or(0) };
@@ -2801,10 +2881,14 @@ fn block_text(program: &Program, w: &Writer, instructions: &[u32], run: usize) -
         } else {
             w.unread.set(w.low && sets_some_flags(op) && !reads_carry(program, address + 4));
             w.after.set(if j + 1 < run && op >> 28 == 14 { program.text.read32(address + 4).unwrap_or(0) } else { 0 });
+            w.follows.set(if j + 1 < run { program.text.read32(address + 4).unwrap_or(0) } else { 0 });
             let continues = lower(&mut body, w, address, op)?;
             (continues, address + 4)
         };
         falls = continues && instructions.get(j + 1) == Some(&next);
+        if !falls || j + 1 == run {
+            close(&mut body, w);
+        }
         if continues && !falls {
             if w.low {
                 jump(&mut body, w, next);
