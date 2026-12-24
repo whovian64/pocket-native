@@ -43,10 +43,10 @@ else
 fi
 
 # each game builds from its copy in roms, which stays as it is; a Download
-# Play child builds with its game
+# Play child builds with its game, an update with the game it's beside
 roms=()
 for rom in "$top"/roms/*.3ds; do
-    case "$(basename "$rom")" in 00040001*) ;; *) roms+=("$rom") ;; esac
+    case "$(basename "$rom")" in 00040001* | *.update.3ds) ;; *) roms+=("$rom") ;; esac
 done
 if [ ${#roms[@]} -eq 0 ]; then
     echo "== no games in $out to build again, build them as before"

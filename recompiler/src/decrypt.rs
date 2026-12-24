@@ -338,6 +338,54 @@ pub fn decrypt(input: &Path, output: &Path, keys: Option<&Keys>) -> Result<(), S
     dst.seek(SeekFrom::Start(0)).and_then(|_| dst.write_all(&ncsd)).and_then(|_| dst.set_len(to)).map_err(io)
 }
 
+/// a DLC's .cia decrypted, its layout kept: a game asks for its contents by
+/// the numbers its TMD gives them.
+pub fn dlc(input: &Path, output: &Path, keys: Option<&Keys>) -> Result<(), String> {
+    let io = |e: std::io::Error| format!("decrypting, {e}");
+    let mut src = File::open(input).map_err(|e| format!("{}, {e}", input.display()))?;
+    let mut dst = File::create(output).map_err(|e| format!("{}, {e}", output.display()))?;
+    let length = src.metadata().map_err(io)?.len();
+    let mut header = vec![0u8; crate::rom::CIA_HEADER_SIZE as usize];
+    src.read_at(0, &mut header).map_err(io)?;
+    let align = |at: u64| at.next_multiple_of(64);
+    let ticket_at = align(align(word(&header, 0)) + word(&header, 0x08));
+    let tmd_at = align(ticket_at + word(&header, 0x0C));
+    let mut read = |at: u64, size: u64| {
+        if at + size > length {
+            return Err("the .cia is cut short".to_owned());
+        }
+        let mut data = vec![0u8; size as usize];
+        src.read_at(at, &mut data).map(|_| data).map_err(io)
+    };
+    let (ticket, tmd) = (read(ticket_at, word(&header, 0x0C))?, read(tmd_at, word(&header, 0x10))?);
+    let mut at = align(tmd_at + tmd.len() as u64);
+    copy_region(&mut src, 0, &mut dst, 0, at.min(length), None).map_err(io)?;
+    let mut key = None;
+    for (i, (_, index, kind, size)) in contents(&tmd)?.into_iter().enumerate() {
+        if header[0x20 + index as usize / 8] & 0x80 >> (index % 8) == 0 {
+            continue;
+        }
+        if at + size > length {
+            return Err("the .cia is cut short".into());
+        }
+        let mut magic = [0u8; 4];
+        src.read_at(at + 0x100, &mut magic).map_err(io)?;
+        if kind & 1 != 0 && &magic != b"NCCH" {
+            let key = match &key {
+                Some(key) => Aes128::clone(key),
+                None => key.insert(title_key(&ticket, keys)?).clone(),
+            };
+            ncch(&mut Opened { file: &mut src, base: at, key, index }, at, &mut dst, at, size, keys, true)?;
+        } else {
+            ncch(&mut src, at, &mut dst, at, size, keys, true)?;
+        }
+        let flags = tmd_at + (body(&tmd)? + 0x9C4 + i * 0x30 + 6) as u64;
+        dst.seek(SeekFrom::Start(flags)).and_then(|_| dst.write_all(&(kind & !1).to_be_bytes())).map_err(io)?;
+        at = align(at + size);
+    }
+    dst.set_len(at).map_err(io)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -395,6 +443,53 @@ mod tests {
         cia[content + 0x100] = 0;
         std::fs::write(&input, &cia).unwrap();
         assert!(decrypt(&input, &output, None).unwrap_err().contains("aes_keys.txt"));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// a DLC's contents come out readable where they were, one the file
+    /// leaves out still told of, and its TMD no longer calling them encrypted.
+    #[test]
+    fn a_dlc_keeps_its_layout() {
+        let dir = std::env::temp_dir().join(format!("pn-dlc-kit-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (ticket, tmd, first) = (0x2040, 0x2040 + 0x380, 0x2040 + 0x380 + 0xBC0);
+        let mut cia = vec![0u8; first + 0x800];
+        cia[..4].copy_from_slice(&0x2020u32.to_le_bytes());
+        cia[0x0C..0x10].copy_from_slice(&0x350u32.to_le_bytes());
+        cia[0x10..0x14].copy_from_slice(&0xB94u32.to_le_bytes());
+        // contents 0 and 5, 1 left out
+        cia[0x20] = 0x84;
+        for signed in [ticket, tmd] {
+            cia[signed..signed + 4].copy_from_slice(&0x10004u32.to_be_bytes());
+        }
+        cia[tmd + 0x140 + 0x9F] = 3;
+        for (i, (index, flags)) in [(0, 1), (1, 1), (5, 0)].into_iter().enumerate() {
+            let record = tmd + 0x140 + 0x9C4 + i * 0x30;
+            (cia[record + 5], cia[record + 7], cia[record + 14]) = (index, flags, 4);
+        }
+        for (i, at) in [first, first + 0x400].into_iter().enumerate() {
+            cia[at + 0x100..at + 0x104].copy_from_slice(b"NCCH");
+            cia[at + 0x18F] = 0x04;
+            cia[at + 0x300] = 0xD0 + i as u8;
+        }
+        let plain = cia.clone();
+        let keys: Keys = [("common0".to_owned(), 7u128), ("slot0x3dkeyx".to_owned(), 9u128), ("generator".to_owned(), 5u128)].into_iter().collect();
+        let key = title_key(&cia[ticket..ticket + 0x350], Some(&keys)).unwrap();
+        let mut before = content_iv(0);
+        for block in cia[first..first + 0x400].chunks_exact_mut(16) {
+            block.iter_mut().zip(before).for_each(|(byte, with)| *byte ^= with);
+            key.encrypt_block(GenericArray::from_mut_slice(block));
+            before.copy_from_slice(block);
+        }
+        let (input, output) = (dir.join("in.cia"), dir.join("out.cia"));
+        std::fs::write(&input, &cia).unwrap();
+        assert!(dlc(&input, &output, None).unwrap_err().contains("aes_keys.txt"));
+        dlc(&input, &output, Some(&keys)).unwrap();
+        let out = std::fs::read(&output).unwrap();
+        assert!(out[first..] == plain[first..] && out[..tmd] == plain[..tmd]);
+        assert_eq!(contents(&out[tmd..]).unwrap(), [(0, 0, 0, 0x400), (0, 1, 1, 0x400), (0, 5, 0, 0x400)]);
+        std::fs::write(&input, &cia[..first + 0x600]).unwrap();
+        assert!(dlc(&input, &output, Some(&keys)).unwrap_err().contains("cut short"));
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

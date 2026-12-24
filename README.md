@@ -344,7 +344,8 @@ DDS or KTX. A big pack may need too much memory for a handheld with 1 GB. On
 Android, use **Import texture pack** on the game's page.
 
 **Game updates and DLC.** Game updates are built into the game, see
-[Start here](START_HERE.md#game-updates-and-mods). DLC doesn't work yet.
+[Start here](START_HERE.md#game-updates-and-mods). DLC is new and might not
+work in every game.
 
 **Mods.** Put a Luma3DS or Citra mod in `mods/<title id>/<any name>/`, with
 its `romfs` folder, `code.ips`, `code.bps` or `code.bin` inside. Fan

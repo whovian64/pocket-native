@@ -261,9 +261,9 @@ pub fn take(kit: &Kit, id: &str, say: &dyn Fn(String)) -> Result<Option<PathBuf>
     extras(kit, id, &kit.folders(), keys.as_ref(), say)
 }
 
-/// the game's update and mods picked, or without a pick the ones beside
-/// its ROM that start ticked: the mods put in its mods folder, on, and the
-/// update decrypted for the build, the newest of them.
+/// the game's update, DLC and mods picked, or without a pick the ones beside
+/// its ROM that start ticked: the mods put in its mods folder, on, the DLC
+/// beside its ROM, and the update decrypted for the build, the newest of them.
 fn extras(kit: &Kit, id: &str, root: &Folders, keys: Option<&Keys>, say: &dyn Fn(String)) -> Result<Option<PathBuf>, String> {
     let number = u64::from_str_radix(id, 16).map_err(|_| format!("{id} is no title id"))?;
     let picked: Vec<Extra> = match kit.extras {
@@ -285,9 +285,34 @@ fn extras(kit: &Kit, id: &str, root: &Folders, keys: Option<&Keys>, say: &dyn Fn
             std::fs::rename(&part, &into).map_err(|e| format!("{}, {e}", into.display()))?;
         }
     }
+    let dlc = picked.iter().filter_map(|extra| match extra.kind {
+        Kind::Dlc { version } => Some((version, extra)),
+        _ => None,
+    });
+    let beside = root.rom(id).with_extension("dlc.cia");
+    match dlc.max_by_key(|(version, _)| *version) {
+        Some((_, dlc)) if dlc.path == beside => {}
+        Some((version, dlc)) => {
+            say(format!("== with its DLC, {}", Extra::version_text(version)));
+            let part = root.rom(id).with_extension("dlc.cia.part");
+            std::fs::create_dir_all(root.roms()).map_err(|e| format!("{}, {e}", root.roms().display()))?;
+            // the game runs without it
+            if let Err(error) = decrypt::dlc(&dlc.path, &part, keys) {
+                say(format!("== its DLC is left out, {error}"));
+                let _ = std::fs::remove_file(&part);
+            } else {
+                std::fs::rename(&part, &beside).map_err(|e| format!("{}, {e}", beside.display()))?;
+            }
+        }
+        None if beside.exists() => {
+            say("== its DLC taken out of roms, it wasn't picked".to_owned());
+            std::fs::remove_file(&beside).map_err(|e| format!("{}, {e}", beside.display()))?;
+        }
+        None => {}
+    }
     let newest = picked.iter().filter_map(|extra| match extra.kind {
         Kind::Update { version } => Some((version, extra)),
-        Kind::Mod => None,
+        _ => None,
     });
     let Some((version, update)) = newest.max_by_key(|(version, _)| *version) else {
         return Ok(None);

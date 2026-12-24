@@ -1,4 +1,4 @@
-//! updates and mods found beside a game's ROM: in its folder and in the
+//! updates, DLC and mods found beside a game's ROM: in its folder and in the
 //! folders in that, a mod as a folder or a .zip, for the kit to show under
 //! the game and build with the ones picked.
 
@@ -12,13 +12,15 @@ use crate::{Cia, NcchHeader, Title};
 pub enum Kind {
     /// a game's update, at its title version.
     Update { version: u16 },
+    /// its DLC, a .cia.
+    Dlc { version: u16 },
     Mod,
 }
 
 #[derive(Debug, Clone)]
 pub struct Extra {
     pub kind: Kind,
-    /// the update's file, or the mod's folder or .zip.
+    /// the update's or DLC's file, or the mod's folder or .zip.
     pub path: PathBuf,
     /// where the mod is inside its folder or .zip, "" at the top.
     pub inner: String,
@@ -32,9 +34,9 @@ pub struct Extra {
 }
 
 impl Extra {
-    /// whether it starts ticked: an update named for its game, never a mod.
+    /// whether it starts ticked: an update or DLC, never a mod.
     pub fn ticked(&self) -> bool {
-        matches!(self.kind, Kind::Update { .. }) && self.by_id
+        self.kind != Kind::Mod && self.by_id
     }
 
     /// a title version as the console's title list shows it, v2.2.0: a
@@ -52,6 +54,7 @@ pub fn lines(picks: &[(u64, &Extra)]) -> String {
         .map(|(game, extra)| {
             let kind = match extra.kind {
                 Kind::Update { version } => format!("update {version}"),
+                Kind::Dlc { version } => format!("dlc {version}"),
                 Kind::Mod if extra.loose => "romfs".to_owned(),
                 Kind::Mod => "mod".to_owned(),
             };
@@ -68,6 +71,7 @@ pub fn from_lines(text: &str) -> Vec<Extra> {
             let (game, kind, path, inner, name) = (parts.next()?, parts.next()?, parts.next()?, parts.next()?, parts.next()?);
             let (kind, loose) = match kind.split_once(' ') {
                 Some(("update", version)) => (Kind::Update { version: version.parse().ok()? }, false),
+                Some(("dlc", version)) => (Kind::Dlc { version: version.parse().ok()? }, false),
                 _ if kind == "mod" => (Kind::Mod, false),
                 _ if kind == "romfs" => (Kind::Mod, true),
                 _ => return None,
@@ -308,12 +312,20 @@ fn look(tree: Tree, path: &Path, roms: &HashSet<PathBuf>, found: &mut Vec<Extra>
             }
         }
     } else if [".cia", ".3ds", ".cci", ".cxi"].iter().any(|ext| lower.ends_with(ext)) && !roms.contains(path) {
-        if let Some((id, version)) = tree.open(path).and_then(|opened| title_of(&opened)).filter(|(id, _)| id >> 32 == 0x0004_000E) {
+        let Some((id, version)) = tree.open(path).and_then(|opened| title_of(&opened)) else { return };
+        let kind = match id >> 32 {
+            0x0004_000E => Some((Kind::Update { version }, "Update")),
+            // a game opens its DLC by the numbers of its contents, which
+            // only the .cia has
+            0x0004_008C if lower.ends_with(".cia") => Some((Kind::Dlc { version }, "DLC")),
+            _ => None,
+        };
+        if let Some((kind, what)) = kind {
             found.push(Extra {
-                kind: Kind::Update { version },
+                kind,
                 path: path.to_path_buf(),
                 inner: String::new(),
-                name: format!("Update {}", Extra::version_text(version)),
+                name: format!("{what} {}", Extra::version_text(version)),
                 games: game_of(id).into_iter().collect(),
                 by_id: true,
                 loose: false,
@@ -679,6 +691,14 @@ mod tests {
         cia[tmd + 0x140 + 0x9C..][..2].copy_from_slice(&3152u16.to_be_bytes());
         put(&dir.join("mk7 v1.2.cia"), &cia);
         assert_eq!(title_of(&dir.join("mk7 v1.2.cia")), Some((0x0004_000E_0003_0800, 3152)));
+        // DLC the same way, a card image of it left out
+        cia[tmd + 0x140 + 0x4C..][..8].copy_from_slice(&0x0004_008C_0003_0800u64.to_be_bytes());
+        put(&dir.join("dlc/courses.CIA"), &cia);
+        card(&dir.join("dlc/repacked.3ds"), 0x0004_008C_0003_0800, 1);
+        let found = scan(&[(0x0004_0000_0003_0800, dir.join("game.3ds"))]);
+        assert_eq!(found.iter().map(|extra| (extra.name.as_str(), extra.ticked())).collect::<Vec<_>>(), [("DLC v3.5.0", true), ("Update v3.5.0", true)]);
+        let read = from_lines(&lines(&[(0x0004_0000_0003_0800, &found[0])]));
+        assert_eq!((read[0].kind.clone(), read[0].path.clone()), (Kind::Dlc { version: 3152 }, dir.join("dlc/courses.CIA")));
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

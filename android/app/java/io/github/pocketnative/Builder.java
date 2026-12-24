@@ -327,9 +327,10 @@ public final class Builder extends Service {
         File settled = new File(games, ".built-" + folder.getName());
         Launcher.deleteAll(settled);
         String id = folder.getName();
-        File update = Folders.update(kit, id), mods = Folders.mods(kit, id);
+        File update = Folders.update(kit, id), dlc = Folders.dlc(kit, id), mods = Folders.mods(kit, id);
         return Folders.rom(kit, id).renameTo(new File(folder, "game.3ds"))
                 && (!update.isFile() || update.renameTo(new File(folder, "game.update.3ds")))
+                && (!dlc.isFile() || dlc.renameTo(new File(folder, "game.dlc.cia")))
                 && (!mods.isDirectory() || mods.renameTo(new File(folder, "mods")))
                 && folder.renameTo(settled);
     }

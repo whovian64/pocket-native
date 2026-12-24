@@ -17,7 +17,7 @@ use std::path::{Path, PathBuf};
 
 use memmap2::Mmap;
 
-pub use cia::Cia;
+pub use cia::{Cia, Content};
 pub use exefs::ExeFs;
 pub use ncch::{n3ds_application_memory, CodeSetInfo, ExHeader, MemoryType, NcchHeader, SystemMode};
 pub use ncsd::Ncsd;
@@ -128,6 +128,8 @@ pub struct Title {
     /// the game's update beside it, `<name>.update.3ds`, whose exheader and
     /// ExeFS stand in for the game's, its RomFS a second one the code opens.
     update: Option<Box<Title>>,
+    /// the game's DLC beside it, `<name>.dlc.cia`.
+    dlc: Option<Dlc>,
 }
 
 impl Title {
@@ -142,6 +144,18 @@ impl Title {
                     title.update = Some(Box::new(update));
                 }
                 Ok(update) => log::warn!("{} is title {:016X}, not this game's update, left out", beside.display(), update.program_id()),
+                Err(error) => log::warn!("{} could not be read, {error}, left out", beside.display()),
+            }
+        }
+        let beside = path.as_ref().with_extension("dlc.cia");
+        if beside.is_file() {
+            match Dlc::load(&beside) {
+                Ok(dlc) if dlc.title_id == title.program_id() & 0xFFFF_FFFF | 0x0004_008C_0000_0000 => {
+                    let held = dlc.contents.iter().filter(|content| content.offset.is_some()).count();
+                    log::info!("the game's DLC v{}, {held} of its {} contents, {}", dlc.version, dlc.contents.len(), beside.display());
+                    title.dlc = Some(dlc);
+                }
+                Ok(dlc) => log::warn!("{} is title {:016X}, not this game's DLC, left out", beside.display(), dlc.title_id),
                 Err(error) => log::warn!("{} could not be read, {error}, left out", beside.display()),
             }
         }
@@ -207,6 +221,7 @@ impl Title {
             romfs,
             room: 0,
             update: None,
+            dlc: None,
         })
     }
 
@@ -219,6 +234,10 @@ impl Title {
 
     pub fn update_image(&self) -> Option<&RomImage> {
         self.update.as_ref().map(|update| &update.image)
+    }
+
+    pub fn dlc(&self) -> Option<&Dlc> {
+        self.dlc.as_ref()
     }
 
     pub fn image(&self) -> &RomImage {
@@ -302,5 +321,135 @@ impl Title {
             "{} [{}] title={:016X} v{}",
             self.exheader.title, self.ncch.product_code, self.ncch.program_id, self.ncch.version
         )
+    }
+}
+
+/// downloadable content, from its CIA: contents a game opens by their
+/// index, each an NCCH with a RomFS.
+pub struct Dlc {
+    image: RomImage,
+    pub title_id: u64,
+    pub version: u16,
+    /// every content its TMD lists, those the file holds with a place.
+    pub contents: Vec<Content>,
+}
+
+impl Dlc {
+    pub fn load(path: impl AsRef<Path>) -> Result<Dlc, FsError> {
+        let image = RomImage::open(path)?;
+        if !Cia::detect(image.data()) {
+            return Err(FsError::BadCia("DLC comes as a CIA"));
+        }
+        let (title_id, version) = Cia::title(image.data())?;
+        if title_id >> 32 != 0x0004_008C {
+            return Err(FsError::BadCia("it is not DLC"));
+        }
+        let contents = Cia::contents(image.data())?;
+        if contents.iter().any(|content| content.offset.is_some() && content.encrypted()) {
+            return Err(FsError::EncryptedCia);
+        }
+        Ok(Dlc { image, title_id, version, contents })
+    }
+
+    pub fn image(&self) -> &RomImage {
+        &self.image
+    }
+
+    pub fn content(&self, index: u16) -> Option<Content> {
+        self.contents.iter().find(|content| content.index == index).copied()
+    }
+
+    /// where the RomFS of the content of an index is in the image and how
+    /// long, none when the file leaves it out or it is encrypted.
+    pub fn romfs(&self, index: u16) -> Option<(u64, u64)> {
+        let offset = self.content(index)?.offset?;
+        let ncch = NcchHeader::parse(self.image.data().get(offset as usize..)?).ok()?;
+        if !ncch.has_romfs() || (!ncch.is_decrypted() && ncch.crypto_method() != 0) {
+            return None;
+        }
+        let romfs = RomFs::parse(self.image.data(), offset + ncch.romfs_offset).ok()?;
+        Some((romfs.base, (offset + ncch.romfs_offset + ncch.romfs_size).saturating_sub(romfs.base)))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// a DLC's CIA of one delivered content, an NCCH whose RomFS holds one
+    /// file: the archive, where the content starts and the level-3 image.
+    fn dlc_cia(title_id: u64, flags: u16) -> (Vec<u8>, u64, Vec<u8>) {
+        use crate::romfs_build::{build, BuildFile};
+        // the TMD's own header, past the signature and its padding
+        const TMD_HEADER: usize = 0x140;
+        // its content records follow 64 content info records
+        const RECORDS: usize = 0xC4 + 64 * 0x24;
+        let level3 = build(&[BuildFile { path: "addon.bin".into(), data: vec![1, 2, 3, 4] }]);
+        // the NCCH: its header, an IVFC header a page long, the level-3 image
+        let romfs_offset = 0x200;
+        let romfs_size = (0x1000 + level3.len()).next_multiple_of(0x200);
+        let mut content = vec![0u8; romfs_offset + romfs_size];
+        content[0x100..0x104].copy_from_slice(b"NCCH");
+        content[0x1B0..0x1B4].copy_from_slice(&((romfs_offset / 0x200) as u32).to_le_bytes());
+        content[0x1B4..0x1B8].copy_from_slice(&((romfs_size / 0x200) as u32).to_le_bytes());
+        // flags[7]: decrypted, and with a RomFS
+        content[0x18F] = 4;
+        content[romfs_offset..romfs_offset + 4].copy_from_slice(b"IVFC");
+        content[romfs_offset + 4..romfs_offset + 8].copy_from_slice(&0x0001_0000u32.to_le_bytes());
+        // level 3's blocks are a page, which is where its image then starts
+        content[romfs_offset + 0x0C + 2 * 0x18 + 0x10..][..4].copy_from_slice(&12u32.to_le_bytes());
+        content[romfs_offset + 0x1000..romfs_offset + 0x1000 + level3.len()].copy_from_slice(&level3);
+
+        let (certificates, ticket) = (0xA00u32, 0x350u32);
+        let tmd_size = TMD_HEADER + RECORDS + 0x30;
+        let tmd_offset = (0x2020u64 + certificates as u64).next_multiple_of(0x40) + ticket as u64;
+        let tmd_offset = tmd_offset.next_multiple_of(0x40);
+        let mut data = vec![0u8; 0x2020];
+        data[..4].copy_from_slice(&0x2020u32.to_le_bytes());
+        data[0x08..0x0C].copy_from_slice(&certificates.to_le_bytes());
+        data[0x0C..0x10].copy_from_slice(&ticket.to_le_bytes());
+        data[0x10..0x14].copy_from_slice(&(tmd_size as u32).to_le_bytes());
+        // content 0 is the one the file holds
+        data[0x20] = 0x80;
+        data.resize(tmd_offset as usize + tmd_size, 0);
+        let tmd = &mut data[tmd_offset as usize..];
+        tmd[..4].copy_from_slice(&0x0001_0004u32.to_be_bytes());
+        let header = &mut tmd[TMD_HEADER..];
+        header[0x4C..0x54].copy_from_slice(&title_id.to_be_bytes());
+        header[0x9C..0x9E].copy_from_slice(&0x0400u16.to_be_bytes());
+        header[0x9E..0xA0].copy_from_slice(&1u16.to_be_bytes());
+        let record = &mut header[RECORDS..];
+        record[0x00..0x04].copy_from_slice(&1u32.to_be_bytes());
+        record[0x06..0x08].copy_from_slice(&flags.to_be_bytes());
+        record[0x08..0x10].copy_from_slice(&(content.len() as u64).to_be_bytes());
+
+        let content_offset = (tmd_offset + tmd_size as u64).next_multiple_of(0x40);
+        data.resize(content_offset as usize + content.len(), 0);
+        data[content_offset as usize..].copy_from_slice(&content);
+        (data, content_offset, level3)
+    }
+
+    #[test]
+    fn a_dlc_content_reads_through_its_romfs() {
+        let (data, content_offset, level3) = dlc_cia(0x0004_008C_0016_4800, 0);
+        let path = std::env::temp_dir().join(format!("pn-dlc-{}.cia", std::process::id()));
+        std::fs::write(&path, &data).unwrap();
+        let dlc = Dlc::load(&path).unwrap();
+        assert_eq!(dlc.title_id, 0x0004_008C_0016_4800);
+        assert_eq!(dlc.version, 0x0400);
+
+        // everything past the IVFC header, which is what a game reads
+        let (offset, size) = dlc.romfs(0).expect("content 0 has a RomFS");
+        assert_eq!(offset, content_offset + 0x200 + 0x1000);
+        assert_eq!(size, (0x1000 + level3.len() as u64).next_multiple_of(0x200) - 0x1000);
+        assert_eq!(&dlc.image().data()[offset as usize..][..level3.len()], level3);
+        // and an index its TMD does not list is simply not there
+        assert_eq!(dlc.romfs(1), None);
+
+        // a game is not DLC, and a content too encrypted to read is refused
+        std::fs::write(&path, dlc_cia(0x0004_0000_0016_4800, 0).0).unwrap();
+        assert!(matches!(Dlc::load(&path), Err(FsError::BadCia(_))));
+        std::fs::write(&path, dlc_cia(0x0004_008C_0016_4800, 1).0).unwrap();
+        assert!(matches!(Dlc::load(&path), Err(FsError::EncryptedCia)));
     }
 }
