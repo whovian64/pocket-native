@@ -77,8 +77,7 @@ one that isn't on it? Please
 working or not, with the game's `log.txt`.
 
 Played a game for a while? You can share its shaders so it stutters less
-for everyone, see **Share your shaders** in
-[Start here](START_HERE.md#precache-shaders).
+for everyone, see [Start here](START_HERE.md#precache-shaders).
 
 ## Handhelds
 
@@ -109,7 +108,7 @@ If the picture is sideways, turn it with **Settings > Rotation**.
 | System | State |
 |---|---|
 | ArkOS | My main test system. Turn on **Scan Ports folder on boot** (Start > UI Settings) to see your games under Ports |
-| dArkOS, dArkOSRE, ArkOS and dArkOS for clones | Played by testers. On dArkOS, move the `.sh` files into `ports`, see [Start here](START_HERE.md#on-a-linux-handheld) |
+| dArkOS, dArkOSRE, ArkOS and dArkOS for clones | Played by testers. On dArkOS, move the `.sh` files into `ports`, see [Start here](START_HERE.md#if-pocket-native-or-your-games-arent-in-the-list) |
 | Knulli | Played by testers on H700 handhelds |
 | muOS | Played by testers on H700 handhelds and the Brick Pro |
 | ROCKNIX | Played by testers on the RG DS and H700 handhelds. The menu should come back when you quit a game |
@@ -342,9 +341,9 @@ at the start, it's off the next time.
 DDS or KTX. A big pack may need too much memory for a handheld with 1 GB. On
 Android, use **Import texture pack** on the game's page.
 
-**Game updates and DLC.** Game updates are built into the game, see
-[Start here](START_HERE.md#game-updates-and-mods). DLC is new and might not
-work in every game.
+**Game updates and DLC.** They're built into the game, on a PC, on a phone or
+right on the handheld, see [Start here](START_HERE.md#game-updates-and-dlc).
+DLC is new and might not work in every game.
 
 **Mods.** Put a Luma3DS or Citra mod in `mods/<title id>/<any name>/`, with
 its `romfs` folder, `code.ips`, `code.bps` or `code.bin` inside. Fan
@@ -386,27 +385,8 @@ app has it on the game's page too.
 
 ## Building games on a Mac
 
-There's no kit window for macOS yet, but `scripts/build.sh` works from
-Terminal. I don't have a Mac, but people have built games this way on
-Apple Silicon. If it doesn't work for you, please
-[open an issue](https://github.com/whovian64/pocket-native/issues) with
-what it printed. You need:
-
-- Rust, from [rustup.rs](https://rustup.rs). The script builds the
-  recompiler with it the first time, which takes a few minutes.
-- This repository: `git clone https://github.com/whovian64/pocket-native`,
-  or the source code zip from the latest release.
-
-Then, in Terminal, from that folder:
-
-```bash
-bash scripts/build.sh path/to/game.3ds --keys path/to/aes_keys.txt
-```
-
-The first time it also downloads the handhelds' engine from the release.
-It leaves `build/Pocket Native` to copy into
-`roms/ports` on the card, the same as the kit. A game that fails this way
-is tried again in Docker Desktop, if it's running.
+There's no kit window for macOS yet, but you can do it in Terminal. The steps
+are in [Start here](START_HERE.md#c-linux-handheld-built-on-a-mac).
 
 ## For developers
 
