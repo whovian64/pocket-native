@@ -28,6 +28,10 @@ pub struct View {
 impl View {
     /// a view with nothing mapped, none when the host cannot have one.
     pub fn new() -> Option<View> {
+        // the title's pages are of 4 KiB, a host with bigger ones can't map them
+        if unsafe { libc::sysconf(libc::_SC_PAGESIZE) } != 4096 {
+            return None;
+        }
         install();
         // SAFETY: a reservation of address space only, checked
         let base = unsafe {
