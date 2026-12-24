@@ -386,10 +386,14 @@ __attribute__((always_inline)) static inline uint32_t media_lane(uint32_t a, uin
     return (uint32_t)value & mask;
 }
 
+/* ge as a mask, each byte all ones or zero, and as the context keeps it. */
+static inline uint32_t ge_mask(uint32_t ge) { return ((ge & 0xF) * 0x00204081u & 0x01010101u) * 0xFF; }
+static inline uint8_t ge_bits(uint32_t mask) { return (mask & 0x01010101u) * 0x01020408u >> 24; }
+
 /* sadd16, uqsub8, shasx and the rest. op1 picks signed or unsigned and
    plain, saturating or halving, op2 the lanes. only the plain forms set
    ge. */
-__attribute__((always_inline)) static inline uint32_t media_parallel(Context *ctx, int op1, int op2, uint32_t a, uint32_t b) {
+__attribute__((always_inline)) static inline uint32_t media_parallel_ge(uint32_t *mask, int op1, int op2, uint32_t a, uint32_t b) {
     /* uadd8, usub8, uqadd8, uqsub8, ssub8 and uhadd8, the four bytes at once */
     if (((op1 == 5 || op1 == 6) && (op2 == 4 || op2 == 7)) || (op1 == 1 && op2 == 7)) {
         /* ssub8's ge compares signed, unsigned with the top bits flipped */
@@ -398,36 +402,40 @@ __attribute__((always_inline)) static inline uint32_t media_parallel(Context *ct
         uint32_t sum = ((a & 0x7F7F7F7Fu) + (y & 0x7F7F7F7Fu) + (op2 == 7 ? 0x01010101u : 0)) ^ ((a ^ y) & 0x80808080u);
         uint32_t carry = ((a & y) | ((a | y) & ~sum)) & 0x80808080u;
         if (op1 == 6) return op2 == 4 ? sum | (carry >> 7) * 0xFF : sum & (carry >> 7) * 0xFF;
-        ctx->ge = (carry >> 7 & 1) | (carry >> 14 & 2) | (carry >> 21 & 4) | (carry >> 28 & 8);
+        *mask = (carry >> 7) * 0xFF;
         return sum;
     }
     if (op1 == 7 && op2 == 4) return (a & b) + ((a ^ b) >> 1 & 0x7F7F7F7Fu);
     int is_signed = !(op1 & 4), saturating = (op1 & 3) == 2, halving = (op1 & 3) == 3;
-    uint32_t result = 0;
-    int ge = 0, g;
+    uint32_t result = 0, ge = 0;
+    int g;
     if (op2 <= 3) {
         /* asx and sax cross the halves of b */
         int cross = op2 == 1 || op2 == 2;
         uint32_t b_lo = cross ? b >> 16 : b & 0xFFFF, b_hi = cross ? b & 0xFFFF : b >> 16;
         result = media_lane(a & 0xFFFF, b_lo, 16, op2 == 1 || op2 == 3, is_signed, saturating, halving, &g);
-        if (g) ge |= 3;
+        if (g) ge |= 0xFFFFu;
         result |= media_lane(a >> 16, b_hi, 16, op2 == 2 || op2 == 3, is_signed, saturating, halving, &g) << 16;
-        if (g) ge |= 12;
+        if (g) ge |= 0xFFFF0000u;
     } else {
         for (int i = 0; i < 4; i++) {
             result |= media_lane(a >> (8 * i), b >> (8 * i), 8, op2 == 7, is_signed, saturating, halving, &g) << (8 * i);
-            if (g) ge |= 1 << i;
+            if (g) ge |= 0xFFu << (8 * i);
         }
     }
-    if (!saturating && !halving) ctx->ge = ge;
+    if (!saturating && !halving) *mask = ge;
+    return result;
+}
+
+__attribute__((always_inline)) static inline uint32_t media_parallel(Context *ctx, int op1, int op2, uint32_t a, uint32_t b) {
+    uint32_t mask = 0, result = media_parallel_ge(&mask, op1, op2, a, b);
+    if ((op1 & 3) == 1) ctx->ge = ge_bits(mask);
     return result;
 }
 
 /* sel, each byte from a where its ge bit is set and from b where not. */
-static inline uint32_t media_select(Context *ctx, uint32_t a, uint32_t b) {
-    uint32_t from_a = (((uint32_t)ctx->ge & 0xF) * 0x00204081u & 0x01010101u) * 0xFF;
-    return (a & from_a) | (b & ~from_a);
-}
+static inline uint32_t media_select_ge(uint32_t mask, uint32_t a, uint32_t b) { return (a & mask) | (b & ~mask); }
+static inline uint32_t media_select(Context *ctx, uint32_t a, uint32_t b) { return media_select_ge(ge_mask(ctx->ge), a, b); }
 
 /* adds the halves of a and b apart, for the accumulating packed extends. */
 static inline uint32_t add_halves(uint32_t a, uint32_t b) {
@@ -666,6 +674,10 @@ static void vfp_vector(Context *ctx, int op, int wide, int d, int n, int m) {
 #define RECOMP_FLAGS_OUT() do {} while (0)
 #define RECOMP_FLAGS_IN() do {} while (0)
 #endif
+/* ge too, in the functions that select by it. */
+#define RECOMP_GE_DECL uint32_t f_ge = ge_mask(ctx->ge);
+#define RECOMP_GE_OUT() do { RECOMP_FLAGS_OUT(); ctx->ge = ge_bits(f_ge); } while (0)
+#define RECOMP_GE_IN() do { RECOMP_FLAGS_IN(); f_ge = ge_mask(ctx->ge); } while (0)
 #define RECOMP_SYNC_OUT() do {} while (0)
 #define RECOMP_SYNC_IN() do {} while (0)
 

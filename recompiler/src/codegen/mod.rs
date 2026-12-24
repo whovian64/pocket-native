@@ -541,11 +541,20 @@ fn write_function(out: &mut String, program: &Program, scope: &Scope, entry: u32
     write_body(&mut body, program, scope, entry, function);
     let head = format!("void {}(Context *ctx) {{\n    uint8_t *const view = ctx->fastmem;\n", name(scope.prefix, entry, function.mode == Mode::Thumb));
     match flags_in_locals(&body) {
-        Some(body) => {
+        Some(mut body) => {
+            // sel right after what sets ge, a video's filters by the hundred
+            let ge = body.contains("media_select(") && !body.contains("ctx->ge");
+            let kept = if ge { "GE" } else { "FLAGS" };
+            if ge {
+                body = body.replace("media_parallel(ctx,", "media_parallel_ge(&f_ge,").replace("media_select(ctx,", "media_select_ge(f_ge,");
+            }
             out.push_str("#undef RECOMP_SYNC_OUT\n#undef RECOMP_SYNC_IN\n");
-            out.push_str("#define RECOMP_SYNC_OUT() RECOMP_FLAGS_OUT()\n#define RECOMP_SYNC_IN() RECOMP_FLAGS_IN()\n");
+            emit!(out, "#define RECOMP_SYNC_OUT() RECOMP_{kept}_OUT()\n#define RECOMP_SYNC_IN() RECOMP_{kept}_IN()");
             out.push_str(&head);
             out.push_str("    RECOMP_FLAGS_DECL\n");
+            if ge {
+                out.push_str("    RECOMP_GE_DECL\n");
+            }
             out.push_str(&body);
             out.push_str("#undef RECOMP_SYNC_OUT\n#undef RECOMP_SYNC_IN\n");
             out.push_str("#define RECOMP_SYNC_OUT() do {} while (0)\n#define RECOMP_SYNC_IN() do {} while (0)\n");
