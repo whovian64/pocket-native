@@ -23,6 +23,24 @@ pub struct Cia {
     pub executable: (u64, u64),
 }
 
+/// one content of a title, as its TMD record describes it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Content {
+    pub index: u16,
+    pub id: u32,
+    /// the record's type flags, encrypted, optional and the like.
+    pub flags: u16,
+    pub size: u64,
+    /// where its bytes start in the file, none when the file leaves it out.
+    pub offset: Option<u64>,
+}
+
+impl Content {
+    pub fn encrypted(&self) -> bool {
+        self.flags & CONTENT_ENCRYPTED != 0
+    }
+}
+
 impl Cia {
     /// returns true if data starts with a CIA header.
     pub fn detect(data: &[u8]) -> bool {
@@ -58,39 +76,39 @@ impl Cia {
     }
 
     pub fn parse(data: &[u8]) -> Result<Cia, FsError> {
-        let r = Reader::new(data);
-        let (title_id, _, tmd_body, contents_offset) = Cia::tmd(data)?;
-        let align = |n: u64| n.next_multiple_of(ALIGN);
-        let tmd = r.at(tmd_body as usize)?;
+        let (title_id, ..) = Cia::tmd(data)?;
         match title_id >> 32 {
             0x0004_000E => return Err(FsError::NotAGame("an update")),
             0x0004_008C => return Err(FsError::NotAGame("downloadable content")),
             _ => {}
         }
-
-        // the contents follow in the order of their records, those the
-        // header's index bitmap says are in the file
-        let present = |index: u16| {
-            let byte = r.u8(0x20 + index as usize / 8).unwrap_or(0);
-            byte & (0x80 >> (index % 8)) != 0
+        let contents = Cia::contents(data)?;
+        let Some((content, offset)) = contents.iter().find(|content| content.index == 0).and_then(|content| Some((content, content.offset?))) else {
+            return Err(FsError::NoExecutablePartition);
         };
-        let mut offset = contents_offset;
+        if content.encrypted() {
+            return Err(FsError::EncryptedCia);
+        }
+        Ok(Cia { title_id, executable: (offset, content.size) })
+    }
+
+    /// every content the TMD lists. they follow in the order of their
+    /// records, those the header's index bitmap says are in the file.
+    pub fn contents(data: &[u8]) -> Result<Vec<Content>, FsError> {
+        let r = Reader::new(data);
+        let (_, _, tmd_body, mut at) = Cia::tmd(data)?;
+        let tmd = r.at(tmd_body as usize)?;
+        let mut contents = Vec::new();
         for i in 0..tmd.u16_be(0x9E)? as usize {
             let record = tmd.at(CONTENT_RECORDS + i * CONTENT_RECORD_SIZE)?;
-            let index = record.u16_be(0x04)?;
-            let size = record.u64_be(0x08)?;
-            if !present(index) {
-                continue;
+            let (id, index, flags, size) = (record.u32_be(0x00)?, record.u16_be(0x04)?, record.u16_be(0x06)?, record.u64_be(0x08)?);
+            let there = r.u8(0x20 + index as usize / 8).unwrap_or(0) & (0x80 >> (index % 8)) != 0;
+            contents.push(Content { index, id, flags, size, offset: there.then_some(at) });
+            if there {
+                at = at.checked_add(size).ok_or(FsError::BadCia("a content too long"))?.next_multiple_of(ALIGN);
             }
-            if index == 0 {
-                if record.u16_be(0x06)? & CONTENT_ENCRYPTED != 0 {
-                    return Err(FsError::EncryptedCia);
-                }
-                return Ok(Cia { title_id, executable: (offset, size) });
-            }
-            offset = align(offset + size);
         }
-        Err(FsError::NoExecutablePartition)
+        Ok(contents)
     }
 }
 

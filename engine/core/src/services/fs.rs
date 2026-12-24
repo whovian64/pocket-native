@@ -33,6 +33,7 @@ pub const ARCHIVE_OTHER_SAVEDATA_PERMITTED: u32 = 0x5678_90B4;
 
 /// media the NCCH archive's path can select.
 const MEDIA_NAND: u8 = 0;
+const MEDIA_SDMC: u8 = 1;
 const MEDIA_GAMECARD: u8 = 2;
 
 /// high title IDs of the two NAND archives a game reads shared data from.
@@ -112,6 +113,8 @@ pub enum FileBacking {
     RomImage { offset: u64, size: u64 },
     /// a window into the game's update beside it.
     UpdateImage { offset: u64, size: u64 },
+    /// a window into the game's DLC beside it.
+    DlcImage { offset: u64, size: u64 },
     /// a file in one of the writable archives, kept on the host.
     Host(PathBuf),
     /// read-only bytes generated in memory.
@@ -123,7 +126,7 @@ pub enum FileBacking {
 impl FileBacking {
     pub fn size(&self) -> u64 {
         match self {
-            FileBacking::RomImage { size, .. } | FileBacking::UpdateImage { size, .. } => *size,
+            FileBacking::RomImage { size, .. } | FileBacking::UpdateImage { size, .. } | FileBacking::DlcImage { size, .. } => *size,
             FileBacking::Host(path) => host_archive::size_of(path),
             FileBacking::Memory(data) => data.len() as u64,
             FileBacking::Mods { size } => *size,
@@ -1067,6 +1070,11 @@ fn open_file(
                     let kind = system.memory.read32(path_ptr + 8);
                     open_ncch_kind(system, kind)
                 }
+                MEDIA_SDMC => {
+                    let content = system.memory.read32(path_ptr + 4) as u16;
+                    let kind = system.memory.read32(path_ptr + 8);
+                    open_sd_title(system, (archive_path.high_program_id as u64) << 32 | archive_path.low_program_id as u64, content, kind)
+                }
                 other => {
                     log::warn!(
                         "fs: NCCH archive media type {other} is not implemented ({:08X}{:08X})",
@@ -1129,6 +1137,24 @@ fn system_archive_data(path: NcchArchivePath, data_dir: Option<&std::path::Path>
         (SHARED_DATA_ARCHIVE, SYSTEM_FILE_MII_DATA) => system_archives::mii_data(data_dir),
         _ => Vec::new(),
     }
+}
+
+/// opens a title on the SD card, the game itself or a content of its DLC.
+fn open_sd_title(system: &mut System, title_id: u64, content: u16, kind: u32) -> Option<u32> {
+    let title = system.title.as_ref()?;
+    if title_id == title.program_id() {
+        return open_ncch_kind(system, kind);
+    }
+    let Some(dlc) = title.dlc().filter(|dlc| dlc.title_id == title_id && kind == SELF_NCCH_ROMFS) else {
+        log::warn!("fs: no title {title_id:016X} on the SD card, path type {kind}");
+        return None;
+    };
+    let Some((offset, size)) = dlc.romfs(content) else {
+        log::warn!("fs: the DLC has no content {content}");
+        return None;
+    };
+    log::debug!("fs: opened the DLC's content {content}, {} KiB", size >> 10);
+    Some(system.services.fs.add_file(OpenFile { path: format!("dlc:/{content}"), backing: FileBacking::DlcImage { offset, size } }))
 }
 
 fn open_ncch_kind(system: &mut System, kind: u32) -> Option<u32> {
@@ -1277,7 +1303,8 @@ fn read_file(system: &mut System, file_id: u32, offset: u64, size: u32, dest: u3
         return (0, None);
     };
 
-    let update = matches!(file.backing, FileBacking::UpdateImage { .. });
+    let game_s = matches!(file.backing, FileBacking::RomImage { .. });
+    let dlc = matches!(file.backing, FileBacking::DlcImage { .. });
     match file.backing {
         FileBacking::RomImage {
             offset: base,
@@ -1286,12 +1313,16 @@ fn read_file(system: &mut System, file_id: u32, offset: u64, size: u32, dest: u3
         | FileBacking::UpdateImage {
             offset: base,
             size: total,
+        }
+        | FileBacking::DlcImage {
+            offset: base,
+            size: total,
         } => {
             if offset >= total {
                 return (0, None);
             }
             let count = (size as u64).min(total - offset) as usize;
-            let Some(image) = system.title.as_ref().and_then(|title| if update { title.update_image() } else { Some(title.image()) }) else {
+            let Some(image) = system.title.as_ref().and_then(|title| if game_s { Some(title.image()) } else if dlc { title.dlc().map(|dlc| dlc.image()) } else { title.update_image() }) else {
                 return (0, None);
             };
             let start = (base + offset) as usize;
@@ -1301,7 +1332,7 @@ fn read_file(system: &mut System, file_id: u32, offset: u64, size: u32, dest: u3
             };
             // copying through a temporary keeps the borrow of title from
             // overlapping the mutable borrow of memory.
-            if !update {
+            if game_s {
                 note_rom_blocks(start, count);
             }
             let data = if READS_IN_PLACE.load(std::sync::atomic::Ordering::Relaxed) || resident(slice) {
