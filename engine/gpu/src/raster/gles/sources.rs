@@ -869,6 +869,9 @@ pub(super) fn fragment_source(constants: &[u32; FRAGMENT_CONSTANTS], writes_dept
         ("SHADOW", !dynamic && unit(0) && config & SHADOW != 0),
         ("SHADOW_WRITE", shadow_write),
         ("DEPTH", writes_depth),
+        ("DEPTH_READ", writes_depth || fog || shadow_write),
+        ("NO_COLOR", !dynamic && constants[27] & 0x100 != 0),
+        ("NO_ALPHA", !dynamic && constants[27] & 0x200 != 0),
     ];
     let on = on.iter().filter(|(_, on)| *on).fold(0, |set, (name, _)| set | with(name));
     for (needs, lacks, piece) in fragment_pieces() {
@@ -881,21 +884,31 @@ pub(super) fn fragment_source(constants: &[u32; FRAGMENT_CONSTANTS], writes_dept
             Piece::Constant(id, name) => {
                 let bits = match id {
                     _ if dynamic => !0,
-                    24 if fog => 0x1_0007,
-                    26 if lit => !0,
-                    25 if config & SHADOW != 0 && unit(0) => 0x1_0000,
-                    27 => 0x300 | (constants[27] & 1) * 0x71,
-                    28 if fog || writes_depth => !0,
-                    _ => 0,
+                    24 => 0x1_0007,
+                    25 => 0x1_0000,
+                    26 if !lit => 0,
+                    _ => !0,
                 };
                 out += &format!("const uint {name} = {}u;\n", constants[*id] & bits);
+            }
+            Piece::AlphaTest => {
+                let test = ["", "", "==", "!=", "<", "<=", ">", ">="][(constants[27] >> 4 & 7) as usize];
+                out += &match constants[27] >> 4 & 7 {
+                    0 => "    discard;\n".to_owned(),
+                    1 => String::new(),
+                    _ => format!("    if (!(color.a {test} reference.x)) {{\n        discard;\n    }}\n"),
+                };
             }
             Piece::Combination => {
                 let mut text = String::from("    vec4 primary = clamp(in_color, 0.0, 1.0);\n");
                 text += &texture_source(config, read);
                 // without fragment lighting both are zero: Xenoblade's glow
                 // blends towards red by the primary one
-                text += "    vec4 fragment_primary = vec4(0.0);\n    vec4 fragment_secondary = vec4(0.0);\n";
+                for name in ["fragment_primary", "fragment_secondary"] {
+                    if [&lights, &stages].iter().any(|text| text.contains(name)) {
+                        text += &format!("    vec4 {name} = vec4(0.0);\n");
+                    }
+                }
                 text += &lights;
                 text += &stages;
                 out += &touched_up(text);
@@ -907,7 +920,7 @@ pub(super) fn fragment_source(constants: &[u32; FRAGMENT_CONSTANTS], writes_dept
 
 /// a WITH_ switch's bit.
 fn with(name: &str) -> u32 {
-    const NAMES: [&str; 16] = ["DYNAMIC", "PAIRS", "LIGHTING", "PROCTEX", "TABLES", "UNIT0", "UNIT1", "UNIT2", "BORDER", "APART", "FOG", "ALPHA_TEST", "CUBE", "SHADOW", "SHADOW_WRITE", "DEPTH"];
+    const NAMES: [&str; 19] = ["DYNAMIC", "PAIRS", "LIGHTING", "PROCTEX", "TABLES", "UNIT0", "UNIT1", "UNIT2", "BORDER", "APART", "FOG", "ALPHA_TEST", "CUBE", "SHADOW", "SHADOW_WRITE", "DEPTH", "DEPTH_READ", "NO_COLOR", "NO_ALPHA"];
     1 << NAMES.iter().position(|known| *known == name).expect("a WITH_ switch")
 }
 
@@ -918,6 +931,7 @@ enum Piece {
     Constant(usize, &'static str),
     /// the texture reads, lights and combiner stages of one combination
     Combination,
+    AlphaTest,
 }
 
 /// each piece with the switches it needs on and those it needs off.
@@ -935,7 +949,7 @@ fn fragment_pieces() -> &'static [(u32, u32, Piece)] {
             }
             let constant = line.strip_prefix("layout(constant_id = ");
             let condition = ["#if", "#else", "#endif"].iter().any(|word| line.starts_with(word));
-            if condition || constant.is_some() || trimmed == "combination();" {
+            if condition || constant.is_some() || matches!(trimmed, "combination();" | "alpha_test();") {
                 let (needs, lacks) = inside.iter().fold((0, 0), |(needs, lacks), (on, off)| (needs | on, lacks | off));
                 pieces.push((needs, lacks, Piece::Text(touched_up(std::mem::take(&mut text)))));
                 if let Some(name) = line.strip_prefix("#if WITH_") {
@@ -947,6 +961,8 @@ fn fragment_pieces() -> &'static [(u32, u32, Piece)] {
                 } else if let Some((id, rest)) = constant.and_then(|rest| rest.split_once(')')) {
                     let name = rest.trim().trim_start_matches("const uint ").split(' ').next().unwrap_or_default();
                     pieces.push((needs, lacks, Piece::Constant(id.parse().unwrap_or(0), name)));
+                } else if trimmed == "alpha_test();" {
+                    pieces.push((needs, lacks, Piece::AlphaTest));
                 } else {
                     pieces.push((needs, lacks, Piece::Combination));
                 }

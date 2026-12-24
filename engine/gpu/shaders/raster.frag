@@ -14,14 +14,19 @@ layout(location = 5) in vec4 in_view;
 layout(location = 0) out vec4 out_color;
 
 // what decides the shape of the fragment stages: the buffer update, the
-// texture units' configuration, whether lighting is on, the alpha test's
-// switch and function, and the depth mode. the texture reads, the lights and
-// the combiner stages the generator writes out for each combination
+// texture units' configuration, whether lighting is on and the depth mode. the
+// texture reads, the lights, the combiner stages and the alpha test the
+// generator writes out for each combination
+#if WITH_FOG
 layout(constant_id = 24) const uint UPDATE = 0u;
+#endif
+#if WITH_SHADOW
 layout(constant_id = 25) const uint TEXTURE_CONFIG = 0u;
+#endif
 layout(constant_id = 26) const uint LIGHTING = 0u;
-layout(constant_id = 27) const uint ALPHA_TEST = 0u;
+#if WITH_DEPTH
 layout(constant_id = 28) const uint DEPTH_MODE = 0u;
+#endif
 // set, a generic program that reads the above from the draw's registers
 // instead, to draw with while the one for its combination compiles. it
 // keeps lighting and the procedural texture's switch, a lot of code it goes
@@ -109,10 +114,12 @@ layout(std430, set = 0, binding = 4) readonly buffer Tables {
 };
 #endif
 
+#if WITH_TABLES
 const uint PROCTEX_MAPS = 24u * 256u;
 const uint PROCTEX_COLORS = PROCTEX_MAPS + 3u * 128u;
 const uint PROCTEX_STEPS = PROCTEX_COLORS + 2u * 256u;
 const uint FOG_TABLE = PROCTEX_STEPS + 2u * 256u;
+#endif
 
 #if WITH_LIGHTING
 const uint DISTRIBUTION0 = 0u;
@@ -147,11 +154,11 @@ vec4 kept(COLOR color) {
 #endif
 #endif
 
+#if WITH_BORDER
 vec4 unpack_color(uint value) {
     return unpackUnorm4x8(value);
 }
 
-#if WITH_BORDER
 // whether a unit that clamps to its border color is read outside its texture
 bool outside(uint unit, vec2 st) {
     uint config = units[unit].x;
@@ -593,7 +600,7 @@ float scale_factor(uint raw) {
 }
 #endif
 
-#if WITH_ALPHA_TEST
+#if WITH_DYNAMIC
 bool compare(uint function, float value, float reference) {
     switch (function) {
         case 0u: return false;
@@ -710,6 +717,7 @@ float shadow(highp vec2 uv, highp float w) {
 }
 #endif
 
+#if WITH_DEPTH_READ
 #if WITH_DEPTH
 // what the GPU shaded maps z/w itself, which the clipper got exactly.
 // precise as the combiners are. built so only for a w-buffer and for a
@@ -731,6 +739,7 @@ highp float fragment_depth() {
 highp float fragment_depth() {
     return gl_FragCoord.z;
 }
+#endif
 #endif
 
 #if WITH_SHADOW_WRITE
@@ -824,11 +833,14 @@ void main() {
     // knows the operands it works 1 - a times 255 out as 255 - 255a, which
     // rounds to the other side of a byte
     precise vec4 color = floor(previous * 255.0);
-    uint alpha_test = DYNAMIC != 0u ? misc.z & 0x71u : ALPHA_TEST;
 #if WITH_ALPHA_TEST
-    if ((alpha_test & 1u) != 0u && !compare((alpha_test >> 4) & 7u, color.a, reference.x)) {
+#if WITH_DYNAMIC
+    if ((misc.z & 1u) != 0u && !compare((misc.z >> 4) & 7u, color.a, reference.x)) {
         discard;
     }
+#else
+    alpha_test();
+#endif
 #endif
 #if WITH_SHADOW_WRITE
     shadow_write(uint(color.g));
@@ -839,8 +851,8 @@ void main() {
     // before. 5 turns it on, 7 is gas
     // known when built, as the rest of the update register, so programs
     // without it leave it and its table out
-    uint fog_mode = DYNAMIC != 0u ? misc.x : UPDATE;
 #if WITH_FOG
+    uint fog_mode = DYNAMIC != 0u ? misc.x : UPDATE;
     if ((fog_mode & 7u) == 5u) {
         float depth = fragment_depth();
         precise float index = ((fog_mode & 0x10000u) != 0u ? 1.0 - depth : depth) * 128.0;
@@ -852,13 +864,13 @@ void main() {
     }
 #endif
     precise vec4 written = color / 255.0;
-    // what nothing reads, as the alpha test constant tells, leaves as zero
-    if ((ALPHA_TEST & 0x100u) != 0u) {
-        written.rgb = vec3(0.0);
-    }
-    if ((ALPHA_TEST & 0x200u) != 0u) {
-        written.a = 0.0;
-    }
+    // what nothing reads leaves as zero
+#if WITH_NO_COLOR
+    written.rgb = vec3(0.0);
+#endif
+#if WITH_NO_ALPHA
+    written.a = 0.0;
+#endif
     out_color = written;
 
 #if WITH_DEPTH
