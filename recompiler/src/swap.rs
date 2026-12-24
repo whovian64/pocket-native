@@ -27,7 +27,7 @@ fn remove(path: &Path) -> std::io::Result<()> {
 }
 
 /// written out to the card, a folder's files with it.
-fn sync(path: &Path) -> std::io::Result<()> {
+pub(crate) fn sync(path: &Path) -> std::io::Result<()> {
     if path.is_dir() {
         for entry in std::fs::read_dir(path)? {
             sync(&entry?.path())?;
@@ -70,15 +70,16 @@ pub fn put(made: &Path, path: &Path) -> Result<(), String> {
 pub fn put_pieces(made: &Path, library: &Path) -> Result<(), String> {
     let count = (0..).take_while(|&n| pieces::path(made, n).is_file()).count();
     remove_pieces(library, count.max(1));
-    for ending in ["code", "whole"] {
-        let (made, its) = (made.with_extension(ending), library.with_extension(ending));
-        if made.is_file() {
-            put(&made, &its)?;
-        } else {
-            remove(&its).map_err(|e| format!("{}, {e}", its.display()))?;
-        }
+    let whole = (pieces::whole(made), pieces::whole(library));
+    remove(&whole.1).map_err(|e| format!("{}, {e}", whole.1.display()))?;
+    let code = (made.with_extension("code"), library.with_extension("code"));
+    if code.0.is_file() {
+        put(&code.0, &code.1)?;
+    } else {
+        remove(&code.1).map_err(|e| format!("{}, {e}", code.1.display()))?;
     }
-    (0..count).rev().try_for_each(|n| put(&pieces::path(made, n), &pieces::path(library, n)))
+    (0..count).rev().try_for_each(|n| put(&pieces::path(made, n), &pieces::path(library, n)))?;
+    if whole.0.is_file() { put(&whole.0, &whole.1) } else { Ok(()) }
 }
 
 /// the pieces of a library from the one on, which one of fewer has no use for.
@@ -108,7 +109,7 @@ pub fn checked(path: &Path) -> Result<u64, String> {
     Ok(written)
 }
 
-fn sync_names(folder: &Path) {
+pub(crate) fn sync_names(folder: &Path) {
     let _ = std::fs::File::open(folder).and_then(|file| file.sync_all());
 }
 
