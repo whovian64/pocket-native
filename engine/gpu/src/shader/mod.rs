@@ -4,6 +4,7 @@ use serde::{Deserialize, Serialize};
 
 pub mod isa;
 mod batch;
+pub(crate) use batch::{LANES as GEOMETRY_LANES, stream_geometry, with_fixed_uniforms};
 #[cfg(feature = "gles")]
 pub(crate) mod glsl;
 
@@ -584,6 +585,14 @@ pub fn run(unit: &ShaderUnit, state: &mut ShaderState) {
     match &unit.decoded {
         Some(program) => execute(unit, program, state, None),
         None => execute(unit, &Program::decode(unit), state, None),
+    }
+}
+
+/// outputs written by the decoded program, one bit per output register.
+pub(crate) fn program_outputs(unit: &ShaderUnit) -> u16 {
+    match &unit.decoded {
+        Some(program) => program.outputs,
+        None => Program::decode(unit).outputs,
     }
 }
 

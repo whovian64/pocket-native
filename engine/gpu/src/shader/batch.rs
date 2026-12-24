@@ -22,6 +22,93 @@ type Wide = [Lanes; 4];
 
 const ZERO: Wide = [f32x8::ZERO; 4];
 
+static ZERO_WIDE: Wide = [f32x8::ZERO; 4];
+
+/// all 96 float uniforms in lane form, one `[x y z w]` row per uniform
+/// with each component holding eight lanes: persisted per draw so scalar
+/// draws splat once and fixed-mode batches overwrite only their range.
+pub(crate) struct WideUniforms {
+    rows: [Wide; FLOAT_UNIFORMS],
+}
+
+impl WideUniforms {
+    fn new() -> WideUniforms {
+        WideUniforms { rows: [ZERO; FLOAT_UNIFORMS] }
+    }
+
+    /// splats every scalar uniform of the unit into all eight lanes.
+    pub fn splat_from(&mut self, unit: &ShaderUnit) {
+        for (row, uniform) in self.rows.iter_mut().zip(unit.float_uniforms.iter()) {
+            *row = std::array::from_fn(|component| f32x8::splat(uniform[component]));
+        }
+    }
+
+    /// overwrites one lane's component of one uniform, used for the fixed
+    /// geometry mode's per-invocation uniform range.
+    #[inline]
+    pub fn set_lane(&mut self, index: usize, component: usize, lane: usize, value: f32) {
+        if let Some(row) = self.rows.get_mut(index) {
+            let mut values = row[component].to_array();
+            values[lane] = value;
+            row[component] = f32x8::from(values);
+        }
+    }
+}
+
+/// where an instruction reads its float uniforms from: the scalar unit
+/// (splatting on read as the original batch interpreter) or the prepared
+/// per-lane table for fixed geometry.
+trait UniformSource {
+    fn checked<'a>(&'a self, index: i32, scratch: &'a mut Wide) -> &'a Wide;
+    fn indexed(&self, base: i32, offsets: &[i32; LANES], out: &mut Wide);
+}
+
+struct ScalarUniforms<'a> {
+    unit: &'a ShaderUnit,
+}
+
+impl UniformSource for ScalarUniforms<'_> {
+    #[inline(always)]
+    fn checked<'a>(&'a self, index: i32, scratch: &'a mut Wide) -> &'a Wide {
+        if (0..FLOAT_UNIFORMS as i32).contains(&index) {
+            *scratch = self.unit.float_uniforms[index as usize].map(f32x8::splat);
+            scratch
+        } else {
+            &ZERO_WIDE
+        }
+    }
+
+    fn indexed(&self, base: i32, offsets: &[i32; LANES], out: &mut Wide) {
+        let picked: [Vec4; LANES] = std::array::from_fn(|lane| uniform(self.unit, base.wrapping_add(offsets[lane])));
+        *out = std::array::from_fn(|component| f32x8::from(picked.map(|value| value[component])));
+    }
+}
+
+impl UniformSource for WideUniforms {
+    #[inline(always)]
+    fn checked<'a>(&'a self, index: i32, _scratch: &'a mut Wide) -> &'a Wide {
+        if (0..FLOAT_UNIFORMS as i32).contains(&index) {
+            &self.rows[index as usize]
+        } else {
+            &ZERO_WIDE
+        }
+    }
+
+    fn indexed(&self, base: i32, offsets: &[i32; LANES], out: &mut Wide) {
+        *out = std::array::from_fn(|component| {
+            let values: [f32; LANES] = std::array::from_fn(|lane| {
+                let index = base.wrapping_add(offsets[lane]);
+                if (0..FLOAT_UNIFORMS as i32).contains(&index) {
+                    self.rows[index as usize][component].to_array()[lane]
+                } else {
+                    0.0
+                }
+            });
+            f32x8::from(values)
+        });
+    }
+}
+
 /// super::TEMP_START in every lane.
 const TEMP_START: Wide = [f32x8::ZERO, f32x8::ZERO, f32x8::ZERO, f32x8::ONE];
 
@@ -89,7 +176,7 @@ pub(super) fn run(
     let mut batch = start(program, inputs);
     blocks.clear();
     forks.clear();
-    let finished = execute(unit, program, &mut batch, blocks, forks, unit.entry_point, 0, ALL, None);
+    let finished = execute(&ScalarUniforms { unit }, unit, program, &mut batch, blocks, forks, unit.entry_point, 0, ALL, None::<&mut Emitters>);
     forks.push((finished, batch.output));
     // each lane's outputs from the copy it finished in. the registers
     // nothing writes stay zero, as they come
@@ -122,7 +209,7 @@ pub(super) fn run_geometry(
     let mut batch = start(program, inputs);
     blocks.clear();
     forks.clear();
-    execute(unit, program, &mut batch, blocks, forks, unit.entry_point, 0, ALL, Some(emitters));
+    execute(&ScalarUniforms { unit }, unit, program, &mut batch, blocks, forks, unit.entry_point, 0, ALL, Some(emitters));
 }
 
 /// a batch with the inputs in its lanes and everything else zero.
@@ -145,6 +232,177 @@ fn start(program: &Program, inputs: &[[Vec4; INPUT_REGISTERS]]) -> Batch {
         }
     }
     batch
+}
+
+trait EmitSink {
+    fn set_emit(&mut self, active: u8, slot: usize, completes: bool);
+    fn emit(&mut self, batch: &Batch, program: &Program, active: u8);
+}
+
+impl EmitSink for Emitters {
+    fn set_emit(&mut self, active: u8, slot: usize, completes: bool) {
+        for lane in (0..LANES).filter(|lane| active & (1 << lane) != 0) {
+            self.slot[lane] = slot;
+            self.completes[lane] = completes;
+        }
+    }
+
+    fn emit(&mut self, batch: &Batch, program: &Program, active: u8) {
+        emit(batch, program, active, self);
+    }
+}
+
+struct StreamScratch {
+    records: [Vec<Vec4>; LANES],
+    slots: Vec<Vec4>,
+    written: [[bool; 3]; LANES],
+}
+
+impl StreamScratch {
+    fn new() -> StreamScratch {
+        StreamScratch {
+            records: std::array::from_fn(|_| Vec::new()),
+            slots: vec![super::ZERO; LANES * 3 * OUTPUT_REGISTERS],
+            written: [[false; 3]; LANES],
+        }
+    }
+}
+
+thread_local! {
+    static STREAM_SCRATCH: std::cell::RefCell<StreamScratch> = std::cell::RefCell::new(StreamScratch::new());
+    static FIXED_UNIFORMS: std::cell::RefCell<WideUniforms> = std::cell::RefCell::new(WideUniforms::new());
+    static STREAM_BLOCKS: std::cell::RefCell<Vec<Block>> = std::cell::RefCell::new(Vec::with_capacity(16));
+    static STREAM_FORKS: std::cell::RefCell<Vec<Fork>> = std::cell::RefCell::new(Vec::new());
+}
+
+/// streams completed triangles as only the mapped output registers of each
+/// vertex, copied into the flat scratch records of each lane.
+struct StreamEmitter<'a> {
+    regs: &'a [u8],
+    slot: [usize; LANES],
+    completes: [bool; LANES],
+    counts: [u32; LANES],
+    valid: u8,
+    scratch: &'a mut StreamScratch,
+}
+
+impl<'a> StreamEmitter<'a> {
+    fn new(regs: &'a [u8], valid: u8, scratch: &'a mut StreamScratch) -> StreamEmitter<'a> {
+        for record in &mut scratch.records {
+            record.clear();
+        }
+        for written in &mut scratch.written {
+            *written = [false; 3];
+        }
+        StreamEmitter {
+            regs,
+            slot: [0; LANES],
+            completes: [false; LANES],
+            counts: [0; LANES],
+            valid,
+            scratch,
+        }
+    }
+}
+
+impl EmitSink for StreamEmitter<'_> {
+    #[inline]
+    fn set_emit(&mut self, active: u8, slot: usize, completes: bool) {
+        let mut lanes = active & self.valid;
+        while lanes != 0 {
+            let lane = lanes.trailing_zeros() as usize;
+            self.slot[lane] = slot;
+            self.completes[lane] = completes;
+            lanes &= lanes - 1;
+        }
+    }
+
+    fn emit(&mut self, batch: &Batch, _program: &Program, active: u8) {
+        let lanes = active & self.valid;
+        if lanes == 0 {
+            return;
+        }
+        for (index, &register) in self.regs.iter().enumerate() {
+            for component in 0..4 {
+                let values = batch.output[register as usize][component].to_array();
+                let mut bits = lanes;
+                while bits != 0 {
+                    let lane = bits.trailing_zeros() as usize;
+                    let slot = self.slot[lane];
+                    let at = (lane * 3 + slot) * OUTPUT_REGISTERS + index;
+                    self.scratch.slots[at][component] = values[lane];
+                    bits &= bits - 1;
+                }
+            }
+        }
+        let nregs = self.regs.len();
+        let mut bits = lanes;
+        while bits != 0 {
+            let lane = bits.trailing_zeros() as usize;
+            let slot = self.slot[lane];
+            self.scratch.written[lane][slot] = true;
+            if self.completes[lane] {
+                for target in 0..3 {
+                    let base = (lane * 3 + target) * OUTPUT_REGISTERS;
+                    if self.scratch.written[lane][target] {
+                        let record = &mut self.scratch.records[lane];
+                        record.extend_from_slice(&self.scratch.slots[base..base + nregs]);
+                    } else {
+                        self.scratch.records[lane].resize(self.scratch.records[lane].len() + nregs, super::ZERO);
+                    }
+                }
+                self.counts[lane] = self.counts[lane].saturating_add(1);
+            }
+            bits &= bits - 1;
+        }
+    }
+}
+
+pub(crate) fn with_fixed_uniforms<R>(unit: &ShaderUnit, run: impl FnOnce(&mut WideUniforms) -> R) -> R {
+    FIXED_UNIFORMS.with_borrow_mut(|uniforms| {
+        uniforms.splat_from(unit);
+        run(uniforms)
+    })
+}
+
+pub(crate) fn stream_geometry(
+    unit: &ShaderUnit,
+    inputs: &[[Vec4; INPUT_REGISTERS]],
+    regs: &[u8],
+    wide: Option<&WideUniforms>,
+    mut vertex: impl FnMut(&[Vec4]),
+) {
+    let decoded;
+    let program = match &unit.decoded {
+        Some(program) => program.as_ref(),
+        None => {
+            decoded = Program::decode(unit);
+            &decoded
+        }
+    };
+    STREAM_SCRATCH.with_borrow_mut(|scratch| {
+        STREAM_BLOCKS.with_borrow_mut(|blocks| {
+            STREAM_FORKS.with_borrow_mut(|forks| {
+                for group in inputs.chunks(LANES) {
+                    let mut batch = start(program, group);
+                    let valid = ALL >> (LANES - group.len());
+                    let mut sink = StreamEmitter::new(regs, valid, scratch);
+                    blocks.clear();
+                    forks.clear();
+                    match wide {
+                        Some(values) => execute(values, unit, program, &mut batch, blocks, forks, unit.entry_point, 0, valid, Some(&mut sink)),
+                        None => execute(&ScalarUniforms { unit }, unit, program, &mut batch, blocks, forks, unit.entry_point, 0, valid, Some(&mut sink)),
+                    };
+                    for lane in 0..group.len() {
+                        let records = &sink.scratch.records[lane];
+                        for i in 0..sink.counts[lane] as usize * 3 {
+                            vertex(&records[i * regs.len()..(i + 1) * regs.len()]);
+                        }
+                    }
+                }
+            });
+        });
+    });
 }
 
 /// each active lane's output registers into its emitter's slot, a
@@ -171,7 +429,8 @@ fn emit(batch: &Batch, program: &Program, active: u8, emitters: &mut Emitters) {
 /// branch they part at, the ones going the other way carry on in a copy of the
 /// batch, whose outputs go in forks.
 #[allow(clippy::too_many_arguments)]
-fn execute(
+fn execute<S: EmitSink, U: UniformSource + ?Sized>(
+    uniforms: &U,
     unit: &ShaderUnit,
     program: &Program,
     batch: &mut Batch,
@@ -180,7 +439,7 @@ fn execute(
     mut pc: u32,
     mut budget: u32,
     mut active: u8,
-    mut emitters: Option<&mut Emitters>,
+    mut emitters: Option<&mut S>,
 ) -> u8 {
     // where uniforms go to be read like registers
     let mut scratch = [ZERO; 3];
@@ -214,24 +473,21 @@ fn execute(
             OpCode::SetEmit => {
                 if let Some(emitters) = emitters.as_deref_mut() {
                     let (slot, completes) = (op.instruction.emit_vertex().min(2), op.instruction.emit_primitive());
-                    for lane in (0..LANES).filter(|lane| active & (1 << lane) != 0) {
-                        emitters.slot[lane] = slot;
-                        emitters.completes[lane] = completes;
-                    }
+                    emitters.set_emit(active, slot, completes);
                 }
                 pc += 1;
             }
             OpCode::Emit => {
                 if let Some(emitters) = emitters.as_deref_mut() {
-                    emit(batch, program, active, emitters);
+                    emitters.emit(batch, program, active);
                 }
                 pc += 1;
             }
             OpCode::Mad | OpCode::MadI => {
                 let [sa, sb, sc] = &mut scratch;
-                let a = operand(unit, batch, &op.sources[0], sa);
-                let b = operand(unit, batch, &op.sources[1], sb);
-                let c = operand(unit, batch, &op.sources[2], sc);
+                let a = operand(uniforms, batch, &op.sources[0], sa);
+                let b = operand(uniforms, batch, &op.sources[1], sb);
+                let c = operand(uniforms, batch, &op.sources[2], sc);
                 let result: Wide = std::array::from_fn(|i| multiply(a.row(i), b.row(i)) + c.row(i));
                 write(batch, op, &result);
                 pc += 1;
@@ -268,14 +524,18 @@ fn execute(
                     let mut copy_blocks = blocks.clone();
                     let next = branch(op, pc, false, &mut copy_blocks);
                     let finished =
-                        execute(unit, program, &mut copy, &mut copy_blocks, forks, next, budget, others, emitters.as_deref_mut());
-                    forks.push((finished, copy.output));
+                        execute(uniforms, unit, program, &mut copy, &mut copy_blocks, forks, next, budget, others, emitters.as_deref_mut());
+                    // Geometry writes its output as it emits, so only vertex
+                    // shading needs to collect registers after a branch.
+                    if emitters.is_none() {
+                        forks.push((finished, copy.output));
+                    }
                     active = taken;
                 }
                 pc = branch(op, pc, taken != 0, blocks);
             }
             _ => {
-                arithmetic(unit, batch, op, &mut scratch);
+                arithmetic(uniforms, batch, op, &mut scratch);
                 pc += 1;
             }
         }
@@ -360,23 +620,26 @@ impl Source<'_> {
 /// says. a uniform is the same in every lane unless an address register
 /// offsets it, and is put in scratch.
 #[inline(always)]
-fn operand<'a>(unit: &ShaderUnit, batch: &'a Batch, operand: &Operand, scratch: &'a mut Wide) -> Source<'a> {
+fn operand<'a, U: UniformSource + ?Sized>(
+    uniforms: &'a U,
+    batch: &'a Batch,
+    operand: &Operand,
+    scratch: &'a mut Wide,
+) -> Source<'a> {
     let register = operand.register;
     let value: &'a Wide = match register {
         0x00..=0x0F => &batch.input[register as usize],
         0x10..=0x1F => &batch.temp[(register - 0x10) as usize],
         _ => {
             let base = register as i32 - 0x20;
-            *scratch = match operand.index {
-                0 => uniform(unit, base).map(f32x8::splat),
-                3 => uniform(unit, base.wrapping_add(batch.loop_counter)).map(f32x8::splat),
+            match operand.index {
+                0 => uniforms.checked(base, scratch),
+                3 => uniforms.checked(base.wrapping_add(batch.loop_counter), scratch),
                 index => {
-                    let offsets = &batch.address[index as usize - 1];
-                    let picked: [Vec4; LANES] = std::array::from_fn(|lane| uniform(unit, base.wrapping_add(offsets[lane])));
-                    std::array::from_fn(|component| f32x8::from(picked.map(|value| value[component])))
+                    uniforms.indexed(base, &batch.address[index as usize - 1], scratch);
+                    scratch
                 }
-            };
-            scratch
+            }
         }
     };
     Source { rows: operand.swizzle.map(|component| &value[component as usize]), negate: operand.negate }
@@ -422,10 +685,10 @@ fn select(mask: Lanes) -> Lanes {
 }
 
 #[inline(always)]
-fn arithmetic(unit: &ShaderUnit, batch: &mut Batch, op: &Op, scratch: &mut [Wide; 3]) {
+fn arithmetic<U: UniformSource + ?Sized>(uniforms: &U, batch: &mut Batch, op: &Op, scratch: &mut [Wide; 3]) {
     let [sa, sb, _] = scratch;
-    let a = operand(unit, batch, &op.sources[0], sa);
-    let b = operand(unit, batch, &op.sources[1], sb);
+    let a = operand(uniforms, batch, &op.sources[0], sa);
+    let b = operand(uniforms, batch, &op.sources[1], sb);
     let pairs = |f: fn(Lanes, Lanes) -> Lanes| -> Wide { std::array::from_fn(|i| f(a.row(i), b.row(i))) };
     let result: Wide = match op.opcode {
         OpCode::Add => pairs(|x, y| x + y),
