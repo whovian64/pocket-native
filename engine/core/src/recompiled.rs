@@ -334,7 +334,7 @@ unsafe fn run_svc(ctx: *mut Context, number: u32) {
         machine.cycles = system.cpu.cycles;
         match next {
             Some((budget, event)) => {
-                ctx.budget = budget.min(MOST_AT_ONCE as u64) as i32;
+                ctx.budget = budget.min(machine.library.most()) as i32;
                 machine.event = event;
                 machine.went_on += 1;
             }
@@ -427,6 +427,12 @@ impl Library {
     /// the code linked into the program.
     pub fn linked(linked: &Linked) -> Result<Library, String> {
         recomp_abi::Library::linked(linked).map(Library::new)
+    }
+
+    /// how much of it runs at once: pieces go deeper into the stack with
+    /// every call.
+    fn most(&self) -> u64 {
+        if self.in_pieces() { MOST_AT_ONCE as u64 } else { i32::MAX as u64 }
     }
 
     pub fn in_pieces(&self) -> bool {
@@ -612,7 +618,7 @@ impl Library {
     /// returning how many ran, why it stopped and the tick of the event its
     /// budget last stopped at. the library has to be out of the system.
     pub fn run(&self, system: &mut System, budget: u64, deadline: Option<u64>, event: Option<u64>) -> (u64, Stop, Option<u64>) {
-        let budget = budget.min(MOST_AT_ONCE as u64) as i32;
+        let budget = budget.min(self.most()) as i32;
         let cycles = system.cpu.cycles;
         let (read_pages, write_pages) = system.memory.page_tables();
         let fastmem = system.memory.fastmem().unwrap_or(std::ptr::null_mut());
@@ -722,7 +728,9 @@ impl Library {
         // SAFETY: the code is done with the system
         let cpu = unsafe { &mut (*system).cpu };
         load(&ctx, cpu);
-        let ran = machine.budget.saturating_sub(ctx.budget).max(0) as u64;
+        // a compiled library's last few past its budget were never counted
+        let left = if self.in_pieces() { ctx.budget } else { ctx.budget.max(0) };
+        let ran = machine.budget.saturating_sub(left).max(0) as u64;
         // the interpreter counted the instructions it ran for the code, which
         // the budget already has
         cpu.cycles = machine.cycles + ran;
