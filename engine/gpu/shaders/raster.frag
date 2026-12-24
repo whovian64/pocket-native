@@ -13,56 +13,37 @@ layout(location = 5) in vec4 in_view;
 
 layout(location = 0) out vec4 out_color;
 
-// what decides the shape of the fragment stages comes in as specialization
-// constants, a pipeline for each combination, so the driver compiles away
-// the combiners' switches and the stages a draw does not use. per combiner
-// stage the source, operand, combiner and scale registers, then the buffer
-// update, the texture units' configuration, whether lighting is on, the
-// alpha test's switch and function, and the depth mode
-layout(constant_id = 0) const uint SOURCE0 = 0u;
-layout(constant_id = 1) const uint SOURCE1 = 0u;
-layout(constant_id = 2) const uint SOURCE2 = 0u;
-layout(constant_id = 3) const uint SOURCE3 = 0u;
-layout(constant_id = 4) const uint SOURCE4 = 0u;
-layout(constant_id = 5) const uint SOURCE5 = 0u;
-layout(constant_id = 6) const uint OPERAND0 = 0u;
-layout(constant_id = 7) const uint OPERAND1 = 0u;
-layout(constant_id = 8) const uint OPERAND2 = 0u;
-layout(constant_id = 9) const uint OPERAND3 = 0u;
-layout(constant_id = 10) const uint OPERAND4 = 0u;
-layout(constant_id = 11) const uint OPERAND5 = 0u;
-layout(constant_id = 12) const uint COMBINER0 = 0u;
-layout(constant_id = 13) const uint COMBINER1 = 0u;
-layout(constant_id = 14) const uint COMBINER2 = 0u;
-layout(constant_id = 15) const uint COMBINER3 = 0u;
-layout(constant_id = 16) const uint COMBINER4 = 0u;
-layout(constant_id = 17) const uint COMBINER5 = 0u;
-layout(constant_id = 18) const uint SCALE0 = 0u;
-layout(constant_id = 19) const uint SCALE1 = 0u;
-layout(constant_id = 20) const uint SCALE2 = 0u;
-layout(constant_id = 21) const uint SCALE3 = 0u;
-layout(constant_id = 22) const uint SCALE4 = 0u;
-layout(constant_id = 23) const uint SCALE5 = 0u;
+// what decides the shape of the fragment stages: the buffer update, the
+// texture units' configuration, whether lighting is on, the alpha test's
+// switch and function, and the depth mode. the texture reads, the lights and
+// the combiner stages the generator writes out for each combination
 layout(constant_id = 24) const uint UPDATE = 0u;
 layout(constant_id = 25) const uint TEXTURE_CONFIG = 0u;
 layout(constant_id = 26) const uint LIGHTING = 0u;
 layout(constant_id = 27) const uint ALPHA_TEST = 0u;
 layout(constant_id = 28) const uint DEPTH_MODE = 0u;
-// set, a generic pipeline that reads the above from the draw's registers
+// set, a generic program that reads the above from the draw's registers
 // instead, to draw with while the one for its combination compiles. it
 // keeps lighting and the procedural texture's switch, a lot of code it goes
-// without when they are off. it masks the rest as hardware.rs masks the
-// constants, so the two draw the same
+// without when they are off
 layout(constant_id = 29) const uint DYNAMIC = 0u;
-// what a program can't reach the generator leaves out with the WITH_ switches
+// what a program can't reach the generator leaves out by the WITH_ switches
 
+#if WITH_UNIT0
 layout(set = 0, binding = 0) uniform sampler2D texture0;
+#endif
+#if WITH_UNIT1
 layout(set = 0, binding = 1) uniform sampler2D texture1;
+#endif
+#if WITH_UNIT2
 layout(set = 0, binding = 2) uniform sampler2D texture2;
+#endif
+#if WITH_APART
 // ETC1A4's alpha, which the GPU's ETC1 leaves out
 layout(set = 0, binding = 3) uniform sampler2D alpha0;
 layout(set = 0, binding = 4) uniform sampler2D alpha1;
 layout(set = 0, binding = 5) uniform sampler2D alpha2;
+#endif
 #if WITH_CUBE
 layout(set = 0, binding = 6) uniform samplerCube cube0;
 #endif
@@ -118,18 +99,7 @@ layout(std140, set = 0, binding = 3) uniform Draw {
     uvec4 fog;
 };
 
-#if WITH_DYNAMIC
-// a combiner stage's source, operand, combiner and scale registers, the
-// pipeline's constants or, generic, the draw's
-uvec4 stage_registers(uint stage, uvec4 constants) {
-    if (DYNAMIC == 0u) {
-        return constants;
-    }
-    uvec4 registers = tev[stage * 2u];
-    return uvec4(registers.x & 0x0FFF0FFFu, registers.y & 0x00777FFFu, registers.z & 0x000F000Fu, tev[stage * 2u + 1u].x & 0x00030003u);
-}
-#endif
-
+#if WITH_TABLES
 layout(std430, set = 0, binding = 4) readonly buffer Tables {
     // 24 tables of 256 entries, a value and the step to the next, then the
     // procedural texture's noise, color map and alpha map, 128 entries
@@ -137,12 +107,14 @@ layout(std430, set = 0, binding = 4) readonly buffer Tables {
     // the fog's 128, a value and a step
     vec2 tables[];
 };
+#endif
 
 const uint PROCTEX_MAPS = 24u * 256u;
 const uint PROCTEX_COLORS = PROCTEX_MAPS + 3u * 128u;
 const uint PROCTEX_STEPS = PROCTEX_COLORS + 2u * 256u;
 const uint FOG_TABLE = PROCTEX_STEPS + 2u * 256u;
 
+#if WITH_LIGHTING
 const uint DISTRIBUTION0 = 0u;
 const uint DISTRIBUTION1 = 1u;
 const uint FRESNEL = 3u;
@@ -151,63 +123,75 @@ const uint REFLECT_GREEN = 5u;
 const uint REFLECT_RED = 6u;
 const uint SPOTLIGHT = 8u;
 const uint DISTANCE = 16u;
+#endif
+
+#if WITH_DYNAMIC
+#if WITH_PAIRS
+// a color in pairs of halves. Mali gives each half kept across a branch a
+// register of its own, and the generic program, all branches, ran out
+#define COLOR uvec2
+COLOR keep(vec4 color) {
+    return uvec2(packHalf2x16(color.xy), packHalf2x16(color.zw));
+}
+vec4 kept(COLOR color) {
+    return vec4(unpackHalf2x16(color.x), unpackHalf2x16(color.y));
+}
+#else
+#define COLOR vec4
+COLOR keep(vec4 color) {
+    return color;
+}
+vec4 kept(COLOR color) {
+    return color;
+}
+#endif
+#endif
 
 vec4 unpack_color(uint value) {
     return unpackUnorm4x8(value);
 }
 
+#if WITH_BORDER
+// whether a unit that clamps to its border color is read outside its texture
+bool outside(uint unit, vec2 st) {
+    uint config = units[unit].x;
+    bool border_s = ((config >> 12) & 3u) == 1u && (st.x < 0.0 || st.x >= 1.0);
+    bool border_t = ((config >> 8) & 3u) == 1u && (st.y < 0.0 || st.y >= 1.0);
+    return border_s || border_t;
+}
+#endif
+
+#if WITH_DYNAMIC
 // a texture unit's sample, with v = 0 at the bottom row as the PICA has it
 // and the border color outside the texture where the unit clamps to it. a
-// unit reading a drawn buffer in place has its rows the other way up. the
-// texture configuration constant tells, bit 16 on for each unit in place
-// and bit 20 for each that never clamps to the border, the generic pipeline
-// reads both from the unit
-vec4 sample_unit(uint unit, vec2 uv) {
-    uint config = units[unit].x;
-    uint wrap_t = (config >> 8) & 7u;
-    uint wrap_s = (config >> 12) & 7u;
-    bool in_place = DYNAMIC != 0u ? (units[unit].z & 1u) != 0u : (TEXTURE_CONFIG & (0x10000u << unit)) != 0u;
+// unit reading a drawn buffer in place has its rows the other way up
+COLOR sample_unit(uint unit, vec2 uv) {
+    bool in_place = (units[unit].z & 1u) != 0u;
     // the unit's level of detail bias, in 256ths in the word's top half
     float bias = float(int(units[unit].z) >> 16) / 256.0;
     // precise as the combiners are. the coordinate itself the driver may
     // still interpolate a hair apart from one shader to another
     precise vec2 st = vec2(uv.x, in_place ? uv.y : 1.0 - uv.y);
-#if WITH_BORDER
-    if (DYNAMIC != 0u || (TEXTURE_CONFIG & (0x100000u << unit)) == 0u) {
-        bool border_s = (wrap_s & 3u) == 1u && (st.x < 0.0 || st.x >= 1.0);
-        bool border_t = (wrap_t & 3u) == 1u && (st.y < 0.0 || st.y >= 1.0);
-        if (border_s || border_t) {
-            return unpack_color(units[unit].y);
-        }
+    if (outside(unit, st)) {
+        return keep(unpack_color(units[unit].y));
     }
-#endif
-#if WITH_APART
-    // bit 24 on for each unit with its alpha apart
-    if (DYNAMIC != 0u ? units[unit].w != 0u : (TEXTURE_CONFIG & (0x1000000u << unit)) != 0u) {
+    // on for a unit with its alpha apart
+    if (units[unit].w != 0u) {
         if (unit == 0u) {
-            return vec4(texture(texture0, st, bias).rgb, texture(alpha0, st, bias).r);
+            return keep(vec4(texture(texture0, st, bias).rgb, texture(alpha0, st, bias).r));
         } else if (unit == 1u) {
-            return vec4(texture(texture1, st, bias).rgb, texture(alpha1, st, bias).r);
+            return keep(vec4(texture(texture1, st, bias).rgb, texture(alpha1, st, bias).r));
         }
-        return vec4(texture(texture2, st, bias).rgb, texture(alpha2, st, bias).r);
+        return keep(vec4(texture(texture2, st, bias).rgb, texture(alpha2, st, bias).r));
     }
-#endif
-#if WITH_UNIT0
     if (unit == 0u) {
-        return texture(texture0, st, bias);
+        return keep(texture(texture0, st, bias));
+    } else if (unit == 1u) {
+        return keep(texture(texture1, st, bias));
     }
-#endif
-#if WITH_UNIT1
-    if (unit == 1u) {
-        return texture(texture1, st, bias);
-    }
-#endif
-#if WITH_UNIT2
-    return texture(texture2, st, bias);
-#else
-    return vec4(0.0);
-#endif
+    return keep(texture(texture2, st, bias));
 }
+#endif
 
 #if WITH_LIGHTING
 precise float lookup(uint table, uint entry, float delta) {
@@ -229,19 +213,25 @@ vec4 proctex_color(uint entry, uint base) {
     return vec4(tables[base + entry * 2u], tables[base + entry * 2u + 1u]);
 }
 
+// one of 16 values kept 4 bits each
+uint nibble(uvec2 table, uint entry) {
+    return ((entry < 8u ? table.x : table.y) >> ((entry & 7u) * 4u)) & 0xFu;
+}
+
+// a column or row of the noise's grid, as proctex_random takes it
+uint proctex_line(uint at) {
+    return (((at % 9u + 2u) * 3u) & 0xFu) ^ nibble(uvec2(0xC7948A40u, 0xB2FBEDF5u), (at / 9u) & 0xFu);
+}
+
 // a pseudo-random value from -1 to 1 for a point of the noise's grid
-float proctex_random(uint x, uint y) {
-    const uint rows[16] = uint[16](0u, 4u, 10u, 8u, 4u, 9u, 7u, 12u, 5u, 15u, 13u, 14u, 11u, 15u, 2u, 11u);
-    const uint mixes[16] = uint[16](10u, 2u, 15u, 8u, 0u, 7u, 4u, 5u, 5u, 13u, 2u, 6u, 13u, 9u, 3u, 14u);
-    uint u = (((x % 9u + 2u) * 3u) & 0xFu) ^ rows[(x / 9u) & 0xFu];
-    uint v = (((y % 9u + 2u) * 3u) & 0xFu) ^ rows[(y / 9u) & 0xFu];
+float proctex_random(uint u, uint v) {
     if ((u & 3u) == 1u) {
         v += 4u;
     }
     v ^= (u & 1u) * 6u;
     v += 10u + u;
     v &= 0xFu;
-    v ^= mixes[u];
+    v ^= nibble(uvec2(0x54708F2Au, 0xE39D62D5u), u);
     return -1.0 + float(v) * 2.0 / 15.0;
 }
 
@@ -306,10 +296,14 @@ precise vec4 procedural(vec2 uv) {
         uint yi = uint(y);
         float xf = x - float(xi);
         float yf = y - float(yi);
-        float g0 = proctex_random(xi, yi) * (xf + yf);
-        float g1 = proctex_random(xi + 1u, yi) * (xf + yf - 1.0);
-        float g2 = proctex_random(xi, yi + 1u) * (xf + yf - 1.0);
-        float g3 = proctex_random(xi + 1u, yi + 1u) * (xf + yf - 2.0);
+        uint u0 = proctex_line(xi);
+        uint u1 = proctex_line(xi + 1u);
+        uint v0 = proctex_line(yi);
+        uint v1 = proctex_line(yi + 1u);
+        float g0 = proctex_random(u0, v0) * (xf + yf);
+        float g1 = proctex_random(u1, v0) * (xf + yf - 1.0);
+        float g2 = proctex_random(u0, v1) * (xf + yf - 1.0);
+        float g3 = proctex_random(u1, v1) * (xf + yf - 2.0);
         float s = proctex_lookup(0u, xf);
         float t = proctex_lookup(0u, yf);
         float noise = mix(mix(g0, g1, s), mix(g2, g3, s), t);
@@ -350,18 +344,23 @@ precise float quantize(float c) {
     return floor(clamp(c, 0.0, 1.0) * 255.0) / 255.0;
 }
 
+#if WITH_DYNAMIC
+COLOR pick(uint unit, COLOR textures0, COLOR textures1, COLOR textures2, COLOR textures3) {
+    return unit == 0u ? textures0 : unit == 1u ? textures1 : unit == 2u ? textures2 : textures3;
+}
+
 // what fragment lighting leaves in the primary and secondary colors
-void shade(vec4 textures[4], out vec4 diffuse_out, out vec4 specular_out) {
+void shade(COLOR textures0, COLOR textures1, COLOR textures2, COLOR textures3, out COLOR diffuse_out, out COLOR specular_out) {
     uint config = light_config.x;
     float length_q = length(in_quaternion);
     vec4 q = length_q > 0.0 ? in_quaternion / length_q : vec4(0.0, 0.0, 0.0, 1.0);
 
     uint shadow_word = light_config.w;
-    vec4 shadow = vec4(1.0);
+    COLOR shadow = keep(vec4(1.0));
     if ((shadow_word & 1u) != 0u) {
-        shadow = textures[(shadow_word >> 4) & 3u];
+        shadow = pick((shadow_word >> 4) & 3u, textures0, textures1, textures2, textures3);
         if ((shadow_word & 0x100u) != 0u) {
-            shadow = vec4(1.0) - shadow;
+            shadow = keep(vec4(1.0) - kept(shadow));
         }
     }
 
@@ -370,12 +369,12 @@ void shade(vec4 textures[4], out vec4 diffuse_out, out vec4 specular_out) {
     uint bump = light_config.z;
     uint bump_mode = bump & 3u;
     if (bump_mode == 1u) {
-        surface_normal = textures[(bump >> 4) & 3u].xyz * 2.0 - 1.0;
+        surface_normal = kept(pick((bump >> 4) & 3u, textures0, textures1, textures2, textures3)).xyz * 2.0 - 1.0;
         if ((bump & 0x100u) != 0u) {
             surface_normal.z = sqrt(max(1.0 - dot(surface_normal.xy, surface_normal.xy), 0.0));
         }
     } else if (bump_mode == 2u) {
-        surface_tangent = textures[(bump >> 4) & 3u].xyz * 2.0 - 1.0;
+        surface_tangent = kept(pick((bump >> 4) & 3u, textures0, textures1, textures2, textures3)).xyz * 2.0 - 1.0;
     }
     vec3 normal = rotate(q, surface_normal);
     vec3 tangent = config == 8u ? rotate(q, surface_tangent) : surface_tangent;
@@ -384,15 +383,14 @@ void shade(vec4 textures[4], out vec4 diffuse_out, out vec4 specular_out) {
     vec3 view = in_view.xyz;
     vec3 norm_view = needs_view ? normalize(view) : vec3(0.0);
 
-    precise vec4 diffuse_sum = vec4(0.0, 0.0, 0.0, 1.0);
-    precise vec4 specular_sum = vec4(0.0, 0.0, 0.0, 1.0);
+    COLOR diffuse_kept = keep(vec4(0.0, 0.0, 0.0, 1.0));
+    COLOR specular_kept = diffuse_kept;
     uint count = light_config.y;
     for (uint slot = 0u; slot < count; slot++) {
-        Light light = lights[slot];
-        uint flags = light.flags.x;
-        uint number = light.flags.y;
+        uint flags = lights[slot].flags.x;
+        uint number = lights[slot].flags.y;
         bool two_sided = (flags & 2u) != 0u;
-        vec3 light_vector = (flags & 1u) != 0u ? light.direction.xyz : normalize(light.position.xyz + view);
+        vec3 light_vector = (flags & 1u) != 0u ? lights[slot].direction.xyz : normalize(lights[slot].position.xyz + view);
         vec3 half_vector = vec3(0.0);
         vec3 half_unit = vec3(0.0);
         if (needs_half) {
@@ -402,8 +400,8 @@ void shade(vec4 textures[4], out vec4 diffuse_out, out vec4 specular_out) {
 
         float distance = 1.0;
         if ((flags & 16u) != 0u) {
-            vec3 offset = -view - light.position.xyz;
-            float place = clamp(light.distance.y * length(offset) + light.distance.x, 0.0, 1.0);
+            vec3 offset = -view - lights[slot].position.xyz;
+            float place = clamp(lights[slot].distance.y * length(offset) + lights[slot].distance.x, 0.0, 1.0);
             float entry = clamp(floor(place * 256.0), 0.0, 255.0);
             distance = lookup(DISTANCE + number, uint(entry), place * 256.0 - entry);
         }
@@ -421,7 +419,7 @@ void shade(vec4 textures[4], out vec4 diffuse_out, out vec4 specular_out) {
                 case 1u: result = dot(norm_view, half_unit); break;
                 case 2u: result = dot(normal, norm_view); break;
                 case 3u: result = dot(light_vector, normal); break;
-                case 4u: result = dot(light_vector, light.spot.xyz); break;
+                case 4u: result = dot(light_vector, lights[slot].spot.xyz); break;
                 case 5u:
                     if (config == 8u) {
                         float along = dot(normal, half_unit);
@@ -456,9 +454,11 @@ void shade(vec4 textures[4], out vec4 diffuse_out, out vec4 specular_out) {
         float spot = values[6];
         float red = values[3];
         vec3 reflect_color = vec3(red, lookups[4].x != 0u ? values[4] : red, lookups[5].x != 0u ? values[5] : red);
-        vec3 specular0 = light.specular0.rgb * values[0];
-        vec3 specular1 = values[1] * reflect_color * light.specular1.rgb;
+        vec3 specular0 = lights[slot].specular0.rgb * values[0];
+        vec3 specular1 = values[1] * reflect_color * lights[slot].specular1.rgb;
 
+        precise vec4 diffuse_sum = kept(diffuse_kept);
+        precise vec4 specular_sum = kept(specular_kept);
         // only the last light applies fresnel
         if (slot == count - 1u && lookups[2].x != 0u) {
             if (light_flags.x != 0u) {
@@ -484,26 +484,31 @@ void shade(vec4 textures[4], out vec4 diffuse_out, out vec4 specular_out) {
         }
 
         bool shadowed = (flags & 64u) != 0u && (shadow_word & 1u) != 0u;
-        vec3 shadow_primary = shadowed && (shadow_word & 0x200u) != 0u ? shadow.rgb : vec3(1.0);
-        vec3 shadow_secondary = shadowed && (shadow_word & 0x400u) != 0u ? shadow.rgb : vec3(1.0);
-        vec3 diffuse = (light.diffuse.rgb * facing + light.ambient.rgb) * distance * spot;
+        vec3 shadow_primary = shadowed && (shadow_word & 0x200u) != 0u ? kept(shadow).rgb : vec3(1.0);
+        vec3 shadow_secondary = shadowed && (shadow_word & 0x400u) != 0u ? kept(shadow).rgb : vec3(1.0);
+        vec3 diffuse = (lights[slot].diffuse.rgb * facing + lights[slot].ambient.rgb) * distance * spot;
         vec3 specular = (specular0 + specular1) * highlights * distance * spot;
         diffuse_sum.rgb += diffuse * shadow_primary;
         specular_sum.rgb += specular * shadow_secondary;
+        diffuse_kept = keep(diffuse_sum);
+        specular_kept = keep(specular_sum);
     }
 
+    precise vec4 diffuse_sum = kept(diffuse_kept);
+    precise vec4 specular_sum = kept(specular_kept);
     if ((shadow_word & 0x800u) != 0u) {
         if (light_flags.x != 0u) {
-            diffuse_sum.a *= shadow.a;
+            diffuse_sum.a *= kept(shadow).a;
         }
         if (light_flags.y != 0u) {
-            specular_sum.a *= shadow.a;
+            specular_sum.a *= kept(shadow).a;
         }
     }
     diffuse_sum.rgb += global_ambient.rgb;
-    diffuse_out = vec4(quantize(diffuse_sum.r), quantize(diffuse_sum.g), quantize(diffuse_sum.b), quantize(diffuse_sum.a));
-    specular_out = vec4(quantize(specular_sum.r), quantize(specular_sum.g), quantize(specular_sum.b), quantize(specular_sum.a));
+    diffuse_out = keep(vec4(quantize(diffuse_sum.r), quantize(diffuse_sum.g), quantize(diffuse_sum.b), quantize(diffuse_sum.a)));
+    specular_out = keep(vec4(quantize(specular_sum.r), quantize(specular_sum.g), quantize(specular_sum.b), quantize(specular_sum.a)));
 }
+#endif
 #endif
 
 #if WITH_DYNAMIC
@@ -605,73 +610,70 @@ bool compare(uint function, float value, float reference) {
 
 #if WITH_DYNAMIC
 // a source's value for a combiner stage
-vec4 source_value(uint s, vec4 primary, vec4 fragment_primary, vec4 fragment_secondary, vec4 textures[4], vec4 previous, vec4 held, vec4 constant) {
+COLOR source_value(uint s, COLOR primary, COLOR fragment_primary, COLOR fragment_secondary, COLOR textures0, COLOR textures1, COLOR textures2, COLOR textures3, COLOR previous, COLOR held, COLOR constant) {
     switch (s) {
         case 0x0u: return primary;
         case 0x1u: return fragment_primary;
         case 0x2u: return fragment_secondary;
-        case 0x3u: return textures[0];
-        case 0x4u: return textures[1];
-        case 0x5u: return textures[2];
-        case 0x6u: return textures[3];
+        case 0x3u: return textures0;
+        case 0x4u: return textures1;
+        case 0x5u: return textures2;
+        case 0x6u: return textures3;
         case 0xDu: return held;
         case 0xEu: return constant;
         default: return previous;
     }
 }
 
-// one combiner stage, its registers and the buffer update register
-// constant in each pipeline but the generic one
+// one combiner stage by its source, operand, combiner and scale registers
 void combine_stage(
-    uint stage, uvec4 registers, uint update,
-    vec4 primary, vec4 fragment_primary, vec4 fragment_secondary, vec4 textures[4],
-    inout vec4 previous, inout vec4 held, inout vec4 next_buffer
+    uint stage, uint update,
+    COLOR primary, COLOR fragment_primary, COLOR fragment_secondary, COLOR textures0, COLOR textures1, COLOR textures2, COLOR textures3,
+    inout COLOR previous, inout COLOR held, inout COLOR next_buffer
 ) {
-    uint source = registers.x;
-    uint operand = registers.y;
-    uint combiner = registers.z;
-    uint scale = registers.w;
+    uint source = tev[stage * 2u].x & 0x0FFF0FFFu;
+    uint operand = tev[stage * 2u].y & 0x00777FFFu;
+    uint combiner = tev[stage * 2u].z & 0x000F000Fu;
+    uint scale = tev[stage * 2u + 1u].x & 0x00030003u;
     // a stage handing the previous color on as it is changes nothing, as
-    // the color is between 0 and 1 already. titles leave most stages so,
-    // and the generic shader, which cannot drop them as it compiles, skips
-    // them as it runs
+    // the color is between 0 and 1 already. titles leave most stages so
     bool passes = (source & 0x000F000Fu) == 0x000F000Fu && (operand & 0x700Fu) == 0u
         && (combiner & 0x000F000Fu) == 0u && scale == 0u;
     if (!passes) {
-        vec4 constant = colors[stage];
-        vec4 rgb_in[3];
-        vec4 alpha_in[3];
+        COLOR constant = keep(colors[stage]);
+        COLOR rgb_in[3];
+        COLOR alpha_in[3];
         for (uint i = 0u; i < 3u; i++) {
-            rgb_in[i] = source_value((source >> (i * 4u)) & 0xFu, primary, fragment_primary, fragment_secondary, textures, previous, held, constant);
-            alpha_in[i] = source_value((source >> (16u + i * 4u)) & 0xFu, primary, fragment_primary, fragment_secondary, textures, previous, held, constant);
+            rgb_in[i] = source_value((source >> (i * 4u)) & 0xFu, primary, fragment_primary, fragment_secondary, textures0, textures1, textures2, textures3, previous, held, constant);
+            alpha_in[i] = source_value((source >> (16u + i * 4u)) & 0xFu, primary, fragment_primary, fragment_secondary, textures0, textures1, textures2, textures3, previous, held, constant);
         }
         uint color_op = operation(combiner);
         uint alpha_op = operation(combiner >> 16);
         vec3 rgb = combine_rgb(
             color_op,
-            color_operand(rgb_in[0], operand & 0xFu),
-            color_operand(rgb_in[1], (operand >> 4) & 0xFu),
-            color_operand(rgb_in[2], (operand >> 8) & 0xFu)
+            color_operand(kept(rgb_in[0]), operand & 0xFu),
+            color_operand(kept(rgb_in[1]), (operand >> 4) & 0xFu),
+            color_operand(kept(rgb_in[2]), (operand >> 8) & 0xFu)
         );
         float alpha = color_op == 7u
             ? rgb.r
             : combine_alpha(
                 alpha_op,
-                alpha_operand(alpha_in[0], (operand >> 12) & 0x7u),
-                alpha_operand(alpha_in[1], (operand >> 16) & 0x7u),
-                alpha_operand(alpha_in[2], (operand >> 20) & 0x7u)
+                alpha_operand(kept(alpha_in[0]), (operand >> 12) & 0x7u),
+                alpha_operand(kept(alpha_in[1]), (operand >> 16) & 0x7u),
+                alpha_operand(kept(alpha_in[2]), (operand >> 20) & 0x7u)
             );
         precise vec4 scaled = clamp(vec4(rgb * scale_factor(scale), alpha * scale_factor(scale >> 16)), 0.0, 1.0);
-        previous = scaled;
+        previous = keep(scaled);
     }
 
     held = next_buffer;
     if (stage < 4u) {
         if ((update & (0x100u << stage)) != 0u) {
-            next_buffer.rgb = previous.rgb;
+            next_buffer = keep(vec4(kept(previous).rgb, kept(next_buffer).a));
         }
         if ((update & (0x1000u << stage)) != 0u) {
-            next_buffer.a = previous.a;
+            next_buffer = keep(vec4(kept(next_buffer).rgb, kept(previous).a));
         }
     }
 }
@@ -708,7 +710,7 @@ float shadow(highp vec2 uv, highp float w) {
 }
 #endif
 
-#ifdef WRITES_DEPTH
+#if WITH_DEPTH
 // what the GPU shaded maps z/w itself, which the clipper got exactly.
 // precise as the combiners are. built so only for a w-buffer and for a
 // depth map the viewport can't hold, the rest leave depth to the
@@ -769,75 +771,53 @@ void shadow_write(uint light) {
 #endif
 
 void main() {
-    vec4 primary = clamp(in_color, 0.0, 1.0);
-
+#if WITH_DYNAMIC
+    COLOR primary = keep(clamp(in_color, 0.0, 1.0));
     // the units the configuration turns on, unit 2 can read coordinate
     // set 1 instead of its own
-    uint texture_config = DYNAMIC != 0u ? (misc.w & 0x2307u) | (TEXTURE_CONFIG & 0x400u) : TEXTURE_CONFIG;
-    vec4 textures[4] = vec4[4](vec4(0.0, 0.0, 0.0, 1.0), vec4(0.0, 0.0, 0.0, 1.0), vec4(0.0, 0.0, 0.0, 1.0), vec4(0.0, 0.0, 0.0, 1.0));
-#if WITH_UNIT0
+    uint texture_config = misc.w & 0x2307u;
+    COLOR textures0 = keep(vec4(0.0, 0.0, 0.0, 1.0));
+    COLOR textures1 = textures0;
+    COLOR textures2 = textures0;
+    COLOR textures3 = textures0;
     if ((texture_config & 1u) != 0u) {
-#if WITH_SHADOW
-        // a shadow map, set 0's w the depth its texels are compared with
-        textures[0] = vec4(shadow(in_texcoords01.xy, in_view.w));
-#elif WITH_CUBE
-        // a cube map, its face picked by set 0's s, t and w
-        textures[0] = texture(cube0, vec3(in_texcoords01.xy, in_view.w), float(int(units[0].z) >> 16) / 256.0);
-#else
         // a projected unit 0 divides its coordinates by set 0's w
-        bool projected = DYNAMIC != 0u ? ((units[0].x >> 28) & 7u) == 3u : (TEXTURE_CONFIG & 0x10000000u) != 0u;
-        textures[0] = sample_unit(0u, projected ? in_texcoords01.xy / in_view.w : in_texcoords01.xy);
-#endif
+        bool projected = ((units[0].x >> 28) & 7u) == 3u;
+        textures0 = sample_unit(0u, projected ? in_texcoords01.xy / in_view.w : in_texcoords01.xy);
     }
-#endif
-#if WITH_UNIT1
     if ((texture_config & 2u) != 0u) {
-        textures[1] = sample_unit(1u, in_texcoords01.zw);
+        textures1 = sample_unit(1u, in_texcoords01.zw);
     }
-#endif
-#if WITH_UNIT2
     if ((texture_config & 4u) != 0u) {
-        textures[2] = sample_unit(2u, (texture_config & (1u << 13)) != 0u ? in_texcoords01.zw : in_texcoord2);
+        textures2 = sample_unit(2u, (texture_config & (1u << 13)) != 0u ? in_texcoords01.zw : in_texcoord2);
     }
-#endif
 #if WITH_PROCTEX
-    if ((texture_config & (1u << 10)) != 0u) {
-        uint set = min((texture_config >> 8) & 3u, 2u);
-        textures[3] = procedural(set == 0u ? in_texcoords01.xy : (set == 1u ? in_texcoords01.zw : in_texcoord2));
-    }
+    uint set = min((texture_config >> 8) & 3u, 2u);
+    textures3 = keep(procedural(set == 0u ? in_texcoords01.xy : (set == 1u ? in_texcoords01.zw : in_texcoord2)));
 #endif
 
     // without fragment lighting both are zero: Xenoblade's glow blends
     // towards red by the primary one
-    vec4 fragment_primary = vec4(0.0);
-    vec4 fragment_secondary = vec4(0.0);
+    COLOR fragment_primary = keep(vec4(0.0));
+    COLOR fragment_secondary = fragment_primary;
 #if WITH_LIGHTING
-    if (LIGHTING != 0u) {
-        shade(textures, fragment_primary, fragment_secondary);
-    }
+    shade(textures0, textures1, textures2, textures3, fragment_primary, fragment_secondary);
 #endif
 
-    vec4 previous = primary;
+    COLOR combined = primary;
     // the buffer lags a stage behind, the first stage reads zero, the second
     // the configured buffer color
-    vec4 held = vec4(0.0);
-    vec4 next_buffer = colors[6];
-    uint update = (DYNAMIC != 0u ? misc.x : UPDATE) & 0xFF00u;
-    if (DYNAMIC != 0u) {
-        // the generic program, which reads every stage's registers, goes
-        // through them in a loop: the stage with all its cases is built once
-        // rather than six times over, which took Mali seconds a program
-        for (uint stage = 0u; stage < 6u; stage++) {
-            combine_stage(stage, stage_registers(stage, uvec4(0u)), update, primary, fragment_primary, fragment_secondary, textures, previous, held, next_buffer);
-        }
-    } else {
-        combine_stage(0u, stage_registers(0u, uvec4(SOURCE0, OPERAND0, COMBINER0, SCALE0)), update, primary, fragment_primary, fragment_secondary, textures, previous, held, next_buffer);
-        combine_stage(1u, stage_registers(1u, uvec4(SOURCE1, OPERAND1, COMBINER1, SCALE1)), update, primary, fragment_primary, fragment_secondary, textures, previous, held, next_buffer);
-        combine_stage(2u, stage_registers(2u, uvec4(SOURCE2, OPERAND2, COMBINER2, SCALE2)), update, primary, fragment_primary, fragment_secondary, textures, previous, held, next_buffer);
-        combine_stage(3u, stage_registers(3u, uvec4(SOURCE3, OPERAND3, COMBINER3, SCALE3)), update, primary, fragment_primary, fragment_secondary, textures, previous, held, next_buffer);
-        combine_stage(4u, stage_registers(4u, uvec4(SOURCE4, OPERAND4, COMBINER4, SCALE4)), update, primary, fragment_primary, fragment_secondary, textures, previous, held, next_buffer);
-        combine_stage(5u, stage_registers(5u, uvec4(SOURCE5, OPERAND5, COMBINER5, SCALE5)), update, primary, fragment_primary, fragment_secondary, textures, previous, held, next_buffer);
+    COLOR held = keep(vec4(0.0));
+    COLOR next_buffer = keep(colors[6]);
+    // in a loop: the stage with all its cases is built once rather than six
+    // times over, which took Mali seconds a program
+    for (uint stage = 0u; stage < 6u; stage++) {
+        combine_stage(stage, misc.x & 0xFF00u, primary, fragment_primary, fragment_secondary, textures0, textures1, textures2, textures3, combined, held, next_buffer);
     }
+    vec4 previous = kept(combined);
+#else
+    combination();
+#endif
 
     // the color leaves as whole bytes, the way the software path truncates.
     // precise, as everything from the operands on is, or where the driver
@@ -881,7 +861,7 @@ void main() {
     }
     out_color = written;
 
-#ifdef WRITES_DEPTH
+#if WITH_DEPTH
     gl_FragDepth = fragment_depth();
 #endif
 }

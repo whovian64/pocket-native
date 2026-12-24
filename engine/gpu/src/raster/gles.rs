@@ -9676,6 +9676,7 @@ mod tests {
     fn a_game_program_gets_its_combiners_as_straight_code() {
         let fragment = fragment_source(&[0u32; FRAGMENT_CONSTANTS], false, &[]);
         assert!(!fragment.lines().any(|line| line.trim_start().starts_with("combine_stage(")), "the combiner stages went in as calls");
+        assert!(!fragment.contains("#if") && !fragment.contains("combination();"), "a switch or the combination's place was left in");
     }
 
     #[test]
