@@ -676,9 +676,9 @@ pub fn run(mut args: Vec<String>) {
         let saving = zakuro_core::services::host_archive::saving(&data);
         let (mut keys, mut axes, fingers, second_touch, pad_used, motion) = {
             let mut pad = pad.lock().unwrap();
-            let keys: HashSet<u16> = pad.keys.union(&pad.let_go).copied().collect();
+            let keys: HashSet<u16> = pad.keys.union(&pad.pressed).copied().collect();
             let fingers: Vec<(i32, f32, f32)> = pad.fingers.iter().chain(&pad.lifted).copied().collect();
-            pad.let_go.clear();
+            pad.pressed.clear();
             pad.lifted.clear();
             (keys, pad.axes, fingers, pad.second_touch, pad.pad_used, pad.motion)
         };
@@ -1553,15 +1553,16 @@ fn prepare_shaders(system: &mut System, font: &Font, settings: &Settings, pad: &
     let mut from: Option<(Duration, usize)> = None;
     // a press from before the screen came up is no skip
     let (mut held, mut touched) = {
-        let pad = pad.lock().unwrap();
+        let mut pad = pad.lock().unwrap();
+        pad.pressed.clear();
         (pad.keys.clone(), !pad.fingers.is_empty())
     };
     while let (total, left @ 1..) = zakuro_gpu::preparing() {
         let (keys, touching) = {
             let mut pad = pad.lock().unwrap();
-            let keys: HashSet<u16> = pad.keys.union(&pad.let_go).copied().collect();
+            let keys: HashSet<u16> = pad.keys.union(&pad.pressed).copied().collect();
             let touching = !pad.fingers.is_empty() || !pad.lifted.is_empty();
-            pad.let_go.clear();
+            pad.pressed.clear();
             pad.lifted.clear();
             (keys, touching)
         };

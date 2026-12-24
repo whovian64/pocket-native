@@ -1306,9 +1306,9 @@ pub fn run(system: &mut System, font: &Font, settings: Settings, settings_path: 
     while !app.leaves && !input::QUIT.load(std::sync::atomic::Ordering::Relaxed) {
         let (mut keys, axes, fingers, second_touch) = {
             let mut pad = pad.lock().unwrap();
-            let keys: HashSet<u16> = pad.keys.union(&pad.let_go).copied().collect();
+            let keys: HashSet<u16> = pad.keys.union(&pad.pressed).copied().collect();
             let fingers: Vec<(i32, f32, f32)> = pad.fingers.iter().chain(&pad.lifted).copied().collect();
-            pad.let_go.clear();
+            pad.pressed.clear();
             pad.lifted.clear();
             (keys, pad.axes, fingers, pad.second_touch)
         };

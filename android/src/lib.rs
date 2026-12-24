@@ -323,10 +323,10 @@ fn handle(event: &InputEvent, pad: &std::sync::Mutex<Pad>, size: (i32, i32)) -> 
             match key.action() {
                 KeyAction::Down => {
                     pad.keys.insert(code);
+                    pad.pressed.insert(code);
                 }
                 KeyAction::Up => {
                     pad.keys.remove(&code);
-                    pad.let_go.insert(code);
                 }
                 _ => {}
             }

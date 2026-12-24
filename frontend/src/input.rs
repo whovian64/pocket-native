@@ -261,9 +261,9 @@ pub const STICK: f32 = 1800.0;
 #[derive(Default)]
 pub struct Pad {
     pub keys: HashSet<u16>,
-    /// keys let go since the frontend last looked, which it takes as held
+    /// keys pressed since the frontend last looked, which it takes as held
     /// once: a phone's back gesture comes down and up at once.
-    pub let_go: HashSet<u16>,
+    pub pressed: HashSet<u16>,
     pub axes: [i32; 8],
     /// the fingers on the screen, each's id and where it is in the layout's
     /// size, from a handheld's touch screen, and those lifted since the
@@ -498,6 +498,7 @@ pub fn read_pad(path: String, name: String, pad: Arc<Mutex<Pad>>) {
                         pad.keys.remove(&code);
                     } else {
                         pad.keys.insert(code);
+                        pad.pressed.insert(code);
                     }
                 }
                 (3, _) if triggers && matches!(code, 2 | 5) => {
@@ -514,6 +515,9 @@ pub fn read_pad(path: String, name: String, pad: Arc<Mutex<Pad>>) {
                 }
                 (3, _) if (h700 || muos || usual || miyoo || osh_pb) && matches!(code, 16 | 17) => {
                     set_hat_dpad(&mut pad.keys, code, value);
+                    if value != 0 {
+                        set_hat_dpad(&mut pad.pressed, code, value);
+                    }
                 }
                 (3, Some(sticks)) => {
                     let mapped = if osh_pb {
