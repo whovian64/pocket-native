@@ -248,6 +248,12 @@ impl Operand for str {
     }
 }
 
+impl Operand for Cond {
+    fn op(&self) -> Op {
+        Op::When(*self)
+    }
+}
+
 impl Operand for &str {
     fn op(&self) -> Op {
         Op::Nil
