@@ -247,7 +247,8 @@ Every setting has a line of help at the bottom of the menu.
 The layout, which screen is on top and the filter are kept per game once
 you change them there. **Set as default** uses them in every game without
 its own, and **Save for this game** turned off goes back to that default.
-Strong devices (PCs, strong phones) start at 2x resolution and 60 fps.
+The frame cap starts at 60 fps, or 30 on small handhelds like the R36S.
+Strong devices (PCs, strong phones) start at 2x resolution.
 
 **Graphics API.** Pick OpenGL ES or Vulkan, then start the game again.
 Vulkan is the default on Adreno phones. Anyone else can try it too. If it
