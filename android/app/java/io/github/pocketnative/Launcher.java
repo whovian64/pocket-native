@@ -584,6 +584,14 @@ public final class Launcher extends Activity {
         return new File(new File(getFilesDir(), "code"), id + ".so");
     }
 
+    /** deletes a game's code and what the engine has beside it, but for the files of these endings. */
+    private void dropCode(String id, String... kept) {
+        File[] files = codeFor(id).getParentFile().listFiles((folder, name) -> name.startsWith(id + ".") && !java.util.Arrays.asList(kept).contains(name.substring(id.length())));
+        for (File file : files == null ? new File[0] : files) {
+            file.delete();
+        }
+    }
+
     /** whether a game is here: its build, and its ROM where Folders keeps it. */
     private static boolean here(File game) {
         File root = Folders.root(game);
@@ -1042,6 +1050,7 @@ public final class Launcher extends Activity {
                     deleteAll(Folders.rom(root, game.getName()));
                     deleteAll(Folders.update(root, game.getName()));
                     deleteAll(Folders.dlc(root, game.getName()));
+                    dropCode(game.getName());
                     for (File part : Folders.played(root, game.getName())) {
                         deleteAll(part);
                     }
@@ -3131,11 +3140,20 @@ public final class Launcher extends Activity {
             copy(in, part, "title.so", copied.length(), null);
         }
         part.setReadOnly();
+        // what the engine translated beside the old code goes
+        dropCode(id, ".so", ".so.part", ".hints");
         if (!part.renameTo(code)) {
             part.delete();
             throw new IOException("could not put the game's code in place");
         }
         copied.delete();
+        File mark = new File(incoming, "title.whole");
+        if (mark.isFile()) {
+            try (InputStream in = new FileInputStream(mark)) {
+                copy(in, new File(code.getParentFile(), id + ".whole"), mark.getName(), mark.length(), null);
+            }
+            mark.delete();
+        }
         File rom = new File(incoming, "game.3ds");
         banner(rom, incoming);
         File root = Folders.root(incoming), folder = Folders.game(root, id);

@@ -118,9 +118,10 @@ pub fn add(folders: &Folders, rom: &Path, moves: bool, titles: &Path, events: &(
         if !game.join("vertex").is_dir() && folders.rom(&id).is_file() {
             // stopped in the middle, it's one to update
             let built = game.join(kit::BUILT);
+            let version = std::fs::read(&built);
             let _ = std::fs::remove_file(&built);
             list_shaders(folders, &id, titles, events);
-            std::fs::write(&built, concat!(env!("CARGO_PKG_VERSION"), "\n")).map_err(|e| format!("{}, {e}", built.display()))?;
+            let _ = version.and_then(|version| std::fs::write(&built, version));
         }
     }
     let _ = std::fs::remove_dir_all(&work);
