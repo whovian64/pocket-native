@@ -915,6 +915,7 @@ pub fn run(mut args: Vec<String>) {
                     settings.keep_screens(&mut game);
                     settings::save(&game_path, &game);
                     (overlay, status, next) = (None, None, Instant::now());
+                    hotkeys.closed();
                 }
                 Action::SaveState => {
                     match save_state(&mut system, &state_path(&data, menu.slot())) {
@@ -929,6 +930,7 @@ pub fn run(mut args: Vec<String>) {
                 Action::LoadState => match load_state(&mut system, &state_path(&data, menu.slot())) {
                     Ok(()) => {
                         menu.open = false;
+                        hotkeys.closed();
                         (overlay, status, next, note) = (None, None, Instant::now(), Some(("State loaded", Instant::now())));
                         (counted_transfers, counted_top, counted_bottom, counted_shown) = (system.transfers(), system.top_pictures(), system.bottom_pictures(), system.shown());
                     }

@@ -1335,6 +1335,12 @@ impl Hotkeys {
         self.kept.retain(|key| keys.contains(key));
     }
 
+    /// the menu closed: the key that did it stays from the game until let go.
+    pub fn closed(&mut self) {
+        let newest = self.down.iter().map(|down| down.1).max();
+        self.kept.extend(self.down.iter().filter(|down| Some(down.1) == newest).map(|down| down.0));
+    }
+
     /// the keys that reach the game: none while FN or L3 is held, and none
     /// of a combo that went off until let go.
     pub fn for_game<'a>(&self, keys: &'a HashSet<u16>) -> Cow<'a, HashSet<u16>> {
@@ -1660,6 +1666,26 @@ mod tests {
         assert!(super::combos(&settings, Quit, false).is_empty());
         super::clear_shortcut(&mut settings, Quit);
         assert_eq!(super::combos(&settings, Quit, false), [vec![FN, START], vec![L3, START]]);
+    }
+
+    /// A on Resume isn't pressed in the game too, a trigger held all along is.
+    #[test]
+    fn the_key_that_closed_the_menu_stays_from_the_game() {
+        let (settings, none) = (crate::settings::Settings::default(), Default::default());
+        let (mut hotkeys, combos, start) = (super::Hotkeys::default(), super::Combos::of(&settings, false), std::time::Instant::now());
+        let keys = |held: &[u16]| held.iter().copied().collect::<HashSet<u16>>();
+        let mut reaches = |at: u64, held: &[u16], closed: bool| {
+            hotkeys.update(&keys(held), start + std::time::Duration::from_millis(at), &combos, &settings, &none, false);
+            if closed {
+                hotkeys.closed();
+            }
+            hotkeys.for_game(&keys(held)).into_owned()
+        };
+        reaches(0, &[R1], false);
+        assert_eq!(reaches(500, &[R1, A], true), keys(&[R1]));
+        assert_eq!(reaches(600, &[R1, A], false), keys(&[R1]));
+        reaches(700, &[R1], false);
+        assert_eq!(reaches(800, &[R1, A], false), keys(&[R1, A]));
     }
 
     /// the menu stays in reach: never off, its combos never taken, a tap of
