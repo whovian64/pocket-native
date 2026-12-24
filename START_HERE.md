@@ -67,13 +67,14 @@ If you already have Pocket Native, you can go right to
    can stop it with B.
 9. Press L1 to go to **Games**, then X on a game to play it.
 
-Mario Kart 7 takes about 12 seconds on my RG DS. Its shaders come after that
-and take a lot longer, but only once.
+Mario Kart 7 takes about a minute and a half on my RG DS, most of that is
+copying the game. Its shaders come after that and can take longer, but only
+once.
 
 Each game also gets its own entry in your list after a restart. If your games
 are in another folder, pick it under **ROM folder**. If your card is almost
 full, turn off **Keep original ROM**, then your games get moved instead of
-copied.
+copied, which is a lot faster too.
 
 Now go to [your first game](#your-first-game).
 
