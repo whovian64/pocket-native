@@ -393,8 +393,8 @@ fn light_panels() {
 
 /// the panel, driven through KMS from a GBM surface the context draws into.
 pub(super) struct Kms {
-    pub(super) drm: libloading::Library,
-    pub(super) gbm: libloading::Library,
+    pub(super) drm: &'static libloading::Library,
+    pub(super) gbm: &'static libloading::Library,
     pub(super) fd: i32,
     pub(super) device: *mut c_void,
     pub(super) surface: *mut c_void,
@@ -405,8 +405,8 @@ pub(super) struct Kms {
     /// panel, the same size as the top one, which shows the bottom half of a
     /// surface twice the panel's height, the top panel its top half.
     pub(super) second: Option<(u32, u32, DrmModeInfo)>,
-    pub(super) shown: Option<(*mut c_void, u32)>,
-    pub(super) pending: Option<(*mut c_void, u32)>,
+    pub(super) shown: Option<*mut c_void>,
+    pub(super) pending: Option<*mut c_void>,
     pub(super) set: bool,
     /// how many pictures stayed up for 1, 2, 3 and 4 or more panel
     /// refreshes, logged every few seconds: at an even frame rate they all
@@ -427,7 +427,13 @@ pub(super) struct Kms {
 
 macro_rules! call {
     ($library:expr, $name:literal, fn($($arg:ty),*) -> $ret:ty, $($value:expr),*) => {{
-        let address = symbol(&$library, $name);
+        // looked up once, the libraries stay loaded
+        static FOUND: std::sync::atomic::AtomicPtr<c_void> = std::sync::atomic::AtomicPtr::new(std::ptr::null_mut());
+        let mut address = FOUND.load(std::sync::atomic::Ordering::Relaxed).cast_const();
+        if address.is_null() {
+            address = symbol($library, $name);
+            FOUND.store(address.cast_mut(), std::sync::atomic::Ordering::Relaxed);
+        }
         if address.is_null() {
             return Err(format!("no {}", $name));
         }
@@ -440,8 +446,8 @@ impl Kms {
     /// SAFETY: plain libdrm and GBM calls on the descriptor and device this
     /// opens, with the structs they return read before they are freed
     pub(super) unsafe fn open() -> Result<Kms, String> {
-        let drm = open(&["libdrm.so.2", "libdrm.so"]).map_err(|why| format!("could not load libdrm, {why}"))?;
-        let gbm = open(&["libgbm.so.1", "libgbm.so"]).map_err(|why| format!("could not load libgbm, {why}"))?;
+        let drm: &'static _ = Box::leak(Box::new(open(&["libdrm.so.2", "libdrm.so"]).map_err(|why| format!("could not load libdrm, {why}"))?));
+        let gbm: &'static _ = Box::leak(Box::new(open(&["libgbm.so.1", "libgbm.so"]).map_err(|why| format!("could not load libgbm, {why}"))?));
         let path = CString::new("/dev/dri/card0").map_err(|error| error.to_string())?;
         let fd = libc::open(path.as_ptr(), libc::O_RDWR | libc::O_CLOEXEC);
         if fd < 0 {
@@ -561,7 +567,7 @@ impl Kms {
         // ROCKNIX, and a modeset before then fails. only busy is worth
         // waiting out: ArkOS's kernel keeps the call to root, where the
         // panel is already ours as the first to open it
-        let master = symbol(&drm, "drmSetMaster");
+        let master = symbol(drm, "drmSetMaster");
         if !master.is_null() {
             let master: extern "C" fn(i32) -> i32 = std::mem::transmute(master);
             let until = std::time::Instant::now() + std::time::Duration::from_secs(3);
@@ -572,7 +578,7 @@ impl Kms {
         // a desktop that keeps the panel while a port runs, nuubOS's labwc,
         // leaves its Wayland session to draw in: only a master may
         // authenticate, so the call is turned away when we aren't one
-        let auth = symbol(&drm, "drmAuthMagic");
+        let auth = symbol(drm, "drmAuthMagic");
         if !auth.is_null() && wayland(std::env::var_os("ZAKURO_WAYLAND").as_deref(), wayland_session()) == Wayland::WhenHeld {
             let auth: extern "C" fn(i32, u32) -> i32 = std::mem::transmute(auth);
             if auth(fd, 0) == -libc::EACCES {
@@ -651,8 +657,7 @@ impl Kms {
                     self.held_since = std::time::Instant::now();
                 }
             }
-            if let Some((bo, fb)) = self.shown.replace(pending) {
-                call!(self.drm, "drmModeRmFB", fn(i32, u32) -> i32, self.fd, fb);
+            if let Some(bo) = self.shown.replace(pending) {
                 call!(self.gbm, "gbm_surface_release_buffer", fn(*mut c_void, *mut c_void) -> (), self.surface, bo);
             }
         }
@@ -683,26 +688,31 @@ impl Kms {
             if bo.is_null() {
                 return Err("no front buffer".into());
             }
-            let handle = call!(self.gbm, "gbm_bo_get_handle", fn(*mut c_void) -> u64, bo) as u32;
-            let stride = call!(self.gbm, "gbm_bo_get_stride", fn(*mut c_void) -> u32, bo);
-            let (width, height) = self.size();
-            let mut fb = 0u32;
-            let added = call!(
-                self.drm,
-                "drmModeAddFB",
-                fn(i32, u32, u32, u8, u8, u32, u32, *mut u32) -> i32,
-                self.fd,
-                width as u32,
-                height as u32,
-                24,
-                32,
-                stride,
-                handle,
-                &mut fb
-            );
-            if added != 0 {
-                call!(self.gbm, "gbm_surface_release_buffer", fn(*mut c_void, *mut c_void) -> (), self.surface, bo);
-                return Err("could not make a framebuffer".into());
+            // each of the surface's few buffers keeps its framebuffer
+            let mut fb = call!(self.gbm, "gbm_bo_get_user_data", fn(*mut c_void) -> *mut c_void, bo).addr() as u32;
+            if fb == 0 {
+                extern "C" fn gone(_bo: *mut c_void, _data: *mut c_void) {}
+                let handle = call!(self.gbm, "gbm_bo_get_handle", fn(*mut c_void) -> u64, bo) as u32;
+                let stride = call!(self.gbm, "gbm_bo_get_stride", fn(*mut c_void) -> u32, bo);
+                let (width, height) = self.size();
+                let added = call!(
+                    self.drm,
+                    "drmModeAddFB",
+                    fn(i32, u32, u32, u8, u8, u32, u32, *mut u32) -> i32,
+                    self.fd,
+                    width as u32,
+                    height as u32,
+                    24,
+                    32,
+                    stride,
+                    handle,
+                    &mut fb
+                );
+                if added != 0 {
+                    call!(self.gbm, "gbm_surface_release_buffer", fn(*mut c_void, *mut c_void) -> (), self.surface, bo);
+                    return Err("could not make a framebuffer".into());
+                }
+                call!(self.gbm, "gbm_bo_set_user_data", fn(*mut c_void, *mut c_void, extern "C" fn(*mut c_void, *mut c_void)) -> (), bo, std::ptr::without_provenance_mut(fb as usize), gone);
             }
             FLIPS_SEEN.store(0, std::sync::atomic::Ordering::Relaxed);
             if !self.set {
@@ -744,11 +754,11 @@ impl Kms {
                     }
                 }
                 self.set = true;
-                self.shown = Some((bo, fb));
+                self.shown = Some(bo);
             } else if call!(self.drm, "drmModePageFlip", fn(i32, u32, u32, u32, *mut c_void) -> i32, self.fd, self.crtc, fb, 1, std::ptr::without_provenance_mut(1)) == 0 {
                 // a held picture says nothing of how early pictures come
                 self.asked = if paced { 0 } else { monotonic_micros() };
-                self.pending = Some((bo, fb));
+                self.pending = Some(bo);
                 // the bottom panel flips to the same picture; were it still
                 // busy, it is set there now, as the buffer it shows goes
                 if let Some((crtc, mut connector, mut mode)) = self.second {
@@ -778,7 +788,6 @@ impl Kms {
                     }
                 }
             } else {
-                call!(self.drm, "drmModeRmFB", fn(i32, u32) -> i32, self.fd, fb);
                 call!(self.gbm, "gbm_surface_release_buffer", fn(*mut c_void, *mut c_void) -> (), self.surface, bo);
             }
         }
@@ -1934,7 +1943,7 @@ impl Egl {
             // the Mali driver is GBM, EGL and GLES in one library, and its GBM
             // device only works with its own EGL; dArkOS points libEGL.so.1
             // at glvnd and Mesa instead
-            let together = !symbol(&kms.gbm, "eglGetDisplay").is_null();
+            let together = !symbol(kms.gbm, "eglGetDisplay").is_null();
             let (egl_names, gles_names): (&[&str], &[&str]) = match together {
                 true => (&["libgbm.so.1", "libgbm.so"], &["libgbm.so.1", "libgbm.so"]),
                 false => (&["libEGL.so.1", "libEGL.so"], &["libGLESv2.so.2", "libGLESv2.so"]),
