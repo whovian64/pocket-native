@@ -72,7 +72,6 @@ impl Kit<'_> {
 
 /// the build, saying how it goes through events as build::build does.
 pub fn run(kit: &Kit, events: &(dyn Fn(Event) + Sync)) -> Result<(), String> {
-    #[cfg(target_os = "linux")]
     if std::env::var_os("RECOMP_DIRECT").is_some() {
         migrate(kit.out, &|line| events(Event::Note(line)));
         return translated(kit, events).map(drop);
@@ -219,7 +218,6 @@ impl Prepared {
 
 /// a game translated without a compiler, on the card by the handheld itself
 /// or as the kit builds one. gives its title id.
-#[cfg(any(target_os = "linux", target_os = "android"))]
 pub fn translated(kit: &Kit, events: &(dyn Fn(Event) + Sync)) -> Result<String, String> {
     let (game, id, update, keys) = unpack(kit, events)?;
     // one in roms already goes with it
