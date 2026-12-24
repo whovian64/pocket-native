@@ -2815,6 +2815,45 @@ thread_local! {
     static RESTING: std::cell::OnceCell<Option<glow::Program>> = const { std::cell::OnceCell::new() };
 }
 
+/// rectangles of a texture into a framebuffer, each from x and y, to x and y,
+/// width and height. one draw: Panfrost makes a pass of its own of every blit.
+/// false when there is no program for it.
+///
+/// # Safety
+/// on the GL thread after disturb, the rectangles inside both.
+unsafe fn draw_rects(gl: &glow::Context, source: glow::Texture, framebuffer: glow::Framebuffer, size: (i32, i32), rects: &[[i32; 6]], flipped: bool) -> bool {
+    thread_local! {
+        static PROGRAM: std::cell::OnceCell<Option<(glow::Program, glow::VertexArray)>> = const { std::cell::OnceCell::new() };
+    }
+    let made = PROGRAM.with(|program| {
+        *program.get_or_init(|| {
+            let program = link(gl, RECTS_VERTEX_SOURCE, RECTS_SOURCE).map_err(|error| log::warn!("no program for tiles, {error}")).ok()?;
+            Some((program, gl.create_vertex_array().ok()?))
+        })
+    });
+    let Some((program, empty)) = made else { return false };
+    gl.bind_framebuffer(glow::FRAMEBUFFER, Some(framebuffer));
+    gl.viewport(0, 0, size.0, size.1);
+    for state in [glow::SCISSOR_TEST, glow::BLEND, glow::DEPTH_TEST, glow::STENCIL_TEST, glow::CULL_FACE] {
+        gl.disable(state);
+    }
+    gl.color_mask(true, true, true, true);
+    gl.bind_vertex_array(Some(empty));
+    gl.active_texture(glow::TEXTURE0);
+    gl.bind_sampler(0, None);
+    gl.bind_texture(glow::TEXTURE_2D, Some(source));
+    gl.use_program(Some(program));
+    gl.uniform_1_i32(gl.get_uniform_location(program, "source").as_ref(), 0);
+    gl.uniform_2_i32(gl.get_uniform_location(program, "size").as_ref(), size.0, size.1);
+    let place = gl.get_uniform_location(program, "rects");
+    for rects in rects.chunks(32) {
+        let values: Vec<i32> = rects.iter().flat_map(|&[x, y, to_x, to_y, wide, high]| [x, y, to_x, to_y, wide, high, flipped as i32, 0]).collect();
+        gl.uniform_4_i32_slice(place.as_ref(), &values);
+        gl.draw_arrays_instanced(glow::TRIANGLE_STRIP, 0, 4, rects.len() as i32);
+    }
+    true
+}
+
 /// Panfrost builds the bound vertex program again when it uploads or blits,
 /// half a second for a game's on the RG DS. so a tiny one is bound before, and
 /// a draw of no vertices has the driver take it up.
@@ -4650,24 +4689,25 @@ impl Gles {
                 (first * q / 4, last * q / 4, enlarged(out, width, (q, q)))
             })
             .collect();
-        let width = width * q / 4;
+        let (width, texture_height) = (width * q / 4, texture.height as i64);
         self.over_drawing.insert(*texture, bytes);
         let (quarters, gl) = (self.quarters as i64, self.gl);
+        let up = move |length: i64| (length * quarters / 4) as i32;
+        // the drawing upside down, the copy the right way up
+        let rects = move |&(_, _, _, other_across, height, offset, from, to): &(glow::Framebuffer, glow::Texture, u64, i64, i64, i64, i64, i64)| -> Vec<[i32; 6]> {
+            let run = across.min(other_across);
+            let place = |at: i64| {
+                let (x, y) = ((at - offset) % other_across * 8, (at - offset) / other_across * 8);
+                [up(x), up(height - y - 8), up(at % across * 8), up(at / across * 8), up(run * 8), up(8)]
+            };
+            (from..to).step_by(run as usize).map(place).collect()
+        };
         self.worker.post_keeping(move || {
             #[cfg(feature = "vulkan")]
             if vulkan() {
-                let up = |length: i64| (length * quarters / 4) as i32;
                 let mut done = Ok(());
-                for &(_, source, _, other_across, height, offset, from, to) in &runs {
-                    let run = across.min(other_across);
-                    let rects: Vec<[i32; 6]> = (from..to)
-                        .step_by(run as usize)
-                        .map(|at| {
-                            let (x, y) = ((at - offset) % other_across * 8, (at - offset) / other_across * 8);
-                            [up(x), up(height - y - 8), up(at % across * 8), up(at / across * 8), up(run * 8), up(8)]
-                        })
-                        .collect();
-                    done = done.and_then(|_| vk(|vk| vk.flip_rects(source, copy, &rects)));
+                for run in &runs {
+                    done = done.and_then(|_| vk(|vk| vk.flip_rects(run.1, copy, &rects(run))));
                 }
                 for (first, last, out) in &decoded {
                     done = done.and_then(|_| vk(|vk| vk.upload_to(copy, 0, 0, (0, *first, width, last - first), out)));
@@ -4684,19 +4724,19 @@ impl Gles {
             // SAFETY: on the GL thread, every run lies inside both the
             // drawing and the copy, and the rows uploaded inside the copy
             unsafe {
-                gl.bind_framebuffer(glow::DRAW_FRAMEBUFFER, Some(framebuffer));
-                gl.disable(glow::SCISSOR_TEST);
-                gl.color_mask(true, true, true, true);
-                let up = |length: i64| (length * quarters / 4) as i32;
-                for &(read, _, _, other_across, height, offset, from, to) in &runs {
-                    gl.bind_framebuffer(glow::READ_FRAMEBUFFER, Some(read));
-                    let run = across.min(other_across);
-                    // the drawing upside down, the copy the right way up
-                    for at in (from..to).step_by(run as usize) {
-                        let (x, y) = ((at - offset) % other_across * 8, (at - offset) / other_across * 8);
-                        let (to_x, to_y) = (at % across * 8, at / across * 8);
+                let size = (width as i32, up(texture_height));
+                for run in &runs {
+                    let rects = rects(run);
+                    if draw_rects(&gl, run.1, framebuffer, size, &rects, true) {
+                        continue;
+                    }
+                    gl.bind_framebuffer(glow::READ_FRAMEBUFFER, Some(run.0));
+                    gl.bind_framebuffer(glow::DRAW_FRAMEBUFFER, Some(framebuffer));
+                    gl.disable(glow::SCISSOR_TEST);
+                    gl.color_mask(true, true, true, true);
+                    for [x, y, to_x, to_y, wide, high] in rects {
                         rest(&gl);
-                        gl.blit_framebuffer(up(x), up(height - y - 8), up(x + run * 8), up(height - y), up(to_x), up(to_y + 8), up(to_x + run * 8), up(to_y), glow::COLOR_BUFFER_BIT, glow::NEAREST);
+                        gl.blit_framebuffer(x, y, x + wide, y + high, to_x, to_y + high, to_x + wide, to_y, glow::COLOR_BUFFER_BIT, glow::NEAREST);
                     }
                 }
                 gl.bind_framebuffer(glow::FRAMEBUFFER, None);
@@ -6465,6 +6505,8 @@ impl Gles {
             Kind::Color(_) => Some((self.framebuffer(Some(other), None)?, self.framebuffer(Some(index), None)?, glow::COLOR_BUFFER_BIT)),
             Kind::Depth(_) => Some((self.framebuffer(None, Some(other))?, self.framebuffer(None, Some(index))?, glow::DEPTH_BUFFER_BIT | glow::STENCIL_BUFFER_BIT)),
         };
+        let s = &self.surfaces[index];
+        let size = (s.phys_x(s.width) as i32, s.phys_y(s.height) as i32);
         // in the surfaces' pixels, whole for tiles at any scale: from x, y,
         // to x, y, width and height
         let (qx, qy) = (self.surfaces[index].qx as i64, self.surfaces[index].qy as i64);
@@ -6493,6 +6535,10 @@ impl Gles {
             // SAFETY: on the GL thread, every tile copied lies inside both
             // surfaces
             unsafe {
+                if mask == glow::COLOR_BUFFER_BIT && draw_rects(&gl, textures.0, target, size, &rects, false) {
+                    gl.bind_framebuffer(glow::FRAMEBUFFER, None);
+                    return;
+                }
                 gl.bind_framebuffer(glow::READ_FRAMEBUFFER, Some(source));
                 gl.bind_framebuffer(glow::DRAW_FRAMEBUFFER, Some(target));
                 gl.disable(glow::SCISSOR_TEST);

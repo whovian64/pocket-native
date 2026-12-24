@@ -293,6 +293,33 @@ void main() {
 }
 "#;
 
+/// rectangles of a texture as instances: from x and y, to x and y, then width,
+/// height and whether it comes over upside down.
+pub(super) const RECTS_VERTEX_SOURCE: &str = r#"#version 310 es
+uniform highp ivec4 rects[64];
+uniform highp ivec2 size;
+flat out highp ivec3 from;
+void main() {
+    ivec4 place = rects[gl_InstanceID * 2];
+    ivec4 extent = rects[gl_InstanceID * 2 + 1];
+    ivec2 corner = place.zw + ivec2(gl_VertexID & 1, gl_VertexID >> 1) * extent.xy;
+    gl_Position = vec4(vec2(corner * 2) / vec2(size) - 1.0, 0.0, 1.0);
+    from = extent.z != 0 ? ivec3(place.x - place.z, place.y + place.w + extent.y - 1, -1) : ivec3(place.xy - place.zw, 1);
+}
+"#;
+
+pub(super) const RECTS_SOURCE: &str = r#"#version 310 es
+precision highp float;
+precision highp int;
+uniform highp sampler2D source;
+flat in highp ivec3 from;
+layout(location = 0) out vec4 color;
+void main() {
+    ivec2 at = ivec2(gl_FragCoord.xy);
+    color = texelFetch(source, ivec2(at.x + from.x, at.y * from.z + from.y), 0);
+}
+"#;
+
 pub(super) const PACK_DEPTH_SOURCE: &str = r#"#version 310 es
 precision highp float;
 precision highp int;
