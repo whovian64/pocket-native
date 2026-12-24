@@ -33,10 +33,15 @@ fn sync(path: &Path) -> std::io::Result<()> {
         }
     }
     // a folder opens for its names on Linux alone
-    match std::fs::File::open(path).and_then(|file| file.sync_all()) {
+    match opened(path).and_then(|file| file.sync_all()) {
         Err(_) if path.is_dir() => Ok(()),
         done => done,
     }
+}
+
+/// opened for sync_all, which Windows refuses on a file opened to read.
+fn opened(path: &Path) -> std::io::Result<std::fs::File> {
+    std::fs::File::options().read(true).write(cfg!(windows)).open(path)
 }
 
 /// puts made in the place of path, beside it on the same card.
@@ -64,7 +69,7 @@ pub fn put(made: &Path, path: &Path) -> Result<(), String> {
 pub fn checked(path: &Path) -> Result<u64, String> {
     let at = |error: std::io::Error| format!("{}, {error}", path.display());
     let written = hash_file(path).map_err(at)?;
-    let file = std::fs::File::open(path).map_err(at)?;
+    let file = opened(path).map_err(at)?;
     file.sync_all().map_err(at)?;
     #[cfg(target_os = "linux")]
     {
