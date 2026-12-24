@@ -72,6 +72,11 @@ impl Kit<'_> {
 
 /// the build, saying how it goes through events as build::build does.
 pub fn run(kit: &Kit, events: &(dyn Fn(Event) + Sync)) -> Result<(), String> {
+    #[cfg(target_os = "linux")]
+    if std::env::var_os("RECOMP_DIRECT").is_some() {
+        migrate(kit.out, &|line| events(Event::Note(line)));
+        return translated(kit, events).map(drop);
+    }
     crate::compile::check()?;
     migrate(kit.out, &|line| events(Event::Note(line)));
     build(kit, events)
