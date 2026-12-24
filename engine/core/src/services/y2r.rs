@@ -396,17 +396,19 @@ fn converted(format: u32, width: usize, lines: usize, planes: [&[u8]; 4], c: &[i
     }
     let mut out = vec![0u8; width * lines * color.bytes_per_pixel()];
     match color {
-        ColorFormat::Rgba8 => strips::<4>(&mut out, format, width, planes, c, tiled, |pixel| encoded(ColorFormat::Rgba8, pixel, alpha)),
-        ColorFormat::Rgb8 => strips::<3>(&mut out, format, width, planes, c, tiled, |pixel| encoded(ColorFormat::Rgb8, pixel, alpha)),
-        ColorFormat::Rgb5A1 => strips::<2>(&mut out, format, width, planes, c, tiled, |pixel| encoded(ColorFormat::Rgb5A1, pixel, alpha)),
-        _ => strips::<2>(&mut out, format, width, planes, c, tiled, |pixel| encoded(ColorFormat::Rgb565, pixel, alpha)),
+        ColorFormat::Rgba8 => strips::<4, 4>(&mut out, format, width, planes, c, tiled, |pixel| encoded(ColorFormat::Rgba8, pixel, alpha)),
+        // three bytes don't go in a vector, four do
+        ColorFormat::Rgb8 => strips::<4, 3>(&mut out, format, width, planes, c, tiled, |[r, g, b]| [b, g, r, 0]),
+        ColorFormat::Rgb5A1 => strips::<2, 2>(&mut out, format, width, planes, c, tiled, |pixel| encoded(ColorFormat::Rgb5A1, pixel, alpha)),
+        _ => strips::<2, 2>(&mut out, format, width, planes, c, tiled, |pixel| encoded(ColorFormat::Rgb565, pixel, alpha)),
     }
     out
 }
 
 /// the pixels eight lines at a time, in rows, or in 8x8 tiles in the order
-/// they go in a texture. a line is a plain loop, so it comes out as vector code
-fn strips<const N: usize>(out: &mut [u8], format: u32, width: usize, [luma, chroma_u, chroma_v, interleaved]: [&[u8]; 4], c: &[i32; 8], tiled: bool, encode: impl Fn([u8; 3]) -> [u8; N]) {
+/// they go in a texture, the first N bytes of what encode gives. a line is a
+/// plain loop, so it comes out as vector code
+fn strips<const M: usize, const N: usize>(out: &mut [u8], format: u32, width: usize, [luma, chroma_u, chroma_v, interleaved]: [&[u8]; 4], c: &[i32; 8], tiled: bool, encode: impl Fn([u8; 3]) -> [u8; M]) {
     // where in a tile each two pixels of a texture's order are, their pair and row
     const PLACES: [(usize, usize); 32] = {
         let mut places = [(0, 0); 32];
@@ -417,10 +419,13 @@ fn strips<const N: usize>(out: &mut [u8], format: u32, width: usize, [luma, chro
         }
         places
     };
+    fn put<const M: usize, const N: usize>(out: &mut [[u8; N]], from: &[[u8; M]]) {
+        out.iter_mut().zip(from).for_each(|(to, from)| to.copy_from_slice(&from[..N]));
+    }
     // a copy the pixels written can't alias, read once instead of per pixel
     let c = *c;
     let (mut shared, mut lumas) = ([0; 3].map(|_| vec![0i32; width / 2]), vec![[0u8; 2]; width / 2]);
-    let mut strip = vec![[0u8; N]; width * 8];
+    let mut strip = vec![[0u8; M]; width * 8];
     for (number, out) in out.as_chunks_mut::<N>().0.chunks_mut(width * 8).enumerate() {
         for (row, line) in strip.chunks_exact_mut(width).take(out.len() / width).enumerate() {
             let at = number * 8 + row;
@@ -449,13 +454,13 @@ fn strips<const N: usize>(out: &mut [u8], format: u32, width: usize, [luma, chro
             }
         }
         if !tiled {
-            out.copy_from_slice(&strip[..out.len()]);
+            put(out, &strip);
             continue;
         }
         for (left, out) in out.chunks_mut(64).enumerate() {
-            let rows: [&[[u8; N]; 8]; 8] = std::array::from_fn(|y| &strip[y * width..][..width].as_chunks().0[left]);
+            let rows: [&[[u8; M]; 8]; 8] = std::array::from_fn(|y| &strip[y * width..][..width].as_chunks().0[left]);
             let tile = PLACES.map(|(pair, y)| rows[y].as_chunks::<2>().0[pair]);
-            out.copy_from_slice(&tile.as_flattened()[..out.len()]);
+            put(out, tile.as_flattened());
         }
     }
 }
