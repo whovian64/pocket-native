@@ -131,7 +131,7 @@ fn unpack_into(mut pack: &[u8], kit: &Path) -> std::io::Result<()> {
 }
 
 /// the script for a job on this system, and its arguments.
-fn command(kit: &Path, kind: Kind, out: &Path, keys: Option<&Path>, precache: bool, game_only: bool, roms: &[PathBuf]) -> Command {
+fn command(kit: &Path, kind: Kind, out: &Path, keys: Option<&Path>, precache: bool, game_only: bool, compile: bool, roms: &[PathBuf]) -> Command {
     let script = match kind {
         Kind::Build => "build",
         Kind::Rebuild => "batch-rebuild",
@@ -173,13 +173,18 @@ fn command(kit: &Path, kind: Kind, out: &Path, keys: Option<&Path>, precache: bo
     } else {
         command.env_remove("PN_GAME_ONLY");
     }
+    if compile {
+        command.env("PN_COMPILE", "1");
+    } else {
+        command.env_remove("PN_COMPILE");
+    }
     command.current_dir(kit).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
     command
 }
 
 impl Job {
-    pub fn start(kit: &Path, kind: Kind, out: &Path, keys: Option<&Path>, precache: bool, game_only: bool, roms: &[PathBuf], extras: Option<&Path>) -> std::io::Result<Job> {
-        let mut command = command(kit, kind, out, keys, precache, game_only, roms);
+    pub fn start(kit: &Path, kind: Kind, out: &Path, keys: Option<&Path>, precache: bool, game_only: bool, compile: bool, roms: &[PathBuf], extras: Option<&Path>) -> std::io::Result<Job> {
+        let mut command = command(kit, kind, out, keys, precache, game_only, compile, roms);
         match extras.filter(|_| kind == Kind::Build) {
             Some(file) => command.env("PN_EXTRAS", file),
             None => command.env_remove("PN_EXTRAS"),

@@ -26,12 +26,10 @@ Before you start, check [which games work](docs/compatibility.md),
   - **a PC with Windows or Linux.** The kit builds by itself, there's
     nothing else to install. Windows on Arm laptops work too in my testing.
     Free space: two to three times each game's size for each game you
-    build, plus a small compiler the first build downloads once (45 MB on
-    Linux, 75 MB on Windows). On a Mac there's
+    build. On a Mac there's
     [a script](README.md#building-games-on-a-mac) for it.
-  - **the Android app on a phone with 4 GB of memory or more.** With less
-    than 8 GB a big game may not build, and on a slower phone a big game
-    takes half an hour or more. The app tells you before it starts.
+  - **the Android app** on your phone.
+  - **the Linux handheld** you want to play on.
 - **Your own games**, dumped from your own console: a `.3ds`/`.cci` or
   a `.cia`, also compressed as `.zcci`/`.zcia`. An encrypted one needs
   your console's `aes_keys.txt` too. Any region works.
@@ -78,9 +76,10 @@ Open the kit. Then:
    keeps the log, which is also saved as `pocket-native-kit-log.txt` in
    the build folder as it goes.
 
-The very first build downloads the small compiler once. After that, each
-game takes a few minutes, big ones longer. On a PC with little memory it
-can slow down near the end.
+Most games take less than a minute. If a game can't be built that way, the
+kit uses a C compiler for it instead, which it downloads once and which
+takes a few minutes or longer. If a game doesn't run right, you can also
+tick **Use the C compiler** yourself and build it again.
 
 When it's done, **Open the build folder**. Unless you changed it with
 **Build into**, that's a `Pocket Native` folder in your home folder
@@ -161,9 +160,8 @@ rebuild.
    and one for all of them. You can leave the app: the progress is in the
    notification.
 
-The first build downloads a compiler once. Each game shows up in the
-list as soon as it's built, and the build's log is `build.log` beside the
-games.
+Each game shows up in the list as soon as it's built, and the build's log
+is `build.log` beside the games.
 
 **Built on your phone, playing on a handheld?** Hold a game in the list to
 open its page, then **Copy to a handheld or another phone** and pick the

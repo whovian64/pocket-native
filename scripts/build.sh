@@ -1,5 +1,5 @@
 #!/bin/bash
-# build.sh <rom>... [--keys aes_keys.txt] [--out dir] [--no-precache] [--game-only] [--wait]
+# build.sh <rom>... [--keys aes_keys.txt] [--out dir] [--no-precache] [--game-only] [--compile] [--wait]
 #
 # Builds Pocket Native and games for the handheld from your own ROMs,
 # .3ds/.cci or .cia files, compressed (.zcci/.zcia) or not, with your
@@ -8,7 +8,8 @@
 # shaders the games' models need are listed for the handheld to build when a
 # game first starts, --no-precache (or PN_PRECACHE=0) leaves that out, --game-only (or PN_GAME_ONLY=1) leaves
 # Pocket Native itself out, for a card or the Android app that has it
-# already, and --wait waits for Enter at the end.
+# already, --compile (or PN_COMPILE=1) builds with the C compiler, as a game
+# that can't be translated without one is, and --wait waits for Enter at the end.
 # Leaves "Pocket Native" in the output directory, build/ by default, to copy
 # into roms/ports on the card.
 set -euo pipefail
@@ -26,8 +27,9 @@ while [ $# -gt 0 ]; do
         --precache) PN_PRECACHE=1; shift ;;
         --no-precache) PN_PRECACHE=0; shift ;;
         --game-only) export PN_GAME_ONLY=1; shift ;;
+        --compile) export PN_COMPILE=1; shift ;;
         --wait) trap 'code=$?; read -rp "press Enter to close " _ || true; exit $code' EXIT; shift ;;
-        -h|--help) sed -n '2,10p' "$0"; exit 0 ;;
+        -h|--help) sed -n '2,11p' "$0"; exit 0 ;;
         *) roms+=("$(absolute "$1")"); shift ;;
     esac
 done
@@ -57,9 +59,10 @@ fi
 for rom in "${roms[@]}"; do
     [ -f "$rom" ] || { echo "no such file: $rom"; exit 2; }
 done
-# a kit that carries its programs builds on this PC, with zig as its C
-# compiler, downloaded on the first build; what doesn't build there, or
-# every game in a kit without them, builds in a container
+# a kit that carries its programs builds on this PC, without a compiler; what
+# that can't do is compiled with zig, downloaded once it's needed, and what
+# doesn't build there either, or every game in a kit without the programs,
+# builds in a container
 native="" system=linux recomp="$repo/bin/3dsrecomp"
 sha256() { { sha256sum "$1" 2>/dev/null || shasum -a 256 "$1"; } | cut -c1-64; }
 if [ "$(uname -s)" = Darwin ]; then
@@ -95,12 +98,6 @@ fetch_zig() {
         mv "$repo/toolchain/.part/$zig_name" "$repo/toolchain/" || return 1
     rm -rf "$archive" "$repo/toolchain/.part"
 }
-if [ -n "$native" ]; then
-    zig_name="zig-$system-$native-0.13.0"
-    zig="$repo/toolchain/$zig_name/zig"
-    [ -x "$zig" ] || fetch_zig || native=""
-fi
-
 # a game takes the keys given, else the aes_keys.txt beside it or in the
 # kit, for an encrypted one, and a .cia else the one picked when asked
 keys_for() {
@@ -118,12 +115,31 @@ keys_for() {
 
 mkdir -p "$out/.work"
 engine=$(command -v podman || command -v docker || true)
-failed=()
-if [ -n "$native" ]; then
+failed=() hopeless=()
+kit() {
+    local rom="$1"
+    shift
+    keys_for "$rom"
+    env "$@" "$recomp" kit "$rom" "$out" --kit "$repo" --work "$out/.work" ${rom_keys:+--keys "$rom_keys"} ${PN_PRECACHE:+--precache} ${PN_GAME_ONLY:+--game-only} ${PN_EXTRAS:+--extras "$PN_EXTRAS"}
+}
+if [ -n "$native" ] && [ -z "${PN_COMPILE:-}" ]; then
+    left=()
     for rom in "${roms[@]}"; do
-        keys_for "$rom"
-        RECOMP_TARGET=aarch64-linux-gnu CC="$zig" RECOMP_A64=1 RECOMP_CFLAGS=-DRECOMP_FASTMEM \
-            "$recomp" kit "$rom" "$out" --kit "$repo" --work "$out/.work" ${rom_keys:+--keys "$rom_keys"} ${PN_PRECACHE:+--precache} ${PN_GAME_ONLY:+--game-only} ${PN_EXTRAS:+--extras "$PN_EXTRAS"} || failed+=("$rom")
+        code=0
+        kit "$rom" RECOMP_DIRECT=1 || code=$?
+        # 1 is a ROM no way builds: damaged, encrypted without keys, a full disk
+        case $code in 0) ;; 1) hopeless+=("$rom") ;; *) echo "== building it with the C compiler instead"; left+=("$rom") ;; esac
+    done
+    roms=(${left[@]+"${left[@]}"})
+fi
+if [ -n "$native" ] && [ ${#roms[@]} -gt 0 ]; then
+    zig_name="zig-$system-$native-0.13.0"
+    zig="$repo/toolchain/$zig_name/zig"
+    [ -x "$zig" ] || fetch_zig || native=""
+fi
+if [ -n "$native" ]; then
+    for rom in ${roms[@]+"${roms[@]}"}; do
+        kit "$rom" RECOMP_TARGET=aarch64-linux-gnu CC="$zig" RECOMP_A64=1 RECOMP_CFLAGS=-DRECOMP_FASTMEM || failed+=("$rom")
     done
     roms=()
     if [ ${#failed[@]} -gt 0 ] && [ -n "$engine" ] && "$engine" info >/dev/null 2>&1; then
@@ -164,6 +180,7 @@ for rom in ${roms[@]+"${roms[@]}"}; do
         "$image" bash /src/scripts/container/inside.sh "${args[@]}" || failed+=("$rom")
 done
 bash "$repo/scripts/update.sh" --check || true
+failed+=(${hopeless[@]+"${hopeless[@]}"})
 if [ ${#failed[@]} -gt 0 ]; then
     printf '== these did not build:\n'
     printf '   %s\n' "${failed[@]}"

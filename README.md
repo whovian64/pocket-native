@@ -46,8 +46,8 @@ a 3DS emulator built to run recompiled code, and
 by fearkov. On top of them it adds:
 
 - an OpenGL ES 3.1 renderer, tuned for Mali GPUs, and a Vulkan one
-- a recompiler that writes most of a game's code as ARM64 itself, with C
-  for the rest
+- a recompiler that writes a game's code as ARM64 itself, no compiler
+  needed, with C as the backup
 - a frontend for handhelds with no desktop: KMS or the framebuffer for
   the screens, evdev for the buttons, ALSA for sound
 - an in-game menu for layouts, filters, controls, cheats, mods, amiibo and
@@ -403,8 +403,8 @@ Then, in Terminal, from that folder:
 bash scripts/build.sh path/to/game.3ds --keys path/to/aes_keys.txt
 ```
 
-The first time it also downloads the handhelds' engine from the release
-and its C compiler (zig). It leaves `build/Pocket Native` to copy into
+The first time it also downloads the handhelds' engine from the release.
+It leaves `build/Pocket Native` to copy into
 `roms/ports` on the card, the same as the kit. A game that fails this way
 is tried again in Docker Desktop, if it's running.
 

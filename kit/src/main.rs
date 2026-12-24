@@ -45,6 +45,7 @@ struct Saved {
     keys: Option<PathBuf>,
     precache: bool,
     game_only: bool,
+    compile: bool,
 }
 
 impl Saved {
@@ -56,6 +57,7 @@ impl Saved {
             keys: value("keys=").or_else(|| Some(kit.join("aes_keys.txt")).filter(|keys| keys.is_file())),
             precache: !text.lines().any(|line| line == "precache=0"),
             game_only: text.lines().any(|line| line == "game_only=1"),
+            compile: text.lines().any(|line| line == "compile=1"),
         }
     }
 
@@ -69,6 +71,9 @@ impl Saved {
         }
         if self.game_only {
             text += "game_only=1\n";
+        }
+        if self.compile {
+            text += "compile=1\n";
         }
         let _ = std::fs::write(kit.join("kit.txt"), text);
     }
@@ -191,7 +196,7 @@ impl App {
                 return;
             }
         }
-        match Job::start(&self.kit, kind, &self.saved.out, self.saved.keys.as_deref(), self.saved.precache, self.saved.game_only, &roms, Some(&file)) {
+        match Job::start(&self.kit, kind, &self.saved.out, self.saved.keys.as_deref(), self.saved.precache, self.saved.game_only, self.saved.compile, &roms, Some(&file)) {
             Ok(job) => {
                 self.job = Some(job);
                 self.message = None;
@@ -386,6 +391,11 @@ impl eframe::App for App {
             let game_only = egui::Checkbox::new(&mut self.saved.game_only, "Build games only");
             let hint = "For a handheld or the Android app that already has Pocket Native: the build has just the games, without Pocket Native itself. Copy the \"Pocket Native\" folder it makes over the one you have; the games go in beside the ones there. BananaOS 0.8.1 and older can't play games built this way, leave it off there.";
             if ui.add_enabled(idle, game_only).on_hover_text(hint).changed() {
+                self.saved.store(&self.kit);
+            }
+            let compile = egui::Checkbox::new(&mut self.saved.compile, "Use the C compiler");
+            let hint = "Builds games the way older versions did, which takes a lot longer. Try it for a game that doesn't run right without it.";
+            if ui.add_enabled(idle, compile).on_hover_text(hint).changed() {
                 self.saved.store(&self.kit);
             }
             ui.add_space(4.0);

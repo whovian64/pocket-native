@@ -1,4 +1,4 @@
-# build.ps1 [rom...] [-Keys aes_keys.txt] [-Out folder] [-NoPrecache] [-GameOnly]
+# build.ps1 [rom...] [-Keys aes_keys.txt] [-Out folder] [-NoPrecache] [-GameOnly] [-Compile]
 #
 # build.sh for Windows: builds Pocket Native and games for the handheld from
 # your own ROMs, .3ds/.cci or .cia files, compressed (.zcci/.zcia) or not,
@@ -9,7 +9,8 @@
 # when a game first starts, -NoPrecache (or PN_PRECACHE=0) leaves that out.
 # -GameOnly (or
 # PN_GAME_ONLY=1) leaves Pocket Native itself out, for a card or the
-# Android app that has it already. Leaves "Pocket Native" in
+# Android app that has it already. -Compile (or PN_COMPILE=1) builds with
+# the C compiler, as a game that can't be translated without one is. Leaves "Pocket Native" in
 # the output folder, build\ by default, to copy into roms\ports on the card.
 param(
     [Parameter(Position = 0, ValueFromRemainingArguments = $true)][string[]]$Rom = @(),
@@ -17,10 +18,12 @@ param(
     [string]$Out = "",
     [switch]$Precache,
     [switch]$NoPrecache,
-    [switch]$GameOnly
+    [switch]$GameOnly,
+    [switch]$Compile
 )
 if ($NoPrecache -or (-not $Precache -and $env:PN_PRECACHE -eq "0")) { $env:PN_PRECACHE = "" } else { $env:PN_PRECACHE = "1" }
 if ($GameOnly) { $env:PN_GAME_ONLY = "1" }
+if ($Compile) { $env:PN_COMPILE = "1" }
 
 $repo = Split-Path -Parent $PSScriptRoot
 $Host.UI.RawUI.WindowTitle = "Pocket Native"
@@ -71,12 +74,36 @@ function KeysFor($file) {
     return $script:Keys
 }
 
-# a kit that carries its programs builds on this PC, with zig as its C
-# compiler, downloaded on the first build; what doesn't build there, or
-# every game in a kit without them, builds in a container
+function Kit($file) {
+    $arguments = @("kit", $file, $Out, "--kit", $repo, "--work", (Join-Path $Out ".work"))
+    $gameKeys = KeysFor $file
+    if ($gameKeys) { $arguments += @("--keys", $gameKeys) }
+    if ($env:PN_PRECACHE) { $arguments += "--precache" }
+    if ($env:PN_GAME_ONLY) { $arguments += "--game-only" }
+    if ($env:PN_EXTRAS) { $arguments += @("--extras", $env:PN_EXTRAS) }
+    & $recomp @arguments
+}
+
+# a kit that carries its programs builds on this PC, without a compiler; what
+# that can't do is compiled with zig, downloaded once it's needed, and what
+# doesn't build there either, or every game in a kit without the programs,
+# builds in a container
 $recomp = Join-Path $repo "bin\3dsrecomp.exe"
 $native = (Test-Path -LiteralPath $recomp -PathType Leaf) -and (Test-Path -LiteralPath (Join-Path $repo "bin\aarch64\pocket-native") -PathType Leaf) -and $env:PROCESSOR_ARCHITECTURE -eq "AMD64"
-if ($native) {
+$hopeless = @()
+if ($native -and -not $env:PN_COMPILE) {
+    $left = @()
+    $env:RECOMP_DIRECT = "1"
+    foreach ($file in $Rom) {
+        Kit $file
+        # 1 is a ROM no way builds: damaged, encrypted without keys, a full disk
+        if ($LASTEXITCODE -eq 1) { $hopeless += $file }
+        elseif ($LASTEXITCODE -ne 0) { Write-Host "== building it with the C compiler instead"; $left += $file }
+    }
+    Remove-Item Env:RECOMP_DIRECT
+    $Rom = $left
+}
+if ($native -and $Rom.Count -gt 0) {
     $zigName = "zig-windows-x86_64-0.13.0"
     $toolchain = Join-Path $repo "toolchain"
     $zig = Join-Path $toolchain "$zigName\zig.exe"
@@ -113,19 +140,14 @@ if ($native) {
 if ($native) {
     $failed = @()
     foreach ($file in $Rom) {
-        $arguments = @("kit", $file, $Out, "--kit", $repo, "--work", (Join-Path $Out ".work"))
-        $gameKeys = KeysFor $file
-        if ($gameKeys) { $arguments += @("--keys", $gameKeys) }
-        if ($env:PN_PRECACHE) { $arguments += "--precache" }
-        if ($env:PN_GAME_ONLY) { $arguments += "--game-only" }
-        if ($env:PN_EXTRAS) { $arguments += @("--extras", $env:PN_EXTRAS) }
         $env:RECOMP_TARGET = "aarch64-linux-gnu"; $env:CC = $zig; $env:RECOMP_A64 = "1"; $env:RECOMP_CFLAGS = "-DRECOMP_FASTMEM"
-        & $recomp @arguments
+        Kit $file
         if ($LASTEXITCODE -ne 0) { $failed += $file }
     }
     $container = @("docker", "podman") | Where-Object { Get-Command $_ -ErrorAction SilentlyContinue } | Select-Object -First 1
     if ($failed.Count -eq 0 -or -not $container) {
         & (Join-Path $PSScriptRoot "update.ps1") -Check
+        $failed += $hopeless
         if ($failed.Count -gt 0) {
             Write-Host "== these did not build:"
             $failed | ForEach-Object { Write-Host "   $_" }
@@ -167,7 +189,7 @@ if ($LASTEXITCODE -ne 0) {
     if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 }
 
-$failed = @()
+$failed = $hopeless
 foreach ($file in $Rom) {
     # the scratch space stays in a volume on the container's own disk,
     # compiling into a Windows folder is many times slower

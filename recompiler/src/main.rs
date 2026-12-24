@@ -209,7 +209,8 @@ fn main() {
             };
             if let Err(error) = done {
                 eprintln!("{error}");
-                exit(1);
+                // 4 for the kit's scripts to compile it instead
+                exit(if error.starts_with(kit::UNTRANSLATED) { 4 } else { 1 });
             }
         }
         #[cfg(feature = "verify")]

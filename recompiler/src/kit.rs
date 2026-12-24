@@ -73,6 +73,12 @@ impl Kit<'_> {
 /// the build, saying how it goes through events as build::build does.
 pub fn run(kit: &Kit, events: &(dyn Fn(Event) + Sync)) -> Result<(), String> {
     if std::env::var_os("RECOMP_DIRECT").is_some() {
+        // one file any device runs, a phone's low addresses are taken
+        for (name, value) in [("RECOMP_FAR", "1".to_owned()), ("RECOMP_PIECE", usize::MAX.to_string())] {
+            if std::env::var_os(name).is_none() {
+                std::env::set_var(name, value);
+            }
+        }
         migrate(kit.out, &|line| events(Event::Note(line)));
         return translated(kit, events).map(drop);
     }
@@ -216,6 +222,9 @@ impl Prepared {
     }
 }
 
+/// what an error starts with where a compiler might still build the game.
+pub const UNTRANSLATED: &str = "could not translate the game";
+
 /// a game translated without a compiler, on the card by the handheld itself
 /// or as the kit builds one. gives its title id.
 pub fn translated(kit: &Kit, events: &(dyn Fn(Event) + Sync)) -> Result<String, String> {
@@ -227,7 +236,7 @@ pub fn translated(kit: &Kit, events: &(dyn Fn(Event) + Sync)) -> Result<String, 
     events(Event::Note("== recompiling the game".to_owned()));
     let library = dir.join("title.so");
     std::env::set_var("RECOMP_HINTS", kit.folders().game(&id).join("title.hints"));
-    let title = crate::bare::on_card(&game, update.as_deref(), &kit.folders(), &kit.kit.join("titles"), &library, events)?;
+    let title = crate::bare::on_card(&game, update.as_deref(), &kit.folders(), &kit.kit.join("titles"), &library, events).map_err(|error| format!("{UNTRANSLATED}, {error}"))?;
     if let Some(parts) = title.mii_parts() {
         std::fs::write(dir.join("CFL_Res.dat"), parts).map_err(|error| format!("could not write the Mii parts, {error}"))?;
     }
@@ -431,6 +440,9 @@ pub fn finish(kit: &Kit, prepared: &Prepared, events: &(dyn Fn(Event) + Sync)) -
             swap::put_pieces(&prepared.library, &library)?;
         } else {
             swap::remove_pieces(&library, 1);
+            for left in [crate::abi::pieces::whole(&library), library.with_extension("code")] {
+                let _ = std::fs::remove_file(left);
+            }
             stripped(&prepared.library, &library)?;
         }
     }
