@@ -6962,12 +6962,26 @@ impl Gles {
         Ok(())
     }
 
+    /// whether memory still holds what a surface keeps of it, nothing wrote
+    /// there since it was looked at.
+    fn keeps(&self, index: usize) -> bool {
+        let s = &self.surfaces[index];
+        s.shadow.len() == s.size() as usize && crate::journal::written_since(s.matched.0, s.addr, s.size()).0 == crate::journal::Written::Nothing
+    }
+
+    /// the surfaces in the range that do.
+    pub(crate) fn keeping(&self, addr: u32, len: u32) -> Vec<usize> {
+        (0..self.surfaces.len()).filter(|&index| self.surfaces[index].overlaps(addr, len) && self.keeps(index)).collect()
+    }
+
     /// memory under a surface as it is now, once the surface is drawn whole:
     /// what the CPU wrote there before is older.
     fn remember<M: GpuMemory>(&mut self, memory: &mut M, index: usize) {
         let (now, flushes) = (crate::journal::now(), self.flushes);
+        // looked at in half the time others trust it for, so before they doubt it
+        let kept = flushes - self.surfaces[index].matched.1 < SURFACE_TRUSTED_FLUSHES / 2 && self.keeps(index);
         let s = &mut self.surfaces[index];
-        if !s.checked {
+        if !s.checked && !kept {
             s.shadow.resize(s.size() as usize, 0);
             memory.read(s.addr, &mut s.shadow);
             s.matched = (now, flushes);
@@ -6976,8 +6990,9 @@ impl Gles {
     }
 
     /// a fill of exactly a surface with one value, in fast mode, clears it
-    /// on the GPU alone and leaves the memory to its next write back.
-    pub(crate) fn fill_only<M: GpuMemory>(&mut self, memory: &mut M, addr: u32, len: u32, pattern: &[u8]) -> Result<bool, String> {
+    /// on the GPU alone and leaves the memory to its next write back, so those
+    /// in keeping still do.
+    pub(crate) fn fill_only<M: GpuMemory>(&mut self, memory: &mut M, addr: u32, len: u32, pattern: &[u8], keeping: &[usize]) -> Result<bool, String> {
         if !crate::fast_with(crate::speedup::CLEARS) {
             return Ok(false);
         }
@@ -6994,6 +7009,8 @@ impl Gles {
         surface.border_clear = matches!(surface.kind, Kind::Color(_)).then(|| (None, pixel));
         crate::mark_drawn(surface.addr, surface.size());
         (surface.dirty, surface.checked, surface.picture) = (Some((0, surface.height)), false, None);
+        let now = crate::journal::now();
+        keeping.iter().for_each(|&kept| self.surfaces[kept].matched.0 = now);
         self.remember(memory, index);
         // what the surfaces inside the fill drew before it is gone
         let end = addr as u64 + len as u64;
@@ -11203,7 +11220,9 @@ mod tests {
         let range = addr as usize..(addr + size) as usize;
         memory.0[range.clone()].fill(0x77);
         crate::journal::note(addr, size);
-        if gles.fill_only(&mut memory, addr, size, &[4, 3, 2, 1]).unwrap() {
+        assert!(gles.keeping(addr, size).is_empty(), "the CPU wrote there");
+        if gles.fill_only(&mut memory, addr, size, &[4, 3, 2, 1], &[]).unwrap() {
+            assert_eq!(gles.keeping(addr, size), [0], "nothing did since");
             gles.sync(&mut memory, addr, size).unwrap();
             assert!(memory.0[range].chunks(4).all(|p| p == [4, 3, 2, 1]), "the clear was lost");
         }
@@ -11223,7 +11242,7 @@ mod tests {
         gles.surfaces[inner].dirty = Some((0, 32));
         gles.surfaces[inner].shadow = vec![0xAA; gles.surfaces[inner].size() as usize];
         let outer_len = gles.surfaces[outer].size();
-        let _ = gles.fill_only(&mut memory, outer_addr, outer_len, &[0, 0, 0, 255]).unwrap();
+        let _ = gles.fill_only(&mut memory, outer_addr, outer_len, &[0, 0, 0, 255], &[]).unwrap();
         if crate::fast_with(crate::speedup::CLEARS) {
             assert!(gles.surfaces[inner].dirty.is_none());
             assert!(gles.surfaces[inner].shadow.is_empty());
