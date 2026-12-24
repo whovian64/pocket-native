@@ -29,6 +29,10 @@ pub struct View {
 impl View {
     /// a view with nothing mapped, none when the host cannot have one.
     pub fn new(low: bool) -> Option<View> {
+        // the title's pages are of 4 KiB, a host with bigger ones can't map them
+        if unsafe { libc::sysconf(libc::_SC_PAGESIZE) } != 4096 {
+            return None;
+        }
         install();
         let base = if low && recomp_abi::low::reserve() { std::ptr::null_mut() } else { View::anywhere()? };
         let Some(slot) = VIEWS.iter().position(|view| view.compare_exchange(NONE, base as usize, Ordering::AcqRel, Ordering::Acquire).is_ok()) else {
