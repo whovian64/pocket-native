@@ -379,6 +379,39 @@ fn extras(kit: &Kit, id: &str, root: &Folders, keys: Option<&Keys>, say: &dyn Fn
     unpacked(&update.path, &work, keys, say).map(Some)
 }
 
+/// an update or DLC the player put with their games in own since the game went
+/// on the card, beside its ROM there. one that doesn't open is left out.
+pub fn beside_too(folders: &Folders, id: &str, own: &Path, say: &dyn Fn(String)) -> Result<(), String> {
+    let number = u64::from_str_radix(id, 16).map_err(|_| format!("{id} is no title id"))?;
+    let rom = folders.rom(id);
+    let found = beside::scan(&[(number, rom.clone()), (number, own.join(id))]).into_iter().filter(Extra::ticked);
+    let (mut list, more): (Vec<Extra>, Vec<Extra>) = found.partition(|extra| extra.path.starts_with(folders.roms()));
+    let more: Vec<Extra> = more.into_iter().filter(|extra| !list.iter().any(|had| had.kind == extra.kind)).collect();
+    if more.is_empty() {
+        return Ok(());
+    }
+    list.extend(more);
+    let (engine, work) = (folders.engine(), folders.root().join(folders::WORK));
+    let keys = [own, folders.root()].map(|place| place.join("aes_keys.txt")).into_iter().find(|keys| keys.is_file());
+    let kit = Kit { rom: &rom, out: folders.root(), kit: &engine, work: &work, precache: true, keys: keys.as_deref(), game_only: true, fetch: None, extras: Some(&list), on_card: true, moves: false };
+    if let Err(error) = take(&kit, id, say).and_then(|update| update.map_or(Ok(()), |update| put_update(&update, &rom, say))) {
+        say(format!("== its update is left out, {error}"));
+        let _ = std::fs::remove_file(rom.with_extension("update.3ds.part"));
+    }
+    Ok(())
+}
+
+/// the update beside the game's ROM, unless it's the one there.
+fn put_update(update: &Path, rom: &Path, say: &dyn Fn(String)) -> Result<(), String> {
+    let (beside, part) = (rom.with_extension("update.3ds"), rom.with_extension("update.3ds.part"));
+    if update != beside {
+        say("== copying its update".to_owned());
+        std::fs::copy(update, &part).map_err(|e| format!("{}, {e}", part.display()))?;
+        std::fs::rename(&part, &beside).map_err(|e| format!("{}, {e}", beside.display()))?;
+    }
+    Ok(())
+}
+
 /// where a launcher goes: where the player has it, else beside the folder on
 /// a card with the app's there.
 fn launchers_in(top: &Path, on_card: bool, target: &str) -> PathBuf {
@@ -537,13 +570,7 @@ pub fn finish(kit: &Kit, prepared: &Prepared, events: &(dyn Fn(Event) + Sync)) -
     // gone with the game built without one
     let beside = target.with_extension("update.3ds");
     match &prepared.update {
-        Some(update) if *update != beside => {
-            say("== copying its update".to_owned());
-            let part = target.with_extension("update.3ds.part");
-            std::fs::copy(update, &part).map_err(|e| at(&part, e))?;
-            std::fs::rename(&part, &beside).map_err(|e| at(&beside, e))?;
-        }
-        Some(_) => {}
+        Some(update) => put_update(update, &target, &say)?,
         None if beside.exists() => {
             say("== its update taken out of roms, it wasn't picked".to_owned());
             std::fs::remove_file(&beside).map_err(|e| at(&beside, e))?;
@@ -1225,6 +1252,44 @@ mod tests {
         std::fs::write(top.join("Pocket Native.sh"), folders::launcher(MANAGE)).unwrap();
         assert_eq!(launchers_in(&top, true, two), top);
         std::fs::remove_dir_all(&ports).unwrap();
+    }
+
+    #[test]
+    fn an_update_put_with_the_games_later_goes_in_once() {
+        let root = std::env::temp_dir().join(format!("pn-later-{}", std::process::id()));
+        let (folders, own, id) = (Folders::new(root.join("Pocket Native")), root.join("3ds"), "0004000000AA0100");
+        std::fs::create_dir_all(folders.roms()).unwrap();
+        std::fs::create_dir_all(own.join("updates")).unwrap();
+        std::fs::write(folders.rom(id), b"the game").unwrap();
+        // an update's image, decrypted, its title version in it
+        let image = |version: u16| {
+            let mut image = vec![0u8; 0x4200];
+            image[0x100..0x104].copy_from_slice(b"NCSD");
+            image[0x120] = 0x20;
+            image[0x310..0x312].copy_from_slice(&version.to_le_bytes());
+            image[0x4100..0x4104].copy_from_slice(b"NCCH");
+            image[0x4118..0x4120].copy_from_slice(&0x0004_000E_00AA_0100u64.to_le_bytes());
+            image[0x418F] = 4;
+            image
+        };
+        let said = std::cell::RefCell::new(Vec::new());
+        let again = || {
+            said.borrow_mut().clear();
+            beside_too(&folders, id, &own, &|line| said.borrow_mut().push(line)).unwrap();
+            (std::fs::read(folders.rom(id).with_extension("update.3ds")).ok(), said.borrow().len())
+        };
+        assert_eq!(again(), (None, 0));
+        std::fs::write(own.join("updates").join("one.3ds"), image(16)).unwrap();
+        assert_eq!(again(), (Some(image(16)), 2));
+        assert_eq!(again(), (Some(image(16)), 0), "it's in already");
+        std::fs::write(own.join("two.3ds"), image(32)).unwrap();
+        assert_eq!(again(), (Some(image(32)), 2));
+        // the older one still there and a broken one leave the newest
+        std::fs::remove_file(own.join("two.3ds")).unwrap();
+        assert_eq!(again().0, Some(image(32)));
+        std::fs::write(own.join("three.3ds"), &image(48)[..0x4190]).unwrap();
+        assert_eq!(again().0, Some(image(32)));
+        std::fs::remove_dir_all(&root).unwrap();
     }
 
     #[test]

@@ -78,6 +78,9 @@ fn unpack(tools: &Path) -> Result<(), String> {
 /// builds the game id with this version, its titles in titles.
 pub fn update(folders: &Folders, id: &str, titles: &Path, events: &(dyn Fn(Event) + Sync)) -> Result<(), String> {
     let _alone = alone(folders.root())?;
+    if let Some(own) = std::env::var_os("RECOMP_ROMS") {
+        kit::beside_too(folders, id, Path::new(&own), &|text| events(Event::Note(text)))?;
+    }
     #[cfg(target_os = "linux")]
     if std::env::var_os("RECOMP_DIRECT").is_some() {
         return translated(folders, id, titles, events);

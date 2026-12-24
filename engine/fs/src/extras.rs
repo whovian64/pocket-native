@@ -108,7 +108,13 @@ pub fn title_of(path: &Path) -> Option<(u64, u16)> {
         Some((header.program_id, header.version))
     };
     match head.get(0x100..0x104)? {
-        b"NCSD" => ncch(&mut file, u32::from_le_bytes(head[0x120..0x124].try_into().ok()?) as u64 * 0x200),
+        b"NCSD" => {
+            let at = u32::from_le_bytes(head[0x120..0x124].try_into().ok()?) as u64 * 0x200;
+            let (id, version) = ncch(&mut file, at)?;
+            // the title version, where whoever made the image put it
+            let title = head.get(0x310..0x312).filter(|_| at >= 0x400).map_or(0, |bytes| u16::from_le_bytes([bytes[0], bytes[1]]));
+            Some((id, if title != 0 { title } else { version }))
+        }
         b"NCCH" => ncch(&mut file, 0),
         _ if Cia::detect(&head) => Cia::title(&head).ok(),
         _ => None,

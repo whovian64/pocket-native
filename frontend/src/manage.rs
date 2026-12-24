@@ -142,7 +142,7 @@ struct Build {
 }
 
 impl Build {
-    fn start(folders: &Folders, job: Job, name: String, direct: bool, moves: bool) -> std::io::Result<Build> {
+    fn start(folders: &Folders, own: &Path, job: Job, name: String, direct: bool, moves: bool) -> std::io::Result<Build> {
         let (send, lines) = mpsc::channel();
         let made = |job, child| Build { job, name, child, lines, progress: Progress::default(), from: None };
         let mut command = match &job {
@@ -153,7 +153,7 @@ impl Build {
             }
             Job::Update(id) => {
                 let mut command = recompiler(folders, direct);
-                command.arg("update").arg(folders.root()).arg(id);
+                command.arg("update").arg(folders.root()).arg(id).env("RECOMP_ROMS", own);
                 command
             }
             Job::Shaders(id) => {
@@ -601,7 +601,7 @@ impl App {
                 self.failed.insert(key, format!("Needs {} free", size_text(needs)));
                 continue;
             }
-            match Build::start(&self.folders, job, name, self.direct, !self.settings.keep_rom) {
+            match Build::start(&self.folders, &self.rom_folder(), job, name, self.direct, !self.settings.keep_rom) {
                 Ok(build) => {
                     self.build = Some(build);
                     return;

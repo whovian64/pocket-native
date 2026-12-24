@@ -324,8 +324,10 @@ pub fn decrypt(input: &Path, output: &Path, keys: Option<&Keys>) -> Result<(), S
         }
         at += align(size);
     }
-    let mut ncsd = [0u8; 0x200];
+    let mut ncsd = [0u8; 0x400];
     ncsd[0x100..0x104].copy_from_slice(b"NCSD");
+    // the title version, from the TMD's, to tell a newer update by
+    (ncsd[0x310], ncsd[0x311]) = (tmd[0x140 + 0x9D], tmd[0x140 + 0x9C]);
     ncsd[0x104..0x108].copy_from_slice(&((to / MU) as u32).to_le_bytes());
     ncsd[0x108..0x110].copy_from_slice(&title);
     for (index, at, size) in table {
