@@ -524,8 +524,8 @@ impl Settings {
 }
 
 /// what draws where nothing was chosen: Vulkan with the built-in Turnip on an
-/// Adreno in the Android app, or with the carried PanVK where it draws better
-/// on Linux, unless Vulkan crashed there before; else OpenGL ES.
+/// Adreno in the Android app, unless Vulkan crashed there before; else
+/// OpenGL ES.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Defaults {
     pub renderer: Renderer,
@@ -549,13 +549,9 @@ impl Defaults {
         if android {
             return Defaults::with_vulkan(turnip_draws_on(gpu).then_some(BUILT_IN), crashed);
         }
-        // on any Mali the carried PanVK, also for Vulkan only turned on
-        let panvk = gpu.contains("Mali") && carried();
-        let mut defaults = Defaults::with_vulkan((panvk && panvk_draws_on(gpu)).then_some(PANVK), crashed);
-        if panvk {
-            defaults.driver = PANVK;
-        }
-        defaults
+        // on a Mali the carried PanVK, for Vulkan turned on by hand
+        let driver = if gpu.contains("Mali") && carried() { PANVK } else { "system" };
+        Defaults { renderer: Renderer::Gles, driver }
     }
 
     /// Vulkan with the driver that draws better there, or none.
@@ -592,12 +588,6 @@ pub fn turnip_draws_on(gpu: &str) -> bool {
 
 /// the PanVK Linux engines carry in engine/drivers.
 pub const PANVK: &str = "panvk";
-
-/// whether GL's name for the GPU is one the carried PanVK drew faster on
-/// than OpenGL ES: the Mali-G52 under Panfrost, as on the RG DS.
-pub fn panvk_draws_on(gpu: &str) -> bool {
-    gpu.contains("Mali-G52") && gpu.contains("(Panfrost)")
-}
 
 /// how Vulkan started by default went before: not crashed, crashed the
 /// last time, or crashed some time before that.
@@ -1246,17 +1236,12 @@ mod tests {
         }
         assert_eq!(Defaults::with_vulkan(Some(BUILT_IN), false), vulkan);
         assert_eq!(Defaults::with_vulkan(Some(PANVK), true), Defaults { renderer: Renderer::Gles, driver: PANVK });
-        assert!(panvk_draws_on("Mali-G52 r1 (Panfrost)"));
         // with the engine carrying PanVK
-        let (panvk, panvk_gles) = (Defaults { renderer: Renderer::Vulkan, driver: PANVK }, Defaults { renderer: Renderer::Gles, driver: PANVK });
+        let panvk = Defaults { renderer: Renderer::Gles, driver: PANVK };
         assert_eq!(Defaults::on(false, "Mali-G52 r1 (Panfrost)", false, || true), panvk);
-        assert_eq!(Defaults::on(false, "Mali-G52 r1 (Panfrost)", true, || true), panvk_gles);
-        assert_eq!(Defaults::on(false, "Mali-G31", false, || true), panvk_gles);
+        assert_eq!(Defaults::on(false, "Mali-G31", false, || true), panvk);
         assert_eq!(Defaults::on(false, "AMD Radeon RX 9070 XT", false, || true), gles);
         assert_eq!(Defaults::on(true, "Mali-G52", false, || true), gles);
-        for gpu in ["Mali-G52", "Mali-G31 (Panfrost)", "Mali-G52 MC2 (OpenGL ES 3.2 v1.r32p1)", "Adreno (TM) 740"] {
-            assert!(!panvk_draws_on(gpu), "{gpu}");
-        }
     }
 
     /// the renderer and driver as chosen, explicit ones from before kept,

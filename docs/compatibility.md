@@ -46,7 +46,7 @@ fewer pictures than the console does.
 | R36S and other RK3326 handhelds | RK3326, Mali-G31 MP2 | ArkOS, dArkOS, ROCKNIX | My main test handheld. 2D and lighter 3D games run at full speed. The big 3D games are held back by the GPU, 20 to 30 fps in Pokémon and Mario Kart 7 |
 | RG CubeXX | H700, Mali-G31 MP2 | knulli | Most games tried run at full speed |
 | Other H700 handhelds (RG34XX, RG35XX, RG40XX) | H700, Mali-G31 MP2 | knulli, muOS, ROCKNIX | Most games tried run at full speed |
-| RG DS | RK3568, Mali-G52 | ArkOS and BananaOS (Panfrost), ROCKNIX, Android | My second test handheld. Most games tried run at full speed on Panfrost. Games draw through Vulkan there |
+| RG DS | RK3568, Mali-G52 | ArkOS and BananaOS (Panfrost), ROCKNIX, Android | My second test handheld. Most games tried run at full speed on Panfrost with Vulkan |
 | RK3566 handhelds | RK3566, Mali-G52 | | The games tried run at full speed |
 | Trimui Brick | A133P, PowerVR GE8300 | | New Super Mario Bros. 2 runs at full speed and 30 fps, the only game tried |
 | AYN Thor | Adreno, Vulkan through Turnip | Android | My Android test handheld. Games draw through Vulkan |

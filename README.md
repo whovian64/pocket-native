@@ -250,9 +250,8 @@ its own, and **Save for this game** turned off goes back to that default.
 Strong devices (PCs, strong phones) start at 2x resolution and 60 fps.
 
 **Graphics API.** Pick OpenGL ES or Vulkan, then start the game again.
-Vulkan is the default on Adreno phones and on Mali-G52 handhelds with the
-open driver (Panfrost), like the RG DS on BananaOS. Anyone else can try it
-too. If it crashes, the next start goes back to OpenGL ES by itself.
+Vulkan is the default on Adreno phones. Anyone else can try it too. If it
+crashes, the next start goes back to OpenGL ES by itself.
 
 **GPU driver** picks the driver Vulkan uses. Pocket Native comes with one
 for Mali handhelds and one for Adreno phones. On Adreno phones you can add
