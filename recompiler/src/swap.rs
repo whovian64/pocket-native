@@ -45,7 +45,18 @@ fn opened(path: &Path) -> std::io::Result<std::fs::File> {
     std::fs::File::options().read(true).write(cfg!(windows)).open(path)
 }
 
-/// puts made in the place of path, beside it on the same card.
+/// a file moved onto another file system, as a phone's own storage and the
+/// games' folder are.
+fn across(made: &Path, path: &Path) -> std::io::Result<()> {
+    let fresh = beside(path, ".new");
+    std::fs::copy(made, &fresh)?;
+    sync(&fresh)?;
+    std::fs::rename(&fresh, path)?;
+    let _ = std::fs::remove_file(made);
+    Ok(())
+}
+
+/// puts made in the place of path.
 pub fn put(made: &Path, path: &Path) -> Result<(), String> {
     let at = |path: &Path, error: std::io::Error| format!("{}, {error}", path.display());
     let folder = path.parent().unwrap_or(Path::new("."));
@@ -56,7 +67,8 @@ pub fn put(made: &Path, path: &Path) -> Result<(), String> {
         std::fs::rename(path, &old).map_err(|e| at(path, e))?;
         sync_names(folder);
     }
-    if let Err(error) = std::fs::rename(made, path) {
+    let moved = std::fs::rename(made, path).or_else(|error| if error.kind() == std::io::ErrorKind::CrossesDevices && made.is_file() { across(made, path) } else { Err(error) });
+    if let Err(error) = moved {
         let _ = std::fs::rename(&old, path);
         return Err(at(made, error));
     }
@@ -127,6 +139,27 @@ pub fn recover(path: &Path) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_library_made_on_another_disk_takes_the_old_ones_place() {
+        let name = format!("pn-across-{}", std::process::id());
+        let (made, games) = (Path::new("/dev/shm").join(&name), std::env::temp_dir().join(&name));
+        for dir in [&made, &games] {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+        let library = games.join("title.so");
+        std::fs::write(&library, "old").unwrap();
+        std::fs::write(made.join("title.so"), "new").unwrap();
+        std::fs::write(made.join("title.whole"), "").unwrap();
+        put_pieces(&made.join("title.so"), &library).unwrap();
+        assert_eq!(std::fs::read(&library).unwrap(), b"new");
+        assert!(games.join("title.whole").is_file());
+        assert_eq!((std::fs::read_dir(&games).unwrap().count(), std::fs::read_dir(&made).unwrap().count()), (2, 0));
+        for dir in [&made, &games] {
+            std::fs::remove_dir_all(dir).unwrap();
+        }
+    }
 
     /// wherever the power goes, the one in its place after is the whole old
     /// one or the whole new one.
