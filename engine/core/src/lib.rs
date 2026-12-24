@@ -5,11 +5,14 @@ pub mod cheats;
 pub mod cro;
 pub mod dual;
 pub mod hints;
+mod newer;
 pub mod live;
 pub mod kernel;
 pub mod loader;
 pub mod memory;
-pub use recomp_abi::{folders, found, mods};
+#[cfg(unix)]
+pub use recomp_abi::low;
+pub use recomp_abi::{folders, found, mods, pieces};
 pub mod replay;
 pub mod recompiled;
 pub mod services;
@@ -49,6 +52,9 @@ pub struct Config {
     /// a library 3dsrecomp built for the title, or a directory holding one
     /// named after its title id.
     pub recompiled: Option<std::path::PathBuf>,
+    /// 3dsrecomp and the game's ROM, for what a library in pieces doesn't
+    /// have to be translated beside the game.
+    pub translator: Option<(std::path::PathBuf, std::path::PathBuf)>,
     /// recompiled code linked into the program, which comes before a
     /// library.
     pub linked: Option<recompiled::Linked>,
@@ -94,6 +100,7 @@ impl Default for Config {
             user_name: "Zakuro".into(),
             slider_3d: 0.0,
             recompiled: None,
+            translator: None,
             linked: None,
             find_recompiled: false,
             data_dir: None,
@@ -215,8 +222,10 @@ pub struct System {
     /// code recompiled ahead of time, which runs instead of the interpreter
     /// wherever it has something.
     pub recompiled: Option<std::sync::Arc<recompiled::Library>>,
+    pub(crate) code: live::Code,
     /// where the title ran in the interpreter despite the library.
     pub hints: Option<hints::Hints>,
+    newer: Option<newer::Newer>,
     gpu_queue: Option<GpuQueue>,
     /// instructions the interpreter ran for want of recompiled code, and
     /// the ones recompiled code ran, to see how much the library covers.
@@ -312,6 +321,8 @@ impl System {
             profile: None,
             recompiled: None,
             hints: None,
+            newer: None,
+            code: live::Code::default(),
             gpu_queue: None,
             interpreted_instructions: 0,
             recompiled_instructions: 0,
@@ -350,6 +361,9 @@ impl System {
 
     /// runs one frame's worth of emulation.
     pub fn run_frame(&mut self) -> FrameOutcome {
+        self.start_code();
+        self.leave_changed_code();
+        self.take_up_newer();
         let _host = recompiled::HostFloatMode::keep();
         // HID samples its inputs on its own, whether or not anyone pressed
         // anything
@@ -578,6 +592,9 @@ impl System {
                 // past the start of the step when the code ran svcs in place
                 let (pc, thumb) = (self.cpu.regs[15], self.cpu.cpsr.thumb);
                 interpreted_at(pc | thumb as u32);
+                if let Some(newer) = &mut self.newer {
+                    newer.interpreted(pc | thumb as u32);
+                }
                 if let (Some(hints), Some(library)) = (&mut self.hints, &self.recompiled) {
                     let missing = || !library.has_code(pc | thumb as u32) && !library.taken_out(pc | thumb as u32);
                     if hints.interpreted(pc, thumb, missing) && self.hints_logged < 300 {

@@ -6,15 +6,18 @@
 //! out to the host, which picks up again from r15.
 
 pub mod a64;
+pub mod bare;
 mod arm;
 mod thumb;
 mod vfp;
+pub mod words;
 
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fmt::Write;
 
 use crate::discover::{Analysis, Function, Mode, Program};
 use crate::overrides::Override;
+use words::{Label, Out};
 
 pub use recomp_abi::HEADER;
 
@@ -232,7 +235,7 @@ pub fn generate_some(units: &[Unit], overrides: &[Override], a64: bool, keep: &m
     let mut replacing = String::new();
 
     for (index, unit) in units.iter().enumerate() {
-        let prefix = if unit.module.is_some() { format!("m{index:03}_") } else { String::new() };
+        let (u, prefix) = (index as u32, words::prefix(index as u32));
         let header = format!("{}functions.h", prefix);
         for (entry, function) in &unit.analysis.functions {
             if function.instructions.len() > MOST_INSTRUCTIONS && function.labels.contains(entry) {
@@ -297,14 +300,14 @@ pub fn generate_some(units: &[Unit], overrides: &[Override], a64: bool, keep: &m
         // and their entries go to from then on
         let translated: BTreeSet<u32> = if a64 {
             let worth = each(&ordered, |(entry, _)| {
-                names.get(entry) == Some(&name(&prefix, *entry, false)) && a64::worth(unit.program, *entry, &resumed[entry], &resumed[entry].labels, &names, &prefix)
+                names.get(entry) == Some(&name(&prefix, *entry, false)) && a64::worth(unit.program, *entry, &resumed[entry], &resumed[entry].labels, &names, u)
             });
             ordered.iter().zip(worth).filter(|(_, worth)| *worth).map(|((entry, _), _)| *entry).collect()
         } else {
             BTreeSet::new()
         };
         for &entry in &translated {
-            names.insert(entry, a64::name(&prefix, entry));
+            names.insert(entry, a64::name(u, entry));
         }
         if unit.module.is_none() {
             inner.extend(&translated);
@@ -321,7 +324,7 @@ pub fn generate_some(units: &[Unit], overrides: &[Override], a64: bool, keep: &m
             emit!(prototypes, "void {}(Context *ctx);", name(&prefix, entry, function.mode == Mode::Thumb));
         }
         for &entry in &translated {
-            emit!(prototypes, "void {}(Context *ctx);", a64::name(&prefix, entry));
+            emit!(prototypes, "void {}(Context *ctx);", a64::name(u, entry));
         }
         files.push((header.clone(), prototypes));
 
@@ -353,8 +356,9 @@ pub fn generate_some(units: &[Unit], overrides: &[Override], a64: bool, keep: &m
             let texts = each(some, |&(entry, _)| {
                 let resumable = &resumed[&entry];
                 let assembled = translated.contains(&entry).then(|| {
-                    let (mut text, c_name) = (String::new(), name(&prefix, entry, false));
-                    let (taken, needs_c) = a64::write(&mut text, unit.program, entry, resumable, &resumable.labels, &names, &c_name, &prefix);
+                    let (mut text, c_name) = (Out::text(), name(&prefix, entry, false));
+                    let (taken, needs_c) = a64::write(&mut text, unit.program, entry, resumable, &resumable.labels, a64::Callees::Named(&names), Label::C { u, at: entry }, u);
+                    let mut text = text.into_text();
                     let taken: BTreeSet<u32> = taken.into_iter().collect();
                     // every block taken, the C would only hand on what isn't
                     // its own: none of it, unless something calls it by name
@@ -383,7 +387,7 @@ pub fn generate_some(units: &[Unit], overrides: &[Override], a64: bool, keep: &m
                 }
                 if let Some((text, taken, _)) = assembled_text {
                     starts.insert(entry, taken);
-                    if keep(&a64::name(&prefix, entry), &text) {
+                    if keep(&a64::name(u, entry), &text) {
                         // a file for each unit: its local labels go by address
                         if assembly.last().is_none_or(|_| written >= FILE_SIZE) || assembled != Some(index) {
                             assembly.push(a64::prelude(relative));
@@ -426,10 +430,10 @@ pub fn generate_some(units: &[Unit], overrides: &[Override], a64: bool, keep: &m
             // the host comes back into the assembly where it takes the block
             let taken = starts.get(&entry);
             for &label in resumed.get(&entry).map_or(&function.labels, |resumable| &resumable.labels) {
-                let here = if taken.is_some_and(|taken| taken.contains(&label)) { a64::name(&prefix, entry) } else { owner.clone() };
+                let here = if taken.is_some_and(|taken| taken.contains(&label)) { a64::name(u, entry) } else { owner.clone() };
                 let slot = entries.entry(key(label, function.mode)).or_insert_with(|| here);
                 if label == entry {
-                    *slot = if translated.contains(&entry) { a64::name(&prefix, entry) } else { owner.clone() };
+                    *slot = if translated.contains(&entry) { a64::name(u, entry) } else { owner.clone() };
                 }
             }
         }

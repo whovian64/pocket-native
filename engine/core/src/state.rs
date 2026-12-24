@@ -41,6 +41,9 @@ struct Clock {
     lcd_force_black: bool,
     screen_buffers: Vec<u32>,
     flushed: Vec<(u32, u32)>,
+    code: Option<u64>,
+    changed: bool,
+    translated: Vec<(String, u64)>,
 }
 
 #[derive(Serialize)]
@@ -130,6 +133,11 @@ impl<'a> Reader<'a> {
 const DAMAGED: &str = "The state is damaged";
 
 impl System {
+    fn modules_translated(&self) -> Vec<(String, u64)> {
+        let library = self.recompiled.as_ref();
+        self.cro.placed.iter().filter_map(|(name, _)| Some((name.clone(), library?.module_hash(name)?))).collect()
+    }
+
     /// why a state can't be saved or loaded now, none when it can.
     pub fn state_refused(&self) -> Option<&'static str> {
         if dual::enabled(1) || dual::enabled(2) {
@@ -178,6 +186,9 @@ impl System {
             lcd_force_black: self.lcd_force_black,
             screen_buffers: self.screen_buffers.clone(),
             flushed: self.flushed.clone(),
+            code: self.code.started,
+            changed: self.code.changed,
+            translated: self.modules_translated(),
         };
         let saving = Saving { clock, cpu: &self.cpu, memory: self.memory.layout(), kernel: &self.kernel, services: &self.services, cro: &self.cro, gpu: &self.gpu };
         let length = out.len();
@@ -223,6 +234,7 @@ impl System {
     /// goes back to a state save_state made, of this game and this build,
     /// between two frames.
     pub fn load_state(&mut self, state: &[u8]) -> Result<(), String> {
+        self.start_code();
         if let Some(refused) = self.state_refused() {
             return Err(refused.into());
         }
@@ -301,6 +313,9 @@ impl System {
         (self.cpu, self.kernel, self.services, self.cro, self.gpu) = (cpu, kernel, services, cro, gpu);
         self.gpu_work(&[], |gpu, _, guest| gpu.forget_memory(guest));
         self.wait_gpu_idle(None);
+        let ours = |name: &str| self.recompiled.as_ref().and_then(|library| library.module_hash(name));
+        let same = clock.code == self.code.started && clock.translated.iter().all(|(name, hash)| ours(name) == Some(*hash));
+        self.code.changed |= clock.changed || !same;
 
         self.frames = clock.frames;
         self.boot_clock = clock.boot_clock;

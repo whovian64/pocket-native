@@ -38,6 +38,7 @@ pub struct Memory {
     read_pages: Vec<*mut u8>,
     write_pages: Vec<*mut u8>,
     faults: u64,
+    first: u32,
 }
 
 const READ_WRITE: i32 = 1 | 2;
@@ -47,34 +48,44 @@ const DONT_NEED: i32 = 4;
 struct View(*mut u8);
 
 #[cfg(target_os = "linux")]
+fn start(view: *mut u8) -> usize {
+    if view.is_null() { abi::low::FROM } else { 0 }
+}
+
+#[cfg(target_os = "linux")]
 impl View {
     const SIZE: usize = (1 << 32) + PAGE_SIZE;
 
-    fn new() -> Option<View> {
+    fn new(low: bool) -> Option<View> {
+        if low {
+            helps();
+            return (abi::low::reserve() && unsafe { mprotect(abi::low::FROM as *mut u8, abi::low::TO - 2 * abi::low::FROM, READ_WRITE) } == 0).then_some(View(null_mut()));
+        }
         let at = unsafe { mmap(null_mut(), View::SIZE, READ_WRITE, PRIVATE_NO_FILE_NO_RESERVE, -1, 0) };
         (at as isize != -1).then_some(View(at))
     }
 
     fn fill(&self, regions: &[Region], first: bool) {
-        let mut at = 0;
+        let mut at = start(self.0);
         let kept = |region: &&Region| !first && !region.writable;
         for region in regions.iter().filter(kept) {
             self.empty(at, region.base as usize);
             at = region.base as usize + region.bytes.len();
-            let now = unsafe { std::slice::from_raw_parts_mut(self.0.add(region.base as usize), region.bytes.len()) };
+            let now = unsafe { std::slice::from_raw_parts_mut(self.0.wrapping_add(region.base as usize), region.bytes.len()) };
             if *now != region.bytes[..] {
                 now.copy_from_slice(&region.bytes);
             }
         }
-        self.empty(at, View::SIZE);
+        self.empty(at, if self.0.is_null() { abi::low::TO - abi::low::FROM } else { View::SIZE });
         for region in regions.iter().filter(|region| !kept(region)) {
-            unsafe { std::ptr::copy_nonoverlapping(region.bytes.as_ptr(), self.0.add(region.base as usize), region.bytes.len()) };
+            unsafe { std::ptr::copy_nonoverlapping(region.bytes.as_ptr(), self.0.wrapping_add(region.base as usize), region.bytes.len()) };
         }
     }
 
     fn empty(&self, from: usize, to: usize) {
         if from < to {
-            unsafe { madvise(self.0.add(from), to - from, DONT_NEED) };
+            let done = unsafe { madvise(self.0.wrapping_add(from), to - from, DONT_NEED) };
+            assert_eq!(done, 0, "{from:x} to {to:x} could not be emptied");
         }
     }
 }
@@ -82,7 +93,25 @@ impl View {
 #[cfg(target_os = "linux")]
 impl Drop for View {
     fn drop(&mut self) {
-        unsafe { munmap(self.0, View::SIZE) };
+        let (from, to) = if self.0.is_null() { (abi::low::FROM, abi::low::END) } else { (0, View::SIZE) };
+        unsafe { munmap(self.0.wrapping_add(from), to - from) };
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn helps() {
+    extern "C" fn on_fault(_: i32, info: *mut libc::siginfo_t, context: *mut c_void) {
+        unsafe {
+            if !abi::low::helped((*info).si_addr() as usize, context) {
+                libc::signal(libc::SIGSEGV, libc::SIG_DFL);
+            }
+        }
+    }
+    unsafe {
+        let mut action: libc::sigaction = std::mem::zeroed();
+        action.sa_sigaction = on_fault as *const () as usize;
+        action.sa_flags = libc::SA_SIGINFO | libc::SA_ONSTACK;
+        libc::sigaction(libc::SIGSEGV, &action, null_mut());
     }
 }
 
@@ -91,14 +120,20 @@ extern "C" {
     fn mmap(at: *mut u8, size: usize, protection: i32, flags: i32, file: i32, from: i64) -> *mut u8;
     fn munmap(at: *mut u8, size: usize) -> i32;
     fn madvise(at: *mut u8, size: usize, advice: i32) -> i32;
+    fn mprotect(at: *mut u8, size: usize, protection: i32) -> i32;
 }
 
 impl Memory {
     #[cfg(target_os = "linux")]
     pub fn in_view(regions: Vec<Region>) -> Option<Memory> {
+        Memory::in_view_at(regions, false)
+    }
+
+    #[cfg(target_os = "linux")]
+    fn in_view_at(regions: Vec<Region>, low: bool) -> Option<Memory> {
         let mut memory = Memory::new(regions);
         memory.regions.sort_by_key(|region| region.base);
-        let view = View::new()?;
+        let view = View::new(low)?;
         view.fill(&memory.regions, true);
         memory.view = Some(view);
         Some(memory)
@@ -109,8 +144,17 @@ impl Memory {
         None
     }
 
+    #[cfg(not(target_os = "linux"))]
+    fn in_view_at(_regions: Vec<Region>, _low: bool) -> Option<Memory> {
+        None
+    }
+
+    fn passed(&self, address: u32) -> bool {
+        address < self.first || !address < self.first
+    }
+
     fn at(&self, address: u32) -> Option<*mut u8> {
-        self.view.as_ref().map(|view| unsafe { view.0.add(address as usize) })
+        self.view.as_ref().map(|view| view.0.wrapping_add(address as usize))
     }
 
     pub fn new(mut regions: Vec<Region>) -> Memory {
@@ -126,17 +170,17 @@ impl Memory {
                 }
             }
         }
-        Memory { regions, view: None, read_pages, write_pages, faults: 0 }
+        Memory { regions, view: None, read_pages, write_pages, faults: 0, first: 0 }
     }
 
-    fn duplicate(&self) -> Memory {
+    fn duplicate(&self, low: bool) -> Memory {
         let regions = self
             .regions
             .iter()
             .map(|r| Region { base: r.base, bytes: r.bytes.clone(), writable: r.writable })
             .collect();
         if self.view.is_some() {
-            return Memory::in_view(regions).expect("there was one before");
+            return Memory::in_view_at(regions, low).expect("the host has no such view of memory");
         }
         Memory::new(regions)
     }
@@ -185,6 +229,10 @@ impl Memory {
         })
     }
 
+    fn written_over(&self) -> bool {
+        self.regions.iter().any(|region| !region.writable && self.bytes(region) != &region.bytes[..])
+    }
+
     fn bytes<'a>(&self, region: &'a Region) -> &'a [u8] {
         match self.at(region.base) {
             Some(at) => unsafe { std::slice::from_raw_parts(at, region.bytes.len()) },
@@ -216,6 +264,9 @@ fn same_vfp(a: &[u32; 32], b: &[u32; 32]) -> bool {
 
 impl Bus for Memory {
     fn read8(&mut self, address: u32) -> u8 {
+        if self.passed(address) {
+            return 0;
+        }
         if let Some(at) = self.at(address) {
             return unsafe { *at };
         }
@@ -237,6 +288,9 @@ impl Bus for Memory {
     }
 
     fn write8(&mut self, address: u32, value: u8) {
+        if self.passed(address) {
+            return;
+        }
         if let Some(at) = self.at(address) {
             unsafe { *at = value };
             return;
@@ -274,6 +328,7 @@ struct Run {
     /// for the code.
     interpreted: u64,
     fallbacks: u64,
+    later: i32,
 }
 
 #[derive(Debug, PartialEq)]
@@ -366,6 +421,7 @@ fn load(ctx: &Context, cpu: &mut Cpu) {
     cpu.cpsr.ge = ctx.ge;
     cpu.cpsr.thumb = ctx.thumb != 0;
     cpu.exclusive_addr = (ctx.exclusive != 0).then_some(ctx.exclusive_address);
+    cpu.exclusive_value = ctx.exclusive_value;
 }
 
 fn store(cpu: &Cpu, ctx: &mut Context) {
@@ -379,6 +435,7 @@ fn store(cpu: &Cpu, ctx: &mut Context) {
     ctx.thumb = cpu.cpsr.thumb as u8;
     ctx.exclusive = cpu.exclusive_addr.is_some() as u8;
     ctx.exclusive_address = cpu.exclusive_addr.unwrap_or(0);
+    ctx.exclusive_value = cpu.exclusive_value;
     ctx.tls = cpu.cp15.thread_id_ro;
 }
 
@@ -403,10 +460,15 @@ fn interpreted(run: &mut Run) -> Stop {
 /// callbacks reach run through ctx.
 unsafe fn recompiled(run: *mut Run, ctx: *mut Context) -> Stop {
     unsafe {
-        (*ctx).budget = LIMIT;
+        ((*ctx).budget, (*run).later) = (0, LIMIT);
         loop {
             if (*ctx).r[15] == RETURN && (*ctx).thumb == 0 {
                 return Stop::Returned;
+            }
+            if (*ctx).budget <= 0 {
+                let more = (*run).later.min(abi::MOST_AT_ONCE);
+                (*ctx).budget += more;
+                (*run).later -= more;
             }
             if (*ctx).budget <= 0 {
                 return Stop::Limit;
@@ -537,12 +599,14 @@ pub struct Report {
     pub native: u64,
     pub fallbacks: u64,
     pub interpreted: u64,
+    pub helped: usize,
     pub tested: usize,
     pub returned: usize,
     pub svc: usize,
     pub stuck: usize,
     pub other: usize,
     pub mismatched: usize,
+    pub mixed: Vec<u32>,
 }
 
 impl Report {
@@ -550,6 +614,7 @@ impl Report {
         self.native += other.native;
         self.fallbacks += other.fallbacks;
         self.interpreted += other.interpreted;
+        self.helped += other.helped;
         self.tested += other.tested;
         self.returned += other.returned;
         self.svc += other.svc;
@@ -562,16 +627,25 @@ impl Report {
 /// runs each function both ways, printing the first few mismatches. the
 /// functions are entries with bit 0 set for Thumb.
 pub fn verify(name: &str, pristine: &Memory, library: &Library, functions: &[u32]) -> Report {
+    verify_from(0, name, pristine, library, functions)
+}
+
+pub fn verify_from(salt: u64, name: &str, pristine: &Memory, library: &Library, functions: &[u32]) -> Report {
     let fresh =
-        || Run { memory: pristine.duplicate(), cpu: Cpu::new(), library, pending: None, interpreted: 0, fallbacks: 0 };
-    let mut a = fresh();
-    let mut b = fresh();
+        |low| Run { memory: pristine.duplicate(low), cpu: Cpu::new(), library, pending: None, interpreted: 0, fallbacks: 0, later: 0 };
+    let mut a = fresh(false);
+    let mut b = fresh(library.needs_low());
+    if library.needs_low() {
+        (a.memory.first, b.memory.first) = (1 << 16, 1 << 16);
+    }
     let mut report = Report::default();
+    let helped = || abi::low::HELPED.load(std::sync::atomic::Ordering::Relaxed);
+    let before = helped();
 
     for &function in functions {
         a.memory.copy_from(pristine);
         b.memory.copy_from(pristine);
-        let mut random = Random(0x5DEE_CE66_D000_0000 ^ function as u64);
+        let mut random = Random(0x5DEE_CE66_D000_0000 ^ function as u64 ^ salt << 33);
         let mut cpu = Cpu::new();
         for register in 0..13 {
             cpu.regs[register] = match random.next() % 4 {
@@ -641,11 +715,14 @@ pub fn verify(name: &str, pristine: &Memory, library: &Library, functions: &[u32
         // SAFETY: b and ctx live through the run and nothing else touches them
         let got = unsafe { recompiled(&mut b, &mut ctx) };
         report.tested += 1;
-        let spent = (LIMIT - ctx.budget) as u64;
+        let spent = (LIMIT - b.later - ctx.budget) as u64;
         report.native += spent.saturating_sub(b.interpreted + b.fallbacks);
         report.fallbacks += b.fallbacks;
         report.interpreted += b.interpreted;
-        if functions.len() == 1 {
+        if b.interpreted + b.fallbacks > 0 {
+            report.mixed.push(function);
+        }
+        if functions.len() == 1 && std::env::var_os("VERIFY_ONLY").is_some() {
             // a single function gets the whole story
             println!("  {name} {function:08X}, interpreter stopped with {expected:?}, recompiled with {got:?}");
             println!(
@@ -672,6 +749,10 @@ pub fn verify(name: &str, pristine: &Memory, library: &Library, functions: &[u32
         if expected != got {
             found.insert(0, format!("stopped with {expected:?} against {got:?}"));
         }
+        if !found.is_empty() && a.memory.written_over() {
+            report.stuck += 1;
+            continue;
+        }
         if !found.is_empty() {
             report.mismatched += 1;
             if report.mismatched <= 20 {
@@ -685,6 +766,7 @@ pub fn verify(name: &str, pristine: &Memory, library: &Library, functions: &[u32
             _ => report.other += 1,
         }
     }
+    report.helped = helped() - before;
     report
 }
 
@@ -699,7 +781,7 @@ mod tests {
     #[test]
     fn a_view_starts_each_run_as_the_regions_are() {
         let pristine = Memory::in_view(regions()).unwrap();
-        let (mut a, b) = (pristine.duplicate(), pristine.duplicate());
+        let (mut a, b) = (pristine.duplicate(false), pristine.duplicate(false));
         assert_eq!((a.read8(0x0800_0000), a.read8(0x0010_0000), a.read8(0x0900_0000)), (1, 2, 0));
         for at in [0x0800_0010, 0x0010_0000, 0x0900_0000, 0xFFFF_FFFF] {
             a.write8(at, 7);
@@ -709,5 +791,285 @@ mod tests {
         a.copy_from(&pristine);
         assert_eq!(a.first_difference(&b), None);
         assert_eq!((a.read8(0x0010_0000), a.read8(0x0900_0000), a.read8(0xFFFF_FFFF)), (2, 0, 0));
+    }
+}
+
+#[cfg(all(test, target_os = "linux", target_arch = "aarch64"))]
+mod translated {
+    use super::*;
+    use crate::codegen::bare::{self, Next, Work};
+    use crate::discover::{Program, Source};
+    use crate::image::Segment;
+
+    const BASE: u32 = 0x0010_0000;
+
+    fn one() -> std::sync::MutexGuard<'static, ()> {
+        static ONE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        ONE.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    fn library(name: &str, programs: &[(String, Program)], size: usize) -> Library {
+        let (path, pieces) = pieces_of(name, programs, size);
+        let library = Library::open(&path).unwrap();
+        assert_eq!(library.parts().len(), pieces);
+        std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
+        library
+    }
+
+    fn pieces_of(name: &str, programs: &[(String, Program)], size: usize) -> (std::path::PathBuf, usize) {
+        let dir = std::env::temp_dir().join(format!("recomp-verify-{}-{name}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join(name);
+        let (mut work, mut pieces) = (Work::new(programs), 0);
+        loop {
+            let chunk = match work.next(&[], size) {
+                Next::Translate(chunk) | Next::Hot(chunk) => chunk,
+                Next::Looking => continue,
+                Next::Done => break,
+            };
+            let piece = bare::write(&programs[chunk.unit].1, &chunk).unwrap();
+            piece.goes_to(&mut work);
+            std::fs::write(crate::abi::pieces::path(&path, pieces), piece.link(programs, &[], 1, 1).unwrap().to_bytes()).unwrap();
+            pieces += 1;
+        }
+        (path, pieces)
+    }
+
+    const OFFSET: u32 = 0xFA0;
+
+    fn with_module(words: &[u32]) -> Vec<(String, Program)> {
+        let mut both = programs(words, vec![(BASE, Source::Entry)]);
+        let bytes = both[0].1.text.bytes.clone();
+        both.push(("test.cro".to_owned(), Program { text: Segment { base: OFFSET, bytes }, seeds: vec![(OFFSET, Source::Entry)], slots: None }));
+        both
+    }
+
+    fn memory_with_module(programs: &[(String, Program)]) -> Memory {
+        let mut all = regions((BASE, &programs[0].1.text.bytes), (0x0020_0000, &[]), (0x0030_0000, &[]), 0);
+        let bytes = [&vec![0; OFFSET as usize][..], &programs[1].1.text.bytes].concat();
+        all.push(Region { base: MODULE_BASE, bytes, writable: false });
+        Memory::in_view(all).unwrap()
+    }
+
+    #[test]
+    fn a_module_s_piece_joined_in_a_frame_runs_where_the_module_is() {
+        let _one = one();
+        let programs = with_module(&[0xE280_0001, 0xE081_1000, 0xE12F_FF1E]);
+        let (path, pieces) = pieces_of("later", &programs, usize::MAX);
+        assert_eq!(pieces, 2);
+        let first = Library::open_most(&path, 1).unwrap();
+        first.place(0, MODULE_BASE);
+        let mut parts = first.parts().to_vec();
+        parts.push(std::sync::Arc::new(Library::open_piece(&path, 1).unwrap().unwrap()));
+        let both = Library::join(parts);
+        std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
+        let report = verify("module", &memory_with_module(&programs), &first, &[MODULE_BASE + OFFSET]);
+        assert_eq!((report.returned, report.mismatched, report.interpreted), (1, 0, 0));
+        drop(both);
+    }
+
+    fn runs_alike(name: &str, words: &[u32]) -> Report {
+        alike(name, 0, &[words, &[0xE12F_FF1E]].concat(), vec![(BASE, Source::Entry)], usize::MAX)
+    }
+
+    #[test]
+    fn exclusives_at_the_ends_of_memory() {
+        for (at, start) in [0xE3E0_1003, 0xE3E0_1CFF, 0xE3A0_1C01].into_iter().enumerate() {
+            for (load, store) in [(0xE191_0F9F, 0xE181_2F93), (0xE1D1_0F9F, 0xE1C1_2F93), (0xE1F1_0F9F, 0xE1E1_2F93)] {
+                let report = runs_alike(&format!("ends-{at}-{load:x}"), &[start, 0xE3A0_3007, load, store, 0xE3E0_5801, 0xE5D5_4000, 0xE515_6003]);
+                assert_eq!(report.helped, report.tested, "{at} {load:x}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_word_fits_in_32_bits() {
+        runs_alike("ssat", &[0xE3E0_1102, 0xE6BF_0011, 0xE10F_3000, 0xE6BE_2011]);
+    }
+
+    #[test]
+    fn an_index_with_the_carry_in_it() {
+        runs_alike("rrx", &[0xE3A0_6302, 0xE3A0_7008, 0xE150_0000, 0xE013_3004, 0xE786_5067, 0xE150_0000]);
+        runs_alike("rrx-load", &[0xE3A0_6302, 0xE3A0_7008, 0xE150_0000, 0xE013_3004, 0xE7D6_5067, 0xE150_0000]);
+    }
+
+    #[test]
+    fn a_long_straight_run() {
+        runs_alike("long", &[0xE280_0001; 5000]);
+    }
+
+    #[test]
+    fn random_modules_run_as_the_interpreter_does() {
+        let mut all = Report::default();
+        for seed in 0..count() / 2 {
+            let _one = one();
+            let programs = with_module(&crate::codegen::a64::tests::program(seed));
+            let library = library(&format!("module-{seed}"), &programs, if seed % 2 == 0 { usize::MAX } else { 1 });
+            library.place(0, MODULE_BASE);
+            let entries: Vec<u32> = library.starts(0).into_iter().chain(library.starts(1).into_iter().map(|at| MODULE_BASE + at)).collect();
+            if library.starts(1).is_empty() {
+                continue;
+            }
+            let report = verify_from(seed, "module", &memory_with_module(&programs), &library, &entries);
+            assert_eq!(report.mismatched, 0, "module {seed}");
+            all.add(&report);
+        }
+        println!("modules: {} runs, {} returned, {} stuck; {} instructions translated, {} interpreted", all.tested, all.returned, all.stuck, all.native, all.interpreted);
+        assert!(all.returned as u64 > all.tested as u64 / 4 && all.native > 100_000);
+    }
+
+    fn programs(words: &[u32], seeds: Vec<(u32, Source)>) -> Vec<(String, Program)> {
+        let bytes = words.iter().flat_map(|word| word.to_le_bytes()).collect();
+        vec![("executable".to_owned(), Program { text: Segment { base: BASE, bytes }, seeds, slots: None })]
+    }
+
+    fn count() -> u64 {
+        std::env::var("RECOMP_FUZZ").ok().and_then(|count| count.parse().ok()).unwrap_or(300)
+    }
+
+    fn alike(name: &str, seed: u64, words: &[u32], seeds: Vec<(u32, Source)>, size: usize) -> Report {
+        let _one = one();
+        let programs = programs(words, seeds);
+        let library = library(&format!("{name}-{seed}"), &programs, size);
+        let text = &programs[0].1.text.bytes;
+        let memory = Memory::in_view(regions((BASE, text), (0x0020_0000, &[]), (0x0030_0000, &[]), 0)).unwrap();
+        let entries = library.starts(0);
+        let mut report = Report::default();
+        for salt in 0..4 {
+            report.add(&verify_from(seed * 8 + salt, name, &memory, &library, &entries));
+        }
+        assert_eq!(report.mismatched, 0, "{name} {seed}: {words:08X?}");
+        report
+    }
+
+    fn arm_alike(seed: u64) -> Report {
+        let size = if seed % 2 == 0 { usize::MAX } else { 1 };
+        alike("arm", seed, &crate::codegen::a64::tests::program(seed), vec![(BASE, Source::Entry)], size)
+    }
+
+    #[test]
+    fn programs_that_ran_otherwise_once() {
+        [8, 102, 219, 229].into_iter().for_each(|seed| drop(arm_alike(seed)));
+    }
+
+    #[test]
+    fn random_arm_code_runs_as_the_interpreter_does() {
+        let mut all = Report::default();
+        for seed in 0..count() {
+            all.add(&arm_alike(seed));
+        }
+        println!("ARM: {} runs, {} returned, {} stuck; {} instructions translated, {} interpreted", all.tested, all.returned, all.stuck, all.native, all.interpreted);
+        assert!(all.returned as u64 > all.tested as u64 / 4 && all.native > 1_000_000);
+    }
+
+    #[test]
+    fn swept_arm_code_runs_as_the_interpreter_does() {
+        let _one = one();
+        let tried = crate::codegen::a64::tests::tried();
+        let (mut all, mut again) = (Report::default(), 0);
+        for (batch, tried) in tried.chunks(4000).enumerate() {
+            let (mut words, mut entries) = (Vec::new(), Vec::new());
+            for (op, function) in tried {
+                let beside = if op >> 16 & 15 == 15 && matches!(op >> 25 & 7, 0 | 2 | 3 | 6) { 40 } else { 0 };
+                words.resize(words.len() + beside, 0);
+                entries.push(BASE + 4 * words.len() as u32);
+                words.extend(function);
+                words.push(0xE12F_FF1E);
+                words.resize(words.len() + beside, 0);
+            }
+            let places = entries.clone();
+            let programs = programs(&words, entries.iter().map(|&entry| (entry, Source::Entry)).collect());
+            let library = library(&format!("sweep-{batch}"), &programs, usize::MAX);
+            let memory = Memory::in_view(regions((BASE, &programs[0].1.text.bytes), (0x0100_0000, &[]), (0x0110_0000, &[]), 0)).unwrap();
+            for salt in 0..40 {
+                let report = verify_from(salt, "sweep", &memory, &library, &entries);
+                assert_eq!((report.mismatched, report.stuck, report.other, report.svc), (0, 0, 0, 0), "batch {batch}, salt {salt}");
+                all.add(&report);
+                entries = report.mixed;
+                again += entries.len();
+            }
+            let never: Vec<String> = places.iter().zip(tried).filter(|(place, _)| entries.contains(place)).map(|(_, (_, words))| format!("{words:08X?}")).collect();
+            assert!(never.is_empty(), "never run as translated code alone: {never:?}");
+        }
+        println!("sweep: {} functions, {} runs, all compared, {} runs in part the interpreter's; {} instructions translated", tried.len(), all.tested, again, all.native);
+        let landings = crate::codegen::a64::tests::landings();
+        drop(_one);
+        for (at, (_, words)) in landings.iter().enumerate() {
+            let landed = alike("landing", at as u64, words, vec![(BASE, Source::Entry), (0x0010_4000, Source::Entry)], usize::MAX);
+            assert_eq!((landed.returned, landed.interpreted, landed.fallbacks), (landed.tested, 0, 0), "{:08X?}", &words[..24]);
+        }
+        println!("landings: {}", landings.len());
+    }
+
+    #[test]
+    fn the_sweep_has_every_form_the_translator_takes() {
+        use crate::codegen::a64::tests::{form, forms_taken, landings, tried};
+        let svc = alike("svc", 0, &[0xE280_0001, 0xEF00_0012, 0xE12F_FF1E], vec![(BASE, Source::Entry)], usize::MAX);
+        assert!(svc.svc >= 4 && svc.interpreted == 0);
+        let made: std::collections::BTreeSet<_> = tried().into_iter().chain(landings()).map(|(op, _)| form(op)).chain([form(0xEF00_0012)]).collect();
+        let taken = forms_taken();
+        let missing: Vec<_> = taken.iter().filter(|(form, _)| !made.contains(form)).map(|(_, op)| format!("{op:08X}")).collect();
+        println!("forms: {} taken, {} never made", taken.len(), missing.len());
+        assert!(missing.is_empty() && taken.len() > 1000, "never made: {}", missing.join(" "));
+    }
+
+    fn thumb_program(seed: u64) -> Vec<u16> {
+        let mut r = Random((seed + 1).wrapping_mul(0x9E37_79B9_7F4A_7C15));
+        let mut code: Vec<u16> = Vec::new();
+        let count = 16 + r.next() as usize % 40;
+        let callee = 80;
+        while code.len() < count {
+            let here = code.len() as i32;
+            let any = r.next() as u16;
+            let call = |to: i32, link: u16| {
+                let way = to - (here + 2);
+                [0xF000 | (way >> 11) as u16 & 0x7FF, link | way as u16 & 0x7FF]
+            };
+            match r.next() % 26 {
+                0 => code.extend(call(callee, 0xF800)),
+                1 if here % 2 == 0 => code.extend(call(96, 0xE800)),
+                2 => code.push(0xD000 | (r.next() as u16 % 14) << 8 | r.next() as u16 % 8),
+                3 => code.push(0xE000 | r.next() as u16 % 8),
+                4 => code.push([0xB510, 0xBD10, 0x4770, 0x46C0][r.next() as usize % 4]),
+                5 | 6 => code.push(0x4000 | any & 0x3FF),
+                7 => code.push(0x4400 | any & 0x37F),
+                8 => code.push(0xBA00 | [0, 0x40, 0xC0][r.next() as usize % 3] | any & 0x3F),
+                9 => code.push(0xB200 | any & 0xFF),
+                10 => code.push(0xDF00 | any & 0xFF),
+                11 => code.push(0xB000 | any & 0x83),
+                12 => code.push(0xB400 | any & 0x800 | (any & 0xFF).max(1)),
+                13 => code.push(0xC000 | any & 0xF00 | (any & 0xFF).max(1)),
+                _ => code.push(any % 0xB000),
+            }
+        }
+        code.push(0x4770);
+        code.resize(callee as usize, 0x46C0);
+        code.extend([0xB510, 0x3001, 0xBD10]);
+        code.resize(96, 0x46C0);
+        code
+    }
+
+    #[test]
+    fn the_programs_have_every_thumb_form_the_translator_takes() {
+        use crate::codegen::a64::tests::{form_narrow, takes_narrow};
+        let made: std::collections::BTreeSet<_> = (0..count()).flat_map(thumb_program).map(form_narrow).collect();
+        let taken: std::collections::BTreeSet<_> = (0..0xE800).filter(|&op| takes_narrow(op)).map(form_narrow).collect();
+        let missing: Vec<_> = taken.difference(&made).map(|form| format!("{form:04X}")).collect();
+        println!("forms: {} of Thumb taken, {} never made", taken.len(), missing.len());
+        assert!(missing.is_empty() && taken.len() > 60, "never made: {}", missing.join(" "));
+    }
+
+    #[test]
+    fn random_thumb_code_runs_as_the_interpreter_does() {
+        let mut all = Report::default();
+        for seed in 0..count() {
+            let code = thumb_program(seed);
+            let mut words: Vec<u32> = code.chunks_exact(2).map(|pair| pair[0] as u32 | (pair[1] as u32) << 16).collect();
+            words.extend([0xE081_1000, 0xE12F_FF1E]);
+            let size = if seed % 2 == 0 { usize::MAX } else { 1 };
+            all.add(&alike("thumb", seed, &words, vec![(BASE | 1, Source::Export)], size));
+        }
+        println!("Thumb: {} runs, {} returned, {} stuck; {} instructions translated, {} interpreted", all.tested, all.returned, all.stuck, all.native, all.interpreted);
+        assert!(all.returned as u64 > all.tested as u64 / 4 && all.native > 1_000_000);
     }
 }

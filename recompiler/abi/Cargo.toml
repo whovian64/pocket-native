@@ -9,7 +9,10 @@ description = "The interface between the code 3dsrecomp generates and the progra
 [features]
 default = ["load"]
 # opening libraries of recompiled code while running
-load = ["dep:libloading"]
+load = ["dep:libloading", "dep:libc"]
 
 [dependencies]
 libloading = { version = "0.8", optional = true }
+
+[target.'cfg(unix)'.dependencies]
+libc = { version = "0.2", optional = true }

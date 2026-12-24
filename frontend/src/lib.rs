@@ -333,7 +333,12 @@ pub fn run(mut args: Vec<String>) {
     let mods = mods::Mods::load(&folders, title_id_of(&path));
     let (romfs_mods, exheader) = (mods.romfs(), zakuro_core::mods::exheader(&folders, title_id_of(&path)));
     mods::set(mods);
+    #[cfg(target_os = "linux")]
+    let translator = translator(&folders, std::path::Path::new(&path));
+    #[cfg(not(target_os = "linux"))]
+    let translator = None;
     let config = Config {
+        translator,
         romfs_mods,
         exheader,
         recompiled: std::env::var("ZAKURO_RECOMPILED").ok().filter(|_| advanced.recompiled).map(Into::into),
@@ -1777,6 +1782,18 @@ fn left_out(lines: Vec<String>) -> Option<&'static str> {
         log::warn!("{line}. The game runs without it; if that's wrong, report it with this line.");
     }
     (!lines.is_empty()).then_some(LEFT_OUT_NOTE)
+}
+
+/// what translates the game beside it, for a library in pieces.
+#[cfg(target_os = "linux")]
+fn translator(folders: &Folders, rom: &std::path::Path) -> Option<(PathBuf, PathBuf)> {
+    let tool = folders.engine().join(zakuro_core::folders::TOOLS).join("3dsrecomp");
+    let library = PathBuf::from(std::env::var_os("ZAKURO_RECOMPILED")?);
+    if !tool.is_file() || !rom.is_file() || library.is_file() && !zakuro_core::pieces::is(&library) {
+        return None;
+    }
+    std::env::set_var("ZAKURO_TAKE_UP", "1");
+    Some((tool, rom.to_owned()))
 }
 
 /// puts the code mods and cheats in now into the game's code: what the

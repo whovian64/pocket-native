@@ -235,8 +235,12 @@ impl System {
             let changed = differences(&built[..size.min(built.len())], &now[..size.min(now.len())], text.address);
             out = library.take_out(&changed, false)?;
         }
+        if starting {
+            let size = (title.exheader.text.size as usize).min(built.len()).min(now.len());
+            self.code.patch = if built[..size] == now[..size] { Vec::new() } else { recomp_abi::mods::diff(&built[..size], &now[..size]) };
+        }
         drop(built);
-        let mut old = vec![0; PAGE_SIZE as usize];
+        let (mut old, mut changed) = (vec![0; PAGE_SIZE as usize], Vec::new());
         for segment in &segments {
             let (name, address, mut place) = (segment.name, segment.info.address, segment.bytes(now.len()));
             if name == ".data" && !starting {
@@ -252,23 +256,111 @@ impl System {
                 self.memory.read_bytes_quiet(at, &mut old[..page.len()]);
                 if old[..page.len()] != *page {
                     self.memory.poke_bytes(at, page);
+                    changed.push(at..at + page.len() as u32);
                 }
             }
         }
+        changed.into_iter().for_each(|range| self.code_changed(range));
         Ok(out)
+    }
+
+    pub(crate) fn start_code(&mut self) {
+        let (None, Some(title)) = (self.code.started, &self.title) else { return };
+        let mut text = vec![0; title.exheader.text.size as usize];
+        self.memory.read_bytes_quiet(title.exheader.text.address, &mut text);
+        let check = recomp_abi::pieces::check(&text);
+        self.code.started = Some(check);
+        let pieces = self.recompiled.as_ref().is_some_and(|library| library.in_pieces());
+        if self.code.again > 0 {
+            if let Ok(mut built) = title.code() {
+                built.truncate(text.len());
+                self.code.patch = if built == text { Vec::new() } else { recomp_abi::mods::diff(&built, &text) };
+            }
+        }
+        if pieces && self.recompiled.as_ref().and_then(|library| library.title()) != Some(check) {
+            log::warn!("what is translated is of other code than the title has now, with its code mods and cheats: the interpreter runs it till that is translated");
+            self.recompiled = None;
+        }
+        let library = self.config.recompiled.as_ref();
+        if library.zip(self.recompiled.as_ref()).is_some_and(|(path, library)| library.is_whole(path)) {
+            self.newer = None;
+        }
+        if let Some(library) = library.filter(|_| pieces || self.newer.is_some()) {
+            let (library, patch) = (library.clone(), std::mem::take(&mut self.code.patch));
+            let translator = self.config.translator.clone().filter(|_| self.newer.is_some());
+            zakuro_common::behind::write(move || {
+                let path = library.with_extension("code");
+                let partial = path.with_extension("code.new");
+                let written = if patch.is_empty() { std::fs::remove_file(&path) } else { std::fs::write(&partial, &patch).and_then(|()| std::fs::rename(&partial, &path)) };
+                if let Err(error) = written.or_else(|error| if error.kind() == std::io::ErrorKind::NotFound { Ok(()) } else { Err(error) }) {
+                    log::warn!("could not write {} for the translator, {error}", path.display());
+                }
+                if let Some((translator, rom)) = translator {
+                    crate::newer::translate(translator, rom, library);
+                }
+            });
+        }
+        if let Some(newer) = &self.newer {
+            newer.starts_with(check);
+        }
+    }
+
+    pub(crate) fn code_changed(&mut self, range: Range<u32>) {
+        self.code.changed |= self.code.started.is_some() && overlaps(&self.code_places(), &range);
+    }
+
+    pub(crate) fn leave_changed_code(&mut self) {
+        if !self.code.changed || self.newer.take().is_none() & self.recompiled.as_ref().is_none_or(|library| !library.in_pieces()) {
+            return;
+        }
+        if let Some(library) = self.recompiled.take_if(|library| library.in_pieces()) {
+            library.close();
+        }
+        if let Some(path) = self.config.recompiled.as_ref().filter(|_| self.config.translator.is_some() && !self.code.stays && self.code.again < AGAIN) {
+            log::info!("the title's code changed while it runs: the interpreter runs it till it is translated again");
+            self.newer = crate::newer::Newer::watch(path, None);
+            (self.code.started, self.code.changed, self.code.again) = (None, false, self.code.again + 1);
+            return;
+        }
+        log::warn!("the title's code changed while it runs: the interpreter runs all of it till the title starts again");
+    }
+
+    fn code_places(&self) -> Vec<Range<u32>> {
+        let text = self.title.iter().map(|title| title.exheader.text.address..title.exheader.text.address + title.exheader.text.num_pages * PAGE_SIZE);
+        text.chain(self.cro.modules.iter().map(|module| module.base..module.base.saturating_add(module.size))).collect()
     }
 
     /// the game's memory for its cheats, whose writes into its code count.
     pub fn cheat_space(&mut self) -> impl Space + '_ {
-        let text = self.title.as_ref().map_or(0..0, |title| title.exheader.text.address..title.exheader.text.address + title.exheader.text.num_pages * PAGE_SIZE);
-        CheatSpace { library: self.recompiled.as_deref().filter(|library| library.knows_code()), memory: &mut self.memory, text }
+        let library = self.recompiled.as_deref().filter(|library| library.knows_code() && !library.in_pieces());
+        CheatSpace { places: self.code_places(), library, memory: &mut self.memory, changed: &mut self.code.changed, stays: &mut self.code.stays }
     }
+}
+
+#[derive(Default)]
+pub(crate) struct Code {
+    pub(crate) started: Option<u64>,
+    patch: Vec<u8>,
+    pub(crate) changed: bool,
+    /// changed where a translation of the executable's code doesn't see it.
+    pub(crate) stays: bool,
+    again: u32,
+}
+
+/// how often a game's changed code is translated while it runs, for one that
+/// keeps changing it.
+const AGAIN: u32 = 5;
+
+fn overlaps(places: &[Range<u32>], range: &Range<u32>) -> bool {
+    places.iter().any(|own| range.start < own.end && own.start < range.end)
 }
 
 struct CheatSpace<'a> {
     memory: &'a mut Memory,
     library: Option<&'a Library>,
-    text: Range<u32>,
+    places: Vec<Range<u32>>,
+    changed: &'a mut bool,
+    stays: &'a mut bool,
 }
 
 impl Space for CheatSpace<'_> {
@@ -277,14 +369,16 @@ impl Space for CheatSpace<'_> {
     }
 
     fn write(&mut self, addr: u32, data: &[u8]) {
-        let end = addr.saturating_add(data.len() as u32);
-        if addr < self.text.end && self.text.start < end {
+        let range = addr..addr.saturating_add(data.len() as u32);
+        if overlaps(&self.places, &range) {
             let mut now = vec![0; data.len()];
             self.memory.read(addr, &mut now);
             if now == data {
                 return;
             }
-            if let Some(Err(error)) = self.library.map(|library| library.take_out(std::slice::from_ref(&(addr..end)), true)) {
+            *self.changed = true;
+            *self.stays |= !overlaps(&self.places[..1], &range);
+            if let Some(Err(error)) = self.library.filter(|_| overlaps(&self.places[..1], &range)).map(|library| library.take_out(std::slice::from_ref(&range), true)) {
                 log::warn!("a cheat's change to the code at {addr:08X} has no effect, {error}");
             }
         }

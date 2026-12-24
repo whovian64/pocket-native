@@ -44,6 +44,21 @@ The build takes a while, so don't worry. After that, Zakuro runs the game on the
 zakuro game.3ds
 ```
 
+On a 64-bit ARM Linux device a game can be translated without a C compiler, straight to machine code:
+
+```
+./target/release/3dsrecomp bare game.3ds ~/.local/share/3dsrecomp/<title id>.so
+```
+
+It writes pieces, `<title id>.so`, `<title id>.so.1` and so on, which Zakuro opens as one library. They need the process's first 4 GB of addresses free, else the interpreter runs the game. RECOMP_JOBS says how many threads work on it, 1 unless set. Functions written by hand are C and are left out.
+
+With ZAKURO_TAKE_UP=1 a game goes on with the pieces as they are written, and what it runs is translated first. Start both at once:
+
+```
+3dsrecomp bare game.3ds ~/.local/share/3dsrecomp/<title id>.so &
+ZAKURO_TAKE_UP=1 ZAKURO_RECOMPILED=~/.local/share/3dsrecomp/<title id>.so zakuro game.3ds
+```
+
 Or make the game a program of its own, which still needs the game to run:
 
 ```

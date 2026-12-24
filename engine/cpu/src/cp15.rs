@@ -61,6 +61,7 @@ impl Cp15 {
             (0, 7, 5, 1) | (0, 7, 13, 1) => {
                 self.invalidate_ranges.push((value & !31, 32));
             }
+            (0, 7, 10, 4 | 5) => std::sync::atomic::fence(std::sync::atomic::Ordering::SeqCst),
             // data cache clean/invalidate, no-ops for us, memory is coherent.
             (0, 7, ..) => {}
 

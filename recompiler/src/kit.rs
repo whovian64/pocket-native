@@ -9,6 +9,7 @@ use crate::abi::folders::{self, Folders, DOWNLOAD_PLAY, MANAGE, TOOLS};
 use crate::build::{self, Event};
 use crate::decrypt::{self, Keys};
 use crate::parts::{self, Parts};
+use crate::swap;
 use zakuro_fs::extras::{self as beside, Extra, Kind};
 
 /// where the system font and the Mii placeholder come from, Azahar's
@@ -42,6 +43,11 @@ pub struct Kit<'a> {
     /// the updates and mods picked for the games, or none given to take the
     /// ones beside the ROM that start ticked.
     pub extras: Option<&'a [Extra]>,
+    /// out is the Pocket Native folder on the card, the shaders left to
+    /// update-shaders.
+    pub on_card: bool,
+    /// the game's file is moved into it, not copied.
+    pub moves: bool,
 }
 
 impl Kit<'_> {
@@ -111,7 +117,7 @@ pub fn migrate(out: &Path, say: &dyn Fn(String)) {
 impl Kit<'_> {
     /// the card's Pocket Native folder in the output folder.
     pub fn folders(&self) -> Folders {
-        Folders::new(self.out.join(folders::FOLDER))
+        if self.on_card { Folders::new(self.out) } else { Folders::new(self.out.join(folders::FOLDER)) }
     }
 }
 
@@ -206,16 +212,39 @@ impl Prepared {
     }
 }
 
-/// the game unpacked and recompiled to C, up to its compile.
-pub fn prepare(kit: &Kit, events: &(dyn Fn(Event) + Sync)) -> Result<Prepared, String> {
-    let at = |path: &Path, error: std::io::Error| format!("{}, {error}", path.display());
+/// a game put on the card by the handheld itself, translated without a
+/// compiler. gives its title id.
+#[cfg(target_os = "linux")]
+pub fn translated(kit: &Kit, events: &(dyn Fn(Event) + Sync)) -> Result<String, String> {
+    let (game, id, update, keys) = unpack(kit, events)?;
+    let dir = kit.work.join("recomp").join(&id);
+    std::fs::create_dir_all(&dir).map_err(|e| format!("{}, {e}", dir.display()))?;
+    events(Event::Note("== recompiling the game".to_owned()));
+    let library = dir.join("title.so");
+    let title = crate::bare::on_card(&game, update.as_deref(), &kit.folders(), &kit.kit.join("titles"), &library, events)?;
+    if let Some(parts) = title.mii_parts() {
+        std::fs::write(dir.join("CFL_Res.dat"), parts).map_err(|error| format!("could not write the Mii parts, {error}"))?;
+    }
+    let child = if folders::is_child(&id) { Ok(None) } else { child_of(&game, kit.work, keys.as_ref()) };
+    finish(kit, &Prepared { game, update, id: id.clone(), dir, sources: Vec::new(), library }, events)?;
+    match child {
+        Ok(Some(child)) => {
+            let made = translated(&Kit { rom: &child, ..*kit }, events);
+            let _ = std::fs::remove_file(&child);
+            if let Err(error) = made {
+                events(Event::Note(format!("== its Download Play child didn't build: {error}")));
+            }
+        }
+        Ok(None) => {}
+        Err(error) => events(Event::Note(format!("== its Download Play child is left out: {error}"))),
+    }
+    Ok(id)
+}
+
+/// the game unpacked, its title id, its update and the keys.
+fn unpack(kit: &Kit, events: &(dyn Fn(Event) + Sync)) -> Result<(PathBuf, String, Option<PathBuf>, Option<Keys>), String> {
     let say = |text: String| events(Event::Note(text));
-    std::fs::create_dir_all(kit.work).map_err(|e| at(kit.work, e))?;
-    // zig's cache in work, cleared for each game rather than growing
-    let cache = kit.work.join("zig-cache");
-    let _ = std::fs::remove_dir_all(&cache);
-    std::env::set_var("ZIG_GLOBAL_CACHE_DIR", &cache);
-    std::env::set_var("ZIG_LOCAL_CACHE_DIR", &cache);
+    std::fs::create_dir_all(kit.work).map_err(|e| format!("{}, {e}", kit.work.display()))?;
     let keys = kit.keys.map(decrypt::load_keys).transpose()?;
     let game = unpacked(kit.rom, kit.work, keys.as_ref(), &say)?;
     let id = title_id(&game)?;
@@ -225,8 +254,20 @@ pub fn prepare(kit: &Kit, events: &(dyn Fn(Event) + Sync)) -> Result<Prepared, S
     let unnamed = if folders::is_child(&id) { "Download Play" } else { "(no profile yet)" };
     say(format!("== {id} {}", name.as_deref().unwrap_or(unnamed)));
 
+    let update = extras(kit, &id, &kit.folders(), keys.as_ref(), &say)?;
+    Ok((game, id, update, keys))
+}
+
+/// the game unpacked and recompiled to C, up to its compile.
+pub fn prepare(kit: &Kit, events: &(dyn Fn(Event) + Sync)) -> Result<Prepared, String> {
+    let say = |text: String| events(Event::Note(text));
+    // zig's cache in work, cleared for each game rather than growing
+    let cache = kit.work.join("zig-cache");
+    let _ = std::fs::remove_dir_all(&cache);
+    std::env::set_var("ZIG_GLOBAL_CACHE_DIR", &cache);
+    std::env::set_var("ZIG_LOCAL_CACHE_DIR", &cache);
+    let (game, id, update, _) = unpack(kit, events)?;
     let root = kit.folders();
-    let update = extras(kit, &id, &root, keys.as_ref(), &say)?;
 
     say("== recompiling the game for the handheld".to_owned());
     // the places the handheld ran the interpreter at, for the build to take,
@@ -335,9 +376,14 @@ pub fn finish(kit: &Kit, prepared: &Prepared, events: &(dyn Fn(Event) + Sync)) -
     let engine = root.engine();
     let games = root.game(id);
 
-    let vertex = shaders(game, id, &kit.kit.join("titles"), &root, kit.work, kit.precache, &say)?;
+    let vertex = (!kit.on_card).then(|| shaders(game, id, &kit.kit.join("titles"), &root, kit.work, kit.precache, &say)).transpose()?;
 
     let font = kit.work.join("shared_font.bin");
+    // another game's on the card, which may have no network
+    let others = std::fs::read_dir(root.games()).into_iter().flatten().flatten().map(|game| game.path().join("sysdata").join("shared_font.bin"));
+    if let Some(other) = others.filter(|other| kit.on_card && other.is_file()).next() {
+        copy(&other, &font)?;
+    }
     if !font.is_file() {
         say("== making the system font".to_owned());
         std::fs::write(&font, shared_font(&kit.get(FONT_URL)?)?).map_err(|e| at(&font, e))?;
@@ -372,7 +418,12 @@ pub fn finish(kit: &Kit, prepared: &Prepared, events: &(dyn Fn(Event) + Sync)) -
             copy(&from, &engine.join(from.file_name().unwrap_or_default()))?;
         }
     }
-    stripped(&prepared.library, &games.join("title.so"))?;
+    if kit.on_card {
+        swap::put_pieces(&prepared.library, &games.join("title.so"))?;
+    } else {
+        swap::remove_pieces(&games.join("title.so"), 1);
+        stripped(&prepared.library, &games.join("title.so"))?;
+    }
     copy(&font, &sysdata.join("shared_font.bin"))?;
     mii_parts_everywhere(kit, keys.as_ref(), &prepared.dir, &root, &say)?;
 
@@ -401,6 +452,9 @@ pub fn finish(kit: &Kit, prepared: &Prepared, events: &(dyn Fn(Event) + Sync)) -
     if !folders::is_child(id) {
         launchers.insert(0, (named, id.clone()));
     }
+    // the player may have them beside the folder
+    let moved = top.parent().filter(|above| kit.on_card && !top.join("Manage Games.sh").is_file() && above.join("Manage Games.sh").is_file());
+    let top = moved.unwrap_or(top);
     for (named, target) in launchers {
         let script = folders::launcher(&target);
         // two games of one name, a USA and a European copy, each keep their own
@@ -427,6 +481,10 @@ pub fn finish(kit: &Kit, prepared: &Prepared, events: &(dyn Fn(Event) + Sync)) -
     // to the card to skip
     if std::fs::metadata(&target).is_ok_and(|meta| meta.len() == size) && same_start(&game, &target, size) {
         say("== the game is in roms already".to_owned());
+    } else if (kit.moves || kit.on_card && game != kit.rom) && std::fs::create_dir_all(root.roms()).and_then(|()| std::fs::rename(game, &target)).is_ok() {
+        say("== the game is in roms now".to_owned());
+        // without the card's padding
+        let _ = std::fs::File::options().write(true).open(&target).and_then(|file| file.set_len(size));
     } else {
         say("== copying the game".to_owned());
         let mut from = std::fs::File::open(&game).map_err(|e| at(&game, e))?;
@@ -463,8 +521,10 @@ pub fn finish(kit: &Kit, prepared: &Prepared, events: &(dyn Fn(Event) + Sync)) -
     }
     let _ = std::fs::remove_dir_all(kit.work.join("update"));
     let kept = games.join("vertex");
-    let _ = std::fs::remove_dir_all(&kept);
-    keep_shaders(&vertex, &kept)?;
+    if let Some(vertex) = vertex {
+        let _ = std::fs::remove_dir_all(&kept);
+        keep_shaders(&vertex, &kept)?;
+    }
     // the version, and what the library is linked from, for a handheld to
     // compile only what changes
     std::fs::write(games.join(BUILT), concat!(env!("CARGO_PKG_VERSION"), "\n")).map_err(|e| at(&games, e))?;
@@ -1112,7 +1172,7 @@ mod tests {
             if url.starts_with("https://cdn.jsdelivr.net/") { Ok(b"font".to_vec()) } else { Err("blocked".to_owned()) }
         };
         let none = Path::new("/nonexistent-pocket-native-test");
-        let kit = Kit { rom: none, out: none, kit: none, work: none, precache: false, keys: None, game_only: true, fetch: Some(&fetch), extras: None };
+        let kit = Kit { rom: none, out: none, kit: none, work: none, precache: false, keys: None, game_only: true, fetch: Some(&fetch), extras: None, on_card: false, moves: false };
         assert_eq!(kit.get(FONT_URL).unwrap(), b"font");
         assert_eq!(asked.lock().unwrap()[1], "https://cdn.jsdelivr.net/gh/azahar-emu/azahar@c9e1e946a0b5d30a58ae14dee83c1f203a49622d/externals/open_source_archives/include/shared_font.app.romfs.h");
     }
@@ -1145,7 +1205,7 @@ mod tests {
         assert_eq!(child_cia(&dir.join("game.3ds")).unwrap().as_deref(), Some(&b"cia!"[..]));
         std::fs::remove_dir_all(&dir).unwrap();
         let none = Path::new("/out");
-        let kit = Kit { rom: none, out: none, kit: none, work: none, precache: false, keys: None, game_only: true, fetch: None, extras: None };
+        let kit = Kit { rom: none, out: none, kit: none, work: none, precache: false, keys: None, game_only: true, fetch: None, extras: None, on_card: false, moves: false };
         assert_eq!(kit.folders().game("0004000100012300"), Path::new("/out/Pocket Native/games/download-play/0004000100012300"));
         assert_eq!(kit.folders().game("0004000000012300"), Path::new("/out/Pocket Native/games/0004000000012300"));
     }
@@ -1164,7 +1224,7 @@ mod tests {
         let mut parts: Vec<u8> = [0x0509_0014u32].into_iter().chain([0x54; 20]).flat_map(u32::to_le_bytes).collect();
         parts.resize(0x100, 7);
         std::fs::write(dir.join("kit").join("CFL_Res.dat"), &parts).unwrap();
-        let kit = Kit { rom: &dir, out: &dir.join("out"), kit: &dir.join("kit"), work: &dir.join("work"), precache: false, keys: None, game_only: false, fetch: None, extras: None };
+        let kit = Kit { rom: &dir, out: &dir.join("out"), kit: &dir.join("kit"), work: &dir.join("work"), precache: false, keys: None, game_only: false, fetch: None, extras: None, on_card: false, moves: false };
         mii_parts_everywhere(&kit, None, &dir, &kit.folders(), &|_| {}).unwrap();
         assert_eq!(std::fs::read(game.join("CFL_Res.dat")).unwrap(), parts);
         assert_eq!(std::fs::read(child.join("CFL_Res.dat")).unwrap(), parts);
