@@ -312,6 +312,7 @@ mod tests {
             text: crate::image::Segment { base, bytes: bytes.clone() },
             seeds: Vec::new(),
             slots: None,
+            far: false,
         };
         let programs = [("executable".to_owned(), program(0x0010_0000)), ("DllField".to_owned(), program(0x0000_0180))];
         let found = builtins(&programs, &[]).unwrap();

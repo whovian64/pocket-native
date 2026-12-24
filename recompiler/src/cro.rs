@@ -196,7 +196,7 @@ impl Module {
                 slots.insert(target);
             }
         }
-        Some(Program { text, seeds, slots: Some(slots) })
+        Some(Program { text, seeds, slots: Some(slots), far: false })
     }
 }
 

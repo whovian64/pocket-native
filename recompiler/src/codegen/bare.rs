@@ -304,6 +304,7 @@ impl Piece {
             Unit { name: name.clone(), base, size, enter, blocks }
         });
         Ok(Contents {
+            far: programs[0].1.far,
             stamp,
             title,
             units: units.collect(),
@@ -343,7 +344,7 @@ mod tests {
     fn barriers_are_the_host_s() {
         let words = [0xE581_0000u32, 0xEE07_0FBA, 0xE582_0000, 0xEE07_0F9A, 0xE583_0000, 0xE12F_FF1E];
         let bytes = words.iter().flat_map(|word| word.to_le_bytes()).collect();
-        let programs = [(String::new(), Program { text: crate::image::Segment { base: 0x10_0000, bytes }, seeds: vec![(0x10_0000, Source::Entry)], slots: None })];
+        let programs = [(String::new(), Program { text: crate::image::Segment { base: 0x10_0000, bytes }, seeds: vec![(0x10_0000, Source::Entry)], slots: None, far: false })];
         let mut work = Work::new(&programs);
         let chunk = loop {
             match work.next(&[], 100) {

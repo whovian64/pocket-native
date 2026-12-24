@@ -358,7 +358,8 @@ impl Library {
     }
 
     pub fn needs_low(&self) -> bool {
-        self.piece.is_some() || self.joined.is_some()
+        let low = |library: &Library| library.piece.as_ref().is_some_and(|piece| !piece.far);
+        low(self) || self.parts().iter().any(|part| low(part))
     }
 
     /// whether another core's code may run beside this one, its strex and

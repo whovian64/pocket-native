@@ -35,10 +35,10 @@ pub(crate) fn watches() -> bool {
 
 /// has 3dsrecomp translate what library doesn't have, at the lowest priority.
 /// it goes on when the game ends.
-pub(crate) fn translate(translator: PathBuf, rom: PathBuf, library: PathBuf) {
+pub(crate) fn translate(translator: PathBuf, rom: PathBuf, library: PathBuf, low: bool) {
     let jobs = std::thread::available_parallelism().map_or(1, |cores| cores.get() / 2).max(1);
     let mut command = std::process::Command::new(&translator);
-    command.arg("bare").arg(&rom).arg(&library).env("RECOMP_JOBS", jobs.to_string()).stdout(std::process::Stdio::null());
+    command.arg("bare").arg(&rom).arg(&library).env("RECOMP_JOBS", jobs.to_string()).env("RECOMP_FAR", if low { "0" } else { "1" }).stdout(std::process::Stdio::null());
     log::info!("translating the game beside it");
     let _ = std::thread::Builder::new().name("translator".into()).spawn(move || match command.status() {
         Ok(status) if status.success() => {}
@@ -48,16 +48,16 @@ pub(crate) fn translate(translator: PathBuf, rom: PathBuf, library: PathBuf) {
 }
 
 impl Newer {
-    pub(crate) fn watch(path: &Path, running: Option<&Library>) -> Option<Newer> {
+    pub(crate) fn watch(path: &Path, running: Option<&Library>, low: bool) -> Option<Newer> {
         if !watches() {
             return None;
         }
-        Newer::start(path.to_owned(), running.map_or_else(Vec::new, |library| library.parts().to_vec()))
+        Newer::start(path.to_owned(), running.map_or_else(Vec::new, |library| library.parts().to_vec()), low)
     }
 
-    fn start(path: PathBuf, parts: Vec<Arc<recomp_abi::Library>>) -> Option<Newer> {
+    fn start(path: PathBuf, parts: Vec<Arc<recomp_abi::Library>>, low: bool) -> Option<Newer> {
         let ((give, ready), (messages, told)) = (channel(), channel());
-        std::thread::Builder::new().name("newer".into()).spawn(move || wait_for_pieces(&path, parts, &told, &give)).ok()?;
+        std::thread::Builder::new().name("newer".into()).spawn(move || wait_for_pieces(&path, parts, low, &told, &give)).ok()?;
         Some(Newer { ready, messages, instructions: 0, interpreted: FxHashMap::default(), told: Instant::now() })
     }
 
@@ -82,7 +82,7 @@ fn step_back() {
     }
 }
 
-fn wait_for_pieces(path: &Path, mut parts: Vec<Arc<recomp_abi::Library>>, told: &Receiver<Message>, give: &Sender<Library>) {
+fn wait_for_pieces(path: &Path, mut parts: Vec<Arc<recomp_abi::Library>>, low: bool, told: &Receiver<Message>, give: &Sender<Library>) {
     step_back();
     let (mut refused, mut code) = (None, None);
     loop {
@@ -106,7 +106,7 @@ fn wait_for_pieces(path: &Path, mut parts: Vec<Arc<recomp_abi::Library>>, told: 
                 break;
             }
             match recomp_abi::Library::open_piece(path, parts.len()) {
-                Ok(Some(part)) if part.title() == code && parts.first().is_none_or(|first| part.beside(first)) => {
+                Ok(Some(part)) if part.title() == code && part.needs_low() == low && parts.first().is_none_or(|first| part.beside(first)) => {
                     touch(part.code());
                     parts.push(Arc::new(part));
                 }

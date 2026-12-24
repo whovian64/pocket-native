@@ -169,6 +169,11 @@ impl Memory {
         None
     }
 
+    /// whether the guest's addresses are the host's too.
+    pub fn low(&self) -> bool {
+        self.fastmem().is_some_and(|base| base.is_null())
+    }
+
     /// maps size bytes of physical memory at vaddr.
     pub fn map(
         &mut self,

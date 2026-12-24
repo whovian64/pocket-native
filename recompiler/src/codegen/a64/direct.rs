@@ -21,6 +21,9 @@ pub fn shared(out: &mut Out, unit: u32, program: &Program) {
     let table = Label::Table(unit);
     emit!(out, "\tadrp x16, {table}");
     emit!(out, "\tldr x20, [x16, :lo12:{table}]");
+    if program.far {
+        emit!(out, "\tldr x26, [x19, #{VIEW}]");
+    }
     if unit > 0 {
         emit!(out, "\tldr w27, [x20, #{BASE_FROM_TABLE}]");
     }
@@ -83,10 +86,10 @@ pub fn shared(out: &mut Out, unit: u32, program: &Program) {
     emit!(out, "\tmov sp, x29");
     emit!(out, "\tpn_leave");
     emit!(out, "\tret");
-    (0..4).for_each(|size| store_exclusive(out, unit, size));
+    (0..4).for_each(|size| store_exclusive(out, unit, size, program.far));
 }
 
-fn store_exclusive(out: &mut Out, unit: u32, size: u32) {
+fn store_exclusive(out: &mut Out, unit: u32, size: u32, far: bool) {
     let label = |n: u32| Label::Local(unit, 1000 + 4 * size + n);
     let (again, not, done, plain) = (label(0), label(1), label(2), label(3));
     let data = if size == 1 { wide } else { reg };
@@ -102,6 +105,9 @@ fn store_exclusive(out: &mut Out, unit: u32, size: u32) {
     emit!(out, "\tlsr w16, w16, #17");
     emit!(out, "\tcbz w16, {done}");
     emit!(out, "\tldr x17, [x19, #{EXCLUSIVE_VALUE}]");
+    if far {
+        emit!(out, "\tadd x22, x26, w22, uxtw");
+    }
     let within = [3, 7, 0, 1][size as usize];
     if within != 0 {
         emit!(out, "\tand w16, w22, #{within}");
@@ -156,11 +162,15 @@ pub(super) fn exclusive(out: &mut Out, w: &Writer, op: u32) -> bool {
         return true;
     }
     emit!(out, "\tstr w{rn}, [x19, #{EXCLUSIVE_ADDRESS}]");
+    let at = if w.at_home() { rn } else { 22 };
+    if !w.at_home() {
+        emit!(out, "\tadd x22, x{}, w{rn}, uxtw", w.view());
+    }
     match size {
-        0 => emit!(out, "\tldr w16, [x{rn}]"),
-        1 => emit!(out, "\tldr x16, [x{rn}]"),
-        2 => emit!(out, "\tldrb w16, [x{rn}]"),
-        _ => emit!(out, "\tldrh w16, [x{rn}]"),
+        0 => emit!(out, "\tldr w16, [x{at}]"),
+        1 => emit!(out, "\tldr x16, [x{at}]"),
+        2 => emit!(out, "\tldrb w16, [x{at}]"),
+        _ => emit!(out, "\tldrh w16, [x{at}]"),
     }
     emit!(out, "\tmov w17, #1");
     emit!(out, "\tstrb w17, [x19, #{EXCLUSIVE}]");

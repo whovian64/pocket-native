@@ -14,12 +14,15 @@ pub struct Options {
     pub jobs: usize,
     pub chunk: usize,
     pub piece: usize,
+    /// the game's memory is wherever the engine has it, for a host whose low
+    /// addresses are taken.
+    pub far: bool,
 }
 
 impl Options {
     pub fn from_env() -> Options {
         let number = |name: &str, or: usize| std::env::var(name).ok().and_then(|value| value.parse().ok()).unwrap_or(or);
-        Options { jobs: number("RECOMP_JOBS", 1).max(1), chunk: number("RECOMP_CHUNK", 20_000), piece: number("RECOMP_PIECE", 160_000) }
+        Options { jobs: number("RECOMP_JOBS", 1).max(1), chunk: number("RECOMP_CHUNK", 20_000), piece: number("RECOMP_PIECE", 160_000), far: number("RECOMP_FAR", 0) != 0 }
     }
 }
 
@@ -35,9 +38,9 @@ const SOURCES: &[(&str, &str)] = sources! {
     "../emit/src/lib.rs" "../abi/src/pieces.rs"
 };
 
-fn stamp(programs: &[(String, Program)]) -> u64 {
+fn stamp(programs: &[(String, Program)], far: bool) -> u64 {
     let checks = SOURCES.iter().map(|(_, source)| source.as_bytes()).chain(programs.iter().flat_map(|(name, program)| [name.as_bytes(), &program.text.bytes]));
-    let checks: Vec<u8> = checks.flat_map(|bytes| pieces::check(bytes).to_le_bytes()).collect();
+    let checks: Vec<u8> = checks.flat_map(|bytes| pieces::check(bytes).to_le_bytes()).chain([far as u8]).collect();
     pieces::check(&checks)
 }
 
@@ -142,9 +145,11 @@ fn build_with(patch: &[u8], rom: &Path, update: Option<&Path>, library: &Path, o
         title.patch_code(code);
     }
     step("read");
-    let programs = crate::programs(&title).map_err(|error| format!("could not read the code, {error}"))?;
+    let mut programs = crate::programs(&title).map_err(|error| format!("could not read the code, {error}"))?;
+    programs.iter_mut().for_each(|(_, program)| program.far = options.far);
+    let programs = programs;
     let hashes = crate::module_hashes(&title);
-    let stamp = stamp(&programs);
+    let stamp = stamp(&programs, options.far);
     let whole = title.code().map_err(|error| format!("could not read the code, {error}"))?;
     let whole = pieces::check(&whole[..whole.len().min(title.exheader.text.size as usize)]);
     step("unpacked");
