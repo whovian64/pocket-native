@@ -104,6 +104,7 @@ impl HostArchive {
         if !self.exists() {
             return Err(errors::FS_NOT_FOUND_INVALID_STATE);
         }
+        wrote();
         std::fs::remove_dir_all(&self.root).map_err(io_error)?;
         let _ = std::fs::remove_file(self.format_path());
         Ok(())
@@ -158,6 +159,7 @@ impl HostArchive {
         if !create {
             return Err(self.missing_file);
         }
+        wrote();
         std::fs::File::create(&host).map_err(io_error)?;
         Ok(host)
     }
