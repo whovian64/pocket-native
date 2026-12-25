@@ -576,7 +576,7 @@ mod tests {
         let check = system.recompiled.as_ref().unwrap().title().unwrap();
         system.recompiled = None;
         let module: Vec<u8> = [0xE3A0_0001u32, 0xE12F_FF1E].iter().flat_map(|word| word.to_le_bytes()).collect();
-        let program = |base: u32, bytes: Vec<u8>| Program { text: recomp3ds::image::Segment { base, bytes }, seeds: vec![(base, Source::Entry)], slots: None };
+        let program = |base: u32, bytes: Vec<u8>| Program { text: recomp3ds::image::Segment { base, bytes }, seeds: vec![(base, Source::Entry)], slots: None, far: false };
         let bytes = title.iter().flat_map(|word: &u32| word.to_le_bytes()).collect();
         let programs = [("executable".to_owned(), program(0x0010_0000, bytes)), ("test.cro".to_owned(), program(0, module.clone()))];
         let (mut work, mut count) = (Work::new(&programs), 0);
