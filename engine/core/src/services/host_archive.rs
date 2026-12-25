@@ -301,12 +301,14 @@ pub fn read_at(path: &Path, offset: u64, buffer: &mut [u8]) -> usize {
 static WROTE: std::sync::Mutex<Option<std::time::Instant>> = std::sync::Mutex::new(None);
 static SETTLING: AtomicBool = AtomicBool::new(false);
 static FULL: AtomicBool = AtomicBool::new(false);
+static COMMITTED: AtomicBool = AtomicBool::new(false);
 
 fn last_write() -> std::sync::MutexGuard<'static, Option<std::time::Instant>> {
     WROTE.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
 fn wrote() {
+    COMMITTED.store(false, Ordering::Release);
     let mut last = last_write();
     if last.is_none() {
         super::kept::changing();
@@ -314,12 +316,19 @@ fn wrote() {
     *last = Some(std::time::Instant::now());
 }
 
+/// the title says that its save is whole, which needs no moment's wait.
+pub fn commit() {
+    COMMITTED.store(true, Ordering::Release);
+}
+
 /// whether what the title changed in its saves has yet to reach the card.
 /// asked every frame: a moment after the last change the card is told to
 /// take it all, renamed and deleted files too, on a thread of its own.
 pub fn saving(saves: &Path) -> bool {
     let Some(at) = *last_write() else { return false };
-    if at.elapsed() >= std::time::Duration::from_millis(1500) && !SETTLING.swap(true, Ordering::AcqRel) {
+    let whole = COMMITTED.load(Ordering::Acquire) || at.elapsed() >= std::time::Duration::from_millis(1500);
+    if whole && !SETTLING.swap(true, Ordering::AcqRel) {
+        COMMITTED.store(false, Ordering::Release);
         let saves = saves.to_owned();
         let spawned = std::thread::Builder::new().name("saves".into()).spawn(move || {
             settle(&saves);
@@ -509,6 +518,15 @@ mod tests {
         assert_eq!(archive.delete_directory("/dir", false), Err(errors::FS_DIRECTORY_NOT_EMPTY));
         archive.delete_directory("/dir", true).unwrap();
         let _ = std::fs::remove_dir_all(base);
+    }
+
+    #[test]
+    fn a_commit_is_of_what_was_written_before_it() {
+        wrote();
+        commit();
+        assert!(COMMITTED.load(Ordering::Acquire));
+        wrote();
+        assert!(!COMMITTED.load(Ordering::Acquire), "the next save is not whole yet");
     }
 
     #[test]

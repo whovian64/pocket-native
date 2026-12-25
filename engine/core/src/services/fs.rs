@@ -591,8 +591,9 @@ fn user_command(system: &mut System, buffer: &CommandBuffer, header: Header) -> 
 
         // ControlArchive(archive handle, action, input size, output size,
         //   <input>, <output>). The one action titles use commits save
-        //   data, which host files do on every write anyway.
+        //   data.
         0x080D => {
+            host_archive::commit();
             let descriptors: Vec<u32> = (6..10).map(|i| buffer.get(&mut system.memory, i)).collect();
             buffer.set(&mut system.memory, 0, Header::new(command, 1, 4).0);
             buffer.set(&mut system.memory, 1, 0);
