@@ -144,5 +144,5 @@ extern "system" fn Java_io_github_pocketnative_Builder_build<'a>(mut env: JNIEnv
 pub fn translate(rom: &Path, library: &Path, jobs: usize, low: bool) -> Result<(), String> {
     let update = Some(rom.with_extension("update.3ds")).filter(|update| update.is_file());
     let options = recomp3ds::bare::Options { jobs, far: !low, ..recomp3ds::bare::Options::from_env() };
-    recomp3ds::bare::build(rom, update.as_deref(), library, &options, &|line| log::debug!("{line}"))
+    recomp3ds::bare::beside(rom, update.as_deref(), library, &options, &|line| log::debug!("{line}"))
 }

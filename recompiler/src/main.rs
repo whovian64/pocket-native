@@ -119,8 +119,7 @@ fn main() {
         ["bare", rom, library] => {
             // before the game it runs beside
             let _ = std::fs::write("/proc/self/oom_score_adj", "1000");
-            let _held = Path::new(library).parent().and_then(|folder| recomp3ds::update::held(folder, true).ok());
-            if let Err(error) = recomp3ds::bare::build(Path::new(rom), Some(Path::new(rom).with_extension("update.3ds")).filter(|update| update.is_file()).as_deref(), Path::new(library), &recomp3ds::bare::Options::from_env(), &|line| println!("{line}")) {
+            if let Err(error) = recomp3ds::bare::beside(Path::new(rom), Some(Path::new(rom).with_extension("update.3ds")).filter(|update| update.is_file()).as_deref(), Path::new(library), &recomp3ds::bare::Options::from_env(), &|line| println!("{line}")) {
                 eprintln!("{error}");
                 exit(1);
             }

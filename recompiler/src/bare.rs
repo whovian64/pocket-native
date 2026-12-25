@@ -153,6 +153,14 @@ pub fn build(rom: &Path, update: Option<&Path>, library: &Path, options: &Option
     Ok(())
 }
 
+/// the same beside the running game, for one translator at a time: the next
+/// waits for it and goes on with what it made.
+#[cfg(unix)]
+pub fn beside(rom: &Path, update: Option<&Path>, library: &Path, options: &Options, say: &(dyn Fn(String) + Sync)) -> Result<(), String> {
+    let _held = library.parent().and_then(|folder| crate::update::held(folder, true).ok());
+    build(rom, update, library, options, say)
+}
+
 fn build_with(patch: &[u8], rom: &Path, update: Option<&Path>, library: &Path, options: &Options, say: &(dyn Fn(String) + Sync)) -> Result<bool, String> {
     host::step_back();
     let start = Instant::now();
@@ -311,6 +319,21 @@ mod tests {
                 found.push(path);
             }
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn one_translator_at_a_time_works_beside_a_game() {
+        let dir = std::env::temp_dir().join(format!("bare-beside-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let held = crate::update::held(&dir, true).unwrap();
+        let (rom, library) = (dir.join("none.3ds"), dir.join("title.so"));
+        let next = std::thread::spawn(move || beside(&rom, None, &library, &Options::from_env(), &|_| ()));
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        assert!(!next.is_finished());
+        drop(held);
+        assert!(next.join().unwrap().unwrap_err().starts_with("could not load"));
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
