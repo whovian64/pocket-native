@@ -845,6 +845,10 @@ fn keeps_flags(op: u32) -> bool {
     }
 }
 
+/// what comes after a block's last instruction, an unconditional mov r0, r0:
+/// 0 would be an andeq.
+const NOTHING: u32 = 0xE1A0_0000;
+
 /// a conditional move or sum as a select, the small cores foretell short
 /// branches badly: where that does alone, or one word makes the value and
 /// nothing else of the condition comes next.
@@ -2881,7 +2885,7 @@ fn block_text(program: &Program, w: &Writer, instructions: &[u32], run: usize) -
         } else {
             w.unread.set(w.low && sets_some_flags(op) && !reads_carry(program, address + 4));
             w.after.set(if j + 1 < run && op >> 28 == 14 { program.text.read32(address + 4).unwrap_or(0) } else { 0 });
-            w.follows.set(if j + 1 < run { program.text.read32(address + 4).unwrap_or(0) } else { 0 });
+            w.follows.set(if j + 1 < run { program.text.read32(address + 4).unwrap_or(NOTHING) } else { NOTHING });
             let continues = lower(&mut body, w, address, op)?;
             (continues, address + 4)
         };
