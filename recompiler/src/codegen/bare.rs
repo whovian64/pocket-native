@@ -340,9 +340,7 @@ mod tests {
     use std::io::Write;
     use std::process::{Command, Stdio};
 
-    #[test]
-    fn barriers_are_the_host_s() {
-        let words = [0xE581_0000u32, 0xEE07_0FBA, 0xE582_0000, 0xEE07_0F9A, 0xE583_0000, 0xE12F_FF1E];
+    fn code_of(words: &[u32]) -> Vec<u32> {
         let bytes = words.iter().flat_map(|word| word.to_le_bytes()).collect();
         let programs = [(String::new(), Program { text: crate::image::Segment { base: 0x10_0000, bytes }, seeds: vec![(0x10_0000, Source::Entry)], slots: None, far: false })];
         let mut work = Work::new(&programs);
@@ -353,8 +351,22 @@ mod tests {
                 Next::Done => panic!("no code found"),
             }
         };
-        let code = write(&programs[0].1, &chunk).unwrap().code.words;
+        write(&programs[0].1, &chunk).unwrap().code.words
+    }
+
+    #[test]
+    fn barriers_are_the_host_s() {
+        let code = code_of(&[0xE581_0000, 0xEE07_0FBA, 0xE582_0000, 0xEE07_0F9A, 0xE583_0000, 0xE12F_FF1E]);
         assert!(code.windows(5).any(|words| words == [0xB900_0020, 0xD503_3BBF, 0xB900_0040, 0xD503_3B9F, 0xB900_0060]), "{code:08X?}");
+    }
+
+    /// cmp r0, 0, an add under the condition, and a loop that starts there.
+    #[test]
+    fn a_sum_alone_at_a_block_s_end_is_a_select_under_any_condition() {
+        for condition in 0..14 {
+            let code = code_of(&[0xE350_0000, condition << 28 | 0x0281_1004, 0xE250_0001, 0x1AFF_FFFD, 0xE12F_FF1E]);
+            assert_eq!(code.iter().filter(|&word| word & 0xFFE0_0C00 == 0x1A80_0000).count(), 1, "{condition}: {code:08X?}");
+        }
     }
 
     #[test]

@@ -375,7 +375,7 @@ impl<'a> Discovery<'a> {
         if source != Source::Hint && source != Source::Scan {
             owners.called.put(name);
         }
-        if *owners.of(text, entry, mode) != 0 || owners.dropped.contains(&name) {
+        if *owners.of(text, entry, mode) != 0 || source != Source::Hint && owners.dropped.contains(&name) {
             return;
         }
         let (instructions, labels) = self.function_at(entry, mode);
@@ -1071,6 +1071,20 @@ mod tests {
             assert!(finder.is_label(BASE + 0x20) && !finder.is_called(BASE + 0x20) && finder.is_called(BASE + 0x18) && !finder.is_label(BASE + 0x24));
             assert!(home.is_none_or(|home| functions[&home].instructions.contains(&hot.unwrap())));
         }
+    }
+
+    /// a function mostly under conditions looks like data till the game ran it.
+    #[test]
+    fn a_function_dropped_as_data_is_taken_once_the_game_ran_it() {
+        let mut words = vec![0xEB00_0000, 0xE12F_FF1E]; // bl 0x100008, bx lr
+        words.extend([0x1280_0001; 4000]); // addne r0, r0, 1
+        words.push(0xE12F_FF1E);
+        let program = program(&words);
+        let mut finder = Finder::new(&program);
+        while finder.look(1) {}
+        assert!(!finder.take().contains_key(&(BASE + 8)));
+        assert_eq!(finder.at(BASE + 8), Some(BASE + 8));
+        assert_eq!(finder.take()[&(BASE + 8)].instructions.len(), 4001);
     }
 
     #[test]
