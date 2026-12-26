@@ -1081,7 +1081,7 @@ fn touched_up(mut out: String) -> String {
 }
 
 
-/// Vertex shader for direct hardware-bilinear upscaling of a full screen texture.
+/// Vertex shader for direct hardware-sampled upscaling/shrinking of a screen texture.
 pub(super) const FAST_PRESENT_VERTEX_SOURCE: &str = r#"#version 310 es
 uniform highp sampler2D source;
 uniform ivec4 screen;
@@ -1109,14 +1109,16 @@ void main() {
 }
 "#;
 
-/// Single-tap mediump bilinear present shader for upscaled full-screen panels.
+/// Single-tap mediump present shader for upscaled panels (linear or nearest),
+/// clamped to the screen's outermost texel centres so sub-rects stay inside.
 pub(super) const FAST_PRESENT_FRAGMENT_SOURCE: &str = r#"#version 310 es
 precision mediump float;
 uniform highp sampler2D source;
 in highp vec2 v_uv;
+flat in highp vec4 inside;
 layout(location = 0) out vec4 color;
 void main() {
-    color = vec4(texture(source, v_uv).rgb, 1.0);
+    color = vec4(texture(source, clamp(v_uv, inside.xy, inside.zw)).rgb, 1.0);
 }
 "#;
 
