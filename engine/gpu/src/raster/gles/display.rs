@@ -954,7 +954,7 @@ pub(super) enum Part {
     Cursor { x: i32, y: i32 },
     /// a screen's buffer, the top one's version and the present's time when
     /// it is interpolated.
-    Surface { texture: glow::Texture, screen: [i32; 4], area: [i32; 4], smooth: bool, top: bool, full: bool, picture: Option<(u64, crate::Timing)>, mid: Option<glow::Texture> },
+    Surface { texture: glow::Texture, screen: [i32; 4], area: [i32; 4], smooth: bool, top: bool, picture: Option<(u64, crate::Timing)>, mid: Option<glow::Texture> },
     Pixels { index: usize, pixels: Vec<u8>, width: u32, height: u32, area: [i32; 4], smooth: bool },
     Overlay(Arc<crate::Overlay>),
 }
@@ -1218,7 +1218,7 @@ pub(super) unsafe fn draw_parts(
             });
             let again = |top: bool| look.again[!top as usize].map(|area| fit.area(area));
             for part in parts {
-                let (texture, screen, upright, area, smooth, top, full) = match part {
+                let (texture, screen, upright, area, smooth, top) = match part {
                     Part::Cursor { x, y } => {
                         let (x, y) = (fit.x(x), fit.y(y));
                         gl.enable(glow::SCISSOR_TEST);
@@ -1230,7 +1230,7 @@ pub(super) unsafe fn draw_parts(
                         gl.disable(glow::SCISSOR_TEST);
                         continue;
                     }
-                    Part::Surface { texture, screen, area, smooth, top, full, picture, mid } => {
+                    Part::Surface { texture, screen, area, smooth, top, picture, mid } => {
                         let whole = fit.area(area);
                         let step = match picture {
                             Some((version, timing)) => panel.between.step((texture, version), timing),
@@ -1276,7 +1276,7 @@ pub(super) unsafe fn draw_parts(
                             }
                             _ => texture,
                         };
-                        (texture, screen, 0, whole, smooth, top, full)
+                        (texture, screen, 0, whole, smooth, top)
                     }
                     Part::Overlay(overlay) if overlay.bottom && bottom.is_some() => {
                         let (left, top, scale) = crate::fitted(bottom.unwrap_or_default());
@@ -1316,7 +1316,7 @@ pub(super) unsafe fn draw_parts(
                         gl.bind_texture(glow::TEXTURE_2D, Some(texture));
                         super::rest(gl);
                         gl.tex_sub_image_2d(glow::TEXTURE_2D, 0, 0, 0, width as i32, height as i32, glow::RGBA, glow::UNSIGNED_BYTE, glow::PixelUnpackData::Slice(Some(&pixels)));
-                        (texture, [width as i32, height as i32, 0, 0], 1, fit.area(area), smooth, index == 0, true)
+                        (texture, [width as i32, height as i32, 0, 0], 1, fit.area(area), smooth, index == 0)
                     }
                 };
                 if filtered {
@@ -1336,7 +1336,7 @@ pub(super) unsafe fn draw_parts(
                         gl.enable(glow::SCISSOR_TEST);
                         gl.scissor(x, y, width, height);
                     }
-                    let fast_allowed = smooth && full && area[2] >= screen[0] && area[3] >= screen[1];
+                    let fast_allowed = area[2] >= screen[0] && area[3] >= screen[1];
                     let shrinks = smooth && (0..2).all(|i| area[2 + i] < screen[i] && screen[i] <= area[2 + i] * 2);
                     if fast_allowed || shrinks {
                         let kept = if shrinks { &mut panel.shrink_program } else { &mut panel.fast_program };
@@ -1348,12 +1348,32 @@ pub(super) unsafe fn draw_parts(
                                 p
                             }
                         };
+                        let sampler = if smooth {
+                            linear
+                        } else {
+                            match panel.nearest {
+                                Some(nearest) => nearest,
+                                None => {
+                                    let nearest = gl.create_sampler()?;
+                                    for (parameter, value) in [
+                                        (glow::TEXTURE_MIN_FILTER, glow::NEAREST),
+                                        (glow::TEXTURE_MAG_FILTER, glow::NEAREST),
+                                        (glow::TEXTURE_WRAP_S, glow::CLAMP_TO_EDGE),
+                                        (glow::TEXTURE_WRAP_T, glow::CLAMP_TO_EDGE),
+                                    ] {
+                                        gl.sampler_parameter_i32(nearest, parameter, value as i32);
+                                    }
+                                    panel.nearest = Some(nearest);
+                                    nearest
+                                }
+                            }
+                        };
                         gl.use_program(Some(fast));
                         gl.viewport(area[0], height - area[1] - area[3], area[2], area[3]);
                         gl.uniform_1_i32(gl.get_uniform_location(fast, "upright").as_ref(), upright);
                         gl.uniform_4_i32(gl.get_uniform_location(fast, "screen").as_ref(), screen[0], screen[1], screen[2], screen[3]);
                         gl.uniform_2_f32(gl.get_uniform_location(fast, "covers").as_ref(), screen[0] as f32 / area[2] as f32, screen[1] as f32 / area[3] as f32);
-                        gl.bind_sampler(0, Some(linear));
+                        gl.bind_sampler(0, Some(sampler));
                         gl.bind_texture(glow::TEXTURE_2D, Some(texture));
                         gl.draw_arrays(glow::TRIANGLES, 0, 3);
                         gl.use_program(Some(program));
@@ -1785,6 +1805,8 @@ pub(super) struct Panel {
     pub(super) empty: Option<glow::VertexArray>,
     /// linear filtering for the screen drawn smooth.
     pub(super) linear: Option<glow::Sampler>,
+    /// nearest filtering for the screen drawn unsmoothed via fast present.
+    pub(super) nearest: Option<glow::Sampler>,
     /// the overlay's program, vertex array and buffers, and its textures.
     pub(super) overlay: Option<(glow::Program, glow::VertexArray)>,
     pub(super) overlay_textures: HashMap<u64, (glow::Texture, [u32; 2])>,
@@ -2559,30 +2581,36 @@ mod fast_present_tests {
 
     #[test]
     fn fast_present_matches_present_source_orientation() {
-        matches_present_source(FAST_PRESENT_FRAGMENT_SOURCE, (4, 6), [(0, [6, 4, 6, 0]), (1, [4, 6, 0, 0])], false);
+        matches_present_source(FAST_PRESENT_FRAGMENT_SOURCE, (4, 6), [(0, [6, 4, 6, 0]), (1, [4, 6, 0, 0])], false, true);
+        // sub-rect inside a larger buffer: outermost rows/cols must not bleed in
+        matches_present_source(FAST_PRESENT_FRAGMENT_SOURCE, (4, 6), [(0, [4, 3, 6, 1]), (1, [3, 4, 0, 0])], false, true);
+        // nearest-neighbor upscale for both full and sub-rect screens
+        matches_present_source(FAST_PRESENT_FRAGMENT_SOURCE, (4, 6), [(0, [6, 4, 6, 0]), (1, [4, 6, 0, 0])], true, false);
+        matches_present_source(FAST_PRESENT_FRAGMENT_SOURCE, (4, 6), [(0, [4, 3, 6, 1]), (1, [3, 4, 0, 0])], true, false);
     }
 
     #[test]
     fn a_shrunk_screen_is_as_present_source_has_it() {
         // a screen in a longer buffer too, whose other rows stay out of it
-        matches_present_source(SHRINK_FRAGMENT_SOURCE, (13, 23), [(0, [19, 13, 23, 2]), (1, [13, 15, 0, 0])], true);
+        matches_present_source(SHRINK_FRAGMENT_SOURCE, (13, 23), [(0, [19, 13, 23, 2]), (1, [13, 15, 0, 0])], true, true);
     }
 
-    fn matches_present_source(fragment: &str, (tw, th): (i32, i32), screens: [(i32, [i32; 4]); 2], every: bool) {
+    fn matches_present_source(fragment: &str, (tw, th): (i32, i32), screens: [(i32, [i32; 4]); 2], every: bool, smooth: bool) {
         let Ok((_egl, gl)) = Egl::new() else { return };
         // SAFETY: offscreen EGL context is current on this test thread
         unsafe {
             let prog_ref = link(&gl, PACK_VERTEX_SOURCE, PRESENT_SOURCE).unwrap();
             let prog_fast = link(&gl, FAST_PRESENT_VERTEX_SOURCE, fragment).unwrap();
             let vao = gl.create_vertex_array().unwrap();
-            let linear = gl.create_sampler().unwrap();
+            let filter = if smooth { glow::LINEAR } else { glow::NEAREST };
+            let sampler = gl.create_sampler().unwrap();
             for (p, v) in [
-                (glow::TEXTURE_MIN_FILTER, glow::LINEAR),
-                (glow::TEXTURE_MAG_FILTER, glow::LINEAR),
+                (glow::TEXTURE_MIN_FILTER, filter),
+                (glow::TEXTURE_MAG_FILTER, filter),
                 (glow::TEXTURE_WRAP_S, glow::CLAMP_TO_EDGE),
                 (glow::TEXTURE_WRAP_T, glow::CLAMP_TO_EDGE),
             ] {
-                gl.sampler_parameter_i32(linear, p, v as i32);
+                gl.sampler_parameter_i32(sampler, p, v as i32);
             }
             let mut src_px = vec![0u8; (tw * th * 4) as usize];
             for y in 0..th {
@@ -2615,7 +2643,7 @@ mod fast_present_tests {
             gl.active_texture(glow::TEXTURE0);
             for (upright, screen) in screens {
                 gl.bind_framebuffer(glow::FRAMEBUFFER, Some(fb_ref));
-                present_one(&gl, prog_ref, src, [0, 0, ow, oh], screen, upright, Some(linear));
+                present_one(&gl, prog_ref, src, [0, 0, ow, oh], screen, upright, smooth.then_some(sampler));
                 let mut a = vec![0u8; (ow * oh * 4) as usize];
                 gl.read_pixels(0, 0, ow, oh, glow::RGBA, glow::UNSIGNED_BYTE, glow::PixelPackData::Slice(Some(&mut a)));
 
@@ -2625,7 +2653,7 @@ mod fast_present_tests {
                 gl.uniform_1_i32(gl.get_uniform_location(prog_fast, "upright").as_ref(), upright);
                 gl.uniform_4_i32(gl.get_uniform_location(prog_fast, "screen").as_ref(), screen[0], screen[1], screen[2], screen[3]);
                 gl.uniform_2_f32(gl.get_uniform_location(prog_fast, "covers").as_ref(), screen[0] as f32 / ow as f32, screen[1] as f32 / oh as f32);
-                gl.bind_sampler(0, Some(linear));
+                gl.bind_sampler(0, Some(sampler));
                 gl.bind_texture(glow::TEXTURE_2D, Some(src));
                 gl.draw_arrays(glow::TRIANGLES, 0, 3);
                 let mut b = vec![0u8; (ow * oh * 4) as usize];
