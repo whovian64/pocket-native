@@ -28,6 +28,7 @@ pub mod misc;
 pub mod nfc;
 pub mod shared_font;
 pub mod host_archive;
+mod kept;
 pub mod soc;
 pub mod srv;
 pub mod system_archives;

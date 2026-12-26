@@ -82,6 +82,16 @@ impl HostArchive {
         HostArchive { root: base.join("sdmc"), missing_file: errors::FS_NOT_FOUND }
     }
 
+    /// a power cut from here on leaves the save as it is or as it was before.
+    pub fn guard(&self) {
+        if super::kept::open(&self.root) {
+            let last = last_write();
+            if last.is_some() {
+                super::kept::changing();
+            }
+        }
+    }
+
     pub fn exists(&self) -> bool {
         self.root.is_dir()
     }
@@ -297,7 +307,11 @@ fn last_write() -> std::sync::MutexGuard<'static, Option<std::time::Instant>> {
 }
 
 fn wrote() {
-    *last_write() = Some(std::time::Instant::now());
+    let mut last = last_write();
+    if last.is_none() {
+        super::kept::changing();
+    }
+    *last = Some(std::time::Instant::now());
 }
 
 /// whether what the title changed in its saves has yet to reach the card.
@@ -323,14 +337,24 @@ pub fn saving(saves: &Path) -> bool {
 /// returns, if the title changed any.
 pub fn settle(saves: &Path) {
     let Some(at) = *last_write() else { return };
+    reach_card(saves);
+    super::kept::keep(|| *last_write() == Some(at));
+    let mut last = last_write();
+    if *last == Some(at) {
+        super::kept::whole();
+        *last = None;
+    }
+}
+
+/// everything written to the storage this folder is on.
+pub(super) fn reach_card(folder: &Path) {
     #[cfg(any(target_os = "linux", target_os = "android"))]
-    if let Ok(folder) = std::fs::File::open(saves) {
+    if let Ok(folder) = std::fs::File::open(folder) {
         // SAFETY: the descriptor of the folder just opened
         unsafe { libc::syncfs(std::os::fd::AsRawFd::as_raw_fd(&folder)) };
     }
     #[cfg(not(any(target_os = "linux", target_os = "android")))]
-    let _ = saves;
-    last_write().take_if(|last| *last == at);
+    let _ = folder;
 }
 
 /// whether a save found no room since this was last asked.

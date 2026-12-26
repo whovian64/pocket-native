@@ -307,6 +307,9 @@ fn open_host_archive(system: &System, archive_id: u32, path: &[u8]) -> Result<Ho
         }
         make_mii_database(&archive, &system.config.user_name)?;
     }
+    if matches!(archive_id, ARCHIVE_SAVEDATA | ARCHIVE_OTHER_SAVEDATA | ARCHIVE_OTHER_SAVEDATA_PERMITTED) {
+        archive.guard();
+    }
     if archive.exists() {
         return Ok(archive);
     }
@@ -617,6 +620,7 @@ fn user_command(system: &mut System, buffer: &CommandBuffer, header: Header) -> 
                 duplicate_data: buffer.get(&mut system.memory, 6) & 0xFF != 0,
             };
             let archive = HostArchive::save_data(&system.services.fs.user_dir, system.kernel.program_id);
+            archive.guard();
             let result = archive.format(info);
             reply_result(system, buffer, command, result);
             true
