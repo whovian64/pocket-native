@@ -554,7 +554,7 @@ pub fn run(mut args: Vec<String>) {
     // the software keyboard a title or the menu has open, whether it went
     // up, and what for
     let (mut typing, mut typing_drawn, mut purpose): (Option<keyboard::Keyboard>, bool, Typing) = (None, false, Typing::Game);
-    let (mut fps, mut last_fps, mut status, mut fps_since) = (0u32, 0u32, None, Instant::now());
+    let (mut last_fps, mut status) = (0u32, None);
     // since when shaders have been building, said on screen after a second
     let mut building_since: Option<Instant> = None;
     // what the screen says for a moment after a hotkey, and since when
@@ -658,10 +658,16 @@ pub fn run(mut args: Vec<String>) {
     let (save_at, load_at) = (state_at("ZAKURO_STATE_SAVE_AT"), state_at("ZAKURO_STATE_LOAD_AT"));
     // ZAKURO_SLOW_FRAMES=ms logs every frame that took longer to run
     let slow: Option<f64> = std::env::var("ZAKURO_SLOW_FRAMES").ok().and_then(|ms| ms.parse().ok());
-    if prepare_shaders(&mut system, &font, &settings, &pad) && probe.is_none() {
+    let mut built = false;
+    zakuro_core::during_shader_preparation(|| {
+        built = prepare_shaders(&mut system, &font, &settings, &pad);
+    });
+    if built && probe.is_none() {
         settings::note_built(&data, &settings);
     }
     zakuro_gpu::start_playing();
+    zakuro_core::take_unique_shown();
+    let mut fps_since = Instant::now();
     let (mut counted, mut rendered, mut since) = (0u32, 0u32, Instant::now());
     // the longest of them, the stutter an average speed hides
     let mut longest = 0.0f64;
@@ -1390,11 +1396,12 @@ pub fn run(mut args: Vec<String>) {
                         continue;
                     }
                 }
-                fps += u32::from(!skipped_one);
                 let second = fps_since.elapsed() >= Duration::from_secs(1);
                 if second {
-                    last_speed = (ran as f64 * 100.0 / 60.0 / vblank_rate / fps_since.elapsed().as_secs_f64()).round() as u32;
-                    (last_fps, fps, fps_since, ran) = (fps, 0, Instant::now(), 0);
+                    let elapsed = fps_since.elapsed().as_secs_f64();
+                    last_speed = (ran as f64 * 100.0 / 60.0 / vblank_rate / elapsed).round() as u32;
+                    last_fps = (zakuro_core::take_unique_shown() as f64 / elapsed).round() as u32;
+                    (fps_since, ran) = (Instant::now(), 0);
                     let crashed = (settings::crashed() == settings::Crashed::LastTime && settings.renderer != Some(settings::Renderer::Vulkan)).then_some(settings::CRASHED_NOTE);
                     if zakuro_core::services::host_archive::storage_full() {
                         note = Some(("Storage full, game not saved", Instant::now() + Duration::from_secs(4)));

@@ -316,7 +316,7 @@ pub(crate) fn fast() -> bool {
 
 /// a wait for the GPU. a hang is said after 5 seconds and closes the game after
 /// 20, time the program was held doesn't count.
-#[cfg(feature = "gles")]
+#[cfg(any(feature = "gles", feature = "vulkan"))]
 pub(crate) fn wait_for_gpu(mut over: impl FnMut(u64) -> bool) {
     let (mut waited, mut said) = (0.0, false);
     loop {

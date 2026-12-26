@@ -1475,7 +1475,7 @@ impl System {
         // screen the CPU writes itself
         let drawn_over = overlays.iter().fold(0usize, |hash, overlay| hash.wrapping_mul(31).wrapping_add(std::sync::Arc::as_ptr(overlay) as usize));
         let layout = Some((areas, cursor, black, smooth, drawn_over));
-        let changed = self.panel != layout;
+        let changed = self.panel != layout || FORCE_PRESENT.get();
         self.panel = layout;
         let presents = self.gpu_queue.as_ref().map(|queue| (queue.presents.clone(), queue.waiter.clone()));
         let frame = self.frames;
@@ -1498,8 +1498,20 @@ impl System {
                 }
                 timing.at - gpu.presented_new <= zakuro_gpu::Timing::LONGEST
             });
-            gpu.unchanged += 1;
-            if !changed && !new && !again && gpu.unchanged <= 5 {
+            let poll = gpu.unchanged >= 5;
+            gpu.unchanged = if changed || new || again || poll { 0 } else { gpu.unchanged + 1 };
+            let mut screens = [None; 2];
+            let mut cpu = false;
+            if !black && (changed || new || again || poll) {
+                for (index, screen) in [zakuro_common::Screen::Top, zakuro_common::Screen::Bottom].into_iter().enumerate() {
+                    if areas[index].is_some() && gpu.shown_address(index) != 0 {
+                        screens[index] = screen_ref(gpu, guest, screen, false);
+                        cpu |= screens[index].is_none();
+                    }
+                }
+            }
+            let refresh = changed || (cpu && poll);
+            if !refresh && !new && !again {
                 if let Some((presents, waiter)) = presents {
                     if presents.fetch_sub(1, Ordering::SeqCst) == 1 {
                         waiter.wake();
@@ -1507,19 +1519,23 @@ impl System {
                 }
                 return;
             }
+            let addresses = (gpu.shown_address(0), gpu.shown_address(1));
             (gpu.presented, gpu.unchanged) = (state, 0);
             gpu.shown += 1;
             let frames = frame.saturating_sub(std::mem::replace(&mut gpu.presented_frame, frame)).min(2) as u32;
             let mut shown = [None, None];
             for (index, screen) in [zakuro_common::Screen::Top, zakuro_common::Screen::Bottom].into_iter().enumerate() {
                 let Some(area) = areas[index] else { continue };
-                let image = match screen_ref(gpu, guest, screen, black) {
+                let image = match screens[index] {
                     Some(found) => zakuro_gpu::PanelImage::Gpu(found),
                     None => zakuro_gpu::PanelImage::Pixels(screen_pixels(gpu, guest, screen, black), screen.width(), screen.height()),
                 };
                 shown[index] = Some((image, area));
             }
             gpu.present_panel(shown, cursor, overlays, smooth, interpolate, frames);
+            if new && !black && addresses != (0, 0) {
+                UNIQUE_SHOWN.fetch_add(1, Ordering::Relaxed);
+            }
             if let Some((presents, waiter)) = presents {
                 if presents.fetch_sub(1, Ordering::SeqCst) == 1 {
                     waiter.wake();
@@ -1795,6 +1811,28 @@ const GPU_LATE: std::time::Duration = std::time::Duration::from_millis(50);
 const GPU_STALL: std::time::Duration = std::time::Duration::from_millis(250);
 /// microseconds the CPU's thread waited for the last picture to go up.
 pub static PRESENT_WAITED: AtomicU64 = AtomicU64::new(0);
+
+thread_local! {
+    static FORCE_PRESENT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Shader preparation feeds the compiler on every panel submission.
+pub fn during_shader_preparation(prepare: impl FnOnce()) {
+    struct Restore(bool);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            FORCE_PRESENT.set(self.0);
+        }
+    }
+    let _restore = Restore(FORCE_PRESENT.replace(true));
+    prepare();
+}
+
+static UNIQUE_SHOWN: AtomicU64 = AtomicU64::new(0);
+
+pub fn take_unique_shown() -> u64 {
+    UNIQUE_SHOWN.swap(0, Ordering::Relaxed)
+}
 
 /// how many times each thing asked for the GPU's drawings to be in memory,
 /// logged every few hundred, for telling what stalls the GPU in a game.
