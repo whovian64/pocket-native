@@ -3408,6 +3408,8 @@ pub struct Gles {
     never_whole: rustc_hash::FxHashSet<VertexProgram>,
     /// programs whose SPIR-V a translator saved, made at the next draw
     spirv_ready: rustc_hash::FxHashSet<ProgramKey>,
+    #[cfg(feature = "vulkan")]
+    building_modules: HashMap<ProgramKey, (u64, std::sync::mpsc::Receiver<Result<glow::Program, String>>)>,
     vertex_sources: HashMap<u64, String>,
     /// what each translation came from, for the manifest.
     vertex_inputs: HashMap<u64, (VertexProgram, Option<u64>, Option<u16>)>,
@@ -3654,6 +3656,8 @@ impl Gles {
                     _ => compiler,
                 },
                 spirv_ready: Default::default(),
+                #[cfg(feature = "vulkan")]
+                building_modules: Default::default(),
                 shades,
                 translated: Default::default(),
                 switch_variants: Default::default(),
@@ -5717,6 +5721,16 @@ impl Gles {
     /// making it, unless wait.
     fn program(&mut self, constants: &[u32; FRAGMENT_CONSTANTS], writes_depth: bool, lighting: &[u32], vertex: u64, wait: bool, inputs: Option<&dyn Fn() -> String>) -> Result<Option<glow::Program>, String> {
         let key = (*constants, writes_depth, lighting.to_vec(), vertex);
+        #[cfg(feature = "vulkan")]
+        if self.building_modules.contains_key(&key) {
+            if wait && !self.worker.here() {
+                self.worker.run_keeping(|| ());
+            }
+            self.finish_modules();
+            if self.building_modules.contains_key(&key) {
+                return Ok(None);
+            }
+        }
         if let Some(&program) = self.programs.get(&key) {
             if !self.precached.is_empty() && !self.preloading {
                 if let Some(setup) = self.precached.remove(&key) {
@@ -5819,6 +5833,26 @@ impl Gles {
         }
         // built on the GL thread from the sources made here, where making
         // them again there doubled the string work of every program
+        #[cfg(feature = "vulkan")]
+        if vulkan() && !wait && !self.worker.here() && self.spirv_ready.contains(&key) && !self.retried.contains(&key) {
+            let program = vk::reserve_program_id();
+            self.spirv_ready.remove(&key);
+            let name = self.lines.get(&key).copied().or_else(|| self.note_program(&key));
+            let (done, result) = std::sync::mpsc::channel();
+            self.building_modules.insert(key, (fingerprint, result));
+            let (v, f) = (compiled, fragment);
+            self.worker.post_keeping(move || {
+                let res: Result<(), String> = vk(|vk| {
+                    vk.build_program_at(program, &v, &f)?;
+                    if let Some(name) = name {
+                        vk.name_program(program, name);
+                    }
+                    Ok(())
+                });
+                let _ = done.send(res.map(|()| program));
+            });
+            return Ok(None);
+        }
         let build = |this: &mut Self| {
             if let Some(&program) = this.programs.get(&key) {
                 return Ok(Some(program));
@@ -5973,9 +6007,42 @@ impl Gles {
         });
     }
 
+    // Publish only successful builds. A failure falls back to synchronous
+    // creation when the next draw requests this program.
+    #[cfg(feature = "vulkan")]
+    fn finish_modules(&mut self) {
+        use std::sync::mpsc::TryRecvError;
+        let mut ready = Vec::new();
+        self.building_modules.retain(|key, (fingerprint, rx)| {
+            let result = match rx.try_recv() {
+                Err(TryRecvError::Empty) => return true,
+                Err(TryRecvError::Disconnected) => Err("program worker stopped".to_owned()),
+                Ok(result) => result,
+            };
+            ready.push((key.clone(), *fingerprint, result));
+            false
+        });
+        for (key, fingerprint, result) in ready {
+            match result {
+                Ok(program) => {
+                    self.programs.insert(key.clone(), program);
+                    self.fingerprints.1.insert(program, fingerprint);
+                    self.cap_programs(&key);
+                }
+                Err(error) => {
+                    log::warn!("could not build Vulkan program: {error}");
+                    self.spirv_ready.insert(key.clone());
+                    self.retried.insert(key);
+                }
+            }
+        }
+    }
+
     /// takes up what the compiler thread finished, waiting for one when
     /// block.
     fn take_compiled(&mut self, block: bool) {
+        #[cfg(feature = "vulkan")]
+        self.finish_modules();
         let Some(compiler) = self.compiler.as_mut() else { return };
         let first = if block { compiler.done.recv().ok() } else { compiler.done.try_recv().ok() };
         // with none left to come, the precache list is still to be noted
@@ -9111,7 +9178,7 @@ mod tests {
         let framebuffer = device.framebuffer(pass, &[image.view], (size, size)).unwrap();
         let (vertex_module, fragment_module) = (device.module(&vertex_spirv).unwrap(), device.module(&fragment_spirv).unwrap());
         let (bindings, attributes) = vulkan::triangles_input();
-        let pipeline = device.pipeline(vk::PipelineCache::null(), &layout, pass, vertex_module, fragment_module, Baked { blend: None, color_mask: 0xF, depth_only: false }, (&bindings, &attributes, [0x34; 16])).unwrap();
+        let pipeline = device.pipeline(vk::PipelineCache::null(), &layout, pass, vertex_module, fragment_module, Baked { blend: None, color_mask: 0xF, depth_only: false, dyn_blend: false }, (&bindings, &attributes, [0x34; 16])).unwrap();
         let fill = |bytes: &[u8], usage| {
             let buffer = device.buffer(bytes.len() as u64, usage).unwrap();
             unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), buffer.mapped, bytes.len()) };
@@ -9328,6 +9395,20 @@ mod tests {
 
     /// a program the driver turned down is remembered beside its saved
     /// copy, and the next build of it is turned down without the driver.
+    #[cfg(feature = "vulkan")]
+    #[test]
+    fn failed_worker_build_is_never_published() {
+        let Ok(mut gpu) = Gles::new() else { return };
+        let key = ([0; FRAGMENT_CONSTANTS], false, Vec::new(), 0);
+        let (tx, rx) = std::sync::mpsc::channel();
+        gpu.building_modules.insert(key.clone(), (7, rx));
+        tx.send(Err("worker build failed".to_owned())).unwrap();
+        gpu.finish_modules();
+        assert!(!gpu.programs.contains_key(&key));
+        assert!(gpu.building_modules.is_empty());
+        assert!(gpu.retried.contains(&key) && gpu.spirv_ready.contains(&key));
+    }
+
     #[test]
     fn a_program_the_driver_turned_down_is_not_built_again() {
         let gles = match Gles::new() {
