@@ -289,8 +289,8 @@ save**, **Add to the home screen** and **Delete**. **Settings** are for every
 game.
 
 If you uninstall the Android app, your games and saves are deleted with it. To
-keep them, turn on **Settings > Games and storage > Keep games in a
-PocketNative folder**.
+keep them, turn on **Settings > Storage > Keep games in a PocketNative
+folder**.
 
 ## Updating
 
@@ -606,8 +606,7 @@ and attach the game's log:
   Save report**. It makes a `report.txt` in the `Pocket Native` folder on the
   card. The game's own menu has it too, under **Advanced settings**. If the
   app doesn't open, send `Pocket Native/saves/<title id>/log.txt`.
-- **Android:** **Settings > Games and storage > Copy game logs to
-  Downloads** makes a `pocket-native-logs.txt` there.
+- **Android:** **Settings > Storage > Copy game logs to Downloads** makes a `pocket-native-logs.txt` there.
 - **A build problem:** send `pocket-native-kit-log.txt` from the kit's build
   folder, or the app's `build.log`.
 
