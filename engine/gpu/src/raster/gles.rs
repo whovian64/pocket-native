@@ -105,7 +105,8 @@ const PROCTEX_WORDS: usize = 8;
 /// the fog's color, unit 0's shadow register and the shadow map's
 /// attenuation.
 const FOG_WORDS: usize = 4;
-const UNIFORM_WORDS: usize = 12 * 4 + 4 + 3 * 4 + 4 + 328 + PROCTEX_WORDS + COLOR_WORDS + FOG_WORDS;
+const OPT_LIGHT_WORDS: usize = 8 * 16 + 4;
+const UNIFORM_WORDS: usize = 12 * 4 + 4 + 3 * 4 + 4 + 328 + PROCTEX_WORDS + COLOR_WORDS + FOG_WORDS + OPT_LIGHT_WORDS;
 const TABLES_SIZE: usize = (24 * 256 + 3 * proctex::MAP_ENTRIES + 4 * proctex::COLOR_ENTRIES + crate::fog::ENTRIES) * 8;
 const FRAGMENT_CONSTANTS: usize = 30;
 const WRITES_DEPTH: u32 = 4;
@@ -3446,6 +3447,7 @@ pub struct Gles {
     fragment: Option<((u64, u32, [bool; 3], bool, bool, u64), Arc<[u32]>, glow::Program, u64)>,
     /// the last draw's vertex uniform words and their hash.
     vertex_words: Option<(Arc<[u32]>, u64)>,
+    table_metrics: Option<(u64, crate::lighting::TableMetrics)>,
     upright: Option<glow::Program>,
     packers: Option<(glow::Program, glow::Program, glow::VertexArray)>,
     copiers: Option<([glow::Program; 3], glow::VertexArray)>,
@@ -3685,6 +3687,7 @@ impl Gles {
                 reinterpreter: None,
                 fragment: None,
                 vertex_words: None,
+                table_metrics: None,
                 upright: None,
                 packers: None,
                 copiers: None,
@@ -7220,15 +7223,18 @@ impl Gles {
         // the system near killing the program for its memory, on a handheld
         // whose driver keeps what each new shader took: Miku on an RG DS
         // Plus climbed to 740 MiB over a few songs
-        if flushes.is_multiple_of(120) && self.room_made.is_none_or(|at| flushes - at > self.room_wait) {
-            if let Some((available, low)) = memory_available_mib().filter(|&(mib, low)| mib < low) {
+        if flushes.is_multiple_of(120) {
+            if let Some((available, low)) = memory_available_mib().filter(|&(mib, low)| {
+                mib < low && (self.room_made.is_none_or(|at| flushes - at > self.room_wait)
+                    || (self.room_left >= 175 && mib < 175))
+            }) {
                 // the driver keeping what it took, a purge gives little back,
                 // and one every few seconds is a hitch every few seconds. next
                 // to nothing left, it's that or the system ending the game
                 let most = if programs::low_ram() && available < 64 { 600 } else { 9600 };
                 self.room_wait = if self.room_made.is_some() && available < self.room_left + 32 { (self.room_wait * 2).min(most) } else { 600 };
                 self.room_left = available;
-                self.make_room(&format!("{available} MiB of memory left, under {low}"));
+                self.make_room_mode(&format!("{available} MiB of memory left, under {low}"), available >= 175);
             }
         }
         let mut gone = Vec::new();
@@ -7260,34 +7266,61 @@ impl Gles {
     /// failed or memory runs low: textures, vertex arrays and programs not
     /// drawn with for a while. once a batch at most.
     fn make_room(&mut self, why: &str) {
+        self.make_room_mode(why, false);
+    }
+
+    fn make_room_mode(&mut self, why: &str, gentle: bool) {
         if self.room_made == Some(self.flushes) {
             return;
         }
         self.room_made = Some(self.flushes);
         // drawn bigger, the next draw lets go of surfaces, writing them back
-        if self.scaled() {
+        if !gentle && self.scaled() {
             self.retire_at = self.flushes;
         }
         // the batch being made keeps what its draws already took
         let mut textures = Vec::new();
         let flushes = self.flushes;
+        let tex_keep = if gentle { flushes.saturating_sub(120) } else { flushes };
         self.textures.retain(|_, texture| {
-            let keep = texture.used == flushes;
+            let keep = texture.used >= tex_keep;
             if !keep {
                 textures.extend([Some(texture.texture), texture.alpha].into_iter().flatten());
             }
             keep
         });
-        let recent = self.flushes.saturating_sub(PROGRAM_KEEP_FLUSHES);
         let mut programs = Vec::new();
-        let used = &self.program_used;
-        self.programs.retain(|_, program| {
-            let keep = used.get(program).is_some_and(|&at| at >= recent);
-            if !keep {
-                programs.push(*program);
-            }
-            keep
-        });
+        if gentle {
+            // Soft memory pressure (175..196 MiB): evict oldest 35% of programs,
+            // strictly protecting everything used in the last 1800 flushes (~30s)
+            let protect = flushes.saturating_sub(1800);
+            let mut candidates: Vec<(u64, glow::Program)> = self.programs.values()
+                .filter_map(|&p| {
+                    let at = self.program_used.get(&p).copied().unwrap_or(0);
+                    (at < protect).then_some((at, p))
+                })
+                .collect();
+            candidates.sort_unstable_by_key(|&(at, _)| at);
+            let target_evict = (self.programs.len() * 35 / 100).max(64).min(candidates.len());
+            let evict_set: rustc_hash::FxHashSet<glow::Program> = candidates.into_iter().take(target_evict).map(|(_, p)| p).collect();
+            self.programs.retain(|_, program| {
+                let keep = !evict_set.contains(program);
+                if !keep {
+                    programs.push(*program);
+                }
+                keep
+            });
+        } else {
+            let recent = self.flushes.saturating_sub(PROGRAM_KEEP_FLUSHES);
+            let used = &self.program_used;
+            self.programs.retain(|_, program| {
+                let keep = used.get(program).is_some_and(|&at| at >= recent);
+                if !keep {
+                    programs.push(*program);
+                }
+                keep
+            });
+        }
         for program in &programs {
             self.program_used.remove(program);
             self.fingerprints.1.remove(program);
@@ -7317,7 +7350,7 @@ impl Gles {
                 }
             }
             #[cfg(feature = "vulkan")]
-            if vulkan() {
+            if vulkan() && !gentle {
                 let _ = vk(|vk| -> Result<(), String> {
                     vk.purge_resident();
                     Ok(())
@@ -8334,6 +8367,12 @@ impl Gles {
         // on the console until a list changes them, and so are the words
         static CHECK: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         let check = *CHECK.get_or_init(|| crate::switch("ZAKURO_CHECK_REUSE", "reused colour words checked"));
+        let tables_changed = draw.lighting.is_some()
+            && self.table_metrics.as_ref().is_none_or(|(g, _)| *g != draw.tables.generation());
+        if tables_changed {
+            self.table_metrics = Some((draw.tables.generation(), draw.tables.opt_metrics()));
+            self.fragment = None;
+        }
         let key = (draw.fragment_state, enabled | split << 4, sources.map(|source| source.is_some()), shaded, writes_depth, vertex);
         let same = self.fragment.as_ref().is_some_and(|(last, ..)| *last == key);
         let (mut generic, mut stood_in) = (false, None);
@@ -8354,9 +8393,14 @@ impl Gles {
             }
             let depth_flags = depth_map.w_buffer as u32 | (shaded as u32) << 1;
             words.extend([depth_flags, draw.lighting.is_some() as u32, depth_map.scale.to_bits(), depth_map.offset.to_bits()]);
+            let metrics = if draw.lighting.is_some() {
+                self.table_metrics.as_ref().map(|(_, m)| m)
+            } else {
+                None
+            };
             match draw.lighting {
                 Some(lighting) => lighting.pack(&mut words),
-                None => words.resize(UNIFORM_WORDS - PROCTEX_WORDS - COLOR_WORDS - FOG_WORDS, 0),
+                None => words.resize(UNIFORM_WORDS - OPT_LIGHT_WORDS - PROCTEX_WORDS - COLOR_WORDS - FOG_WORDS, 0),
             }
             let base = proctex::REG_CONFIG;
             words.extend([r[base], r[base + 1], r[base + 2], r[base + 3], r[base + 4], r[base + 5], 0, 0]);
@@ -8366,6 +8410,35 @@ impl Gles {
 
             let sources = sources.map(|source| source.is_some());
             let (mut constants, mut lighting) = fragment_constants(r, enabled, split, sources, depth_flags, writes_depth, draw.lighting.map(|_| &words[LIGHTING_BASE..]));
+            let sec_mask = if draw.lighting.is_some() { sources::combiner_secondary_mask(&constants) & 7 } else { 7 };
+            let opt_layout = match draw.lighting {
+                Some(lighting) => lighting.pack_opt_tail(&mut words, metrics, sec_mask),
+                None => {
+                    words.resize(UNIFORM_WORDS, 0);
+                    crate::lighting::OptLayout::default()
+                }
+            };
+            if constants[26] != 0 && !lighting.is_empty() {
+                let mut effective = if (words[UNIFORM_WORDS - 3] & 1) == 0 { 2 } else { 6 };
+                if effective == 6 {
+                    let flags = words[UNIFORM_WORDS - 2];
+                    let sp0_mask = ((flags >> 8) & 7) as u8;
+                    let sp1_mask = ((flags >> 11) & 7) as u8;
+                    if (sec_mask & sp0_mask) == 0 {
+                        effective |= 8;
+                    }
+                    if (sec_mask & sp1_mask) == 0 {
+                        effective |= 16;
+                    }
+                    if (sec_mask & 1) != 0 && ((sp0_mask | sp1_mask) & 1) == 0 {
+                        effective |= 32;
+                    }
+                    if (flags & (1 << 14)) != 0 {
+                        effective |= 64;
+                    }
+                }
+                constants[26] |= effective;
+            }
             if self.generic {
                 constants = generic_constants(&constants);
             }
@@ -8373,17 +8446,59 @@ impl Gles {
             if self.generic || *GENERIC_LIGHTING.get_or_init(|| crate::switch("ZAKURO_GENERIC_LIGHTING", "generic lighting")) {
                 lighting.clear();
             }
+            let base_len = lighting.len();
+            let spot_layout = vulkan() && constants[26] & 68 == 68
+                && sources::specialize_allin(&mut lighting, opt_layout, true);
             // what the manifest keeps of the draw, for a later run to work
             // the program out from again
             let flags = enabled | split << 4 | sources.into_iter().enumerate().map(|(unit, source)| (source as u32) << (8 + unit)).sum::<u32>() | depth_flags << 12 | (writes_depth as u32) << 16 | (draw.lighting.is_some() as u32) << 17;
-            let inputs = || std::iter::once(format!("{flags:x}")).chain(key_registers().filter(|&register| r[register] != 0).map(|register| format!("{register:x}={:x}", r[register]))).collect::<Vec<_>>().join(" ");
+            let allin_tail: Option<[u32; 5]> = spot_layout
+                .then(|| lighting.get(base_len..base_len + 5).and_then(|s| s.try_into().ok()))
+                .flatten();
+            let l26 = constants[26];
+            let has_lit_key = l26 != 0 && !lighting.is_empty();
+            let inputs = || {
+                let mut parts: Vec<String> = std::iter::once(format!("{flags:x}"))
+                    .chain(key_registers().filter(|&register| r[register] != 0).map(|register| format!("{register:x}={:x}", r[register])))
+                    .collect();
+                if has_lit_key {
+                    parts.push(format!("l26={l26:x}"));
+                }
+                if let Some(t) = allin_tail {
+                    parts.push(format!("allin={:x}:{:x}:{:x}:{:x}:{:x}", t[0], t[1], t[2], t[3], t[4]));
+                }
+                parts.join(" ")
+            };
             let mut exact = true;
             generic = self.generic;
             // a stand-in takes a program of its own only when one was built,
             // its own vertex program comes first and makes it needless
-            let built = match draw.stand_in && !shadow_write {
-                true => Ok(self.programs.get(&(constants, writes_depth, lighting.clone(), vertex)).copied()),
-                false => self.program(&constants, writes_depth, &lighting, vertex, draw.small && !separable() || shadow_write, Some(&inputs)),
+            let built = if spot_layout {
+                let specialized = match draw.stand_in && !shadow_write {
+                    true => Ok(self.programs.get(&(constants, writes_depth, lighting.clone(), vertex)).copied()),
+                    false => self.program(&constants, writes_depth, &lighting, vertex, draw.small && !separable() || shadow_write, Some(&inputs)),
+                };
+                match specialized {
+                    Ok(None) => {
+                        // Reuse an already-built base shader without queuing a
+                        // second compile while the specialized one is pending.
+                        let mut base_lighting = lighting.clone();
+                        base_lighting.truncate(base_len);
+                        if let Some(&existing) = self.programs.get(&(constants, writes_depth, base_lighting, vertex)) {
+                            exact = false;
+                            lighting.truncate(base_len);
+                            Ok(Some(existing))
+                        } else {
+                            Ok(None)
+                        }
+                    }
+                    other => other,
+                }
+            } else {
+                match draw.stand_in && !shadow_write {
+                    true => Ok(self.programs.get(&(constants, writes_depth, lighting.clone(), vertex)).copied()),
+                    false => self.program(&constants, writes_depth, &lighting, vertex, draw.small && !separable() || shadow_write, Some(&inputs)),
+                }
             };
             // a saved one is there in a few milliseconds and worth the wait.
             // one that takes longer is missing from the driver's cache, and so
@@ -9034,7 +9149,7 @@ mod tests {
         constants[1..6].fill(0x000F_000F);
         constants[12] = 0x0001_0001;
         let mut uniforms = vec![0u32; UNIFORM_WORDS];
-        let colors = UNIFORM_WORDS - FOG_WORDS - COLOR_WORDS;
+        let colors = UNIFORM_WORDS - OPT_LIGHT_WORDS - FOG_WORDS - COLOR_WORDS;
         for (i, c) in [0.75f32, 0.5, 1.0, 0.8].into_iter().enumerate() {
             uniforms[colors + i] = c.to_bits();
         }

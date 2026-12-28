@@ -561,13 +561,665 @@ pub(super) fn lighting_shape(w: &[u32]) -> Vec<u32> {
     let count = w[1] as usize;
     let mut shape = Vec::with_capacity(29 + count * 2);
     shape.extend_from_slice(&w[..8]);
+    let one = 1.0f32.to_bits();
+    let mut all_scales_one = true;
     for i in 0..7 {
         shape.extend([w[8 + i * 4], w[9 + i * 4], w[10 + i * 4]]);
+        if w[8 + i * 4] != 0 && w[8 + i * 4 + 3] != one {
+            all_scales_one = false;
+        }
+    }
+    if all_scales_one {
+        shape[7] |= 1 << 8;
     }
     for slot in 0..count {
         shape.extend([w[40 + slot * 36 + 32], w[40 + slot * 36 + 33]]);
     }
     shape
+}
+
+pub(super) fn can_compact_loop(shape: &[u32]) -> bool {
+    if shape.len() < 29 {
+        return false;
+    }
+    let (config, count, bump, shadow) = (shape[0], shape[1] as usize, shape[2], shape[3]);
+    let (fresnel_s, clamp_hi, needs) = (shape[5] != 0, shape[6] != 0, shape[7]);
+    let all_scales_one = needs & (1 << 8) != 0;
+    let lookup = |i: usize| (shape[8 + i * 3] != 0, shape[9 + i * 3], shape[10 + i * 3] != 0);
+    if config != 0 || count == 0 || count > 8 || shape.len() < 29 + count * 2 || bump != 0 || clamp_hi || !all_scales_one || fresnel_s {
+        return false;
+    }
+    if shadow & 0x100 != 0 {
+        return false;
+    }
+    if lookup(0) != (true, 3, false) || lookup(1).0 || lookup(2).0 || lookup(4).0 || lookup(5).0 || lookup(3) != (true, 0, true) {
+        return false;
+    }
+    let spot_l = lookup(6);
+    if spot_l.1 != 4 || !spot_l.2 {
+        return false;
+    }
+    for slot in 0..count {
+        let flags = shape[29 + slot * 2];
+        if flags & 0b1110 != 0 || (flags & 1 != 0 && flags & 16 != 0) {
+            return false;
+        }
+    }
+    true
+}
+
+/// Extend the program key with the exact post-compaction layout:
+/// active count, per-light dir/dist/amb/diff/shad/sp0/sp1 masks, spot nibbles,
+/// and distance LUT nibbles (eliminating runtime dir branches, ds.z uniform loads,
+/// zero-ambient work, and per-light shadow bit checks).
+pub(super) fn specialize_allin(shape: &mut Vec<u32>, layout: crate::lighting::OptLayout, early_cull: bool) -> bool {
+    let active = layout.active as u32;
+    if active == 0 || active > 8 || !can_compact_loop(shape) || active > shape[1]
+        || shape.len() != 29 + shape[1] as usize * 2
+    {
+        return false;
+    }
+    let active_bits = if active >= 8 { 0xFFu8 } else { (1u8 << active) - 1 };
+    let shadow = shape[3];
+    let has_shadow = (shadow & 1) != 0 && ((shadow & 0x600) != 0);
+    let shad_mask = if has_shadow { layout.shad_mask & active_bits } else { 0 };
+    let spot_nibbles = if shape[26] != 0 { layout.spot_nibbles } else { 0xFFFF_FFFF };
+    let dir_mask = layout.dir_mask & active_bits;
+    let dist_mask = (layout.dist_mask & active_bits) & !dir_mask;
+    let amb_mask = layout.amb_mask & active_bits;
+    let diff_mask = layout.diff_mask & active_bits;
+    let sp0_mask = layout.sp0_mask & active_bits;
+    let sp1_mask = layout.sp1_mask & active_bits;
+    let w0 = active | ((dir_mask as u32) << 8) | ((dist_mask as u32) << 16) | ((amb_mask as u32) << 24);
+    let w1 = (shad_mask as u32) | ((diff_mask as u32) << 8) | ((sp0_mask as u32) << 16) | ((sp1_mask as u32) << 24);
+    shape.extend([w0, w1, spot_nibbles, layout.dist_nibbles, early_cull as u32]);
+    true
+}
+
+#[test]
+fn allin_layout_keys_and_structured_ifs() {
+    let mut shape = vec![0u32; 29];
+    shape[1] = 8;
+    shape[3] = 1 | 0x200 | 0x400; // shadow pri+sec
+    shape[7] = 1 << 8;
+    shape[8..11].copy_from_slice(&[1, 3, 0]);
+    shape[17..20].copy_from_slice(&[1, 0, 1]);
+    shape[26..29].copy_from_slice(&[1, 4, 1]);
+    for i in 0..8 {
+        // slot 1 directional in raw shape, others point+dist+spot+shadowed
+        let flags = if i == 1 { 1 } else { 16 | 32 | 64 };
+        shape.extend([flags, i]);
+    }
+    let layout = crate::lighting::OptLayout {
+        active: 6,
+        dir_mask: 0,
+        dist_mask: 0x3f,
+        amb_mask: 0x0f,
+        diff_mask: 0x3f,
+        shad_mask: 0x15,
+        sp0_mask: 0,
+        sp1_mask: 0,
+        spot_nibbles: 0xff76_5ff2,
+        dist_nibbles: 0xff76_5432,
+    };
+    for early_cull in [false, true] {
+        let mut key = shape.clone();
+        assert!(specialize_allin(&mut key, layout, early_cull));
+        let (src, _) = lighting_source_compact(&key, 1, true, true, true);
+        #[cfg(feature = "vulkan")]
+        {
+            let mut constants = [0u32; FRAGMENT_CONSTANTS];
+            constants[0] = 0x0001_0001;
+            constants[1..6].fill(0x000f_000f);
+            constants[25] = 1;
+            constants[26] = 0x5f;
+            let fragment = fragment_source(&constants, false, &key);
+            assert!(fragment.contains("compact_lut_u"));
+            vulkan::spirv(naga::ShaderStage::Fragment, &vulkan_glsl(&fragment)).unwrap();
+        }
+        assert!(!src.contains("while (false)"), "must not emit do-while(false)");
+        assert!(!src.contains("for (uint k"), "must unroll");
+        assert!(!src.contains("break;"), "must not emit break");
+        assert!(!src.contains("continue;"), "must not emit continue");
+        assert!(!src.contains("light_opt_meta.z"), "dir_mask=0 must eliminate runtime dir branch");
+        assert!(!src.contains(".ds.yz"), "constant dist_row must eliminate ds.z uniform load");
+        assert!(!src.contains("0x80000000"), "static shad_mask must eliminate runtime shadow check");
+        assert_eq!(src.contains("float dl_raw = dot(lv, normal);"), early_cull);
+    }
+}
+
+pub(super) fn combiner_secondary_mask(constants: &[u32; FRAGMENT_CONSTANTS]) -> u8 {
+    if constants[29] != 0 {
+        return 7;
+    }
+    let inputs = |op: u32| match op {
+        0 => 1,
+        4 | 8 | 9 => 3,
+        _ => 2,
+    };
+    let mut mask = 0u8;
+    for stage in 0..6 {
+        let (source, operand, combiner, scale) = (constants[stage], constants[6 + stage], constants[12 + stage], constants[18 + stage]);
+        let passes = source & 0x000F_000F == 0x000F_000F && operand & 0x700F == 0 && combiner & 0x000F_000F == 0 && scale == 0;
+        if passes {
+            continue;
+        }
+        let (color_op, alpha_op) = ((combiner & 0xF).min(9), ((combiner >> 16) & 0xF).min(9));
+        for i in 0..inputs(color_op) {
+            if ((source >> (i * 4)) & 0xF) == 2 {
+                mask |= match (operand >> (i * 4)) & 0xF {
+                    0x2 | 0x3 => 0,
+                    0x4 | 0x5 => 1,
+                    0x8 | 0x9 => 2,
+                    0xC | 0xD => 4,
+                    _ => 7,
+                };
+            }
+        }
+        if color_op != 7 {
+            for i in 0..inputs(alpha_op) {
+                if ((source >> (16 + i * 4)) & 0xF) == 2 {
+                    mask |= match (operand >> (12 + i * 4)) & 0x7 {
+                        0 | 1 => 0,
+                        2 | 3 => 1,
+                        4 | 5 => 2,
+                        _ => 4,
+                    };
+                }
+            }
+        }
+    }
+    mask
+}
+
+const COMPACT_LIGHT_HELPERS: &str = r#"float compact_lut_u(float x, float row_v, uint tbl) {
+    float e = clamp(floor(x * 256.0), 0.0, 255.0);
+    // The normalized row includes the light number for distance and spot tables.
+    uint row = tbl >= SPOTLIGHT ? uint(row_v * 30.0) : tbl;
+    return lookup(row, uint(e), x * 256.0 - e);
+}
+float compact_lut_s(float x, float row_v, uint tbl) {
+    float e = clamp(floor(x * 128.0), -128.0, 127.0);
+    return lookup(tbl, uint(int(e)) & 0xFFu, x * 128.0 - e);
+}
+vec3 compact_c10(uint u) {
+    return vec3(float((u >> 20u) & 1023u), float((u >> 10u) & 1023u), float(u & 1023u)) * (1.0 / 255.0);
+}
+"#;
+
+/// Compact runtime-loop lighting block (inlined in combination()) for Mali-G52 TBDR.
+/// Returns (block, late_shadow_alpha_unit) so texture sampling can run after lighting
+/// whenever lighting only needs shadow alpha (or no textures at all).
+fn lighting_source_compact(shape: &[u32], sec_mask: u8, no_spec0: bool, no_spec1: bool, fast_c8: bool) -> (String, Option<u32>) {
+    let (_config, count, _bump, shadow) = (shape[0], shape[1] as usize, shape[2], shape[3]);
+    let fresnel_primary = shape[4] != 0;
+    let mut any_dir = false;
+    let mut any_point = false;
+    let mut any_dist = false;
+    let mut all_dist = true;
+    let mut any_spot = false;
+    let mut any_shadow_rgb = false;
+    let has_shadow = shadow & 1 != 0;
+    let shadow_pri = has_shadow && (shadow & 0x200 != 0);
+    let shadow_sec = has_shadow && (shadow & 0x400 != 0);
+    for slot in 0..count {
+        let flags = shape[29 + slot * 2];
+        if flags & 1 != 0 {
+            any_dir = true;
+            all_dist = false;
+        } else {
+            any_point = true;
+        }
+        if flags & 16 != 0 { any_dist = true; } else { all_dist = false; }
+        if flags & 32 != 0 && shape[8 + 6 * 3] != 0 { any_spot = true; }
+        if flags & 64 != 0 && (shadow_pri || shadow_sec) { any_shadow_rgb = true; }
+    }
+    let mut out = String::with_capacity(2200);
+    out += "    {
+";
+    out += "    float q2 = dot(in_quaternion, in_quaternion);
+";
+    out += "    vec3 normal;
+";
+    out += "    if (q2 > 0.0) {
+";
+    out += "        float iq2 = 2.0 / q2;
+";
+    out += "        vec4 q = in_quaternion;
+";
+    out += "        normal = vec3((q.x * q.z + q.w * q.y) * iq2, (q.y * q.z - q.w * q.x) * iq2, 1.0 - (q.x * q.x + q.y * q.y) * iq2);
+";
+    out += "    } else {
+";
+    out += "        normal = vec3(0.0, 0.0, 1.0);
+";
+    out += "    }
+";
+    out += "    vec3 view = in_view.xyz;
+";
+    let spec_tail = &shape[29 + count * 2..];
+    let allin_spec = if let [w0, w1, spot_nibbles, dist_nibbles, flags] = *spec_tail {
+        Some((w0, w1, spot_nibbles, dist_nibbles, flags))
+    } else {
+        None
+    };
+    let want_sp0 = (sec_mask & 7) != 0 && !no_spec0;
+    let want_sp1 = (sec_mask & 7) != 0 && !no_spec1;
+    let eff_want_sp1 = match allin_spec {
+        Some((_, w1, _, _, _)) => want_sp1 && ((w1 >> 24) & 0xFF) != 0,
+        None => want_sp1,
+    };
+    let eff_shadow_rgb = match allin_spec {
+        Some((_, w1, _, _, _)) => any_shadow_rgb && (w1 & 0xFF) != 0,
+        None => any_shadow_rgb,
+    };
+    let effective_spec_ch = if want_sp0 || eff_want_sp1 { sec_mask & 7 } else { 0 };
+    if eff_want_sp1 {
+        out += "    float v2 = dot(view, view);\n";
+        out += "    float inv_v = v2 > 0.0 ? inversesqrt(v2) : 0.0;\n";
+        out += "    float dot_nv = dot(normal, view) * inv_v;\n";
+        if allin_spec.is_some() {
+            out += "    float rr_thr = float(light_opt_meta.y >> 16u) * (1.0 / 65535.0);\n";
+        }
+    }
+    if eff_shadow_rgb {
+        out += &format!("    vec3 sh_rgb = textures{}.rgb;\n", (shadow >> 4) & 3);
+    }
+    out += "    vec3 diff_acc = global_ambient.rgb;
+";
+    let spec_ch = effective_spec_ch;
+    if spec_ch == 1 || spec_ch == 2 || spec_ch == 4 {
+        out += "    float spec_acc = 0.0;
+";
+    } else if spec_ch == 3 {
+        out += "    vec2 spec_acc = vec2(0.0);
+";
+    } else if spec_ch != 0 {
+        out += "    vec3 spec_acc = vec3(0.0);
+";
+    }
+    let unpack_rgb = |src_expr: &str| -> String {
+        if fast_c8 {
+            format!("unpackUnorm4x8({src_expr}).rgb")
+        } else {
+            format!("compact_c10({src_expr})")
+        }
+    };
+    let unpack_spec = |src_expr: &str| -> String {
+        if fast_c8 {
+            match spec_ch {
+                1 => format!("unpackUnorm4x8({src_expr}).r"),
+                2 => format!("unpackUnorm4x8({src_expr}).g"),
+                4 => format!("unpackUnorm4x8({src_expr}).b"),
+                3 => format!("unpackUnorm4x8({src_expr}).rg"),
+                _ => format!("unpackUnorm4x8({src_expr}).rgb"),
+            }
+        } else {
+            match spec_ch {
+                1 => format!("(float(({src_expr} >> 20u) & 1023u) * (1.0 / 255.0))"),
+                2 => format!("(float(({src_expr} >> 10u) & 1023u) * (1.0 / 255.0))"),
+                4 => format!("(float({src_expr} & 1023u) * (1.0 / 255.0))"),
+                3 => format!("(vec2(float(({src_expr} >> 20u) & 1023u), float(({src_expr} >> 10u) & 1023u)) * (1.0 / 255.0))"),
+                _ => format!("compact_c10({src_expr})"),
+            }
+        }
+    };
+    let sh_swiz = match spec_ch {
+        1 => ".r",
+        2 => ".g",
+        4 => ".b",
+        3 => ".rg",
+        _ => "",
+    };
+    let sh_one = match spec_ch {
+        1 | 2 | 4 => "1.0",
+        3 => "vec2(1.0)",
+        _ => "vec3(1.0)",
+    };
+    let sa_ty = match spec_ch {
+        1 | 2 | 4 => "float",
+        3 => "vec2",
+        _ => "vec3",
+    };
+    let emit_accum = |out: &mut String, idx: &str| {
+        if any_shadow_rgb {
+            let p_mul = if shadow_pri { "((cy & 0x80000000u) != 0u ? sh_rgb : vec3(1.0))" } else { "vec3(1.0)" };
+            let s_mul = if shadow_sec { format!("((cy & 0x80000000u) != 0u ? sh_rgb{sh_swiz} : {sh_one})") } else { sh_one.to_owned() };
+            *out += &format!("        uint cy = opt_lights[{idx}].col.y;\n");
+            *out += &format!("        vec3 pa = atten * {p_mul};\n");
+            *out += &format!("        diff_acc += {} * (max(dot_ln, 0.0) * pa);\n", unpack_rgb(&format!("opt_lights[{idx}].col.x")));
+            *out += &format!("        diff_acc += {} * pa;\n", unpack_rgb("cy"));
+            if spec_ch != 0 {
+                *out += &format!("        {sa_ty} sa = atten * {s_mul};\n");
+                if want_sp0 {
+                    *out += &format!("        spec_acc += {} * (compact_lut_s(dot_ln, 2.5 / 30.0, DISTRIBUTION0) * sa);\n", unpack_spec(&format!("opt_lights[{idx}].col.z")));
+                }
+                if want_sp1 {
+                    *out += "        float s_nh = dot_nv + dot_ln;\n";
+                    *out += "        float rr_thr = float(light_opt_meta.y >> 16u) * (1.0 / 65535.0);\n";
+                    *out += "        if (s_nh > 0.0 || rr_thr == 0.0) {\n";
+                    *out += "            float h2 = max(2.0 + 2.0 * dot_vl, 1e-12);\n";
+                    *out += "            if (s_nh * s_nh >= h2 * rr_thr) {\n";
+                    *out += "                float nh = max(s_nh, 0.0) * inversesqrt(h2);\n";
+                    *out += &format!("                spec_acc += {} * (compact_lut_u(nh, 6.5 / 30.0, REFLECT_RED) * sa);\n", unpack_spec(&format!("opt_lights[{idx}].col.w")));
+                    *out += "            }\n";
+                    *out += "        }\n";
+                }
+            }
+        } else {
+            *out += &format!("        diff_acc += {} * (max(dot_ln, 0.0) * atten);\n", unpack_rgb(&format!("opt_lights[{idx}].col.x")));
+            *out += &format!("        diff_acc += {} * atten;\n", unpack_rgb(&format!("opt_lights[{idx}].col.y")));
+            if spec_ch != 0 {
+                if want_sp0 {
+                    *out += &format!("        spec_acc += {} * (compact_lut_s(dot_ln, 2.5 / 30.0, DISTRIBUTION0) * atten);\n", unpack_spec(&format!("opt_lights[{idx}].col.z")));
+                }
+                if want_sp1 {
+                    *out += "        float s_nh = dot_nv + dot_ln;\n";
+                    *out += "        float rr_thr = float(light_opt_meta.y >> 16u) * (1.0 / 65535.0);\n";
+                    *out += "        if (s_nh > 0.0 || rr_thr == 0.0) {\n";
+                    *out += "            float h2 = max(2.0 + 2.0 * dot_vl, 1e-12);\n";
+                    *out += "            if (s_nh * s_nh >= h2 * rr_thr) {\n";
+                    *out += "                float nh = max(s_nh, 0.0) * inversesqrt(h2);\n";
+                    *out += &format!("                spec_acc += {} * (compact_lut_u(nh, 6.5 / 30.0, REFLECT_RED) * atten);\n", unpack_spec(&format!("opt_lights[{idx}].col.w")));
+                    *out += "            }\n";
+                    *out += "        }\n";
+                }
+            }
+        }
+    };
+    if let Some((w0, w1, spot_nibbles, dist_nibbles, flags)) = allin_spec {
+        let active = w0 & 0xFF;
+        let dir_mask = (w0 >> 8) & 0xFF;
+        let dist_mask = (w0 >> 16) & 0xFF;
+        let amb_mask = (w0 >> 24) & 0xFF;
+        let shad_mask = w1 & 0xFF;
+        let diff_mask = (w1 >> 8) & 0xFF;
+        let sp0_mask = (w1 >> 16) & 0xFF;
+        let sp1_mask = (w1 >> 24) & 0xFF;
+        let early_cull = (flags & 1) != 0;
+        for k in 0..active {
+            let idx = format!("{k}u");
+            let is_dir = ((dir_mask >> k) & 1) != 0;
+            let sn = (spot_nibbles >> (k * 4)) & 15;
+            let has_spot = any_spot && sn < 8;
+            let dn = (dist_nibbles >> (k * 4)) & 15;
+            let has_dist = any_dist && !is_dir && ((dist_mask >> k) & 1) != 0 && dn < 8;
+            let has_diff = ((diff_mask >> k) & 1) != 0;
+            let has_amb = ((amb_mask >> k) & 1) != 0;
+            let has_sp0 = want_sp0 && ((sp0_mask >> k) & 1) != 0;
+            let has_sp1 = eff_want_sp1 && ((sp1_mask >> k) & 1) != 0;
+            let is_shad = eff_shadow_rgb && ((shad_mask >> k) & 1) != 0;
+            if !has_diff && !has_amb && !has_sp0 && !has_sp1 {
+                continue;
+            }
+            let need_dot_ln = has_diff || has_sp0 || has_sp1;
+            let do_early_cull = early_cull && has_diff && !has_amb && !has_sp0 && !has_sp1;
+            let mut closes = 0usize;
+            out += "    {\n";
+            if is_dir {
+                out += &format!("        vec3 lv = opt_lights[{idx}].pb.xyz;\n");
+                if do_early_cull {
+                    out += "        float dot_ln = dot(lv, normal);\n";
+                    out += "        if (dot_ln > 0.0) {\n";
+                    closes += 1;
+                }
+                if has_spot {
+                    out += &format!("        vec4 sp = opt_lights[{idx}].sp;\n");
+                    out += "        float sd = dot(lv, sp.xyz);\n";
+                    out += "        if (!(sp.w > 0.0 && (sd <= 0.0 || sd * sd < sp.w))) {\n";
+                    closes += 1;
+                    out += &format!("        float atten = compact_lut_u(max(sd, 0.0), (float({sn}u) + 8.5) * (1.0 / 30.0), SPOTLIGHT);\n");
+                    out += "        if (atten != 0.0) {\n";
+                    closes += 1;
+                } else {
+                    out += "        float atten = 1.0;\n";
+                }
+                if need_dot_ln && !do_early_cull {
+                    out += "        float dot_ln = dot(lv, normal);\n";
+                }
+                if has_sp1 {
+                    out += "        float dot_vl = dot(view, lv) * inv_v;\n";
+                }
+            } else {
+                out += &format!("        vec3 lv = opt_lights[{idx}].pb.xyz + view;\n");
+                let need_d2 = has_dist || has_spot || need_dot_ln || has_sp1;
+                if need_d2 {
+                    out += "        float d2 = dot(lv, lv);\n";
+                }
+                if has_dist {
+                    out += &format!("        if (!(d2 >= opt_lights[{idx}].ds.x)) {{\n");
+                    closes += 1;
+                }
+                if do_early_cull {
+                    out += "        float dl_raw = dot(lv, normal);\n";
+                    out += "        if (dl_raw > 0.0) {\n";
+                    closes += 1;
+                }
+                let need_inv_d = has_spot || has_dist || need_dot_ln || has_sp1;
+                if has_spot {
+                    out += &format!("        vec4 sp = opt_lights[{idx}].sp;\n");
+                    out += "        float sd_raw = dot(lv, sp.xyz);\n";
+                    out += "        if (!(sp.w > 0.0 && (sd_raw <= 0.0 || sd_raw * sd_raw < d2 * sp.w))) {\n";
+                    closes += 1;
+                    out += "        float inv_d = d2 > 0.0 ? inversesqrt(d2) : 0.0;\n";
+                    out += &format!("        float atten = compact_lut_u(max(sd_raw * inv_d, 0.0), (float({sn}u) + 8.5) * (1.0 / 30.0), SPOTLIGHT);\n");
+                    out += "        if (atten != 0.0) {\n";
+                    closes += 1;
+                } else {
+                    if need_inv_d {
+                        out += "        float inv_d = d2 > 0.0 ? inversesqrt(d2) : 0.0;\n";
+                    }
+                    out += "        float atten = 1.0;\n";
+                }
+                if has_dist {
+                    out += "        float dist = d2 * inv_d;\n";
+                    out += &format!("        float place = clamp(dist * opt_lights[{idx}].ds.y + opt_lights[{idx}].pb.w, 0.0, 1.0);\n");
+                    out += &format!("        atten *= compact_lut_u(place, (float({dn}u) + 16.5) * (1.0 / 30.0), DISTANCE);\n");
+                    out += "        if (atten != 0.0) {\n";
+                    closes += 1;
+                }
+                if need_dot_ln {
+                    if do_early_cull {
+                        out += "        float dot_ln = dl_raw * inv_d;\n";
+                    } else {
+                        out += "        float dot_ln = dot(lv, normal) * inv_d;\n";
+                    }
+                }
+                if has_sp1 {
+                    out += "        float dot_vl = dot(view, lv) * (inv_d * inv_v);\n";
+                }
+            }
+            // Accumulate primary (diffuse + ambient)
+            if has_diff || has_amb {
+                if is_shad && shadow_pri {
+                    out += "        vec3 pa = atten * sh_rgb;\n";
+                } else {
+                    out += "        float pa = atten;\n";
+                }
+                if has_diff {
+                    if do_early_cull {
+                        out += &format!("        diff_acc += {} * (dot_ln * pa);\n", unpack_rgb(&format!("opt_lights[{idx}].col.x")));
+                    } else {
+                        out += &format!("        diff_acc += {} * (max(dot_ln, 0.0) * pa);\n", unpack_rgb(&format!("opt_lights[{idx}].col.x")));
+                    }
+                }
+                if has_amb {
+                    out += &format!("        diff_acc += {} * pa;\n", unpack_rgb(&format!("opt_lights[{idx}].col.y")));
+                }
+            }
+            // Accumulate secondary (specular0 + specular1)
+            if has_sp0 || has_sp1 {
+                if is_shad && shadow_sec {
+                    out += &format!("        {sa_ty} sa = atten * sh_rgb{sh_swiz};\n");
+                } else {
+                    out += "        float sa = atten;\n";
+                }
+                if has_sp0 {
+                    out += &format!("        spec_acc += {} * (compact_lut_s(dot_ln, 2.5 / 30.0, DISTRIBUTION0) * sa);\n", unpack_spec(&format!("opt_lights[{idx}].col.z")));
+                }
+                if has_sp1 {
+                    out += "        float s_nh = dot_nv + dot_ln;\n";
+                    out += "        if (s_nh > 0.0 || rr_thr == 0.0) {\n";
+                    out += "            float h2 = max(2.0 + 2.0 * dot_vl, 1e-12);\n";
+                    out += "            if (s_nh * s_nh >= h2 * rr_thr) {\n";
+                    out += "                float nh = max(s_nh, 0.0) * inversesqrt(h2);\n";
+                    out += &format!("                spec_acc += {} * (compact_lut_u(nh, 6.5 / 30.0, REFLECT_RED) * sa);\n", unpack_spec(&format!("opt_lights[{idx}].col.w")));
+                    out += "            }\n";
+                    out += "        }\n";
+                }
+            }
+            for _ in 0..closes {
+                out += "        }\n";
+            }
+            out += "    }\n";
+        }
+    } else {
+        out += "    uint n = light_opt_meta.x;\n";
+        out += "    for (uint k = 0u; k < n; k++) {\n";
+        out += "        float atten = 1.0;\n";
+        out += "        float dot_ln;\n";
+        if want_sp1 {
+            out += "        float dot_vl;\n";
+        }
+        if any_dir && any_point {
+            out += "        if (((light_opt_meta.z >> k) & 1u) != 0u) {\n";
+            out += "            vec3 lv = opt_lights[k].pb.xyz;\n";
+            if any_spot {
+                out += "            uint sn = (light_opt_meta.w >> (k * 4u)) & 15u;\n";
+                out += "            if (sn < 8u) {\n";
+                out += "                vec4 sp = opt_lights[k].sp;\n";
+                out += "                float sd = dot(lv, sp.xyz);\n";
+                out += "                if (sp.w > 0.0 && (sd <= 0.0 || sd * sd < sp.w)) { atten = 0.0; } else { atten = compact_lut_u(max(sd, 0.0), (float(sn) + 8.5) * (1.0 / 30.0), SPOTLIGHT); }\n";
+                out += "            }\n";
+            }
+            out += "            dot_ln = dot(lv, normal);\n";
+            if want_sp1 {
+                out += "            dot_vl = dot(view, lv) * inv_v;\n";
+            }
+            out += "        } else {\n";
+            out += "            vec3 lv = opt_lights[k].pb.xyz + view;\n";
+            out += "            float d2 = dot(lv, lv);\n";
+            if any_dist {
+                out += "            if (d2 >= opt_lights[k].ds.x) continue;\n";
+            }
+            if any_spot {
+                out += "            uint sn = (light_opt_meta.w >> (k * 4u)) & 15u;\n";
+                out += "            float inv_d;\n";
+                out += "            if (sn < 8u) {\n";
+                out += "                vec4 sp = opt_lights[k].sp;\n";
+                out += "                float sd_raw = dot(lv, sp.xyz);\n";
+                out += "                if (sp.w > 0.0 && (sd_raw <= 0.0 || sd_raw * sd_raw < d2 * sp.w)) continue;\n";
+                out += "                inv_d = d2 > 0.0 ? inversesqrt(d2) : 0.0;\n";
+                out += "                atten = compact_lut_u(max(sd_raw * inv_d, 0.0), (float(sn) + 8.5) * (1.0 / 30.0), SPOTLIGHT);\n";
+                out += "                if (atten == 0.0) continue;\n";
+                out += "            } else {\n";
+                out += "                inv_d = d2 > 0.0 ? inversesqrt(d2) : 0.0;\n";
+                out += "            }\n";
+            } else {
+                out += "            float inv_d = d2 > 0.0 ? inversesqrt(d2) : 0.0;\n";
+            }
+            out += "            dot_ln = dot(lv, normal) * inv_d;\n";
+            if want_sp1 {
+                out += "            dot_vl = dot(view, lv) * (inv_d * inv_v);\n";
+            }
+            if any_dist {
+                out += "            float dist = d2 * inv_d;\n";
+                out += "            vec2 dyz = opt_lights[k].ds.yz;\n";
+                out += "            if (dyz.y >= 0.0) {\n";
+                out += "                float place = clamp(dist * dyz.x + opt_lights[k].pb.w, 0.0, 1.0);\n";
+                out += "                atten *= compact_lut_u(place, dyz.y, DISTANCE);\n";
+                out += "            }\n";
+            }
+            out += "        }\n";
+            if any_dist || any_spot {
+                out += "        if (atten == 0.0) continue;\n";
+            }
+        } else if any_dir {
+            out += "        vec3 lv = opt_lights[k].pb.xyz;\n";
+            if any_spot {
+                out += "        uint sn = (light_opt_meta.w >> (k * 4u)) & 15u;\n";
+                out += "        if (sn < 8u) {\n";
+                out += "            vec4 sp = opt_lights[k].sp;\n";
+                out += "            float sd = dot(lv, sp.xyz);\n";
+                out += "            if (sp.w > 0.0 && (sd <= 0.0 || sd * sd < sp.w)) continue;\n";
+                out += "            atten = compact_lut_u(max(sd, 0.0), (float(sn) + 8.5) * (1.0 / 30.0), SPOTLIGHT);\n";
+                out += "            if (atten == 0.0) continue;\n";
+                out += "        }\n";
+            }
+            out += "        dot_ln = dot(lv, normal);\n";
+            if want_sp1 {
+                out += "        dot_vl = dot(view, lv) * inv_v;\n";
+            }
+        } else {
+            out += "        vec3 lv = opt_lights[k].pb.xyz + view;\n";
+            out += "        float d2 = dot(lv, lv);\n";
+            if any_dist {
+                out += "        if (d2 >= opt_lights[k].ds.x) continue;\n";
+            }
+            if any_spot {
+                out += "        uint sn = (light_opt_meta.w >> (k * 4u)) & 15u;\n";
+                out += "        float inv_d;\n";
+                out += "        if (sn < 8u) {\n";
+                out += "            vec4 sp = opt_lights[k].sp;\n";
+                out += "            float sd_raw = dot(lv, sp.xyz);\n";
+                out += "            if (sp.w > 0.0 && (sd_raw <= 0.0 || sd_raw * sd_raw < d2 * sp.w)) continue;\n";
+                out += "            inv_d = d2 > 0.0 ? inversesqrt(d2) : 0.0;\n";
+                out += "            atten = compact_lut_u(max(sd_raw * inv_d, 0.0), (float(sn) + 8.5) * (1.0 / 30.0), SPOTLIGHT);\n";
+                out += "            if (atten == 0.0) continue;\n";
+                out += "        } else {\n";
+                out += "            inv_d = d2 > 0.0 ? inversesqrt(d2) : 0.0;\n";
+                out += "        }\n";
+            } else {
+                out += "        float inv_d = d2 > 0.0 ? inversesqrt(d2) : 0.0;\n";
+            }
+            out += "        dot_ln = dot(lv, normal) * inv_d;\n";
+            if want_sp1 {
+                out += "        dot_vl = dot(view, lv) * (inv_d * inv_v);\n";
+            }
+            if all_dist {
+                out += "        float dist = d2 * inv_d;\n";
+                out += "        vec2 dyz = opt_lights[k].ds.yz;\n";
+                out += "        float place = clamp(dist * dyz.x + opt_lights[k].pb.w, 0.0, 1.0);\n";
+                out += "        atten *= compact_lut_u(place, dyz.y, DISTANCE);\n";
+                out += "        if (atten == 0.0) continue;\n";
+            } else if any_dist {
+                out += "        float dist = d2 * inv_d;\n";
+                out += "        vec2 dyz = opt_lights[k].ds.yz;\n";
+                out += "        if (dyz.y >= 0.0) {\n";
+                out += "            float place = clamp(dist * dyz.x + opt_lights[k].pb.w, 0.0, 1.0);\n";
+                out += "            atten *= compact_lut_u(place, dyz.y, DISTANCE);\n";
+                out += "        }\n";
+                out += "        if (atten == 0.0) continue;\n";
+            }
+        }
+        emit_accum(&mut out, "k");
+        out += "    }\n";
+    }
+    let shadow_alpha_unit = (has_shadow && (shadow & 0x800 != 0) && fresnel_primary && (shadow_pri || shadow_sec)).then_some((shadow >> 4) & 3);
+    let (diff_a, late_shadow_a) = match shadow_alpha_unit {
+        Some(u) if eff_shadow_rgb => (format!("quantize(textures{u}.a)"), None),
+        Some(u) => ("1.0".to_owned(), Some(u)),
+        None => ("1.0".to_owned(), None),
+    };
+    out += &format!("    fragment_primary = vec4(floor(clamp(diff_acc, 0.0, 1.0) * 255.0) * (1.0 / 255.0), {diff_a});
+");
+    match spec_ch {
+        0 => out += "    fragment_secondary = vec4(0.0, 0.0, 0.0, 1.0);
+",
+        1 => out += "    fragment_secondary = vec4(floor(clamp(spec_acc, 0.0, 1.0) * 255.0) * (1.0 / 255.0), 0.0, 0.0, 1.0);
+",
+        2 => out += "    fragment_secondary = vec4(0.0, floor(clamp(spec_acc, 0.0, 1.0) * 255.0) * (1.0 / 255.0), 0.0, 1.0);
+",
+        4 => out += "    fragment_secondary = vec4(0.0, 0.0, floor(clamp(spec_acc, 0.0, 1.0) * 255.0) * (1.0 / 255.0), 1.0);
+",
+        3 => out += "    fragment_secondary = vec4(floor(clamp(spec_acc, 0.0, 1.0) * 255.0) * (1.0 / 255.0), 0.0, 1.0);
+",
+        _ => out += "    fragment_secondary = vec4(floor(clamp(spec_acc, 0.0, 1.0) * 255.0) * (1.0 / 255.0), 1.0);
+",
+    }
+    out += "    }
+";
+    (out, late_shadow_a)
 }
 
 pub(super) fn lighting_source(shape: &[u32]) -> String {
@@ -920,8 +1572,22 @@ pub(super) fn fragment_source(constants: &[u32; FRAGMENT_CONSTANTS], writes_dept
     // what the program can't reach, left out before the driver reads it:
     // folding a constant away still costs the driver as much as the code
     let stages = if dynamic { String::new() } else { combiner_source(constants) };
-    let lights = if constants[26] != 0 && stages.contains("fragment_") { lighting_source(lighting) } else { String::new() };
-    let read = (0..4).filter(|n| [&stages, &lights].iter().any(|text| text.contains(&format!("textures{n}")))).fold(0, |set, n| set | 1 << n);
+    let (lights, compact_lit, late_shadow_a) = if constants[26] != 0 && stages.contains("fragment_") && !lighting.is_empty() {
+        let mode = (if constants[26] & 4 != 0 { 2 } else if constants[26] & 2 != 0 { 1 } else { 0 }) | (constants[26] & 120);
+        if (mode & 3) >= 2 && can_compact_loop(lighting) {
+            let sec_mask = combiner_secondary_mask(constants) & 7;
+            let eff_sec = if (mode & 32) != 0 { sec_mask & !1 } else { sec_mask };
+            let (code, late_a) = lighting_source_compact(lighting, eff_sec, (mode & 8) != 0, (mode & 16) != 0, (mode & 64) != 0);
+            (code, true, late_a)
+        } else {
+            (lighting_source(lighting), false, None)
+        }
+    } else {
+        (String::new(), false, None)
+    };
+    let read = (0..4).filter(|n| {
+        late_shadow_a == Some(*n) || [&stages, &lights].iter().any(|text| text.contains(&format!("textures{n}")))
+    }).fold(0, |set, n| set | 1 << n);
     let unit = |n: u32| dynamic || config & read & 1 << n != 0;
     let (lit, proctex, fog) = (if dynamic { constants[26] != 0 } else { !lights.is_empty() }, config & 0x400 != 0 && (dynamic || read & 8 != 0), dynamic || constants[24] & 7 == 5);
     let pairs = dynamic && crate::fast_with(crate::speedup::HALF) && !vulkan() && programs::RENDERER.get().is_some_and(|renderer| renderer.contains("Mali"));
@@ -952,7 +1618,12 @@ pub(super) fn fragment_source(constants: &[u32; FRAGMENT_CONSTANTS], writes_dept
             continue;
         }
         match piece {
-            Piece::Text(text) => out += text,
+            Piece::Text(text) => {
+                if compact_lit && text.contains("void main() {") {
+                    out += &touched_up(COMPACT_LIGHT_HELPERS.to_owned());
+                }
+                out += text;
+            }
             // only the bits it reads there, so equal programs have equal texts
             Piece::Constant(id, name) => {
                 let bits = match id {
@@ -973,8 +1644,7 @@ pub(super) fn fragment_source(constants: &[u32; FRAGMENT_CONSTANTS], writes_dept
                 };
             }
             Piece::Combination => {
-                let mut text = String::from("    vec4 primary = clamp(in_color, 0.0, 1.0);\n");
-                text += &texture_source(config, read);
+                let mut text = String::new();
                 // without fragment lighting both are zero: Xenoblade's glow
                 // blends towards red by the primary one
                 for name in ["fragment_primary", "fragment_secondary"] {
@@ -982,7 +1652,18 @@ pub(super) fn fragment_source(constants: &[u32; FRAGMENT_CONSTANTS], writes_dept
                         text += &format!("    vec4 {name} = vec4(0.0);\n");
                     }
                 }
-                text += &lights;
+                let late_tex = compact_lit && !(0..4).any(|n| lights.contains(&format!("textures{n}")));
+                if late_tex {
+                    text += &lights;
+                    text += &texture_source(config, read);
+                    if let Some(u) = late_shadow_a {
+                        text += &format!("    fragment_primary.a = quantize(textures{u}.a);\n");
+                    }
+                } else {
+                    text += &texture_source(config, read);
+                    text += &lights;
+                }
+                text += "    vec4 primary = clamp(in_color, 0.0, 1.0);\n";
                 text += &stages;
                 out += &touched_up(text);
             }
