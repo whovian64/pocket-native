@@ -253,7 +253,8 @@ crashes, the next start goes back to OpenGL ES by itself.
 
 **GPU driver** picks the driver Vulkan uses. Pocket Native comes with one
 for Mali handhelds and one for Adreno phones. On Adreno phones you can add
-your own with **Import driver** (.zip or .so).
+your own with **Import driver** (.zip or .so), and in the Android app on Mali
+too, which is experimental.
 
 **Advanced settings** are saved per game, for games that don't run or look
 right. **Most compatible** turns off every speed hack at once. If that
@@ -331,8 +332,8 @@ you move and resize both screens, by touch or with the buttons.
 **Filters.** LCD grid and Scanlines are built in. You can add your own to
 the `filters` folder in `Pocket Native`: RetroArch's presets and shaders
 (`.glslp`, `.slangp`, `.glsl`, `.slang`), and single file shaders from
-Dolphin, Citra and Azahar. In the Android app, use **Settings > Display >
-Import filters**. Not all of them work, the menu says "Not supported" for
+Dolphin, Citra and Azahar. In the Android app, use **Settings > Filters
+and overlay > Import filters**. Not all of them work, the menu says "Not supported" for
 those, and big ones are too slow for handhelds. If a filter crashes a game
 at the start, it's off the next time.
 

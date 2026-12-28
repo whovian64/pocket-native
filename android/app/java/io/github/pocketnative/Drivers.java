@@ -56,8 +56,8 @@ final class Drivers {
         return new File(context.getFilesDir(), "drivers");
     }
 
-    /** "system", the Turnip the app carries, then the drivers added, by folder name. */
-    static List<String> list(Context context) {
+    /** "system", the Turnip the app carries where it draws, then the drivers added, by folder name. */
+    static List<String> list(Context context, boolean adreno) {
         List<String> added = new ArrayList<>();
         File[] folders = dir(context).listFiles();
         if (folders != null) {
@@ -69,7 +69,9 @@ final class Drivers {
             }
         }
         Collections.sort(added);
-        added.add(0, BUILT_IN);
+        if (adreno) {
+            added.add(0, BUILT_IN);
+        }
         added.add(0, "system");
         return added;
     }
@@ -81,7 +83,7 @@ final class Drivers {
      */
     static String label(Context context, String name) {
         if (name.equals("system")) {
-            return "System";
+            return "The device's own";
         }
         if (name.equals(BUILT_IN)) {
             return "Turnip " + TURNIP + " (built in)";

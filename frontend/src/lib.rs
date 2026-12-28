@@ -672,6 +672,35 @@ pub fn run(mut args: Vec<String>) {
     let hint = if probe.is_none() { hint::Hint::new(frame) } else { None };
     // ZAKURO_PROBE_PACED keeps a probe to the panel's pace, for loads that take real time
     let paced = probe.is_none() || std::env::var_os("ZAKURO_PROBE_PACED").is_some();
+    // the settings as they are now, taken up by what goes by them
+    macro_rules! take_changes {
+        () => {
+            filters::apply(&settings.screens.filter);
+            apply_options(&mut system, &game, &profile, &base_drops);
+            let advanced = Advanced::of(&game, &profile);
+            (most_skipped, shown_only, unlock) = (fixed_skip.unwrap_or(advanced.frame_skip), advanced.shown_only, advanced.unlock_frame_rate);
+            if std::mem::replace(&mut dynamic, advanced.dynamic_resolution) && !dynamic {
+                (sized, smaller_at) = (pacing::Smaller::default(), None);
+                zakuro_gpu::smaller(0);
+            }
+            if pacing::rate(game.frame_cap(&settings), settings.interpolation) != rate {
+                rate = pacing::rate(game.frame_cap(&settings), settings.interpolation);
+                if let Some(Ok(code)) = system.title.as_ref().map(|title| title.code()) {
+                    cheats::lock().found(&shipped, &code, rate);
+                }
+            }
+            apply_power(game.power(&settings));
+            if let Some(coins) = settings.play_coins {
+                system.config.play_coins = coins;
+                zakuro_core::services::fs::set_play_coins(&data, coins);
+            }
+            combos = input::Combos::of(&settings, input::osh_pb());
+            amiibo::apply(&mut system);
+            menu_drawn = false;
+        };
+    }
+    // the settings' files while the game is in the background
+    let mut away: Option<settings::Away> = None;
     loop {
         let began = Instant::now();
         let saving = zakuro_core::services::host_archive::saving(&data);
@@ -691,10 +720,24 @@ pub fn run(mut args: Vec<String>) {
         // away: nothing runs, the screens only go up now and then, which is
         // when the renderer lets go of a window that went
         if input::PAUSED.load(std::sync::atomic::Ordering::Relaxed) {
+            if away.is_none() && !probing && !no_rom && !download_play {
+                // saved first, for the app to change what they are now
+                settings::save(&settings_path, &settings);
+                if arranging.is_none() {
+                    settings.keep_screens(&mut game);
+                    settings::save(&game_path, &game);
+                }
+                away = Some(settings::Away::new(&settings_path, &game_path));
+            }
             system.present_panel(layout::shown(&settings), None, Vec::new(), settings.smooth, None, false);
             std::thread::sleep(frame);
             next = Instant::now();
             continue;
+        }
+        if away.take().is_some_and(|left| left.back(&settings_path, &game_path, &mut settings, &mut game)) {
+            log::info!("the app changed settings meanwhile");
+            take_changes!();
+            (overlay, status) = (None, None);
         }
         if let Some((_, scripted)) = keys_script.iter().rev().find(|(from, _)| *from <= tick) {
             keys = scripted.clone();
@@ -886,28 +929,7 @@ pub fn run(mut args: Vec<String>) {
                     menu_drawn = false;
                 }
                 Action::Changed => {
-                    filters::apply(&settings.screens.filter);
-                    apply_options(&mut system, &game, &profile, &base_drops);
-                    let advanced = Advanced::of(&game, &profile);
-                    (most_skipped, shown_only, unlock) = (fixed_skip.unwrap_or(advanced.frame_skip), advanced.shown_only, advanced.unlock_frame_rate);
-                    if std::mem::replace(&mut dynamic, advanced.dynamic_resolution) && !dynamic {
-                        (sized, smaller_at) = (pacing::Smaller::default(), None);
-                        zakuro_gpu::smaller(0);
-                    }
-                    if pacing::rate(game.frame_cap(&settings), settings.interpolation) != rate {
-                        rate = pacing::rate(game.frame_cap(&settings), settings.interpolation);
-                        if let Some(Ok(code)) = system.title.as_ref().map(|title| title.code()) {
-                            cheats::lock().found(&shipped, &code, rate);
-                        }
-                    }
-                    apply_power(game.power(&settings));
-                    if let Some(coins) = settings.play_coins {
-                        system.config.play_coins = coins;
-                        zakuro_core::services::fs::set_play_coins(&data, coins);
-                    }
-                    combos = input::Combos::of(&settings, input::osh_pb());
-                    amiibo::apply(&mut system);
-                    menu_drawn = false;
+                    take_changes!();
                 }
                 Action::Resume => {
                     zakuro_core::services::uds::configure(&mut system, wireless(&mut settings, &settings_path, &title, title_id));
@@ -1514,6 +1536,10 @@ pub fn run(mut args: Vec<String>) {
         system.stop_gpu();
         leave_copies();
         std::process::exit(if exit_code == NEXT { NEXT } else { code });
+    }
+    // ended from the background: what the app changed there stays
+    if let Some(left) = away {
+        left.back(&settings_path, &game_path, &mut settings, &mut game);
     }
     // what the game did with the play coins, for the next one
     if settings.play_coins.is_some() {
