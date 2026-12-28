@@ -1158,6 +1158,40 @@ pub fn load<T: for<'de> Deserialize<'de> + Default>(path: &Path) -> T {
     }
 }
 
+/// the settings files as a game going to the background left them. The app
+/// may write to them while it's there: once it's back, or ends, what it wrote
+/// counts, where the game's own copy would have gone over it.
+pub struct Away {
+    settings: Option<String>,
+    game: Option<String>,
+}
+
+impl Away {
+    pub fn new(settings_path: &Path, game_path: &Path) -> Away {
+        let text = |path| std::fs::read_to_string(path).ok();
+        Away { settings: text(settings_path), game: text(game_path) }
+    }
+
+    /// what changed meanwhile taken in, whether anything did. Of the game's
+    /// own only what the app sets for every game at once.
+    pub fn back(self, settings_path: &Path, game_path: &Path, settings: &mut Settings, game: &mut GameSettings) -> bool {
+        let now = Away::new(settings_path, game_path);
+        let mut changed = false;
+        if let Some(fresh) = now.game.filter(|text| self.game.as_ref() != Some(text)).and_then(|text| toml::from_str::<GameSettings>(&text).ok()) {
+            (game.screens, game.layout, game.swapped, game.frame_cap) = (fresh.screens, fresh.layout, fresh.swapped, fresh.frame_cap);
+            changed = true;
+        }
+        if let Some(fresh) = now.settings.filter(|text| self.settings.as_ref() != Some(text)).and_then(|text| toml::from_str::<Settings>(&text).ok()) {
+            *settings = Settings { screens: settings.screens.clone(), ..fresh };
+            changed = true;
+        }
+        if changed {
+            settings.show_screens_of(game);
+        }
+        changed
+    }
+}
+
 /// whether a game's settings name its language and its region, which the
 /// Android app's, holding only what was changed there, may not.
 pub fn told(path: &Path) -> (bool, bool) {
@@ -1481,5 +1515,41 @@ mod tests {
         assert_eq!(changed(&settings, &game, &profile), format!("settings changed: interpolation = true, small_size = 40, cull = {}", !Advanced::default().cull));
         game.advanced = Some(Advanced::default().compatible());
         assert!(changed(&settings, &game, &profile).ends_with("small_size = 40, Most compatible"));
+    }
+
+    /// a layout the app sets while a game is in the background is the game's
+    /// once it's back, but not over one of its own, until that goes.
+    #[test]
+    fn away() {
+        let dir = std::env::temp_dir().join(format!("pocket-native-away-{}", std::process::id()));
+        let (all, own) = (dir.join("settings.toml"), dir.join("game.toml"));
+        let (mut settings, mut game) = (Settings::default(), GameSettings::default());
+        save(&all, &settings);
+        save(&own, &game);
+        assert!(!Away::new(&all, &own).back(&all, &own, &mut settings, &mut game));
+        let left = Away::new(&all, &own);
+        std::fs::write(&all, "frame_cap = 20\n[screens]\nlayout = \"Hybrid\"\nswapped = true\n").unwrap();
+        assert!(left.back(&all, &own, &mut settings, &mut game));
+        assert_eq!((settings.screens.layout, settings.screens.swapped, settings.frame_cap), (Layout::Hybrid, true, 20));
+        settings.keep_screens(&mut game);
+        assert!(game.screens.is_none());
+        // the game's own, and the app's again once the app takes that away
+        settings.screens.layout = Layout::TopOnly;
+        settings.keep_screens(&mut game);
+        save(&all, &settings);
+        save(&own, &game);
+        let left = Away::new(&all, &own);
+        std::fs::write(&all, "[screens]\nlayout = \"SideBySide\"\n").unwrap();
+        assert!(left.back(&all, &own, &mut settings, &mut game));
+        assert_eq!(settings.screens.layout, Layout::TopOnly);
+        let left = Away::new(&all, &own);
+        save(&own, &GameSettings::default());
+        assert!(left.back(&all, &own, &mut settings, &mut game));
+        assert_eq!(settings.screens.layout, Layout::SideBySide);
+        // one half written leaves things as they are
+        let left = Away::new(&all, &own);
+        std::fs::write(&all, "[screens\n").unwrap();
+        assert!(!left.back(&all, &own, &mut settings, &mut game));
+        std::fs::remove_file(&all).and(std::fs::remove_file(&own)).and(std::fs::remove_dir(&dir)).unwrap();
     }
 }
