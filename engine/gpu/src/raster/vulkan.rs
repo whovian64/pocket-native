@@ -32,6 +32,8 @@ pub(crate) struct Caps {
     pub(crate) budget: bool,
     /// VK_KHR_load_store_op_none or VK_EXT_load_store_op_none
     pub(crate) store_op_none: bool,
+    /// VK_EXT_color_write_enable for dynamic depth-only prepass without extra pipelines
+    pub(crate) color_write_enable: bool,
 }
 
 pub(crate) struct Device {
@@ -65,6 +67,7 @@ pub(crate) struct Device {
     pub(crate) pool: vk::CommandPool,
     pub(crate) push: Option<ash::khr::push_descriptor::Device>,
     pub(crate) dynamic: Option<ash::ext::extended_dynamic_state::Device>,
+    pub(crate) color_write_enable: Option<ash::ext::color_write_enable::Device>,
     pub(crate) memory_fd: Option<ash::khr::external_memory_fd::Device>,
     pub(crate) semaphore_fd: Option<ash::khr::external_semaphore_fd::Device>,
     /// the parts of linked pipelines, which those still point into
@@ -165,7 +168,11 @@ impl Device {
             .contains(vk::FormatFeatureFlags::DEPTH_STENCIL_ATTACHMENT);
         let mut dynamic_features = vk::PhysicalDeviceExtendedDynamicStateFeaturesEXT::default();
         let mut clip_features = vk::PhysicalDeviceDepthClipControlFeaturesEXT::default();
-        let mut features2 = vk::PhysicalDeviceFeatures2::default().push_next(&mut dynamic_features).push_next(&mut clip_features);
+        let mut cwe_features = vk::PhysicalDeviceColorWriteEnableFeaturesEXT::default();
+        let mut features2 = vk::PhysicalDeviceFeatures2::default()
+            .push_next(&mut dynamic_features)
+            .push_next(&mut clip_features)
+            .push_next(&mut cwe_features);
         unsafe { instance.get_physical_device_features2(physical, &mut features2) };
         let sync = if has(ash::khr::external_semaphore_fd::NAME) {
             let mut sync = vk::ExternalSemaphoreProperties::default();
@@ -194,6 +201,7 @@ impl Device {
             sync_files: sync.contains(vk::ExternalSemaphoreFeatureFlags::EXPORTABLE),
             budget: has(ash::ext::memory_budget::NAME),
             store_op_none: has(ash::khr::load_store_op_none::NAME) || has(ash::ext::load_store_op_none::NAME),
+            color_write_enable: has(ash::ext::color_write_enable::NAME) && cwe_features.color_write_enable == vk::TRUE,
         };
         if !caps.push_descriptor {
             return Err("the driver has no push descriptors".to_owned());
@@ -231,6 +239,7 @@ impl Device {
         for (on, name) in [
             (caps.push_descriptor, ash::khr::push_descriptor::NAME),
             (caps.dynamic_state, ash::ext::extended_dynamic_state::NAME),
+            (caps.color_write_enable, ash::ext::color_write_enable::NAME),
             (caps.clip_control, ash::ext::depth_clip_control::NAME),
             (caps.pipeline_library, ash::khr::pipeline_library::NAME),
             (caps.pipeline_library, ash::ext::graphics_pipeline_library::NAME),
@@ -250,9 +259,13 @@ impl Device {
         let mut dynamic_on = vk::PhysicalDeviceExtendedDynamicStateFeaturesEXT::default().extended_dynamic_state(true);
         let mut clip_on = vk::PhysicalDeviceDepthClipControlFeaturesEXT::default().depth_clip_control(true);
         let mut library_on = vk::PhysicalDeviceGraphicsPipelineLibraryFeaturesEXT::default().graphics_pipeline_library(true);
+        let mut cwe_on = vk::PhysicalDeviceColorWriteEnableFeaturesEXT::default().color_write_enable(true);
         let mut info = vk::DeviceCreateInfo::default().queue_create_infos(&queues).enabled_extension_names(&extensions).enabled_features(&enabled);
         if caps.dynamic_state {
             info = info.push_next(&mut dynamic_on);
+        }
+        if caps.color_write_enable {
+            info = info.push_next(&mut cwe_on);
         }
         if caps.pipeline_library {
             info = info.push_next(&mut library_on);
@@ -276,6 +289,7 @@ impl Device {
         let name = properties.device_name_as_c_str().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
         let push = caps.push_descriptor.then(|| ash::khr::push_descriptor::Device::new(&instance, &device));
         let dynamic = caps.dynamic_state.then(|| ash::ext::extended_dynamic_state::Device::new(&instance, &device));
+        let color_write_enable = caps.color_write_enable.then(|| ash::ext::color_write_enable::Device::new(&instance, &device));
         let memory_fd = (caps.share || caps.planes).then(|| ash::khr::external_memory_fd::Device::new(&instance, &device));
         let semaphore_fd = (caps.share || caps.sync_files).then(|| ash::khr::external_semaphore_fd::Device::new(&instance, &device));
         // SAFETY: the driver gives it with this signature
@@ -305,6 +319,7 @@ impl Device {
             pool,
             push,
             dynamic,
+            color_write_enable,
             memory_fd,
             semaphore_fd,
             parts: Default::default(),
@@ -1003,7 +1018,7 @@ impl Device {
         unsafe { self.device.create_framebuffer(&info, None) }.map_err(vk_error("create a framebuffer"))
     }
 
-    pub(crate) fn pipeline(&self, cache: vk::PipelineCache, layout: &Layout, pass: vk::RenderPass, vertex: vk::ShaderModule, fragment: vk::ShaderModule, baked: Baked, inputs: (&[vk::VertexInputBindingDescription], &[vk::VertexInputAttributeDescription], [u8; 16])) -> Result<vk::Pipeline, String> {
+    pub(crate) fn pipeline(&self, cache: vk::PipelineCache, layout: &Layout, pass: vk::RenderPass, vertex: vk::ShaderModule, fragment: Option<vk::ShaderModule>, baked: Baked, inputs: (&[vk::VertexInputBindingDescription], &[vk::VertexInputAttributeDescription], [u8; 16])) -> Result<vk::Pipeline, String> {
         if self.dynamic.is_none() {
             return Err("the driver has no extended dynamic state".into());
         }
@@ -1012,10 +1027,11 @@ impl Device {
         // none of it where the shaders read none: drivers go by it when they
         // look for a shader compiled before
         let special = if self.caps.scaled { vk::SpecializationInfo::default() } else { vk::SpecializationInfo::default().map_entries(&entries).data(&kinds) };
-        let stages = [
-            vk::PipelineShaderStageCreateInfo::default().stage(vk::ShaderStageFlags::VERTEX).module(vertex).name(c"main").specialization_info(&special),
-            vk::PipelineShaderStageCreateInfo::default().stage(vk::ShaderStageFlags::FRAGMENT).module(fragment).name(c"main"),
-        ];
+        let mut stages_vec = Vec::with_capacity(2);
+        stages_vec.push(vk::PipelineShaderStageCreateInfo::default().stage(vk::ShaderStageFlags::VERTEX).module(vertex).name(c"main").specialization_info(&special));
+        if let Some(frag_mod) = fragment {
+            stages_vec.push(vk::PipelineShaderStageCreateInfo::default().stage(vk::ShaderStageFlags::FRAGMENT).module(frag_mod).name(c"main"));
+        }
         let input = vk::PipelineVertexInputStateCreateInfo::default().vertex_binding_descriptions(inputs.0).vertex_attribute_descriptions(inputs.1);
         let assembly = vk::PipelineInputAssemblyStateCreateInfo::default().topology(vk::PrimitiveTopology::TRIANGLE_LIST);
         let mut clip = vk::PipelineViewportDepthClipControlCreateInfoEXT::default().negative_one_to_one(true);
@@ -1041,7 +1057,8 @@ impl Device {
         }
         let attachments = [attachment];
         let blend = vk::PipelineColorBlendStateCreateInfo::default().attachments(&attachments[..usize::from(!baked.depth_only)]);
-        let states = [
+        let mut states = Vec::with_capacity(15);
+        states.extend_from_slice(&[
             vk::DynamicState::VIEWPORT,
             vk::DynamicState::SCISSOR,
             vk::DynamicState::BLEND_CONSTANTS,
@@ -1056,13 +1073,17 @@ impl Device {
             vk::DynamicState::STENCIL_TEST_ENABLE_EXT,
             vk::DynamicState::STENCIL_OP_EXT,
             vk::DynamicState::VERTEX_INPUT_BINDING_STRIDE_EXT,
-        ];
+        ]);
+        if self.caps.color_write_enable && !baked.depth_only {
+            states.push(vk::DynamicState::COLOR_WRITE_ENABLE_EXT);
+        }
         let dynamic = vk::PipelineDynamicStateCreateInfo::default().dynamic_states(&states);
-        if self.caps.pipeline_library {
-            return self.linked(cache, layout, pass, &stages, (&input, &assembly, &viewport, &raster, &multisample, &depth, &blend, &dynamic));
+        if self.caps.pipeline_library && stages_vec.len() == 2 {
+            let pair = [stages_vec[0], stages_vec[1]];
+            return self.linked(cache, layout, pass, &pair, (&input, &assembly, &viewport, &raster, &multisample, &depth, &blend, &dynamic));
         }
         let info = vk::GraphicsPipelineCreateInfo::default()
-            .stages(&stages)
+            .stages(&stages_vec)
             .vertex_input_state(&input)
             .input_assembly_state(&assembly)
             .viewport_state(&viewport)

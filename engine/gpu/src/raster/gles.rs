@@ -1276,6 +1276,9 @@ struct DrawJob {
     overwrite_scissor: bool,
     /// the pixels it fills with a generic stand-in, see STAND_IN_PIXELS.
     stand_in: u32,
+    /// true when the fragment shader has no discard/alpha-test, no gl_FragDepth write,
+    /// no shadow write, and no w-buffer (safe for depth-only prepass).
+    zprepass_safe: bool,
 }
 
 impl DrawJob {
@@ -3020,7 +3023,7 @@ fn alike(a: &DrawJob, b: &DrawJob) -> bool {
         && b.tables.is_none()
         && (a.framebuffer, a.program, a.depth_range.0.to_bits(), a.depth_range.1.to_bits(), a.scissor, a.color_mask, a.blend, a.depth, a.depth_mask, a.stencil)
             == (b.framebuffer, b.program, b.depth_range.0.to_bits(), b.depth_range.1.to_bits(), b.scissor, b.color_mask, b.blend, b.depth, b.depth_mask, b.stencil)
-        && (a.bound, a.cube, a.vertex_array, a.shaded_array, a.targets, a.sources, a.shadow) == (b.bound, b.cube, b.vertex_array, b.shaded_array, b.targets, b.sources, b.shadow)
+        && (a.bound, a.cube, a.vertex_array, a.shaded_array, a.targets, a.sources, a.shadow, a.zprepass_safe) == (b.bound, b.cube, b.vertex_array, b.shaded_array, b.targets, b.sources, b.shadow, b.zprepass_safe)
         // the uniforms by their hashes alone, as the GL thread takes them
         && a.uniforms_hash == b.uniforms_hash
 }
@@ -8665,6 +8668,7 @@ impl Gles {
             shadow: shadow_write.then_some(self.surfaces[color].texture),
             overwrite_scissor,
             stand_in,
+            zprepass_safe: !shadow_write && !writes_depth && (r[REG_ALPHA_TEST] & 1) == 0 && !depth_map.w_buffer,
         };
         self.worker.post_draw(job, self.gl);
         Ok(())
@@ -9111,7 +9115,7 @@ mod tests {
         let framebuffer = device.framebuffer(pass, &[image.view], (size, size)).unwrap();
         let (vertex_module, fragment_module) = (device.module(&vertex_spirv).unwrap(), device.module(&fragment_spirv).unwrap());
         let (bindings, attributes) = vulkan::triangles_input();
-        let pipeline = device.pipeline(vk::PipelineCache::null(), &layout, pass, vertex_module, fragment_module, Baked { blend: None, color_mask: 0xF, depth_only: false }, (&bindings, &attributes, [0x34; 16])).unwrap();
+        let pipeline = device.pipeline(vk::PipelineCache::null(), &layout, pass, vertex_module, Some(fragment_module), Baked { blend: None, color_mask: 0xF, depth_only: false }, (&bindings, &attributes, [0x34; 16])).unwrap();
         let fill = |bytes: &[u8], usage| {
             let buffer = device.buffer(bytes.len() as u64, usage).unwrap();
             unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), buffer.mapped, bytes.len()) };
@@ -9258,7 +9262,7 @@ mod tests {
                     let job = DrawJob {
                         occlusion: None, framebuffer, program, fingerprint: 0, depth_range: (0.0, 1.0), scissor: [0, 0, 1, 1], color_mask: 0xF,
                         blend: None, depth: None, depth_mask: false, stencil: None, bound: [(blank, None); 6], cube: None,
-                        uniforms: Arc::from([0; 4]), uniforms_hash: words_hash(&[0; 4]), vertex_array, shaded_array, geometry, targets: [None, None], sources: [None; 3], tables: None, shadow: None, overwrite_scissor: false, stand_in: 0,
+                        uniforms: Arc::from([0; 4]), uniforms_hash: words_hash(&[0; 4]), vertex_array, shaded_array, geometry, targets: [None, None], sources: [None; 3], tables: None, shadow: None, overwrite_scissor: false, stand_in: 0, zprepass_safe: false,
                     };
                     job.submit(GlRef(gl)).unwrap();
                     let current = local(|local| local.resident.buffers.get(&key).map(|(buffer, _, _, used)| (*buffer, *used == local.resident.draws)));
@@ -9958,6 +9962,7 @@ mod tests {
                     geometry, targets: [None, None], sources: [None; 3], tables: None, shadow: None,
                     overwrite_scissor: false,
                     stand_in: 0,
+                    zprepass_safe: false,
                 },
                 GlRef(std::ptr::null()),
             )
