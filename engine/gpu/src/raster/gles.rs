@@ -6654,6 +6654,80 @@ impl Gles {
         (first < from && to < last).then(|| (o.addr + to * o.row_bytes(), (o.width, o.height - to)))
     }
 
+    /// The bottom draw in Luigi's Mansion 2 needs the previous contents of
+    /// three disjoint views. Their boundaries are whole tiles, not whole
+    /// rows of the new picture. Never infer an overwrite from the scissor.
+    #[cfg(feature = "vulkan")]
+    fn adopt_bottom<M: GpuMemory>(&mut self, memory: &mut M, addr: u32, size: (u32, u32), kind: Kind, rows: (u32, u32)) -> Result<Option<usize>, String> {
+        let rgba = Kind::Color(ColorFormat::Rgba8);
+        if addr != 0x1f00_0000 || size != (240, 320) || kind != rgba || rows != (0, 320)
+            || !vulkan() || !crate::exact_with(crate::speedup::TILES)
+        {
+            return Ok(None);
+        }
+        let mut target = None;
+        let (mut wide, mut linear, mut rgb) = (None, None, None);
+        for (i, s) in self.surfaces.iter().enumerate() {
+            if (s.addr, s.width, s.height, s.kind, s.tiled) == (addr, 240, 320, rgba, true) {
+                if s.dirty.is_some() || s.checked || s.tail_gap != 0 || s.qx < 4 || s.qy < 4 {
+                    return Ok(None);
+                }
+                target = Some(i);
+                continue;
+            }
+            if !s.dirty_overlaps(addr, 0x68000) {
+                continue;
+            }
+            if s.addr != addr || s.tail_gap != 0 || s.shadow.len() != s.size() as usize || s.qx < 4 || s.qy < 4 {
+                return Ok(None);
+            }
+            match (s.width, s.height, s.kind, s.tiled, s.dirty) {
+                (256, 416, Kind::Color(ColorFormat::Rgba8), true, Some((208, 416))) => wide = Some(i),
+                (128, 416, Kind::Color(ColorFormat::Rgba8), false, Some((312, 416))) => linear = Some(i),
+                (128, 416, Kind::Color(ColorFormat::Rgb8), false, Some((0, 416))) => rgb = Some(i),
+                _ => return Ok(None),
+            }
+        }
+        let (Some(index), Some(wide), Some(linear), Some(rgb)) = (target, wide, linear, rgb) else { return Ok(None) };
+        // As in write_back_why, CPU writes take precedence over each drawing.
+        if [wide, linear, rgb].into_iter().any(|i| self.written_over(memory, i)) {
+            return Ok(None);
+        }
+        let worker = self.worker.clone();
+        if !worker.run(|| self.assemble_bottom(index, wide, linear, rgb))? {
+            return Ok(None);
+        }
+        // 0x4b000 splits tile row 37. Keep its second half by retaining
+        // the whole older row. over() and the ordered write-back mask its
+        // first half with the newer 240-wide surface.
+        for i in [wide, linear, rgb] {
+            let s = &mut self.surfaces[i];
+            s.dirty = (i == wide).then_some((296, 416));
+            (s.checked, s.stale, s.lost, s.picture, s.uniform_clear, s.border_clear) = (false, true, true, None, None, None);
+        }
+        self.settle(index, Some(rows));
+        let s = &mut self.surfaces[index];
+        s.shadow.resize(s.size() as usize, 0);
+        memory.read(addr, &mut s.shadow);
+        s.matched = (crate::journal::now(), self.flushes);
+        s.used = self.flushes;
+        (s.dirty, s.version, s.checked, s.stale, s.lost) = (Some(rows), next_version(), true, false, false);
+        (s.picture, s.uniform_clear, s.border_clear) = (None, None, None);
+        Ok(Some(index))
+    }
+
+    #[cfg(feature = "vulkan")]
+    fn assemble_bottom(&mut self, index: usize, wide: usize, linear: usize, rgb: usize) -> Result<bool, String> {
+        let dst = &self.surfaces[index];
+        let source = |i: usize, mode, first, end| {
+            let s = &self.surfaces[i];
+            (s.texture, (s.qx, s.qy), mode, first, end)
+        };
+        vk(|v| v.assemble_bottom_fast(dst.texture, (dst.qx, dst.qy), [
+            source(rgb, 0, 0, 624), source(linear, 1, 624, 832), source(wide, 2, 832, 1200),
+        ]))
+    }
+
     /// the rows another colour surface drew over this one's memory in another
     /// format, as Kingdom Hearts 3D does: converted on the GPU through memory's
     /// bytes, at the console's size.
@@ -8271,7 +8345,22 @@ impl Gles {
         }
         let (color, depth) = loop {
             let size = (draw.width, height);
-            let color = self.surface_rows(memory, draw.target, size, Kind::Color(draw.format), true, Some(rows))?;
+            #[cfg(feature = "vulkan")]
+            let adopted = if draw.target == 0x1f00_0000 && size == (240, 320) {
+                // A bound texture may still need the original scaled drawing.
+                let reads_alias = draw.textures.iter().flatten().filter_map(|t| t.drawn.as_ref()).any(|t| {
+                    t.addr < draw.target + 0x68000 && t.addr as u64 + t.width as u64 * t.height as u64 * Kind::Color(t.format).bytes() as u64 > draw.target as u64
+                });
+                if reads_alias { None } else { self.adopt_bottom(memory, draw.target, size, kind, rows)? }
+            } else {
+                None
+            };
+            #[cfg(not(feature = "vulkan"))]
+            let adopted = None;
+            let color = match adopted {
+                Some(index) => index,
+                None => self.surface_rows(memory, draw.target, size, kind, true, Some(rows))?,
+            };
             let depth = match draw_depth {
                 Some((addr, bytes)) => Some(self.surface_rows(memory, addr, size, Kind::Depth(bytes), true, Some(rows))?),
                 None => None,
@@ -10722,6 +10811,143 @@ mod tests {
             }
         };
         check_color_copy(&mut gles);
+    }
+
+    #[cfg(feature = "vulkan")]
+    #[test]
+    fn lm16_adopt_bottom_matches_write_back_at_q4_q6_q8() {
+        const BASE: u32 = 0x1f00_0000;
+        const PREFIX: usize = 0x4b000;
+        const WIDE: usize = 0x68000;
+        struct Vram {
+            bytes: Vec<u8>,
+            writes: Vec<(u32, usize)>,
+        }
+        impl GpuMemory for Vram {
+            fn read(&mut self, addr: u32, out: &mut [u8]) {
+                out.copy_from_slice(&self.bytes[(addr - BASE) as usize..][..out.len()]);
+            }
+            fn write(&mut self, addr: u32, data: &[u8]) {
+                self.writes.push((addr, data.len()));
+                self.bytes[(addr - BASE) as usize..][..data.len()].copy_from_slice(data);
+            }
+        }
+        if Gles::new().is_err() {
+            return;
+        }
+        let run = |reference: bool, prefix_first: bool, q: u32| {
+            let mut gpu = Gles::new().unwrap();
+            let scale = q as f32 / 4.0;
+            assert_eq!(gpu.set_scale(scale), scale);
+            let mut mem = Vram { bytes: vec![0xa5; WIDE], writes: Vec::new() };
+            let rgba = Kind::Color(ColorFormat::Rgba8);
+            let shape = (240, 320);
+            let target = gpu.surface_rows(&mut mem, BASE, shape, rgba, true, None).unwrap();
+            let wide = gpu.surface_rows(&mut mem, BASE, (256, 416), rgba, true, None).unwrap();
+            let linear = gpu.surface_rows(&mut mem, BASE, (128, 416), rgba, false, None).unwrap();
+            let packed = gpu.surface_rows(&mut mem, BASE, (128, 416), Kind::Color(ColorFormat::Rgb8), false, None).unwrap();
+            gpu.resize_surface(wide, (4, q)).unwrap();
+            assert_eq!((gpu.surfaces[target].qx, gpu.surfaces[target].qy), (q, q));
+            let mut expected = mem.bytes.clone();
+            for (index, first, seed) in [(wide, 208, 7), (linear, 312, 23), (packed, 0, 41)] {
+                let s = &gpu.surfaces[index];
+                let bytes: Vec<_> = (0..s.size()).map(|i| (i.wrapping_mul(0x9e37_79b9) >> 13) as u8 ^ seed).collect();
+                let start = (first * s.row_bytes()) as usize;
+                expected[start..bytes.len()].copy_from_slice(&bytes[start..]);
+                gpu.worker.clone().run(|| gpu.upload(index, &bytes, &[(0, 416)]));
+                gpu.drew(index, (first, 416), None);
+            }
+            gpu.batch_over();
+            let rows = (0, 320);
+            let accelerated = !reference && vulkan() && gpu.worker.run(|| vk(|v| v.device_paints()));
+            if !reference {
+                // Neither a CPU write nor a partial request can enter the fast path.
+                mem.bytes[0x27000] ^= 1;
+                assert_eq!(gpu.adopt_bottom(&mut mem, BASE, shape, rgba, rows).unwrap(), None);
+                mem.bytes[0x27000] ^= 1;
+                assert_eq!(gpu.adopt_bottom(&mut mem, BASE, shape, rgba, (0, 312)).unwrap(), None);
+            }
+            // Exercise the original fallback explicitly for the reference.
+            // One case compares all pixels *before* drawing. The other enters
+            // draw() itself with a full scissor but a red-only half-width quad.
+            if reference || !prefix_first {
+                if !reference {
+                    let got = gpu.adopt_bottom(&mut mem, BASE, shape, rgba, rows).unwrap();
+                    assert_eq!(got, accelerated.then_some(target));
+                }
+                assert_eq!(gpu.surface_rows(&mut mem, BASE, shape, rgba, true, Some(rows)).unwrap(), target);
+            }
+            if prefix_first {
+                let mut r = vec![0u32; 0x300];
+                r[REG_COLOR_BUFFER_WRITE] = 0xf;
+                r[REG_DEPTH_COLOR_MASK] = 1 << 8;
+                r[REG_LOGIC_OP] = 3;
+                r[REG_FRAMEBUFFER_DIMENSIONS] = 240 | (319 << 12) | (1 << 24);
+                let at = |x, y| Screen {
+                    x, y, z: 0.0, inv_w: 1.0, color_over_w: [1.0, 0.0, 0.0, 1.0],
+                    texcoords_over_w: [[0.0; 2]; 3], quaternion_over_w: [0.0; 4], view_over_w: [0.0; 4],
+                };
+                let quad = [
+                    [at(0.0, 0.0), at(120.0, 0.0), at(0.0, 320.0)],
+                    [at(0.0, 320.0), at(120.0, 0.0), at(120.0, 320.0)],
+                ];
+                gpu.draw(&mut mem, &Draw {
+                    registers: &r, target: BASE, format: ColorFormat::Rgba8, width: 240, height: 320,
+                    scissor: [0, 0, 240, 320], depth: None, depth_map: DepthMap::read(&r),
+                    geometry: Geometry::Triangles(&quad), textures: &[None, None, None],
+                    lighting: None, tables: &Tables::default(), proctex: false, proctex_tables: &proctex::Tables::default(),
+                    fog: false, fog_table: &crate::fog::Table::default(), fragment_state: 1,
+                    stand_in: false, skippable: false, small: true,
+                }).unwrap();
+            }
+            if accelerated {
+                assert!(mem.writes.is_empty(), "unexpected write_back: {:?}", mem.writes);
+                assert_eq!(gpu.surfaces[wide].dirty, Some((296, 416)));
+                assert_eq!((gpu.surfaces[linear].dirty, gpu.surfaces[packed].dirty), (None, None));
+            } else {
+                assert_eq!(mem.writes.len(), 3);
+                assert!(mem.bytes == expected);
+            }
+            let fb = gpu.framebuffer(Some(target), None).unwrap();
+            let pixels = read_drawn(&gpu, gpu.surfaces[target].texture, fb, (60 * q, 80 * q));
+            if prefix_first {
+                // The left half changes only R (the last byte of ABGR).
+                for y in 0..320 {
+                    for x in 0..120 {
+                        expected[morton_offset(x, y, 240, 4) as usize + 3] = 255;
+                    }
+                }
+            }
+            // Change only the last 8 rows, including the shared tile row.
+            let start = PREFIX - 8 * 960;
+            expected[start..PREFIX].fill(0x3c);
+            gpu.worker.clone().run(|| gpu.upload(target, &expected[..PREFIX], &[(312, 320)]));
+            gpu.drew(target, (312, 320), None);
+            gpu.batch_over();
+            let mut ranges = [(PREFIX, WIDE), (0, PREFIX)];
+            if prefix_first {
+                ranges.reverse();
+            }
+            for (from, to) in ranges {
+                gpu.sync(&mut mem, BASE + from as u32, (to - from) as u32).unwrap();
+                let wrong = (from..to).find(|&i| mem.bytes[i] != expected[i]);
+                assert_eq!(wrong.map(|i| (i, mem.bytes[i], expected[i])), None, "offset, actual, expected");
+            }
+            gpu.flush(&mut mem).unwrap();
+            assert_eq!(mem.bytes.iter().zip(&expected).position(|(a, b)| a != b), None, "first wrong VRAM byte");
+            (pixels, accelerated)
+        };
+        for (q, prefix_first) in [(4, false), (4, true), (6, false), (6, true), (8, false), (8, true)] {
+            let (reference, _) = run(true, prefix_first, q);
+            let (candidate, accelerated) = run(false, prefix_first, q);
+            assert_eq!(candidate.len(), reference.len());
+            assert_eq!(candidate.len(), (60 * q * 80 * q * 4) as usize);
+            let diff = candidate.chunks_exact(4).zip(reference.chunks_exact(4)).filter(|(a, b)| a != b).count();
+            if std::env::var_os("ZAKURO_VULKAN").is_some() {
+                assert!(accelerated);
+            }
+            assert_eq!(diff, 0);
+        }
     }
 
     #[test]

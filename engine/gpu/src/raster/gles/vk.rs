@@ -573,6 +573,7 @@ pub(super) struct VkExec {
     staging: VkRing,
     computes: Slab<Compute>,
     compute_layout: Option<Layout>,
+    bottom_paint: Option<Paint>,
     /// what copies are drawn with: the vertex shader, and a pass that does
     /// not load what the target held where they go
     painter: Option<(vk::ShaderModule, vk::RenderPass)>,
@@ -611,6 +612,54 @@ struct Compute {
     /// the same drawn
     paint: Option<Paint>,
 }
+
+const ASSEMBLE_BOTTOM_FRAG: &str = r#"#version 310 es
+precision highp float;
+precision highp int;
+layout(binding = 2) uniform highp texture2D source;
+layout(binding = 4) uniform sampler nearest;
+uniform ivec4 params;
+layout(location = 0) out vec4 painted;
+void main() {
+    ivec2 fp = ivec2(gl_FragCoord.xy);
+    int nx = (fp.x * 4 + 2) / params.y;
+    int ny_bot = (fp.y * 4 + 2) / params.z;
+    int y = 319 - ny_bot;
+    int m = (nx & 1) | ((y & 1) << 1) | ((nx & 2) << 1) | ((y & 2) << 2) | ((nx & 4) << 2) | ((y & 4) << 3);
+    int tile_idx = ((y >> 3) * 30 + (nx >> 3)) * 64 + m;
+    ivec2 src_q = ivec2(params.w & 0xFFFF, params.w >> 16);
+    int mode = params.x;
+    if (mode == 0) {
+        uint ut = uint(tile_idx);
+        uint idx0 = ut + ((ut * 43691u) >> 17u);
+        uint rem = (ut << 2u) - idx0 * 3u;
+        uint idx1 = idx0 + 1u;
+        ivec2 p0 = ivec2(int(idx0 & 127u), 415 - int(idx0 >> 7u));
+        ivec2 p1 = ivec2(int(idx1 & 127u), 415 - int(idx1 >> 7u));
+        uvec4 c0 = uvec4(round(texelFetch(sampler2D(source, nearest), ((p0 * 2 + 1) * src_q) >> 3, 0) * 255.0));
+        uvec4 c1 = uvec4(round(texelFetch(sampler2D(source, nearest), ((p1 * 2 + 1) * src_q) >> 3, 0) * 255.0));
+        uint w0 = c0.b | (c0.g << 8u) | (c0.r << 16u);
+        uint w1 = c1.b | (c1.g << 8u) | (c1.r << 16u);
+        uint v;
+        if (rem == 0u) {
+            v = w0 | ((w1 & 0xFFu) << 24u);
+        } else if (rem == 1u) {
+            v = (w0 >> 8u) | ((w1 & 0xFFFFu) << 16u);
+        } else {
+            v = (w0 >> 16u) | ((w1 & 0xFFFFFFu) << 8u);
+        }
+        painted = vec4(float(v >> 24u), float((v >> 16u) & 255u), float((v >> 8u) & 255u), float(v & 255u)) * (1.0 / 255.0);
+    } else if (mode == 1) {
+        uint idx = uint(tile_idx);
+        ivec2 p = ivec2(int(idx & 127u), 415 - int(idx >> 7u));
+        painted = texelFetch(sampler2D(source, nearest), ((p * 2 + 1) * src_q) >> 3, 0);
+    } else {
+        uint st = uint(tile_idx) >> 6u;
+        ivec2 p = ivec2(int(((st & 31u) << 3u) | uint(nx & 7)), 415 - int(((st >> 5u) << 3u) | uint(y & 7)));
+        painted = texelFetch(sampler2D(source, nearest), ((p * 2 + 1) * src_q) >> 3, 0);
+    }
+}
+"#;
 
 struct Paint {
     fragment: vk::ShaderModule,
@@ -1208,6 +1257,7 @@ impl VkExec {
             staging,
             computes: Slab::default(),
             compute_layout: None,
+            bottom_paint: None,
             painter: None,
             transfers: HashMap::new(),
             depth_reader: None,
@@ -1766,6 +1816,91 @@ void main() {
         };
         self.transfers.insert(key, program);
         Ok(program)
+    }
+
+    #[cfg(test)]
+    pub(super) fn device_paints(&self) -> bool {
+        self.device.paints && self.device.push.is_some()
+    }
+
+    /// Bind three disjoint views in one full-target pass. Each partial tile
+    /// row needs its own scissor. All 1,200 tiles are covered exactly once.
+    pub(super) fn assemble_bottom_fast(
+        &mut self,
+        target: glow::Texture,
+        dst_q: (u32, u32),
+        sources: [(glow::Texture, (u32, u32), i32, i32, i32); 3],
+    ) -> Result<bool, String> {
+        if !self.device.paints || self.device.push.is_none() {
+            return Ok(false);
+        }
+        if self.compute_layout.is_none() {
+            self.compute_layout = Some(self.device.compute_layout()?);
+        }
+        if self.bottom_paint.is_none() {
+            self.bottom_paint = Some(self.paint(ASSEMBLE_BOTTOM_FRAG)?);
+        }
+        let (_, pass) = self.painter.ok_or("missing copy pass")?;
+        self.flush_clears(|id| sources.iter().any(|s| s.0.0 == id));
+        self.recorder.end_pass(&self.device);
+        let dst = self.images.get_mut(target.0).ok_or("missing target")?;
+        if dst.framebuffer == vk::Framebuffer::null() {
+            dst.framebuffer = self.device.framebuffer(pass, &[dst.view], dst.extent)?;
+        }
+        let (fb, (width, height)) = (dst.framebuffer, dst.extent);
+        let paint = self.bottom_paint.as_ref().unwrap();
+        let layout = self.compute_layout.as_ref().unwrap().pipeline;
+        let push = self.device.push.as_ref().unwrap();
+        let sx = |x: i32| x * dst_q.0 as i32 / 4;
+        let sy = |y: i32| y * dst_q.1 as i32 / 4;
+        let mut batches = Vec::with_capacity(3);
+        for (tex, q, mode, start, end) in sources {
+            let view = self.images.get(tex.0).ok_or("missing alias")?.sampled;
+            let params = [mode, dst_q.0 as i32, dst_q.1 as i32, (q.0 | (q.1 << 16)) as i32];
+            let bytes = push_constants(&paint.constants, &[("params", &params)])?;
+            batches.push((view, bytes, start, end));
+        }
+        self.clears.retain(|(id, ..)| *id != target.0);
+        let cmd = self.recorder.command;
+        let area = vk::Rect2D { offset: Default::default(), extent: vk::Extent2D { width, height } };
+        let begin = vk::RenderPassBeginInfo::default().render_pass(pass).framebuffer(fb).render_area(area);
+        // SAFETY: all resources and constants have been checked before opening
+        // the render pass. The source images are distinct from the attachment.
+        unsafe {
+            let d = &self.device.device;
+            self.device.barrier(cmd);
+            d.cmd_begin_render_pass(cmd, &begin, vk::SubpassContents::INLINE);
+            d.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::GRAPHICS, paint.pipeline);
+            d.cmd_set_viewport(cmd, 0, &[vk::Viewport { width: width as f32, height: height as f32, max_depth: 1.0, ..Default::default() }]);
+            for (view, bytes, mut tile, end) in batches {
+                let image = [vk::DescriptorImageInfo::default().image_view(view).image_layout(vk::ImageLayout::GENERAL)];
+                let sampler = [vk::DescriptorImageInfo::default().sampler(self.nearest)];
+                let writes = [
+                    vk::WriteDescriptorSet::default().dst_binding(2).descriptor_type(vk::DescriptorType::SAMPLED_IMAGE).image_info(&image),
+                    vk::WriteDescriptorSet::default().dst_binding(4).descriptor_type(vk::DescriptorType::SAMPLER).image_info(&sampler),
+                ];
+                push.cmd_push_descriptor_set(cmd, vk::PipelineBindPoint::GRAPHICS, layout, 0, &writes);
+                d.cmd_push_constants(cmd, layout, vulkan::COPIES, 0, &bytes);
+                while tile < end {
+                    let x = tile % 30;
+                    let next = if x == 0 && end - tile >= 30 { end / 30 * 30 } else { (tile + 30 - x).min(end) };
+                    let y = tile / 30 * 8;
+                    let w = (next - tile).min(30) * 8;
+                    let h = ((next - tile) / 30).max(1) * 8;
+                    let offset = vk::Offset2D { x: sx(x * 8), y: sy(320 - y - h) };
+                    let extent = vk::Extent2D { width: sx(w) as u32, height: sy(h) as u32 };
+                    d.cmd_set_scissor(cmd, 0, &[vk::Rect2D { offset, extent }]);
+                    d.cmd_draw(cmd, 3, 1, 0, 0);
+                    tile = next;
+                }
+            }
+            d.cmd_end_render_pass(cmd);
+            self.device.barrier(cmd);
+        }
+        self.recorder.recorded += 1;
+        self.recorder.pipeline = vk::Pipeline::null();
+        self.recorder.cache = Cache::default();
+        Ok(true)
     }
 
     /// a compute shader run over groups, reading images[0] and writing area,
@@ -3214,6 +3349,10 @@ impl Drop for VkExec {
                     device.device.destroy_shader_module(paint.fragment, None);
                 }
             }
+            if let Some(paint) = self.bottom_paint.take() {
+                device.device.destroy_pipeline(paint.pipeline, None);
+                device.device.destroy_shader_module(paint.fragment, None);
+            }
             if let Some((vertex, pass)) = self.painter.take() {
                 device.device.destroy_shader_module(vertex, None);
                 device.device.destroy_render_pass(pass, None);
@@ -3583,6 +3722,22 @@ mod tests {
         assert_eq!(std::fs::read_to_string(&path).unwrap(), text);
         assert!(exec.make_kept(program, "nonsense").is_err());
         let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn bottom_assembly_initializes_painter_on_first_use() {
+        let Ok(mut e) = VkExec::new() else { return };
+        assert!(e.painter.is_none());
+        let mut image = |w, h| e.texture(vk::Format::R8G8B8A8_UNORM, (w, h)).unwrap();
+        let dst = image(240, 320);
+        let src = [(image(128, 416), (4, 4), 0, 0, 624),
+            (image(128, 416), (4, 4), 1, 624, 832), (image(256, 416), (4, 4), 2, 832, 1200)];
+        for (tex, ..) in src {
+            e.clear(tex, Kind::Color(ColorFormat::Rgba8), &[63; 4]);
+        }
+        assert!(e.assemble_bottom_fast(dst, (4, 4), src).unwrap());
+        assert!(e.painter.is_some());
+        assert!(e.read(dst, 4).unwrap().iter().all(|&x| x == 63));
     }
 
     #[test]
