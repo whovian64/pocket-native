@@ -1271,6 +1271,7 @@ struct DrawJob {
     sources: [Option<glow::Texture>; 3],
     tables: Option<(u64, Arc<[u8]>)>,
     /// the color surface a shadow map is drawn into, as an image.
+    shadow_d32: bool,
     shadow: Option<glow::Texture>,
     /// true when this draw provably overwrites every pixel inside its scissor.
     overwrite_scissor: bool,
@@ -3013,6 +3014,35 @@ fn mergeable(a: &DrawJob, b: &DrawJob) -> bool {
         && alike(a, b)
 }
 
+/// Proves every surviving fragment passes `light == 0` to `shadow_write` by scanning
+/// backwards from stage 5 through plain `REPLACE(Previous)` stages to a `REPLACE(Constant)`
+/// stage whose green byte is 0.
+fn opaque_shadow_green_zero(constants: &[u32; FRAGMENT_CONSTANTS], colors: &[u32; 6]) -> bool {
+    if constants[29] != 0 || (constants[27] & SHADOW_WRITE) == 0 || (constants[27] & 1) != 0 {
+        return false;
+    }
+    if constants[24] & 7 == 5 {
+        return false;
+    }
+    for stage in (0..6).rev() {
+        let (source, operand, combiner, scale) = (
+            constants[stage],
+            constants[6 + stage],
+            constants[12 + stage],
+            constants[18 + stage],
+        );
+        if operand & 0x0077_7FFF != 0 || combiner & 0x000F_000F != 0 || scale & 0x0003_0003 != 0 {
+            return false;
+        }
+        match source & 0x000F_000F {
+            0x000F_000F => continue,
+            0x000E_000E => return (colors[stage] >> 8) & 0xFF == 0,
+            _ => return false,
+        }
+    }
+    false
+}
+
 /// whether two draws differ in nothing but what they draw.
 fn alike(a: &DrawJob, b: &DrawJob) -> bool {
     a.occlusion.is_none()
@@ -3020,7 +3050,7 @@ fn alike(a: &DrawJob, b: &DrawJob) -> bool {
         && b.tables.is_none()
         && (a.framebuffer, a.program, a.depth_range.0.to_bits(), a.depth_range.1.to_bits(), a.scissor, a.color_mask, a.blend, a.depth, a.depth_mask, a.stencil)
             == (b.framebuffer, b.program, b.depth_range.0.to_bits(), b.depth_range.1.to_bits(), b.scissor, b.color_mask, b.blend, b.depth, b.depth_mask, b.stencil)
-        && (a.bound, a.cube, a.vertex_array, a.shaded_array, a.targets, a.sources, a.shadow) == (b.bound, b.cube, b.vertex_array, b.shaded_array, b.targets, b.sources, b.shadow)
+        && (a.bound, a.cube, a.vertex_array, a.shaded_array, a.targets, a.sources, a.shadow, a.shadow_d32) == (b.bound, b.cube, b.vertex_array, b.shaded_array, b.targets, b.sources, b.shadow, b.shadow_d32)
         // the uniforms by their hashes alone, as the GL thread takes them
         && a.uniforms_hash == b.uniforms_hash
 }
@@ -6054,7 +6084,7 @@ impl Gles {
     /// run to prepare at startup.
     fn note_program(&mut self, key: &ProgramKey) -> Option<u64> {
         let inputs = self.inputs.remove(key)?;
-        if key.0[29] != 0 {
+        if key.0[29] != 0 || (key.0[27] & sources::SHADOW_D32_MARKER) != 0 {
             return None;
         }
         let new = !self.preloading && self.noted.insert(key.clone());
@@ -8335,7 +8365,12 @@ impl Gles {
         static CHECK: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         let check = *CHECK.get_or_init(|| crate::switch("ZAKURO_CHECK_REUSE", "reused colour words checked"));
         let key = (draw.fragment_state, enabled | split << 4, sources.map(|source| source.is_some()), shaded, writes_depth, vertex);
-        let same = self.fragment.as_ref().is_some_and(|(last, ..)| *last == key);
+        #[cfg(feature = "vulkan")]
+        let check_shadow = shadow_write && !self.generic && vulkan() && vk::paints_enabled();
+        #[cfg(not(feature = "vulkan"))]
+        let check_shadow = false;
+        let mut shadow_d32 = false;
+        let same = !check_shadow && self.fragment.as_ref().is_some_and(|(last, ..)| *last == key);
         let (mut generic, mut stood_in) = (false, None);
         let (words, program, hash) = if same && !check {
             let (_, last, program, hash) = self.fragment.as_ref().expect("the last draw's");
@@ -8366,6 +8401,13 @@ impl Gles {
 
             let sources = sources.map(|source| source.is_some());
             let (mut constants, mut lighting) = fragment_constants(r, enabled, split, sources, depth_flags, writes_depth, draw.lighting.map(|_| &words[LIGHTING_BASE..]));
+            if check_shadow {
+                let colors = std::array::from_fn(|i| r[STAGE_REGISTERS[i] + 3]);
+                if opaque_shadow_green_zero(&constants, &colors) {
+                    constants[27] |= sources::SHADOW_D32_MARKER;
+                    shadow_d32 = true;
+                }
+            }
             if self.generic {
                 constants = generic_constants(&constants);
             }
@@ -8457,7 +8499,7 @@ impl Gles {
             let hash = words_hash(&words);
             let shared = SHARED.copy(&words);
             WORDS.give(words);
-            if exact {
+            if exact && !check_shadow {
                 if let Some((_, old, ..)) = self.fragment.replace((key, shared.clone(), program, hash)) {
                     SHARED.give(old);
                 }
@@ -8662,6 +8704,7 @@ impl Gles {
             targets: [(!shadow_write).then_some(self.surfaces[color].texture), depth.map(|depth| self.surfaces[depth].texture)],
             sources,
             tables: self.tables_due.take(),
+            shadow_d32: shadow_d32 && !generic,
             shadow: shadow_write.then_some(self.surfaces[color].texture),
             overwrite_scissor,
             stand_in,
@@ -9258,7 +9301,7 @@ mod tests {
                     let job = DrawJob {
                         occlusion: None, framebuffer, program, fingerprint: 0, depth_range: (0.0, 1.0), scissor: [0, 0, 1, 1], color_mask: 0xF,
                         blend: None, depth: None, depth_mask: false, stencil: None, bound: [(blank, None); 6], cube: None,
-                        uniforms: Arc::from([0; 4]), uniforms_hash: words_hash(&[0; 4]), vertex_array, shaded_array, geometry, targets: [None, None], sources: [None; 3], tables: None, shadow: None, overwrite_scissor: false, stand_in: 0,
+                        uniforms: Arc::from([0; 4]), uniforms_hash: words_hash(&[0; 4]), vertex_array, shaded_array, geometry, targets: [None, None], sources: [None; 3], tables: None, shadow: None, shadow_d32: false, overwrite_scissor: false, stand_in: 0,
                     };
                     job.submit(GlRef(gl)).unwrap();
                     let current = local(|local| local.resident.buffers.get(&key).map(|(buffer, _, _, used)| (*buffer, *used == local.resident.draws)));
@@ -9955,7 +9998,7 @@ mod tests {
                     occlusion: None, framebuffer: glow::NativeFramebuffer(name(1)), program: glow::NativeProgram(name(2)), fingerprint: 0, depth_range: (0.0, 1.0), scissor: [0, 0, 400, 240], color_mask: 0xF,
                     blend: None, depth: Some(glow::LESS), depth_mask: true, stencil: None, bound: [(glow::NativeTexture(name(3)), None); 6], cube: None,
                     uniforms: Arc::from([7; 4]), uniforms_hash: words_hash(&[7; 4]), vertex_array: glow::NativeVertexArray(name(4)), shaded_array: glow::NativeVertexArray(name(5)),
-                    geometry, targets: [None, None], sources: [None; 3], tables: None, shadow: None,
+                    geometry, targets: [None, None], sources: [None; 3], tables: None, shadow: None, shadow_d32: false,
                     overwrite_scissor: false,
                     stand_in: 0,
                 },

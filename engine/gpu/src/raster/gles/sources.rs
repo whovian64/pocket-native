@@ -908,8 +908,31 @@ pub(super) fn combiner_source(constants: &[u32; FRAGMENT_CONSTANTS]) -> String {
     out
 }
 
+/// compile-time marker in `constants[27]` for the hardware D32_SFLOAT shadow depth pass
+pub(super) const SHADOW_D32_MARKER: u32 = 1 << 26;
+
 pub(super) fn fragment_source(constants: &[u32; FRAGMENT_CONSTANTS], writes_depth: bool, lighting: &[u32]) -> String {
     let (dynamic, config) = (constants[29] != 0, constants[25]);
+    if !dynamic && (constants[27] & SHADOW_D32_MARKER) != 0 {
+        let mut out = String::from("#version 310 es\nprecision highp float;\nprecision highp int;\n");
+        if writes_depth {
+            let depth_mode = constants[28] & 3;
+            if (depth_mode & 2) == 0 {
+                out += "layout(location = 3) in float in_depth_w;\nlayout(location = 6) in float in_w;\n#define in_depth (in_depth_w / in_w)\n";
+                out += "void main() {\n    float depth = in_depth;\n";
+            } else {
+                out += "layout(std140, binding = 3) uniform Draw {\n    uvec4 tev[12];\n    uvec4 misc;\n    uvec4 units[3];\n    uvec4 flags;\n};\n";
+                out += "void main() {\n    float depth = -gl_FragCoord.z * uintBitsToFloat(flags.z) + uintBitsToFloat(flags.w);\n";
+            }
+            if (depth_mode & 1) != 0 {
+                out += "    depth /= gl_FragCoord.w;\n";
+            }
+            out += "    gl_FragDepth = clamp(depth, 0.0, 1.0);\n}\n";
+        } else {
+            out += "void main() {}\n";
+        }
+        return out;
+    }
     let shadow_write = !dynamic && constants[27] & SHADOW_WRITE != 0;
     let mut out = String::from("#version 310 es\n");
     if shadow_write {
