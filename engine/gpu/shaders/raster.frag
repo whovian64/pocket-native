@@ -56,6 +56,17 @@ layout(set = 0, binding = 6) uniform samplerCube cube0;
 layout(binding = 0, r32ui) uniform uimage2D shadow_map;
 #endif
 
+struct OptLight {
+    // xyz = position (or direction if directional), w = dist_bias
+    vec4 pb;
+    // x = r_max_sq, y = dist_scale, z = dist_row_v (<0 if none), w = spot_row_v (<0 if none)
+    vec4 ds;
+    // xyz = spotlight direction, w = spot_min_cos (loaded only after DISTANCE passes)
+    vec4 sp;
+    // exact 10-bit PICA colors: x = diff|dir<<30, y = amb|shadowed<<31, z = spec0, w = spec1
+    uvec4 col;
+};
+
 struct Light {
     vec4 specular0;
     vec4 specular1;
@@ -102,6 +113,9 @@ layout(std140, set = 0, binding = 3) uniform Draw {
     vec4 reference;
     // x, the fog's color
     uvec4 fog;
+    // compacted active lights (4 vec4 contiguous per light) + metadata (x=count, y=hw_lut_ok|rr_min_sq<<16, z=dir_mask|spec_masks, w=spot_nibbles)
+    OptLight opt_lights[8];
+    uvec4 light_opt_meta;
 };
 
 #if WITH_TABLES

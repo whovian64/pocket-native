@@ -1021,7 +1021,7 @@ impl Maker {
             made = self.device.pipeline(self.device.cache, &self.layout, self.pass, vertex_module, fragment_module, baked, (&bindings, &attributes, ANY_INPUT)).map(|pipeline| {
                 let mut kept = self.made.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
                 kept.push_back(pipeline);
-                if kept.len() > 64 {
+                if kept.len() > 4 {
                     kept.pop_front().into_iter().for_each(|oldest| self.device.destroy_pipeline(oldest));
                 }
             });
@@ -3435,7 +3435,7 @@ mod tests {
 
     fn uniforms() -> Arc<[u32]> {
         let mut words = vec![0u32; UNIFORM_WORDS];
-        let colors = UNIFORM_WORDS - FOG_WORDS - COLOR_WORDS;
+        let colors = UNIFORM_WORDS - OPT_LIGHT_WORDS - FOG_WORDS - COLOR_WORDS;
         for (i, c) in [0.75f32, 0.5, 1.0, 0.8].into_iter().enumerate() {
             words[colors + i] = c.to_bits();
         }
@@ -3785,7 +3785,7 @@ mod tests_support {
 
     pub(super) fn small_draw(framebuffer: glow::Framebuffer, program: glow::Program, blank: glow::Texture, (vertex_array, shaded_array): (glow::VertexArray, glow::VertexArray), i: usize) -> DrawJob {
         let mut words = vec![0u32; UNIFORM_WORDS];
-        words[UNIFORM_WORDS - FOG_WORDS - COLOR_WORDS] = (i as f32 / 3000.0).to_bits();
+        words[UNIFORM_WORDS - OPT_LIGHT_WORDS - FOG_WORDS - COLOR_WORDS] = (i as f32 / 3000.0).to_bits();
         let uniforms: Arc<[u32]> = words.into();
         let shading: Arc<[u32]> = Arc::from([i as u32; 4]);
         let x = (i % 16) as f32 / 8.0 - 1.0;

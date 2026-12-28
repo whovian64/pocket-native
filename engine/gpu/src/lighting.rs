@@ -124,6 +124,113 @@ impl Tables {
         let [value, step] = self.entries[table][entry as usize];
         value + step * delta
     }
+
+    /// precomputed smoothness and culling bounds for hardware LINEAR LUTs
+    /// and early-out sphere/cone tests.
+    pub(crate) fn opt_metrics(&self) -> TableMetrics {
+        let mut smooth = [true; TABLES];
+        for t in 0..TABLES {
+            let e = &self.entries[t];
+            // unsigned smoothness: e[i][0] + e[i][1] matches e[i+1][0]
+            let mut ok = true;
+            for i in 0..255 {
+                if (e[i][0] + e[i][1] - e[i + 1][0]).abs() > 0.002 {
+                    ok = false;
+                    break;
+                }
+            }
+            smooth[t] = ok;
+        }
+        let mut smooth_signed = [true; 8];
+        for &t in &[DISTRIBUTION0, DISTRIBUTION1, FRESNEL, REFLECT_BLUE, REFLECT_GREEN, REFLECT_RED] {
+            let e = &self.entries[t];
+            let mut ok = true;
+            for col in 0..255 {
+                let i = (col + 128) & 255;
+                let next = (col + 129) & 255;
+                if (e[i][0] + e[i][1] - e[next][0]).abs() > 0.002 {
+                    ok = false;
+                    break;
+                }
+            }
+            smooth_signed[t] = ok;
+        }
+        let mut dist_max_place = [f32::INFINITY; 8];
+        for n in 0..8 {
+            let e = &self.entries[DISTANCE + n];
+            if e[255][0] > 0.0 || (e[255][0] + e[255][1]) > 0.0 {
+                dist_max_place[n] = f32::INFINITY;
+            } else {
+                let mut last: i32 = -1;
+                for i in (0..255).rev() {
+                    if e[i][0] > 0.0 || (e[i][0] + e[i][1]) > 0.0 {
+                        last = i as i32;
+                        break;
+                    }
+                }
+                dist_max_place[n] = if last < 0 { -1.0 } else { (last + 1) as f32 / 256.0 };
+            }
+        }
+        let mut spot_min_cos = [-2.0f32; 8];
+        for n in 0..8 {
+            let e = &self.entries[SPOTLIGHT + n];
+            let mut first: i32 = -1;
+            for i in 0..256 {
+                if e[i][0] > 0.0 || (e[i][0] + e[i][1]) > 0.0 {
+                    first = i as i32;
+                    break;
+                }
+            }
+            spot_min_cos[n] = if first < 0 { 2.0 } else if first == 0 { -2.0 } else { (first as f32 - 0.5) / 256.0 };
+        }
+        let rr_min_sq = {
+            let e = &self.entries[REFLECT_RED];
+            let mut first: i32 = -1;
+            for i in 0..256 {
+                if e[i][0] > 0.0 || (e[i][0] + e[i][1]) > 0.0 {
+                    first = i as i32;
+                    break;
+                }
+            }
+            if first <= 0 {
+                0.0
+            } else {
+                let c = (first as f32 - 0.5) / 256.0;
+                (c * c).clamp(0.0, 0.9999)
+            }
+        };
+        TableMetrics { smooth, smooth_signed, dist_max_place, spot_min_cos, rr_min_sq }
+    }
+}
+
+/// per-table smoothness and zero-range culling thresholds derived from Tables.
+#[derive(Clone, Copy)]
+pub(crate) struct TableMetrics {
+    pub(crate) smooth: [bool; TABLES],
+    pub(crate) smooth_signed: [bool; 8],
+    pub(crate) dist_max_place: [f32; 8],
+    pub(crate) spot_min_cos: [f32; 8],
+    pub(crate) rr_min_sq: f32,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct OptLayout {
+    pub active: u8,
+    pub dir_mask: u8,
+    pub dist_mask: u8,
+    pub amb_mask: u8,
+    pub diff_mask: u8,
+    pub shad_mask: u8,
+    pub sp0_mask: u8,
+    pub sp1_mask: u8,
+    pub spot_nibbles: u32,
+    pub dist_nibbles: u32,
+}
+
+/// exact PICA200 10-bit/channel color packing into 30 bits (255 = 1.0, range 0..4.01).
+fn pack_c10(c: [f32; 3]) -> u32 {
+    let q = |v: f32| (v.clamp(0.0, 1023.0 / 255.0) * 255.0).round().min(1023.0) as u32;
+    (q(c[0]) << 20) | (q(c[1]) << 10) | q(c[2])
 }
 
 /// a PICA float with the given mantissa and exponent widths, where a zero
@@ -416,6 +523,136 @@ impl Lighting {
                 | (light.shadowed as u32) << 6;
             words.extend([flags, light.number as u32, 0, 0]);
         }
+    }
+
+    /// 132 words appended to the Draw UBO: 8 compacted OptLight entries
+    /// (4 vec4 contiguous per active light: pb, sp, cull, col) + 1 metadata uvec4.
+    pub(crate) fn pack_opt_tail(&self, words: &mut Vec<u32>, metrics: Option<&TableMetrics>, sec_mask: u8) -> OptLayout {
+        let mut active = 0u32;
+        let mut hw_lut_ok = metrics.is_some();
+        if let Some(m) = metrics {
+            if self.distribution0.is_some_and(|l| if l.absolute { !m.smooth[DISTRIBUTION0] } else { !m.smooth_signed[DISTRIBUTION0] }) {
+                hw_lut_ok = false;
+            }
+            if self.reflect[0].is_some_and(|l| if l.absolute { !m.smooth[REFLECT_RED] } else { !m.smooth_signed[REFLECT_RED] }) {
+                hw_lut_ok = false;
+            }
+        }
+        let mut packed = [[0u32; 16]; 8];
+        let mut dir_mask: u32 = 0;
+        let mut spot_nibbles: u32 = 0xFFFF_FFFF;
+        let mut dist_nibbles: u32 = 0xFFFF_FFFF;
+        let mut layout = OptLayout { spot_nibbles: 0xFFFF_FFFF, dist_nibbles: 0xFFFF_FFFF, ..OptLayout::default() };
+        let mut all_8bit = true;
+        let fits_8bit = |c: u32| ((c >> 20) & 0x3FF) <= 255 && ((c >> 10) & 0x3FF) <= 255 && (c & 0x3FF) <= 255;
+        let c10_to_c8 = |c: u32| ((c >> 20) & 0xFF) | (((c >> 10) & 0xFF) << 8) | ((c & 0xFF) << 16);
+        for light in &self.lights {
+            let c_diff = pack_c10(light.diffuse);
+            let c_amb = pack_c10(light.ambient);
+            let c_sp0 = pack_c10(light.specular0);
+            let c_sp1 = pack_c10(light.specular1);
+            let mask_c10 = |c: u32| -> u32 {
+                let mut m = 0u32;
+                if (sec_mask & 1) != 0 { m |= c & (0x3FF << 20); }
+                if (sec_mask & 2) != 0 { m |= c & (0x3FF << 10); }
+                if (sec_mask & 4) != 0 { m |= c & 0x3FF; }
+                m
+            };
+            if (c_diff | c_amb | mask_c10(c_sp0) | mask_c10(c_sp1)) == 0 {
+                continue;
+            }
+            if let Some(m) = metrics {
+                if light.distance.is_some() && m.dist_max_place[light.number] < 0.0 {
+                    continue;
+                }
+                if light.spotlight && m.spot_min_cos[light.number] > 1.0 {
+                    continue;
+                }
+                if light.distance.is_some() && !m.smooth[DISTANCE + light.number] {
+                    hw_lut_ok = false;
+                }
+                if light.spotlight && !m.smooth[SPOTLIGHT + light.number] {
+                    hw_lut_ok = false;
+                }
+            }
+            if all_8bit && !(fits_8bit(c_diff) && fits_8bit(c_amb) && fits_8bit(mask_c10(c_sp0)) && fits_8bit(mask_c10(c_sp1))) {
+                all_8bit = false;
+            }
+            let (bias, scale) = light.distance.unwrap_or((0.0, 0.0));
+            let r_max_sq = if let Some((b, s)) = light.distance {
+                let place_max = metrics.map_or(f32::INFINITY, |m| m.dist_max_place[light.number]);
+                if !place_max.is_finite() {
+                    f32::MAX
+                } else if place_max < 0.0 {
+                    0.0
+                } else if s > 0.0 {
+                    let r = (place_max - b) / s;
+                    if r <= 0.0 { 0.0 } else { r * r }
+                } else {
+                    f32::MAX
+                }
+            } else {
+                f32::MAX
+            };
+            let spot_min_cos = if light.spotlight {
+                metrics.map_or(-2.0, |m| m.spot_min_cos[light.number])
+            } else {
+                -2.0
+            };
+            let dist_v = if light.distance.is_some() { (16.5 + light.number as f32) / 30.0 } else { -1.0 };
+            if light.spotlight {
+                spot_nibbles = (spot_nibbles & !(0xFu32 << (active * 4))) | ((light.number as u32 & 7) << (active * 4));
+            }
+            if light.distance.is_some() {
+                dist_nibbles = (dist_nibbles & !(0xFu32 << (active * 4))) | ((light.number as u32 & 7) << (active * 4));
+                layout.dist_mask |= 1 << active;
+            }
+            let p = if light.directional { light.direction } else { light.position };
+            if light.directional {
+                dir_mask |= 1 << active;
+                layout.dir_mask |= 1 << active;
+            }
+            if c_diff != 0 { layout.diff_mask |= 1 << active; }
+            if c_amb != 0 { layout.amb_mask |= 1 << active; }
+            if light.shadowed { layout.shad_mask |= 1 << active; }
+            if mask_c10(c_sp0) != 0 { layout.sp0_mask |= 1 << active; }
+            if mask_c10(c_sp1) != 0 { layout.sp1_mask |= 1 << active; }
+            if (c_sp0 >> 20) & 1023 != 0 { dir_mask |= 1 << 8; }
+            if (c_sp0 >> 10) & 1023 != 0 { dir_mask |= 1 << 9; }
+            if c_sp0 & 1023 != 0 { dir_mask |= 1 << 10; }
+            if (c_sp1 >> 20) & 1023 != 0 { dir_mask |= 1 << 11; }
+            if (c_sp1 >> 10) & 1023 != 0 { dir_mask |= 1 << 12; }
+            if c_sp1 & 1023 != 0 { dir_mask |= 1 << 13; }
+            let smc_sq = if spot_min_cos > 0.0 { spot_min_cos * spot_min_cos } else { -1.0 };
+            packed[active as usize] = [
+                p[0].to_bits(), p[1].to_bits(), p[2].to_bits(), bias.to_bits(),
+                r_max_sq.to_bits(), scale.to_bits(), dist_v.to_bits(), 0u32,
+                light.spot[0].to_bits(), light.spot[1].to_bits(), light.spot[2].to_bits(), smc_sq.to_bits(),
+                c_diff | ((light.directional as u32) << 30),
+                c_amb | ((light.shadowed as u32) << 31),
+                c_sp0,
+                c_sp1,
+            ];
+            active += 1;
+        }
+        if all_8bit && active > 0 {
+            dir_mask |= 1 << 14;
+            for entry in &mut packed[..active as usize] {
+                entry[12] = c10_to_c8(entry[12] & 0x3FFF_FFFF) | (entry[12] & (1 << 30));
+                entry[13] = c10_to_c8(entry[13] & 0x3FFF_FFFF) | (entry[13] & (1 << 31));
+                entry[14] = c10_to_c8(entry[14]);
+                entry[15] = c10_to_c8(entry[15]);
+            }
+        }
+        for entry in packed {
+            words.extend(entry);
+        }
+        let rr_u16 = metrics.map_or(0u32, |m| (m.rr_min_sq.clamp(0.0, 0.9999) * 65535.0).floor() as u32);
+        words.extend([active, (hw_lut_ok as u32) | (rr_u16 << 16), dir_mask, spot_nibbles]);
+        layout.active = active as u8;
+        layout.spot_nibbles = spot_nibbles;
+        layout.dist_nibbles = dist_nibbles;
+        layout
     }
 
     /// the primary and secondary fragment colors of a fragment whose

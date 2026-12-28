@@ -66,8 +66,19 @@ fn switched(field: &str) -> Option<(&str, Option<u16>)> {
 fn setup<'a>(mut fields: impl Iterator<Item = &'a str>) -> Option<([u32; FRAGMENT_CONSTANTS], bool, Vec<u32>)> {
     let flags = u32::from_str_radix(fields.next()?, 16).ok()?;
     let mut r = [0u32; 0x300];
+    let mut saved_l26: Option<u32> = None;
+    let mut saved_allin: Option<[u32; 5]> = None;
     for (register, value) in fields.filter_map(|field| field.split_once('=')) {
-        if let (Ok(register @ 0..0x300), Ok(value)) = (usize::from_str_radix(register, 16), u32::from_str_radix(value, 16)) {
+        if register == "l26" {
+            saved_l26 = u32::from_str_radix(value, 16).ok();
+        } else if register == "allin" {
+            let mut words = value.split(':').map(|p| u32::from_str_radix(p, 16).ok());
+            let tail = [words.next()??, words.next()??, words.next()??, words.next()??, words.next()??];
+            if words.next().is_some() {
+                return None;
+            }
+            saved_allin = Some(tail);
+        } else if let (Ok(register @ 0..0x300), Ok(value)) = (usize::from_str_radix(register, 16), u32::from_str_radix(value, 16)) {
             r[register] = value;
         }
     }
@@ -79,7 +90,27 @@ fn setup<'a>(mut fields: impl Iterator<Item = &'a str>) -> Option<([u32; FRAGMEN
     // one with an alpha apart noted where the GPU sampled ETC1A4 itself, no
     // draw's where it doesn't
     let apart = if crate::raster::SAMPLES_ETC1A4.load(std::sync::atomic::Ordering::Relaxed) { flags >> 4 & 7 } else { 0 };
-    let (constants, lighting) = fragment_constants(&r, flags & 7, apart, sources, flags >> 12 & 3, writes_depth, (flags & 1 << 17 != 0).then_some(&packed[..]));
+    let (mut constants, mut lighting) = fragment_constants(&r, flags & 7, apart, sources, flags >> 12 & 3, writes_depth, (flags & 1 << 17 != 0).then_some(&packed[..]));
+    if let Some(tail) = saved_allin {
+        if !lighting.is_empty() {
+            lighting.extend_from_slice(&tail);
+        }
+    }
+    if constants[26] != 0 && !lighting.is_empty() {
+        if let Some(l26) = saved_l26 {
+            constants[26] = l26;
+        } else {
+            let sec_mask = super::sources::combiner_secondary_mask(&constants) & 7;
+            let mut bits = 6 | 8;
+            if (sec_mask & 2) == 0 {
+                bits |= 16;
+            }
+            if (sec_mask & 1) != 0 {
+                bits |= 32;
+            }
+            constants[26] |= bits;
+        }
+    }
     Some((constants, writes_depth, lighting))
 }
 
@@ -563,6 +594,17 @@ impl Gles {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn manifest_preserves_lighting_and_reconstructs_legacy_keys() {
+        let (legacy, _, shape) = setup("20000 8f=1".split_whitespace()).unwrap();
+        let (saved, _, key) = setup("20000 8f=1 l26=4f allin=1:2:3:4:ab".split_whitespace()).unwrap();
+        assert_eq!(saved[26], 0x4f);
+        assert_eq!(legacy[26] & 15, 15);
+        assert_eq!(&key[..shape.len()], &shape);
+        assert_eq!(&key[shape.len()..], &[1, 2, 3, 4, 0xab]);
+        assert!(setup("20000 8f=1 allin=1:2:x:3:4:5".split_whitespace()).is_none());
+    }
 
     #[test]
     fn a_vertex_program_s_switches_come_last() {
