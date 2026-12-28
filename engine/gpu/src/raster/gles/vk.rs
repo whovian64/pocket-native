@@ -566,6 +566,8 @@ pub(super) struct VkExec {
     clears: Vec<(NonZeroU32, Kind, Vec<u8>)>,
     current: [[f32; 4]; 16],
     current_at: [Option<(u64, usize)>; 16],
+    #[cfg(target_os = "linux")]
+    linear_clamp: vk::Sampler,
     nearest: vk::Sampler,
     readback: Option<Buffer>,
     /// buffers of screens read back, for the next
@@ -1084,6 +1086,23 @@ pub(super) struct Read {
     serial: u64,
 }
 
+#[cfg(target_os = "linux")]
+pub(super) fn retire_scanout<const N: usize>(textures: [glow::Texture; N]) {
+    // During TLS teardown the executor may already have destroyed its images.
+    let _ = VK.try_with(|cell| {
+        if let Some(exec) = cell.borrow_mut().as_mut() {
+            for texture in textures {
+                exec.delete_texture(texture);
+            }
+        }
+    });
+}
+
+#[cfg(target_os = "linux")]
+pub(super) fn confirmed(read: &Read) -> Result<(), String> {
+    VK.with_borrow(|v| v.as_ref().filter(|v| v.recorder.done >= read.serial).map(|_| ()).ok_or_else(|| "scanout fence failed".to_owned()))
+}
+
 /// whether the GPU is past a read, the draws held back staying so.
 pub(super) fn read_done(read: &Read) -> bool {
     VK.with(|vk| {
@@ -1164,6 +1183,8 @@ impl VkExec {
             .address_mode_u(vk::SamplerAddressMode::CLAMP_TO_EDGE)
             .address_mode_v(vk::SamplerAddressMode::CLAMP_TO_EDGE)
             .address_mode_w(vk::SamplerAddressMode::CLAMP_TO_EDGE);
+        #[cfg(target_os = "linux")]
+        let linear_clamp = unsafe { device.device.create_sampler(&info.mag_filter(vk::Filter::LINEAR).min_filter(vk::Filter::LINEAR), None) }.map_err(vk_error("create scanout sampler"))?;
         let nearest = unsafe { device.device.create_sampler(&info, None) }.map_err(vk_error("create a sampler"))?;
         log::info!("drawing with Vulkan on {}, {} {:?}", device.name, device.driver, device.caps);
         Ok(VkExec {
@@ -1202,6 +1223,8 @@ impl VkExec {
             clears: Vec::new(),
             current: [[0.0, 0.0, 0.0, 1.0]; 16],
             current_at: [None; 16],
+            #[cfg(target_os = "linux")]
+            linear_clamp,
             nearest,
             readback: None,
             spare: Vec::new(),
@@ -2157,6 +2180,88 @@ void main() {
 
     pub(super) fn can_plane(&self) -> bool {
         self.device.caps.planes
+    }
+
+    /// 1:1 90-degree rotation of both 3DS screens into native-resolution VOP2
+    /// overlay buffers (e.g. 800x480 + 640x480 at 2x); RK3568 VOP2 Esmart0/1
+    /// handles the linear upscale to 1024x614 + 1024x768 in dedicated hardware.
+    #[cfg(target_os = "linux")]
+    pub(super) fn scanout_vop2(&mut self, screens: [glow::Texture; 2], dests: [glow::Texture; 2], exts: [(u32, u32); 2], bgr: bool) -> Result<Option<Read>, String> {
+        if !self.device.paints {
+            return Ok(None);
+        }
+        for i in 0..2 {
+            let Some(src_img) = self.images.get(screens[i].0) else { return Ok(None); };
+            let Some(dst_img) = self.images.get(dests[i].0) else { return Ok(None); };
+            if src_img.format != vk::Format::R8G8B8A8_UNORM || dst_img.format != vk::Format::R8G8B8A8_UNORM {
+                return Ok(None);
+            }
+            if dst_img.extent != exts[i] || src_img.extent.0 < exts[i].1 || src_img.extent.1 < exts[i].0 {
+                return Ok(None);
+            }
+        }
+        let key = [0, 0, -11, i32::from(bgr), 0];
+        let program = if let Some(&p) = self.transfers.get(&key) {
+            p
+        } else {
+            let swz = if bgr { "bgr" } else { "rgb" };
+            let frag = format!(r#"#version 310 es
+precision highp float;
+precision highp int;
+layout(location = 0) out vec4 painted;
+layout(binding = 2) uniform highp texture2D source;
+layout(binding = 4) uniform sampler nearest;
+uniform int dst_w;
+uniform int dst_h;
+void main() {{
+    ivec2 p = ivec2(gl_FragCoord.xy);
+    ivec2 dst = ivec2(dst_h, dst_w);
+    ivec2 src_xy = dst - 1 - p.yx;
+    if (all(equal(textureSize(sampler2D(source, nearest), 0), dst))) {{
+        painted = vec4(texelFetch(sampler2D(source, nearest), src_xy, 0).{swz}, 1.0);
+    }} else {{
+        vec2 uv = (vec2(src_xy) + 0.5) / vec2(dst);
+        painted = vec4(textureLod(sampler2D(source, nearest), uv, 0.0).{swz}, 1.0);
+    }}
+}}
+"#);
+            let p = self.compute_with_fragment(COPY_COMPUTE_SOURCE, Some(frag))?;
+            self.transfers.insert(key, p);
+            p
+        };
+        if self.computes.get(program.0).and_then(|c| c.paint.as_ref()).is_none() {
+            return Err("no graphics pipeline for scanout_vop2".into());
+        }
+        self.flush_clears(|t| screens.iter().any(|s| s.0 == t));
+        self.recorder.end_pass(&self.device);
+        let command = self.recorder.command;
+        for (idx, tex) in [screens[0], screens[1], dests[0], dests[1]].into_iter().enumerate() {
+            let image = self.images.get_mut(tex.0).ok_or("missing scanout image")?;
+            if idx >= 2 {
+                image.layout = vk::ImageLayout::UNDEFINED;
+            }
+            self.device.transition(command, image, vk::ImageLayout::GENERAL);
+        }
+        self.device.barrier(command);
+        let (_, dc) = self.painter.ok_or("no vop2 scanout pass")?;
+        let layout = self.compute_layout.as_ref().ok_or("no vop2 scanout layout")?.pipeline;
+        for i in 0..2 {
+            let paint = self.computes.get(program.0).and_then(|c| c.paint.as_ref()).ok_or("missing vop2 paint")?;
+            let (w, h) = exts[i];
+            Self::draw_copy(
+                &self.device,
+                &mut self.recorder,
+                &mut self.images,
+                (paint, dc, layout, self.linear_clamp),
+                [screens[i], dests[i]],
+                &[("dst_w", &[w as i32]), ("dst_h", &[h as i32])],
+                [0, 0, w as i32, h as i32],
+            )?;
+            self.recorder.recorded += 1;
+            self.device.barrier(command);
+        }
+        let serial = self.recorder.serial;
+        Ok(Some(Read { staging: None, extent: exts[0], serial }))
     }
 
     /// a screen drawn into a display buffer's image of its size, what that
@@ -3203,6 +3308,8 @@ impl Drop for VkExec {
             for (_, pass) in self.passes.drain() {
                 device.device.destroy_render_pass(pass, None);
             }
+            #[cfg(target_os = "linux")]
+            device.device.destroy_sampler(self.linear_clamp, None);
             for sampler in self.samplers.drain().chain([self.nearest]) {
                 device.device.destroy_sampler(sampler, None);
             }
@@ -3583,6 +3690,27 @@ mod tests {
         assert_eq!(std::fs::read_to_string(&path).unwrap(), text);
         assert!(exec.make_kept(program, "nonsense").is_err());
         let _ = std::fs::remove_file(&path);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn scanout_rotates_and_filters_the_full_source() {
+        let Ok(mut e) = VkExec::new() else { return };
+        let mut image = |size| e.texture(vk::Format::R8G8B8A8_UNORM, size).unwrap();
+        let screens = [image((2, 4)), image((4, 8))];
+        let dests = [image((4, 2)), image((4, 2))];
+        for (i, tex) in screens.into_iter().enumerate() {
+            let data: Vec<_> = (0..(4 << i)).flat_map(|y| (0..(2 << i)).flat_map(move |x| [x * 20, y * 20, 7, 255])).collect();
+            e.upload(tex, &data).unwrap();
+        }
+        assert!(e.scanout_vop2(screens, dests, [(4, 2); 2], false).unwrap().is_some());
+        for (i, tex) in dests.into_iter().enumerate() {
+            let data = e.read(tex, 4).unwrap();
+            for (n, px) in data.chunks_exact(4).enumerate() {
+                let sample = |x| ((x << i) * 20 + 10 * i) as u8;
+                assert_eq!(px, [sample(1 - n / 4), sample(3 - n % 4), 7, 255]);
+            }
+        }
     }
 
     #[test]
