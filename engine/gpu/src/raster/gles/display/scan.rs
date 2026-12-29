@@ -701,6 +701,12 @@ pub(in super::super) fn flip(gl: GlRef, slot: Arc<Slot>, overlay: Option<Arc<cra
     PANEL.with_borrow_mut(|panel| {
         let panel = panel.as_mut().ok_or("no panel")?;
         let (paced, need_bar_draw, bar_hash) = {
+            let tex_dirty = overlay.as_deref().is_some_and(|ov| {
+                ov.textures.iter().any(|t| {
+                    t.offset.is_some()
+                        || !matches!(panel.overlay_textures.get(&t.id), Some(&(_, size)) if size == t.size)
+                })
+            });
             let Output::Kms(k) = &mut panel.output else {
                 return Err("no KMS".into());
             };
@@ -717,7 +723,7 @@ pub(in super::super) fn flip(gl: GlRef, slot: Arc<Slot>, overlay: Option<Arc<cra
                     let h = overlay_hash(ov);
                     let dirty = !k.scan.overlay_active
                         || k.scan.bar_hash != Some(h)
-                        || !ov.textures.is_empty()
+                        || tex_dirty
                         || !ov.free.is_empty();
                     (paced, dirty, Some(h))
                 }
