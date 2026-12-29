@@ -2018,8 +2018,8 @@ impl Gpu {
     /// least one screen actually advanced to a newer picture (strictly higher
     /// GPU `sent` sequence, or changed CPU-painted address/hash). Prevents
     /// double-buffer ping-ponging back to an older frame from inflating FPS.
-    pub fn note_presented(&mut self, state: [(u32, u64); 2], prev: Option<[(u32, u64); 2]>) -> bool {
-        let mut advanced = false;
+    pub fn note_presented(&mut self, state: [(u32, u64); 2], prev: Option<[(u32, u64); 2]>) -> [bool; 2] {
+        let mut advanced = [false; 2];
         for screen in 0..2 {
             let (addr, _) = state[screen];
             if addr == 0 {
@@ -2028,10 +2028,10 @@ impl Gpu {
             if let Some(&(_, seq)) = self.sent.iter().find(|&&(buffer, _)| buffer == addr) {
                 if seq > self.presented_max[screen] {
                     self.presented_max[screen] = seq;
-                    advanced = true;
+                    advanced[screen] = true;
                 }
             } else if prev.is_none_or(|p| p[screen] != state[screen]) {
-                advanced = true;
+                advanced[screen] = true;
             }
         }
         advanced
@@ -3040,19 +3040,19 @@ mod tests {
         gpu.display_transfer(&mut memory, 0x1000, buf_a, dims, dims, flags);
         gpu.display_transfer(&mut memory, 0x1000, buf_b, dims, dims, flags);
         let s_b = gpu.showing(&mut memory);
-        assert!(gpu.note_presented(s_b, None));
+        assert_eq!(gpu.note_presented(s_b, None), [true, false]);
         // Flip back to older buf_a without drawing anything new: must NOT count as unique.
         gpu.set_framebuffer(0, 0, buf_a, buf_a, 720, 0);
         let s_a = gpu.showing(&mut memory);
         assert_ne!(s_a, s_b);
-        assert!(!gpu.note_presented(s_a, Some(s_b)));
+        assert_eq!(gpu.note_presented(s_a, Some(s_b)), [false, false]);
         // Flip back to buf_b (still same seq): must NOT count as unique.
         gpu.set_framebuffer(0, 1, buf_b, buf_b, 720, 0);
-        assert!(!gpu.note_presented(s_b, Some(s_a)));
-        // Now draw Frame 3 into buf_b: strictly higher seq -> counts as unique.
+        assert_eq!(gpu.note_presented(s_b, Some(s_a)), [false, false]);
+        // Now draw Frame 3 into buf_b: strictly higher seq -> counts as unique on top only.
         gpu.display_transfer(&mut memory, 0x1000, buf_b, dims, dims, flags);
         let s_b2 = gpu.showing(&mut memory);
-        assert!(gpu.note_presented(s_b2, Some(s_b)));
+        assert_eq!(gpu.note_presented(s_b2, Some(s_b)), [true, false]);
     }
 
     #[test]

@@ -1521,7 +1521,11 @@ impl System {
             }
             let addresses = (gpu.shown_address(0), gpu.shown_address(1));
             let prev = gpu.presented;
-            let advanced = !black && addresses != (0, 0) && state.is_some_and(|s| gpu.note_presented(s, prev));
+            let advanced = if !black && addresses != (0, 0) {
+                state.map_or([false; 2], |s| gpu.note_presented(s, prev))
+            } else {
+                [false; 2]
+            };
             (gpu.presented, gpu.unchanged) = (state, 0);
             gpu.shown += 1;
             let frames = frame.saturating_sub(std::mem::replace(&mut gpu.presented_frame, frame)).min(2) as u32;
@@ -1535,8 +1539,13 @@ impl System {
                 shown[index] = Some((image, area));
             }
             gpu.present_panel(shown, cursor, overlays, smooth, interpolate, frames);
-            if new && advanced {
-                UNIQUE_SHOWN.fetch_add(1, Ordering::Relaxed);
+            if new {
+                if advanced[0] {
+                    UNIQUE_SHOWN[0].fetch_add(1, Ordering::Relaxed);
+                }
+                if advanced[1] {
+                    UNIQUE_SHOWN[1].fetch_add(1, Ordering::Relaxed);
+                }
             }
             if let Some((presents, waiter)) = presents {
                 if presents.fetch_sub(1, Ordering::SeqCst) == 1 {
@@ -1830,10 +1839,12 @@ pub fn during_shader_preparation(prepare: impl FnOnce()) {
     prepare();
 }
 
-static UNIQUE_SHOWN: AtomicU64 = AtomicU64::new(0);
+static UNIQUE_SHOWN: [AtomicU64; 2] = [AtomicU64::new(0), AtomicU64::new(0)];
 
 pub fn take_unique_shown() -> u64 {
-    UNIQUE_SHOWN.swap(0, Ordering::Relaxed)
+    let top = UNIQUE_SHOWN[0].swap(0, Ordering::Relaxed);
+    let bot = UNIQUE_SHOWN[1].swap(0, Ordering::Relaxed);
+    top.max(bot)
 }
 
 /// how many times each thing asked for the GPU's drawings to be in memory,
