@@ -2186,7 +2186,7 @@ void main() {
     /// overlay buffers (e.g. 800x480 + 640x480 at 2x); RK3568 VOP2 Esmart0/1
     /// handles the linear upscale to 1024x614 + 1024x768 in dedicated hardware.
     #[cfg(target_os = "linux")]
-    pub(super) fn scanout_vop2(&mut self, screens: [glow::Texture; 2], dests: [glow::Texture; 2], exts: [(u32, u32); 2], bgr: bool) -> Result<Option<Read>, String> {
+    pub(super) fn scanout_vop2(&mut self, screens: [glow::Texture; 2], dests: [glow::Texture; 2], exts: [(u32, u32); 2], rects: [[i32; 4]; 2], bgr: bool) -> Result<Option<Read>, String> {
         if !self.device.paints {
             return Ok(None);
         }
@@ -2196,7 +2196,10 @@ void main() {
             if src_img.format != vk::Format::R8G8B8A8_UNORM || dst_img.format != vk::Format::R8G8B8A8_UNORM {
                 return Ok(None);
             }
-            if dst_img.extent != exts[i] || src_img.extent.0 < exts[i].1 || src_img.extent.1 < exts[i].0 {
+            if !(exts[i].0 > 0 && exts[i].1 > 0)
+                || dst_img.extent != exts[i]
+                || !super::display::scan::valid_screen_in_extent(rects[i], src_img.extent)
+            {
                 return Ok(None);
             }
         }
@@ -2210,18 +2213,39 @@ precision highp float;
 precision highp int;
 layout(location = 0) out vec4 painted;
 layout(binding = 2) uniform highp texture2D source;
-layout(binding = 4) uniform sampler nearest;
+layout(binding = 4) uniform sampler lin;
+uniform int src_w;
+uniform int src_h;
+uniform int src_z;
+uniform int src_o;
 uniform int dst_w;
 uniform int dst_h;
 void main() {{
-    ivec2 p = ivec2(gl_FragCoord.xy);
-    ivec2 dst = ivec2(dst_h, dst_w);
-    ivec2 src_xy = dst - 1 - p.yx;
-    if (all(equal(textureSize(sampler2D(source, nearest), 0), dst))) {{
-        painted = vec4(texelFetch(sampler2D(source, nearest), src_xy, 0).{swz}, 1.0);
+    int y_end = src_z - src_o;
+    if (dst_w == src_w && dst_h == src_h) {{
+        ivec2 p = ivec2(gl_FragCoord.xy);
+        ivec2 src_xy = ivec2(src_h - 1 - p.y, y_end - 1 - p.x);
+        painted = vec4(texelFetch(sampler2D(source, lin), src_xy, 0).{swz}, 1.0);
     }} else {{
-        vec2 uv = (vec2(src_xy) + 0.5) / vec2(dst);
-        painted = vec4(textureLod(sampler2D(source, nearest), uv, 0.0).{swz}, 1.0);
+        int y_start = y_end - src_w;
+        vec2 tex_sz = vec2(textureSize(sampler2D(source, lin), 0));
+        vec2 scale = vec2(float(src_w) / float(dst_w), float(src_h) / float(dst_h));
+        vec2 at = gl_FragCoord.xy * scale;
+        vec2 tex_xy = vec2(float(src_h) - at.y, float(y_end) - at.x);
+        vec2 lo = vec2(0.5, float(y_start) + 0.5);
+        vec2 hi = vec2(float(src_h) - 0.5, float(y_end) - 0.5);
+        if (dst_w < src_w || dst_h < src_h) {{
+            vec2 apart = vec2(dst_h < src_h ? scale.y * 0.25 : 0.0, dst_w < src_w ? scale.x * 0.25 : 0.0);
+            vec4 box = clamp(vec4(tex_xy - apart, tex_xy + apart), vec4(lo, lo), vec4(hi, hi)) / tex_sz.xyxy;
+            vec3 sum = textureLod(sampler2D(source, lin), box.xy, 0.0).{swz}
+                     + textureLod(sampler2D(source, lin), box.zy, 0.0).{swz}
+                     + textureLod(sampler2D(source, lin), box.xw, 0.0).{swz}
+                     + textureLod(sampler2D(source, lin), box.zw, 0.0).{swz};
+            painted = vec4(sum * 0.25, 1.0);
+        }} else {{
+            vec2 uv = clamp(tex_xy, lo, hi) / tex_sz;
+            painted = vec4(textureLod(sampler2D(source, lin), uv, 0.0).{swz}, 1.0);
+        }}
     }}
 }}
 "#);
@@ -2248,13 +2272,21 @@ void main() {{
         for i in 0..2 {
             let paint = self.computes.get(program.0).and_then(|c| c.paint.as_ref()).ok_or("missing vop2 paint")?;
             let (w, h) = exts[i];
+            let [src_w, src_h, src_z, src_o] = rects[i];
             Self::draw_copy(
                 &self.device,
                 &mut self.recorder,
                 &mut self.images,
                 (paint, dc, layout, self.linear_clamp),
                 [screens[i], dests[i]],
-                &[("dst_w", &[w as i32]), ("dst_h", &[h as i32])],
+                &[
+                    ("src_w", &[src_w]),
+                    ("src_h", &[src_h]),
+                    ("src_z", &[src_z]),
+                    ("src_o", &[src_o]),
+                    ("dst_w", &[w as i32]),
+                    ("dst_h", &[h as i32]),
+                ],
                 [0, 0, w as i32, h as i32],
             )?;
             self.recorder.recorded += 1;
@@ -3703,12 +3735,188 @@ mod tests {
             let data: Vec<_> = (0..(4 << i)).flat_map(|y| (0..(2 << i)).flat_map(move |x| [x * 20, y * 20, 7, 255])).collect();
             e.upload(tex, &data).unwrap();
         }
-        assert!(e.scanout_vop2(screens, dests, [(4, 2); 2], false).unwrap().is_some());
+        assert!(e.scanout_vop2(screens, dests, [(4, 2); 2], [[4, 2, 4, 0], [8, 4, 8, 0]], false).unwrap().is_some());
         for (i, tex) in dests.into_iter().enumerate() {
             let data = e.read(tex, 4).unwrap();
             for (n, px) in data.chunks_exact(4).enumerate() {
                 let sample = |x| ((x << i) * 20 + 10 * i) as u8;
                 assert_eq!(px, [sample(1 - n / 4), sample(3 - n % 4), 7, 255]);
+            }
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn scanout_subrect_rotates_exact_without_padding_bleed() {
+        let Ok(mut e) = VkExec::new() else { return };
+        let encode = |tx: usize, ty: usize| -> [u8; 4] {
+            let r = ((tx.wrapping_mul(37) ^ ty.wrapping_mul(11)) % 250) as u8;
+            let g = ((ty.wrapping_mul(53) ^ tx.wrapping_mul(7)) % 250 + 1) as u8;
+            let b = ((tx + ty * 3) % 250) as u8;
+            [r, g, b, 255]
+        };
+        let fill_padded = |tex: (u32, u32), rect: [i32; 4]| -> Vec<u8> {
+            let (tw, th) = (tex.0 as usize, tex.1 as usize);
+            let [w, h, z, o] = rect;
+            let y_end = (z - o) as usize;
+            let y_start = (z - o - w) as usize;
+            let mut out = vec![0u8; tw * th * 4];
+            for ty in 0..th {
+                for tx in 0..tw {
+                    let px = if tx < h as usize && ty >= y_start && ty < y_end {
+                        encode(tx, ty)
+                    } else {
+                        [255, 0, 255, 255]
+                    };
+                    let idx = (ty * tw + tx) * 4;
+                    out[idx..idx + 4].copy_from_slice(&px);
+                }
+            }
+            out
+        };
+        let cases: &[(((u32, u32), [i32; 4]), ((u32, u32), [i32; 4]), bool)] = &[
+            (((128, 208), [200, 120, 208, 8]), ((128, 160), [160, 120, 160, 0]), false),
+            (((192, 320), [300, 180, 320, 20]), ((192, 240), [240, 180, 240, 0]), true),
+            (((256, 416), [400, 240, 416, 16]), ((256, 320), [320, 240, 320, 0]), false),
+            (((512, 832), [800, 480, 832, 32]), ((512, 640), [640, 480, 640, 0]), false),
+            (((512, 832), [800, 480, 832, 0]), ((480, 640), [640, 480, 640, 0]), true),
+            (((52, 84), [80, 48, 84, 1]), ((52, 68), [64, 48, 68, 3]), false),
+        ];
+        for &((t_sz, t_rect), (b_sz, b_rect), bgr) in cases {
+            let t_src = e.texture(vk::Format::R8G8B8A8_UNORM, t_sz).unwrap();
+            let b_src = e.texture(vk::Format::R8G8B8A8_UNORM, b_sz).unwrap();
+            let t_dst_sz = (t_rect[0] as u32, t_rect[1] as u32);
+            let b_dst_sz = (b_rect[0] as u32, b_rect[1] as u32);
+            let t_dst = e.texture(vk::Format::R8G8B8A8_UNORM, t_dst_sz).unwrap();
+            let b_dst = e.texture(vk::Format::R8G8B8A8_UNORM, b_dst_sz).unwrap();
+            e.upload(t_src, &fill_padded(t_sz, t_rect)).unwrap();
+            e.upload(b_src, &fill_padded(b_sz, b_rect)).unwrap();
+            assert!(
+                e.scanout_vop2([t_src, b_src], [t_dst, b_dst], [t_dst_sz, b_dst_sz], [t_rect, b_rect], bgr)
+                    .unwrap()
+                    .is_some()
+            );
+            for (dst_tex, dst_sz, rect) in [(t_dst, t_dst_sz, t_rect), (b_dst, b_dst_sz, b_rect)] {
+                let got = e.read(dst_tex, 4).unwrap();
+                let y_end = (rect[2] - rect[3]) as usize;
+                let h = rect[1] as usize;
+                let w = dst_sz.0 as usize;
+                for dy in 0..dst_sz.1 as usize {
+                    for dx in 0..w {
+                        let mut want = encode(h - 1 - dy, y_end - 1 - dx);
+                        if bgr {
+                            want.swap(0, 2);
+                        }
+                        let off = (dy * w + dx) * 4;
+                        assert_eq!(&got[off..off + 4], &want, "mismatch at ({dx},{dy}) rect={rect:?} bgr={bgr}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn scanout_shrink_4tap_matches_gles_without_padding_bleed() {
+        let Ok(mut e) = VkExec::new() else { return };
+        let t_sz = (40u32, 64u32);
+        let t_rect = [60i32, 36, 64, 4];
+        let t_dst_sz = (51u32, 31u32);
+        let b_sz = (40u32, 52u32);
+        let b_rect = [48i32, 36, 52, 2];
+        let b_dst_sz = (40u32, 30u32);
+        let make_img = |(tw, th): (u32, u32), rect: [i32; 4]| -> Vec<u8> {
+            let [w, h, z, o] = rect;
+            let y_end = (z - o) as usize;
+            let y_start = (z - o - w) as usize;
+            let mut buf = vec![0u8; (tw * th * 4) as usize];
+            for ty in 0..th as usize {
+                for tx in 0..tw as usize {
+                    let px = if tx < h as usize && ty >= y_start && ty < y_end {
+                        [
+                            ((tx * 5 + 10) % 240) as u8,
+                            ((ty * 3 + 20) % 240) as u8,
+                            (((tx + ty) * 2) % 240) as u8,
+                            255,
+                        ]
+                    } else {
+                        [255, 0, 255, 255]
+                    };
+                    let idx = (ty * tw as usize + tx) * 4;
+                    buf[idx..idx + 4].copy_from_slice(&px);
+                }
+            }
+            buf
+        };
+        let t_buf = make_img(t_sz, t_rect);
+        let b_buf = make_img(b_sz, b_rect);
+        let t_src = e.texture(vk::Format::R8G8B8A8_UNORM, t_sz).unwrap();
+        let b_src = e.texture(vk::Format::R8G8B8A8_UNORM, b_sz).unwrap();
+        let t_dst = e.texture(vk::Format::R8G8B8A8_UNORM, t_dst_sz).unwrap();
+        let b_dst = e.texture(vk::Format::R8G8B8A8_UNORM, b_dst_sz).unwrap();
+        e.upload(t_src, &t_buf).unwrap();
+        e.upload(b_src, &b_buf).unwrap();
+        assert!(
+            e.scanout_vop2([t_src, b_src], [t_dst, b_dst], [t_dst_sz, b_dst_sz], [t_rect, b_rect], false)
+                .unwrap()
+                .is_some()
+        );
+        let sample_lin = |buf: &[u8], (tw, th): (u32, u32), fx: f64, fy: f64| -> [f64; 3] {
+            let x = (fx - 0.5).clamp(0.0, (tw - 1) as f64);
+            let y = (fy - 0.5).clamp(0.0, (th - 1) as f64);
+            let x0 = x.floor() as usize;
+            let y0 = y.floor() as usize;
+            let x1 = (x0 + 1).min(tw as usize - 1);
+            let y1 = (y0 + 1).min(th as usize - 1);
+            let tx = x - x0 as f64;
+            let ty = y - y0 as f64;
+            let px = |ix, iy| {
+                let o = (iy * tw as usize + ix) * 4;
+                [buf[o] as f64, buf[o + 1] as f64, buf[o + 2] as f64]
+            };
+            let (p00, p10, p01, p11) = (px(x0, y0), px(x1, y0), px(x0, y1), px(x1, y1));
+            let mut out = [0.0; 3];
+            for c in 0..3 {
+                let top = p00[c] * (1.0 - tx) + p10[c] * tx;
+                let bot = p01[c] * (1.0 - tx) + p11[c] * tx;
+                out[c] = top * (1.0 - ty) + bot * ty;
+            }
+            out
+        };
+        for (dst_tex, dst_sz, src_buf, src_sz, rect) in [
+            (t_dst, t_dst_sz, &t_buf, t_sz, t_rect),
+            (b_dst, b_dst_sz, &b_buf, b_sz, b_rect),
+        ] {
+            let got = e.read(dst_tex, 4).unwrap();
+            let [sw, sh, sz, so] = rect;
+            let y_end = (sz - so) as f64;
+            let y_start = y_end - sw as f64;
+            let sx = sw as f64 / dst_sz.0 as f64;
+            let sy = sh as f64 / dst_sz.1 as f64;
+            let ax = sy * 0.25;
+            let ay = sx * 0.25;
+            for dy in 0..dst_sz.1 as usize {
+                for dx in 0..dst_sz.0 as usize {
+                    let tx = sh as f64 - (dy as f64 + 0.5) * sy;
+                    let ty = y_end - (dx as f64 + 0.5) * sx;
+                    let cx0 = (tx - ax).clamp(0.5, sh as f64 - 0.5);
+                    let cx1 = (tx + ax).clamp(0.5, sh as f64 - 0.5);
+                    let cy0 = (ty - ay).clamp(y_start + 0.5, y_end - 0.5);
+                    let cy1 = (ty + ay).clamp(y_start + 0.5, y_end - 0.5);
+                    let taps = [
+                        sample_lin(src_buf, src_sz, cx0, cy0),
+                        sample_lin(src_buf, src_sz, cx1, cy0),
+                        sample_lin(src_buf, src_sz, cx0, cy1),
+                        sample_lin(src_buf, src_sz, cx1, cy1),
+                    ];
+                    let off = (dy * dst_sz.0 as usize + dx) * 4;
+                    assert_eq!(got[off + 3], 255);
+                    for c in 0..3 {
+                        let ref_v = (taps[0][c] + taps[1][c] + taps[2][c] + taps[3][c]) * 0.25;
+                        let diff = (got[off + c] as f64 - ref_v).abs();
+                        assert!(diff <= 1.5, "shrink mismatch at ({dx},{dy}) c={c}: got={} ref={ref_v:.2}", got[off + c]);
+                    }
+                }
             }
         }
     }

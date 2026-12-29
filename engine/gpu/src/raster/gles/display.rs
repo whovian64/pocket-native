@@ -503,6 +503,7 @@ macro_rules! call {
 
 #[cfg(all(feature = "vulkan", target_os = "linux"))]
 pub(super) mod scan;
+mod retire;
 
 impl Kms {
     /// SAFETY: plain libdrm and GBM calls on the descriptor and device this
@@ -677,7 +678,9 @@ impl Kms {
     /// waits for the flip queued last to happen, then lets go of the
     /// buffer it replaced.
     pub(super) fn settle(&mut self) -> Result<(), String> {
-        let Some(pending) = self.pending.take() else { return Ok(()) };
+        if self.pending.is_none() {
+            return Ok(());
+        }
         // SAFETY: as in open, on the descriptor and buffers this holds
         unsafe {
             let mut context = DrmEventContext {
@@ -688,18 +691,38 @@ impl Kms {
             let mut poll = libc::pollfd { fd: self.fd, events: libc::POLLIN, revents: 0 };
             // both panels' flips, when there are two
             let wanted = if self.second.is_some() { 3 } else { 1 };
-            let until = std::time::Instant::now() + std::time::Duration::from_millis(100);
-            while FLIPS_SEEN.load(std::sync::atomic::Ordering::Relaxed) & wanted != wanted {
-                let left = until.saturating_duration_since(std::time::Instant::now()).as_millis() as i32;
-                if left <= 0 || libc::poll(&mut poll, 1, left) <= 0 {
-                    break;
+            let seen = || FLIPS_SEEN.load(std::sync::atomic::Ordering::Relaxed);
+            retire::wait(wanted, seen, |ms| {
+                poll.revents = 0;
+                let rc = libc::poll(&mut poll, 1, ms);
+                if rc == 0 {
+                    return Ok(false);
                 }
-                call!(self.drm, "drmHandleEvent", fn(i32, *mut DrmEventContext) -> i32, self.fd, &mut context);
-            }
+                if rc < 0 {
+                    let e = std::io::Error::last_os_error();
+                    if e.kind() == std::io::ErrorKind::Interrupted {
+                        return Ok(true);
+                    }
+                    return Err(format!("DRM poll: {e}"));
+                }
+                if poll.revents & libc::POLLIN == 0 {
+                    return Err(format!("DRM revents={:#x}", poll.revents));
+                }
+                let rc = call!(self.drm, "drmHandleEvent", fn(i32, *mut DrmEventContext) -> i32, self.fd, &mut context);
+                if rc != 0 {
+                    let e = std::io::Error::last_os_error();
+                    if rc == -libc::EINTR || (rc == -1 && e.kind() == std::io::ErrorKind::Interrupted) {
+                        return Ok(true);
+                    }
+                    return Err(format!("drmHandleEvent rc={rc}: {e}"));
+                }
+                Ok(true)
+            })?;
+            let pending = self.pending.take().unwrap();
             if FLIPS_SEEN.load(std::sync::atomic::Ordering::Relaxed) & 1 != 0 {
                 let at = FLIPPED_AT.load(std::sync::atomic::Ordering::Relaxed);
                 let slack = FLIPPED_TIME.load(std::sync::atomic::Ordering::Relaxed).wrapping_sub(self.asked);
-                if slack < 100_000 {
+                if self.asked != 0 && slack < 100_000 {
                     self.slack = (self.slack.0 + slack, self.slack.1 + 1);
                     let period = (PANEL_PERIOD.load(std::sync::atomic::Ordering::Relaxed) / 1000) as f64;
                     let (early, missed) = (FLIPPED_TIME.load(std::sync::atomic::Ordering::Relaxed).wrapping_sub(self.came) as f64, slack as f64 > period);
@@ -718,14 +741,6 @@ impl Kms {
                     log::info!("pictures up for 1/2/3/4+ panel refreshes: {one}/{two}/{three}/{more}, handed over {:.1} ms before the refresh", sum as f64 / count.max(1) as f64 / 1000.0);
                     self.held_since = std::time::Instant::now();
                 }
-            }
-            #[cfg(all(feature = "vulkan", target_os = "linux"))]
-            if FLIPS_SEEN.load(std::sync::atomic::Ordering::Relaxed) & wanted != wanted
-                && (matches!(pending, Front::Direct { .. }) || matches!(self.shown, Some(Front::Direct { .. })))
-            {
-                // Retain both fronts if the driver has not completed the flip.
-                self.pending = Some(pending);
-                return Err("VOP2 flip still pending".into());
             }
             if let Some(Front::Gbm(bo)) = self.shown.replace(pending) {
                 call!(self.gbm, "gbm_surface_release_buffer", fn(*mut c_void, *mut c_void) -> (), self.surface, bo);

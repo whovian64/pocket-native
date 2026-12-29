@@ -64,7 +64,7 @@ pub(super) struct Pool {
     retiring_bar_bo: Option<*mut c_void>,
     bgr_swizzle: bool,
     pub(super) overlay_active: bool,
-    pub(super) disabled: bool,
+    retry: retire::Retry,
 }
 
 fn release_retiring_bar(k: &mut Kms) {
@@ -90,17 +90,53 @@ fn is_letterbox_overlay(ov: &crate::Overlay, fit: Fit, layout: (i32, i32)) -> bo
         return false;
     }
     let (ov_fit, _) = overlay_fit_and_space(ov, fit, layout);
+    let in_top = |py: f32| (-1.0..=77.5).contains(&py);
+    let in_bot = |py: f32| (690.5..=768.5).contains(&py);
     for mesh in &ov.meshes {
-        for v in &mesh.vertices {
-            let py = ov_fit.top + v.position[1] * ov_fit.scale;
-            let in_top_strip = py >= -1.0 && py <= 77.5;
-            let in_bot_strip = py >= 690.5 && py <= 768.5;
-            if !in_top_strip && !in_bot_strip {
+        if mesh.indices.len() % 3 != 0 {
+            return false;
+        }
+        let clip_top = ov_fit.top + mesh.clip[1] as f32 * ov_fit.scale;
+        let clip_bot = ov_fit.top + mesh.clip[3] as f32 * ov_fit.scale;
+        if (in_top(clip_top) && in_top(clip_bot)) || (in_bot(clip_top) && in_bot(clip_bot)) {
+            continue;
+        }
+        for tri in mesh.indices.chunks_exact(3) {
+            let mut all_top = true;
+            let mut all_bot = true;
+            for &idx in tri {
+                let Some(v) = mesh.vertices.get(idx as usize) else {
+                    return false;
+                };
+                let py = ov_fit.top + v.position[1] * ov_fit.scale;
+                all_top &= in_top(py);
+                all_bot &= in_bot(py);
+            }
+            if !all_top && !all_bot {
                 return false;
             }
         }
     }
     true
+}
+
+pub(in super::super) fn valid_screen_dims(screen: [i32; 4]) -> bool {
+    let [w, h, z, o] = screen;
+    if w <= 0 || h <= 0 || o < 0 {
+        return false;
+    }
+    let y_end = z as i64 - o as i64;
+    let y_start = y_end - w as i64;
+    y_start >= 0
+}
+
+pub(in super::super) fn valid_screen_in_extent(screen: [i32; 4], tex: (u32, u32)) -> bool {
+    if !valid_screen_dims(screen) {
+        return false;
+    }
+    let [_, h, z, o] = screen;
+    let y_end = z as i64 - o as i64;
+    (h as i64) <= tex.0 as i64 && y_end <= tex.1 as i64
 }
 
 fn overlay_hash(ov: &crate::Overlay) -> u64 {
@@ -495,8 +531,13 @@ pub(super) fn deactivate(k: &mut Kms) -> Result<(), String> {
     Ok(())
 }
 
+fn failed(k: &mut Kms, error: &str) {
+    let delay = k.scan.retry.fail(std::time::Instant::now());
+    log::warn!("VOP2 retry in {delay}ms: {error}");
+}
+
 fn acquire(k: &mut Kms, top_ext: (u32, u32), bot_ext: (u32, u32)) -> Result<Option<(Arc<Slot>, bool)>, String> {
-    if k.scan.disabled {
+    if !k.scan.retry.ready(std::time::Instant::now()) {
         return Ok(None);
     }
     if !k.set {
@@ -583,7 +624,13 @@ pub(in super::super) fn prepare(parts: &[Part]) -> Option<(Arc<Slot>, vk::Read, 
     let (w, h) = layout_size();
     let layout = (w as i32, h as i32);
     let fit = Fit::new(layout, (1024, 1536));
-    let mut screens: [Option<(glow::Texture, (u32, u32))>; 2] = [None, None];
+    #[derive(Clone, Copy)]
+    struct ScreenPrep {
+        texture: glow::Texture,
+        src: [i32; 4],
+        dst: (u32, u32),
+    }
+    let mut screens: [Option<ScreenPrep>; 2] = [None, None];
     let mut overlay: Option<Arc<crate::Overlay>> = None;
     for part in parts {
         match part {
@@ -592,23 +639,26 @@ pub(in super::super) fn prepare(parts: &[Part]) -> Option<(Arc<Slot>, vk::Read, 
                 screen,
                 area,
                 smooth: true,
-                full: true,
+                full: _,
                 top,
                 picture: None,
                 mid: None,
             } => {
                 let n = !*top as usize;
+                let panel_lim = [(1024i32, 614i32), (1024, 768)][n];
                 if fit.area(*area) != [[0, 77, 1024, 614], [0, 768, 1024, 768]][n]
-                    || screen[0] <= 0 || screen[1] <= 0
-                    || screen[2] != screen[0] || screen[3] != 0
+                    || !valid_screen_dims(*screen)
+                    || screen[0] > panel_lim.0 * 2
+                    || screen[1] > panel_lim.1 * 2
                 {
                     return None;
                 }
-                let (w, h) = (screen[0] as u32, screen[1] as u32);
-                if vk(|v| v.extent(*texture)).ok()? != (h, w) {
+                let extent = vk(|v| v.extent(*texture)).ok()?;
+                if !valid_screen_in_extent(*screen, extent) {
                     return None;
                 }
-                screens[n] = Some((*texture, (w.min(1024), h.min([614, 768][n]))));
+                let dst = ((screen[0] as u32).min(panel_lim.0 as u32), (screen[1] as u32).min(panel_lim.1 as u32));
+                screens[n] = Some(ScreenPrep { texture: *texture, src: *screen, dst });
             }
             Part::Overlay(ov) if overlay.is_none() && is_letterbox_overlay(ov, fit, layout) => {
                 overlay = Some(ov.clone());
@@ -618,7 +668,7 @@ pub(in super::super) fn prepare(parts: &[Part]) -> Option<(Arc<Slot>, vk::Read, 
             }
         }
     }
-    let [Some((t, top_ext)), Some((b, bot_ext))] = screens else {
+    let [Some(top), Some(bot)] = screens else {
         return None;
     };
     PANEL.with_borrow_mut(|panel| {
@@ -629,19 +679,18 @@ pub(in super::super) fn prepare(parts: &[Part]) -> Option<(Arc<Slot>, vk::Read, 
         let Output::Kms(k) = &mut panel.output else {
             return None;
         };
-        let result = acquire(k, top_ext, bot_ext).and_then(|opt| {
+        let result = acquire(k, top.dst, bot.dst).and_then(|opt| {
             let Some((slot, bgr)) = opt else { return Ok(None) };
-            for tex in [t, b] {
+            for tex in [top.texture, bot.texture] {
                 flush_clears(Some(tex));
             }
-            vk(|v| v.scanout_vop2([t, b], [slot.top_tex, slot.bot_tex], [slot.top_ext, slot.bot_ext], bgr))
+            vk(|v| v.scanout_vop2([top.texture, bot.texture], [slot.top_tex, slot.bot_tex], [slot.top_ext, slot.bot_ext], [top.src, bot.src], bgr))
                 .map(|read| read.map(|r| (slot, r, overlay)))
         });
         match result {
             Ok(r) => r,
             Err(e) => {
-                log::warn!("VOP2 scanout reverting to GLES: {e}");
-                k.scan.disabled = true;
+                failed(k, &e);
                 None
             }
         }
@@ -655,11 +704,14 @@ pub(in super::super) fn flip(gl: GlRef, slot: Arc<Slot>, overlay: Option<Arc<cra
             let Output::Kms(k) = &mut panel.output else {
                 return Err("no KMS".into());
             };
-            let paced = k.pace(frames)?;
+            let paced = match k.pace(frames) {
+                Ok(paced) => paced,
+                Err(e) => {
+                    failed(k, &e);
+                    return Err(e);
+                }
+            };
             release_retiring_bar(k);
-            if k.scan.disabled {
-                return Err("direct scanout disabled".into());
-            }
             match overlay.as_deref() {
                 Some(ov) => {
                     let h = overlay_hash(ov);
@@ -715,7 +767,7 @@ pub(in super::super) fn flip(gl: GlRef, slot: Arc<Slot>, overlay: Option<Arc<cra
                 k.scan.retiring_bar_bo = Some(bo);
                 release_retiring_bar(k);
             }
-            k.scan.disabled = !matches!(rc_top, Ok(rc) if rc == -libc::EBUSY);
+            failed(k, &format!("top commit {rc_top:?}"));
             return Err(format!("VOP2 top commit failed: {rc_top:?}"));
         }
         if update {
@@ -729,11 +781,12 @@ pub(in super::super) fn flip(gl: GlRef, slot: Arc<Slot>, overlay: Option<Arc<cra
         let rc_bot = unsafe { commit_panel(k, overlays[1], bottom, slot.bot_fb, slot.bot_ext, [0, 0, 1024, 768], None, flags, 2) };
         if !matches!(rc_bot, Ok(0)) {
             FLIPS_SEEN.fetch_or(2, Relaxed);
-            k.scan.disabled = !matches!(rc_bot, Ok(rc) if rc == -libc::EBUSY);
+            failed(k, &format!("bot commit {rc_bot:?}"));
             // Keep bottom pinned through the top event and GLES takeover.
             return Err(format!("VOP2 bottom commit failed: {rc_bot:?}"));
         }
         k.scan.bottom = Some(slot);
+        k.scan.retry.success();
         Ok(())
     })
 }
@@ -754,4 +807,70 @@ pub(in super::super) fn fallback(gl: GlRef, slot: &Slot, mut parts: Vec<Part>, f
         }
     }
     show(gl, parts, frames)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn vop2_valid_screen_dims_and_extent() {
+        let tex = (512, 832);
+        for o in [0, 1, 16, 32] {
+            let screen = [800, 480, 832, o];
+            assert!(valid_screen_dims(screen), "o={o}");
+            assert!(valid_screen_in_extent(screen, tex), "o={o}");
+        }
+        assert!(valid_screen_in_extent([640, 480, 640, 0], (512, 640)));
+        assert!(valid_screen_in_extent([1200, 720, 1248, 48], (768, 1248)));
+        assert!(!valid_screen_dims([800, 480, 832, -1]));
+        assert!(!valid_screen_dims([800, 480, 800, 1]));
+        assert!(!valid_screen_dims([800, 480, 832, 33]));
+        assert!(!valid_screen_dims([0, 480, 832, 0]));
+        assert!(!valid_screen_dims([800, 0, 832, 0]));
+        assert!(!valid_screen_in_extent([800, 480, 900, 0], tex));
+        assert!(!valid_screen_in_extent([800, 513, 832, 0], tex));
+        assert!(!valid_screen_in_extent([800, 480, 832, 0], (479, 832)));
+        assert!(!valid_screen_in_extent([800, 480, 832, 0], (512, 831)));
+    }
+
+    #[test]
+    fn vop2_letterbox_rejects_straddling_triangle() {
+        let layout = (1024, 1536);
+        let fit = Fit::new(layout, layout);
+        let v = |y: f32| crate::OverlayVertex { position: [10.0, y], uv: [0.0, 0.0], color: [255; 4] };
+        let ok_top = crate::Overlay {
+            whole: true,
+            meshes: vec![crate::OverlayMesh {
+                texture: 1,
+                clip: [0, 0, 1024, 1536],
+                vertices: vec![v(0.0), v(40.0), v(70.0)],
+                indices: vec![0, 1, 2],
+            }],
+            ..Default::default()
+        };
+        assert!(is_letterbox_overlay(&ok_top, fit, layout));
+        let straddle = crate::Overlay {
+            whole: true,
+            meshes: vec![crate::OverlayMesh {
+                texture: 1,
+                clip: [0, 0, 1024, 1536],
+                vertices: vec![v(10.0), v(700.0), v(760.0)],
+                indices: vec![0, 1, 2],
+            }],
+            ..Default::default()
+        };
+        assert!(!is_letterbox_overlay(&straddle, fit, layout));
+        let clipped_top = crate::Overlay {
+            whole: true,
+            meshes: vec![crate::OverlayMesh {
+                texture: 1,
+                clip: [0, 0, 1024, 70],
+                vertices: vec![v(10.0), v(700.0), v(760.0)],
+                indices: vec![0, 1, 2],
+            }],
+            ..Default::default()
+        };
+        assert!(is_letterbox_overlay(&clipped_top, fit, layout));
+    }
 }
