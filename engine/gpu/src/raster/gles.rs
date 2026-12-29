@@ -2355,6 +2355,8 @@ unsafe fn plane_later(gl: &glow::Context, texture: glow::Texture) -> Option<(vk:
 /// being read back or drawn into which display buffer.
 #[cfg(feature = "vulkan")]
 struct Late {
+    #[cfg(target_os = "linux")]
+    direct: Option<(Arc<display::scan::Slot>, vk::Read, Option<Arc<crate::Overlay>>)>,
     parts: Vec<Part>,
     reads: Vec<(usize, vk::Read, Option<usize>)>,
     frames: u32,
@@ -2371,7 +2373,11 @@ thread_local! {
 /// waiting.
 #[cfg(feature = "vulkan")]
 fn late_done() -> Option<bool> {
-    LATE.with_borrow(|late| late.front().map(|late| late.reads.iter().all(|(_, read, _)| vk::read_done(read))))
+    LATE.with_borrow(|late| late.front().map(|late| {
+        #[cfg(target_os = "linux")]
+        if let Some((_, read, _)) = &late.direct { return vk::read_done(read); }
+        late.reads.iter().all(|(_, read, _)| vk::read_done(read))
+    }))
 }
 
 /// the pictures the GPU is done with shown, the drawing between going on
@@ -2395,6 +2401,21 @@ fn show_late(gl: GlRef) {
                 Ok(mirror) => *texture = mirror,
                 Err(error) => log::error!("Vulkan could not show a screen, {error}"),
             }
+        }
+        #[cfg(target_os = "linux")]
+        if let Some((slot, read, overlay)) = late.direct {
+            let frames = if late.presenting.load(std::sync::atomic::Ordering::Acquire) >= 2 { 1 } else { late.frames };
+            match vk::confirmed(&read).and_then(|_| display::scan::flip(gl, slot.clone(), overlay, frames))
+                .or_else(|error| {
+                    log::warn!("direct flip failed, showing the same frame with GLES: {error}");
+                    display::scan::fallback(gl, &slot, late.parts, frames)
+                }) {
+                Ok(()) => { SHOWN.fetch_add(1, std::sync::atomic::Ordering::AcqRel); }
+                Err(e) => log::error!("VOP2 direct flip failed: {e}"),
+            }
+            late.presenting.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
+            late.waiter.unpark();
+            continue;
         }
         show_counted(gl, late.parts, late.frames, &late.presenting, &late.waiter);
         #[cfg(not(target_os = "android"))]
@@ -7403,6 +7424,26 @@ impl Gles {
         let (presenting, waiter) = (self.presenting.clone(), std::thread::current());
         let gl = self.gl;
         self.worker.post_now(move || {
+            #[cfg(all(feature = "vulkan", target_os = "linux"))]
+            if vulkan() {
+                if let Some((slot, read, overlay)) = display::scan::prepare(&parts) {
+                    if let Err(e) = vk(|v| v.send()) {
+                        log::error!("VOP2 scanout submit failed: {e}");
+                        presenting.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
+                        waiter.unpark();
+                        return;
+                    }
+                    LATE.with_borrow_mut(|late| late.push_back(Late {
+                        direct: Some((slot, read, overlay)),
+                        parts,
+                        reads: Vec::new(),
+                        frames,
+                        presenting,
+                        waiter,
+                    }));
+                    return;
+                }
+            }
             let mut parts = parts;
             // the shown screens' clears, those of pictures still being drawn
             // wait for their draws
@@ -7434,7 +7475,7 @@ impl Gles {
                 if let Err(error) = vk(|vk| vk.send()) {
                     log::error!("Vulkan could not send its work, {error}");
                 }
-                LATE.with_borrow_mut(|late| late.push_back(Late { parts, reads, frames, presenting, waiter }));
+                LATE.with_borrow_mut(|late| late.push_back(Late { #[cfg(target_os = "linux")] direct: None, parts, reads, frames, presenting, waiter }));
                 return;
             }
             show_counted(gl, parts, frames, &presenting, &waiter);

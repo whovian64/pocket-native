@@ -442,6 +442,12 @@ fn light_panels() {
     }
 }
 
+pub(super) enum Front {
+    Gbm(*mut c_void),
+    #[cfg(all(feature = "vulkan", target_os = "linux"))]
+    Direct { _slot: Arc<scan::Slot> },
+}
+
 /// the panel, driven through KMS from a GBM surface the context draws into.
 pub(super) struct Kms {
     pub(super) drm: &'static libloading::Library,
@@ -456,8 +462,10 @@ pub(super) struct Kms {
     /// panel, the same size as the top one, which shows the bottom half of a
     /// surface twice the panel's height, the top panel its top half.
     pub(super) second: Option<(u32, u32, DrmModeInfo)>,
-    pub(super) shown: Option<*mut c_void>,
-    pub(super) pending: Option<*mut c_void>,
+    pub(super) shown: Option<Front>,
+    pub(super) pending: Option<Front>,
+    #[cfg(all(feature = "vulkan", target_os = "linux"))]
+    pub(super) scan: scan::Pool,
     pub(super) set: bool,
     /// how many pictures stayed up for 1, 2, 3 and 4 or more panel
     /// refreshes, logged every few seconds: at an even frame rate they all
@@ -492,6 +500,10 @@ macro_rules! call {
         function($($value),*)
     }};
 }
+
+#[cfg(all(feature = "vulkan", target_os = "linux"))]
+pub(super) mod scan;
+mod retire;
 
 impl Kms {
     /// SAFETY: plain libdrm and GBM calls on the descriptor and device this
@@ -655,7 +667,7 @@ impl Kms {
         if surface.is_null() {
             return Err("no GBM surface".into());
         }
-        Ok(Kms { drm, gbm, fd, device, surface, crtc, connector, mode, second, shown: None, pending: None, set: false, held: [0; 4], held_since: std::time::Instant::now(), last_flip: 0, asked: 0, slack: (0, 0), came: 0, lead: 0.0 })
+        Ok(Kms { drm, gbm, fd, device, surface, crtc, connector, mode, second, shown: None, pending: None, #[cfg(all(feature = "vulkan", target_os = "linux"))] scan: scan::Pool::default(), set: false, held: [0; 4], held_since: std::time::Instant::now(), last_flip: 0, asked: 0, slack: (0, 0), came: 0, lead: 0.0 })
     }
 
     /// the size of the picture, both panels' when there are two.
@@ -666,25 +678,51 @@ impl Kms {
     /// waits for the flip queued last to happen, then lets go of the
     /// buffer it replaced.
     pub(super) fn settle(&mut self) -> Result<(), String> {
-        let Some(pending) = self.pending.take() else { return Ok(()) };
+        if self.pending.is_none() {
+            return Ok(());
+        }
         // SAFETY: as in open, on the descriptor and buffers this holds
         unsafe {
-            let mut context = DrmEventContext { version: 2, vblank_handler: None, page_flip_handler: Some(flipped) };
+            let mut context = DrmEventContext {
+                version: 2,
+                vblank_handler: None,
+                page_flip_handler: Some(flipped),
+            };
             let mut poll = libc::pollfd { fd: self.fd, events: libc::POLLIN, revents: 0 };
             // both panels' flips, when there are two
             let wanted = if self.second.is_some() { 3 } else { 1 };
-            let until = std::time::Instant::now() + std::time::Duration::from_millis(100);
-            while FLIPS_SEEN.load(std::sync::atomic::Ordering::Relaxed) & wanted != wanted {
-                let left = until.saturating_duration_since(std::time::Instant::now()).as_millis() as i32;
-                if left <= 0 || libc::poll(&mut poll, 1, left) <= 0 {
-                    break;
+            let seen = || FLIPS_SEEN.load(std::sync::atomic::Ordering::Relaxed);
+            retire::wait(wanted, seen, |ms| {
+                poll.revents = 0;
+                let rc = libc::poll(&mut poll, 1, ms);
+                if rc == 0 {
+                    return Ok(false);
                 }
-                call!(self.drm, "drmHandleEvent", fn(i32, *mut DrmEventContext) -> i32, self.fd, &mut context);
-            }
+                if rc < 0 {
+                    let e = std::io::Error::last_os_error();
+                    if e.kind() == std::io::ErrorKind::Interrupted {
+                        return Ok(true);
+                    }
+                    return Err(format!("DRM poll: {e}"));
+                }
+                if poll.revents & libc::POLLIN == 0 {
+                    return Err(format!("DRM revents={:#x}", poll.revents));
+                }
+                let rc = call!(self.drm, "drmHandleEvent", fn(i32, *mut DrmEventContext) -> i32, self.fd, &mut context);
+                if rc != 0 {
+                    let e = std::io::Error::last_os_error();
+                    if rc == -libc::EINTR || (rc == -1 && e.kind() == std::io::ErrorKind::Interrupted) {
+                        return Ok(true);
+                    }
+                    return Err(format!("drmHandleEvent rc={rc}: {e}"));
+                }
+                Ok(true)
+            })?;
+            let pending = self.pending.take().unwrap();
             if FLIPS_SEEN.load(std::sync::atomic::Ordering::Relaxed) & 1 != 0 {
                 let at = FLIPPED_AT.load(std::sync::atomic::Ordering::Relaxed);
                 let slack = FLIPPED_TIME.load(std::sync::atomic::Ordering::Relaxed).wrapping_sub(self.asked);
-                if slack < 100_000 {
+                if self.asked != 0 && slack < 100_000 {
                     self.slack = (self.slack.0 + slack, self.slack.1 + 1);
                     let period = (PANEL_PERIOD.load(std::sync::atomic::Ordering::Relaxed) / 1000) as f64;
                     let (early, missed) = (FLIPPED_TIME.load(std::sync::atomic::Ordering::Relaxed).wrapping_sub(self.came) as f64, slack as f64 > period);
@@ -704,7 +742,7 @@ impl Kms {
                     self.held_since = std::time::Instant::now();
                 }
             }
-            if let Some(bo) = self.shown.replace(pending) {
+            if let Some(Front::Gbm(bo)) = self.shown.replace(pending) {
                 call!(self.gbm, "gbm_surface_release_buffer", fn(*mut c_void, *mut c_void) -> (), self.surface, bo);
             }
         }
@@ -715,7 +753,7 @@ impl Kms {
     /// blank, waiting only for a flip still queued from before. no sooner than
     /// as many refreshes after the last as the game's frames between them, two
     /// at most.
-    pub(super) fn flip(&mut self, frames: u32) -> Result<(), String> {
+    pub(super) fn pace(&mut self, frames: u32) -> Result<bool, String> {
         let came = monotonic_micros();
         self.settle()?;
         self.came = came;
@@ -729,6 +767,13 @@ impl Kms {
                 paced = true;
             }
         }
+        Ok(paced)
+    }
+
+    pub(super) fn flip(&mut self, frames: u32) -> Result<(), String> {
+        let paced = self.pace(frames)?;
+        #[cfg(all(feature = "vulkan", target_os = "linux"))]
+        scan::deactivate(self)?;
         // SAFETY: as in open, the buffer object is the surface's front one
         unsafe {
             let bo = call!(self.gbm, "gbm_surface_lock_front_buffer", fn(*mut c_void) -> *mut c_void, self.surface);
@@ -801,11 +846,11 @@ impl Kms {
                     }
                 }
                 self.set = true;
-                self.shown = Some(bo);
+                self.shown = Some(Front::Gbm(bo));
             } else if call!(self.drm, "drmModePageFlip", fn(i32, u32, u32, u32, *mut c_void) -> i32, self.fd, self.crtc, fb, 1, std::ptr::without_provenance_mut(1)) == 0 {
                 // a held picture says nothing of how early pictures come
                 self.asked = if paced { 0 } else { monotonic_micros() };
-                self.pending = Some(bo);
+                self.pending = Some(Front::Gbm(bo));
                 // the bottom panel flips to the same picture; were it still
                 // busy, it is set there now, as the buffer it shows goes
                 if let Some((crtc, mut connector, mut mode)) = self.second {
