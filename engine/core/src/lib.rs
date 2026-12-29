@@ -1520,6 +1520,8 @@ impl System {
                 return;
             }
             let addresses = (gpu.shown_address(0), gpu.shown_address(1));
+            let prev = gpu.presented;
+            let advanced = !black && addresses != (0, 0) && state.is_some_and(|s| gpu.note_presented(s, prev));
             (gpu.presented, gpu.unchanged) = (state, 0);
             gpu.shown += 1;
             let frames = frame.saturating_sub(std::mem::replace(&mut gpu.presented_frame, frame)).min(2) as u32;
@@ -1533,7 +1535,7 @@ impl System {
                 shown[index] = Some((image, area));
             }
             gpu.present_panel(shown, cursor, overlays, smooth, interpolate, frames);
-            if new && !black && addresses != (0, 0) {
+            if new && advanced {
                 UNIQUE_SHOWN.fetch_add(1, Ordering::Relaxed);
             }
             if let Some((presents, waiter)) = presents {
