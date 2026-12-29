@@ -409,6 +409,133 @@ fn to_vertex(map: &OutputMap, attributes: &[Vec4; 16]) -> Vertex {
     }
 }
 
+/// where one field of the rasterizer's vertex comes from in the compact
+/// geometry stream: a constant default or one component of a mapped
+/// output register.
+#[derive(Clone, Copy)]
+enum FieldSource {
+    Const(f32),
+    Reg { index: u8, component: u8 },
+}
+
+/// the output registers a geometry shader's emitted vertices need, and
+/// how each vertex field reads them, resolved once per draw from the
+/// output map, the geometry output mask and the program's written outputs.
+#[derive(Clone, Copy)]
+struct VertexSpec {
+    regs: [u8; 16],
+    nregs: usize,
+    clip: [FieldSource; 4],
+    color: [FieldSource; 4],
+    texcoords: [[FieldSource; 2]; 3],
+    quaternion: [FieldSource; 4],
+    view: [FieldSource; 4],
+}
+
+impl VertexSpec {
+    fn build(map: &OutputMap, output_mask: u32, program_outputs: u16) -> VertexSpec {
+        let packed = output_mask & 0xFFFF != 0;
+        let mut enabled = [0u8; 16];
+        let mut enabled_len = 0usize;
+        if packed {
+            for register in 0..shader::OUTPUT_REGISTERS {
+                if output_mask & (1 << register) != 0 {
+                    enabled[enabled_len] = register as u8;
+                    enabled_len += 1;
+                }
+            }
+        }
+        let attr_register = |slot: usize| -> Option<u8> {
+            if packed {
+                (slot < enabled_len).then(|| enabled[slot])
+            } else {
+                (slot < shader::OUTPUT_REGISTERS).then_some(slot as u8)
+            }
+        };
+        let source_register = |slot: (usize, usize)| -> Option<u8> {
+            let register = attr_register(slot.0)?;
+            ((program_outputs & (1 << register)) != 0).then_some(register)
+        };
+        let mut used = 0u16;
+        let mut note = |slot: (usize, usize)| {
+            if let Some(register) = source_register(slot) {
+                used |= 1 << register;
+            }
+        };
+        for slot in map.position {
+            note(slot);
+        }
+        for slot in map.color.into_iter().flatten() {
+            note(slot);
+        }
+        for set in map.texcoords {
+            for slot in set.into_iter().flatten() {
+                note(slot);
+            }
+        }
+        for slot in map.quaternion.into_iter().flatten() {
+            note(slot);
+        }
+        for slot in map.view.into_iter().flatten() {
+            note(slot);
+        }
+        if let Some(slot) = map.texcoord0_w {
+            note(slot);
+        }
+        let mut regs = [0u8; 16];
+        let mut nregs = 0usize;
+        for register in 0..shader::OUTPUT_REGISTERS as u8 {
+            if used & (1 << register) != 0 {
+                regs[nregs] = register;
+                nregs += 1;
+            }
+        }
+        let source = |slot: (usize, usize)| -> FieldSource {
+            match source_register(slot) {
+                Some(register) => {
+                    let index = regs[..nregs].iter().position(|&candidate| candidate == register).unwrap() as u8;
+                    FieldSource::Reg { index, component: slot.1 as u8 }
+                }
+                None => FieldSource::Const(0.0),
+            }
+        };
+        let source_or = |slot: Option<(usize, usize)>, default: f32| -> FieldSource {
+            slot.map_or(FieldSource::Const(default), source)
+        };
+        VertexSpec {
+            regs,
+            nregs,
+            clip: std::array::from_fn(|component| source(map.position[component])),
+            color: std::array::from_fn(|component| source_or(map.color[component], 1.0)),
+            texcoords: std::array::from_fn(|set| {
+                [source_or(map.texcoords[set][0], 0.0), source_or(map.texcoords[set][1], 0.0)]
+            }),
+            quaternion: std::array::from_fn(|component| source_or(map.quaternion[component], 0.0)),
+            view: [
+                source_or(map.view[0], 0.0),
+                source_or(map.view[1], 0.0),
+                source_or(map.view[2], 0.0),
+                source_or(map.texcoord0_w, 1.0),
+            ],
+        }
+    }
+
+    #[inline]
+    fn vertex(&self, record: &[Vec4]) -> Vertex {
+        let get = |field: FieldSource| match field {
+            FieldSource::Const(value) => value,
+            FieldSource::Reg { index, component } => record[index as usize][component as usize],
+        };
+        Vertex {
+            clip: self.clip.map(get),
+            color: self.color.map(get),
+            texcoords: self.texcoords.map(|set| set.map(get)),
+            quaternion: self.quaternion.map(get),
+            view: self.view.map(get),
+        }
+    }
+}
+
 /// takes shader inputs through the vertex shader, over threads when there
 /// are enough of them, and the geometry shader when one is enabled,
 /// producing the vertices the rasterizer assembles. order says which input
@@ -727,10 +854,11 @@ fn geometry_stage<'a>(
             );
         }
     }
+    let spec = VertexSpec::build(map, output_mask, shader::program_outputs(unit));
     let run = |invocations: &[[Vec4; shader::INPUT_REGISTERS]]| {
         let mut vertices = Vec::new();
-        shader::run_geometry_many(unit, invocations, |triangle| {
-            vertices.extend(triangle.iter().map(|outputs| to_vertex(map, &pack_outputs(outputs, output_mask))));
+        shader::stream_geometry(unit, invocations, &spec.regs[..spec.nregs], None, |record| {
+            vertices.push(spec.vertex(record));
         });
         vertices
     };
@@ -752,23 +880,38 @@ fn fixed_geometry<'a>(registers: &[u32], unit: &ShaderUnit, map: &OutputMap, ver
     let start = (config >> 16 & 0xFF) as usize;
     let end = start + per_vertex * ((config >> 8 & 0xF) + 1) as usize;
     let output_mask = registers[REG_GS_BLOCK + SHADER_OUTPUT_MASK];
-    let mut unit = unit.clone();
-    let mut at = start;
+    let spec = VertexSpec::build(map, output_mask, shader::program_outputs(unit));
+    let zero = [[shader::ZERO; shader::INPUT_REGISTERS]; shader::GEOMETRY_LANES];
     let mut vertices = Vec::new();
-    for outputs in vertex_outputs {
-        for &value in &outputs[..per_vertex] {
-            if let Some(uniform) = unit.float_uniforms.get_mut(at) {
-                *uniform = value;
-            }
-            at += 1;
-        }
-        if at >= end {
-            at = start;
-            shader::run_geometry_many(&unit, &[[shader::ZERO; shader::INPUT_REGISTERS]], |triangle| {
-                vertices.extend(triangle.iter().map(|outputs| to_vertex(map, &pack_outputs(outputs, output_mask))));
+    shader::with_fixed_uniforms(unit, |uniforms| {
+        let mut lane = 0;
+        let mut at = start;
+        let mut emit = |uniforms: &_, count| {
+            shader::stream_geometry(unit, &zero[..count], &spec.regs[..spec.nregs], Some(uniforms), |record| {
+                vertices.push(spec.vertex(record));
             });
+        };
+        for outputs in vertex_outputs {
+            for value in &outputs[..per_vertex] {
+                for (component, &v) in value.iter().enumerate() {
+                    uniforms.set_lane(at, component, lane, v);
+                }
+                at += 1;
+            }
+            if at == end {
+                at = start;
+                lane += 1;
+                if lane == shader::GEOMETRY_LANES {
+                    emit(uniforms, lane);
+                    lane = 0;
+                }
+            }
         }
-    }
+        // A partial primitive stays out of the last batch.
+        if lane != 0 {
+            emit(uniforms, lane);
+        }
+    });
     vertices
 }
 
@@ -902,4 +1045,258 @@ pub(super) fn clip_triangle(triangle: [Vertex; 3]) -> Vec<Vertex> {
         }
     }
     polygon
+}
+
+#[cfg(test)]
+mod gs_stream_tests {
+    use super::*;
+
+    const IDENTITY: u32 = 0xF | (0b00_01_10_11 << 5) | (0b00_01_10_11 << 14);
+
+    fn vertex_bits(vertex: &Vertex) -> Vec<u32> {
+        let mut bits = Vec::new();
+        bits.extend(vertex.clip.iter().map(|v| v.to_bits()));
+        bits.extend(vertex.color.iter().map(|v| v.to_bits()));
+        for set in vertex.texcoords {
+            bits.extend(set.iter().map(|v| v.to_bits()));
+        }
+        bits.extend(vertex.quaternion.iter().map(|v| v.to_bits()));
+        bits.extend(vertex.view.iter().map(|v| v.to_bits()));
+        bits
+    }
+
+    /// a PICA200 geometry shader with a divergent JmpC to End before the
+    /// loop, multiple SetEmit/Emit including out-of-order slots, and a Loop
+    /// emitting one triangle per iteration. Compare all fields in emission order.
+    #[test]
+    fn streaming_geometry_matches_scalar_bit_for_bit() {
+        let setemit = |slot: u32, primitive: bool| (0x2B << 26) | (slot << 24) | ((primitive as u32) << 23);
+        let emit = 0x2A << 26;
+        let end = 0x22 << 26;
+        let mov = |dest: u32, src: u32| (0x13 << 26) | (dest << 21) | (src << 12);
+        let add = |dest: u32, src1: u32, src2: u32| (dest << 21) | (src1 << 12) | (src2 << 7);
+        let add_indexed = |dest: u32, src1: u32, src2: u32| (dest << 21) | (3 << 19) | (src1 << 12) | (src2 << 7);
+        let mov_indexed = |dest: u32, src1: u32| (0x13 << 26) | (dest << 21) | (3 << 19) | (src1 << 12);
+        let cmp = (0x2E << 26) | (2 << 24) | (1 << 7); // mode0 <, v0.x vs v1.x
+        let jmpc = (0x2C << 26) | (23 << 10) | (2 << 22) | (1 << 25); // if condition[0] true -> End
+        let looped = (0x29 << 26) | (22 << 10); // int index 0, body 14..=22
+        let program = [
+            mov(2, 1),                 // 0  o2 = v1 (mapped to color)
+            mov(1, 1),                 // 1  o1 = v1 (written but disabled by the mask)
+            mov(0, 0),                 // 2  o0 = v0
+            cmp,                       // 3  c0 = v0.x < v1.x
+            jmpc,                      // 4  early lanes jump to End
+            setemit(2, false),         // 5
+            emit,                      // 6  slot2 = v0
+            mov(0, 1),                 // 7  o0 = v1
+            setemit(0, false),         // 8
+            emit,                      // 9  slot0 = v1
+            add(0, 0x2A, 0),           // 10 o0 = c10 + v0
+            setemit(1, true),          // 11
+            emit,                      // 12 triangle slots 0,1,2
+            looped,                    // 13 Loop i0, last=22
+            add_indexed(0, 0x2A, 0),   // 14 o0 = c10[loop] + v0
+            setemit(0, false),         // 15
+            emit,                      // 16 slot0 = o0
+            add_indexed(0, 0x2A, 0),   // 17 o0 = c10[loop] + o0
+            setemit(1, false),         // 18
+            emit,                      // 19 slot1 = o0
+            mov_indexed(0, 0x2A),      // 20 o0 = c10[loop]
+            setemit(2, true),          // 21
+            emit,                      // 22 triangle slots 0,1,2
+            end,                       // 23 End
+        ];
+        let mut unit = ShaderUnit::new();
+        for (i, &word) in program.iter().enumerate() {
+            unit.program[i] = word;
+        }
+        unit.descriptors[0] = IDENTITY;
+        unit.float_uniforms[10] = [1.5, -2.0, 0.25, 3.0];
+        unit.float_uniforms[11] = [-0.5, 4.0, -3.25, 0.125];
+        unit.float_uniforms[12] = [7.0, 7.0, 7.0, 7.0];
+        unit.int_uniforms[0] = [1, 0, 1, 0]; // two loop iterations
+        unit.prepare();
+
+        let mut registers = vec![0u32; 0x300];
+        registers[REG_GS_CONFIG] = 0;
+        registers[REG_VS_OUTPUT_TOTAL] = 0; // one attribute per vertex
+        registers[REG_GS_BLOCK + SHADER_INPUT_CONFIG] = 1; // two per invocation
+        registers[REG_GS_BLOCK + SHADER_INPUT_MAP_LOW] = 0x10; // attr0->v0, attr1->v1
+        registers[REG_GS_BLOCK + SHADER_OUTPUT_MASK] = 0x0005; // packed slots <- o0 and o2
+        registers[REG_SHADER_OUTPUT_TOTAL] = 2;
+        registers[REG_SHADER_OUTPUT_MAP] = 0x03020100; // packed slot0 = position xyzw
+        registers[REG_SHADER_OUTPUT_MAP + 1] = 0x0B0A0908; // packed slot1 = color rgba
+
+        let map = read_output_map(&registers);
+        for invocations in (1usize..=16).chain([40]) {
+            let mut outputs = Vec::with_capacity(invocations * 2);
+            let mut expected_early = 0usize;
+            for i in 0..invocations {
+                let early = i % 2 == 0;
+                let v0 = [
+                    if early { 0.0 } else { 2.0 + i as f32 * 0.1 },
+                    if i % 4 == 0 { -0.0 } else { i as f32 * 0.37 - 1.5 },
+                    i as f32 * 0.1 - 0.7,
+                    if i % 4 == 1 { -0.0 } else { 1.0 },
+                ];
+                let v1 = [
+                    if early { 1.0 } else { 1.0 - i as f32 * 0.01 },
+                    if i % 4 == 0 { -0.0 } else { i as f32 * 0.37 - 1.5 },
+                    i as f32 * 0.1 - 0.7,
+                    if i % 4 == 1 { -0.0 } else { 1.0 },
+                ];
+                if v0[0] < v1[0] {
+                    expected_early += 1;
+                }
+                let mut a = [shader::ZERO; 16];
+                a[0] = v0;
+                outputs.push(a);
+                let mut b = [shader::ZERO; 16];
+                b[0] = v1;
+                outputs.push(b);
+            }
+            let mut scalar_output = Vec::new();
+            for pair in outputs.chunks_exact(2) {
+                let mut state = shader::ShaderState::new();
+                state.input[0] = pair[0][0];
+                state.input[1] = pair[1][0];
+                scalar_vertices(&unit, &map, &mut state, &mut scalar_output);
+            }
+            let streamed = geometry_stage(&registers, &unit, &map, outputs.iter());
+            assert_eq!(scalar_output.len(), streamed.len(), "count {invocations}");
+            assert_eq!(scalar_output.len(), (invocations - expected_early) * 3 * 3, "count {invocations}");
+            for (index, (a, b)) in scalar_output.iter().zip(&streamed).enumerate() {
+                assert_eq!(vertex_bits(a), vertex_bits(b), "count {invocations} vertex {index}");
+            }
+        }
+    }
+
+    fn scalar_vertices(unit: &ShaderUnit, map: &OutputMap, state: &mut shader::ShaderState, vertices: &mut Vec<Vertex>) {
+        let mut emitter = shader::Emitter::default();
+        shader::run_geometry(unit, state, &mut emitter);
+        for triangle in emitter.triangles {
+            vertices.extend(triangle.iter().map(|output| to_vertex(map, &pack_outputs(output, 5))));
+        }
+    }
+
+    /// fixed geometry mode 2: full batches and every tail length, a
+    /// divergent JmpC to End on some lanes, an indexed uniform read through
+    /// Mova and a loop-counter read that both cross the [start, end) range.
+    /// The 8-wide SIMD path must produce the same vertices bit for bit and
+    /// in the same order as the single-lane path.
+    #[test]
+    fn fixed_mode_simd_matches_single_lane_bit_for_bit() {
+        let setemit = |slot: u32, primitive: bool| (0x2B << 26) | (slot << 24) | ((primitive as u32) << 23);
+        let emit = 0x2A << 26;
+        let end = 0x22 << 26;
+        let mov = |dest: u32, src: u32| (0x13 << 26) | (dest << 21) | (src << 12);
+        let mov_uniform = |dest: u32, src: u32, index: u32| {
+            (0x13 << 26) | (dest << 21) | (index << 19) | (src << 12)
+        };
+        let cmp_eq_zero = (0x2E << 26) | (0x2A << 12); // c10.x == v0.x (0)
+        let jmp_end = (0x2C << 26) | (21 << 10) | (2 << 22) | (1 << 25); // if equal -> End
+        let mova = (0x12 << 26) | (0x2A << 12); // a0 = c10.x
+        let looped = (0x29 << 26) | (20 << 10); // int0, body 13..=20
+        let program = [
+            mov(2, 0x2A),                 // 0  o2 = c10 (color)
+            cmp_eq_zero,                  // 1  condition = c10.x == 0
+            jmp_end,                      // 2  early lanes jump to End
+            setemit(2, false),            // 3
+            emit,                         // 4  slot2 = o2
+            mova,                         // 5  a0 = c10.x (0..3)
+            mov_uniform(0, 0x2A, 1),      // 6  o0 = c10[a0], crosses out at 3
+            setemit(0, false),            // 7
+            emit,                         // 8  slot0 = c10[a0]
+            mov(0, 0x2B),                 // 9  o0 = c11
+            setemit(1, true),             // 10
+            emit,                         // 11 triangle slots 0,1,2
+            looped,                       // 12 Loop i0, last=20
+            mov_uniform(0, 0x2A, 3),      // 13 o0 = c10[loop], c10..c13
+            setemit(0, false),            // 14
+            emit,                         // 15 slot0
+            mov_uniform(0, 0x2B, 3),      // 16 o0 = c11[loop], c11..c14
+            setemit(1, false),            // 17
+            emit,                         // 18 slot1
+            setemit(2, true),             // 19
+            emit,                         // 20 triangle slots 0,1,2
+            end,                          // 21 End
+        ];
+        let mut unit = ShaderUnit::new();
+        for (i, &word) in program.iter().enumerate() {
+            unit.program[i] = word;
+        }
+        unit.descriptors[0] = IDENTITY;
+        for (i, uniform) in unit.float_uniforms.iter_mut().enumerate() {
+            *uniform = [i as f32 * 0.25 - 2.0, i as f32 * 0.125 - 1.0, -(i as f32 * 0.1), 1.0];
+        }
+        // distinct scalar base values in range and outside it
+        unit.float_uniforms[10] = [123.0, 456.0, 789.0, 321.0];
+        unit.float_uniforms[11] = [234.0, 567.0, 678.0, 432.0];
+        unit.float_uniforms[12] = [345.0, 678.0, 567.0, 543.0];
+        unit.float_uniforms[13] = [-1.25, 2.5, -0.0, 4.0];
+        unit.float_uniforms[14] = [7.5, -3.0, 0.125, -0.0];
+        unit.int_uniforms[0] = [3, 0, 1, 0]; // four loop iterations, counters 0..3
+        unit.prepare();
+
+        let mut registers = vec![0u32; 0x300];
+        registers[REG_GS_CONFIG] = 2 | (2 << 8) | (10 << 16); // mode 2, 3 vertices/run, start c10
+        registers[REG_VS_OUTPUT_TOTAL] = 0; // one VS output attribute per vertex
+        registers[REG_GS_BLOCK + SHADER_INPUT_CONFIG] = 5;
+        registers[REG_GS_BLOCK + SHADER_OUTPUT_MASK] = 0x0005;
+        registers[REG_SHADER_OUTPUT_TOTAL] = 2;
+        registers[REG_SHADER_OUTPUT_MAP] = 0x03020100;
+        registers[REG_SHADER_OUTPUT_MAP + 1] = 0x0B0A0908;
+
+        let map = read_output_map(&registers);
+        for count in 1usize..=17 {
+            let mut outputs = Vec::with_capacity(count * 3);
+            let mut expected_vertices = 0usize;
+            for group in 0..count as u32 {
+                let offset = group % 4; // 0 -> early End, 1..3 -> indexed inside/outside
+                if offset != 0 {
+                    expected_vertices += (1 + 4) * 3; // pre-loop triangle + 4 loop triangles
+                }
+                let v0 = [
+                    offset as f32,
+                    if group % 2 == 0 { -0.0 } else { group as f32 * 0.25 - 1.0 },
+                    group as f32 * 0.5 - 2.0,
+                    1.0 + group as f32 * 0.125,
+                ];
+                let v1 = [
+                    if group % 3 == 0 { -0.25 } else { group as f32 * 0.1 + 0.5 },
+                    group as f32 * 0.3,
+                    2.0 - group as f32 * 0.2,
+                    1.0,
+                ];
+                let v2 = [
+                    group as f32 * 0.7 - 3.0,
+                    -1.5 + group as f32 * 0.1,
+                    group as f32 * 0.2,
+                    0.5,
+                ];
+                for value in [v0, v1, v2] {
+                    let mut vertex_output = [shader::ZERO; 16];
+                    vertex_output[0] = value;
+                    outputs.push(vertex_output);
+                }
+            }
+
+            let mut scalar = unit.clone();
+            let mut scalar_output = Vec::new();
+            for triple in outputs.chunks_exact(3) {
+                for i in 0..3 {
+                    scalar.float_uniforms[10 + i] = triple[i][0];
+                }
+                scalar_vertices(&scalar, &map, &mut shader::ShaderState::new(), &mut scalar_output);
+            }
+            // The incomplete group must not leak into the next draw.
+            outputs.push([shader::ZERO; 16]);
+            let streamed = fixed_geometry(&registers, &unit, &map, outputs.iter());
+            assert_eq!(scalar_output.len(), expected_vertices);
+            assert_eq!(streamed.len(), scalar_output.len());
+            for (index, (a, b)) in scalar_output.iter().zip(&streamed).enumerate() {
+                assert_eq!(vertex_bits(a), vertex_bits(b), "{count} invocations, vertex {index}");
+            }
+        }
+    }
 }

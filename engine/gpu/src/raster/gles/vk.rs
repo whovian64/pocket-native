@@ -758,6 +758,45 @@ void main() {
 }
 "#;
 
+/// This alias starts at byte zero. A native RGBA8 word addresses either one
+/// RGBA8 texel or two consecutive 16-bit texels in memory (including Morton
+/// order). Retain the generic path for all other strides, formats and offsets.
+fn reinterpret_pair(sb: i32, sf: i32, tt: i32, st: i32) -> String {
+    let original = super::sources::REINTERPRET_SOURCE;
+    let (header, _) = original.split_once("void main()").expect("reinterpret entry point");
+    let mut gl = header
+        .replace("uniform ivec4 target_shape;", "")
+        .replace("uniform ivec4 source_shape;", "")
+        .replace("uniform ivec2 tiled;", "")
+        .replace("uniform int delta;", "")
+        .replace("index % width, index / width", "index & 255, index >> 8")
+        .replace("tile % across * 8", "(tile & 31) * 8")
+        .replace("tile / across * 8", "(tile >> 5) * 8");
+    gl += &format!(r#"vec4 read_native(int i) {{
+    ivec2 p = pixel(i, 256, {st});
+    return imageLoad(source, ivec2(p.x, 415 - p.y));
+}}
+void main() {{
+    ivec2 at = ivec2(gl_GlobalInvocationID.xy);
+    if (at.x >= 128 || at.y >= rows.y) return;
+    int y = rows.x + at.y;
+    int i = place(at.x, y, 128, 1, {tt});
+"#);
+    if sb == 4 {
+        gl += "    vec4 result = read_native(i);
+";
+    } else {
+        gl += &format!(r#"    uint lo = encode(uvec4(round(read_native(i * 2) * 255.0)), {sf});
+    uint hi = encode(uvec4(round(read_native(i * 2 + 1) * 255.0)), {sf});
+    vec4 result = vec4(decode(lo | (hi << 16u), 0)) / 255.0;
+"#);
+    }
+    gl += "    imageStore(target, ivec2(at.x, 415 - y), result);
+}
+";
+    gl
+}
+
 /// a GL compute shader as Vulkan's: its loose int and ivec2 uniforms push constants.
 fn vulkan_compute(gl: &str) -> (String, Vec<(String, usize, usize)>) {
     let (mut out, mut block, mut constants, mut offset) = (String::new(), String::new(), Vec::new(), 0);
@@ -1636,6 +1675,22 @@ impl VkExec {
     /// four times as long as the copy.
     fn made_for(&mut self, area: [i32; 4], program: glow::Program, values: &[(&str, &[i32])]) -> Result<glow::Program, String> {
         let value = |name: &str| values.iter().find(|(known, _)| *known == name).map(|(_, value)| *value);
+        if value("delta") == Some(&[0]) {
+            if let (Some(&[256, 416, sb, sf]), Some(&[128, 416, 4, 0]), Some(&[tt, st])) =
+                (value("source_shape"), value("target_shape"), value("tiled"))
+            {
+                if matches!((sb, sf), (4, 0) | (2, 2..=4)) {
+                    let key = [-4, sb, sf, tt, st];
+                    if let Some(&cached) = self.transfers.get(&key) {
+                        return Ok(cached);
+                    }
+                    let src = reinterpret_pair(sb, sf, tt, st);
+                    let cached = self.compute(&src)?;
+                    self.transfers.insert(key, cached);
+                    return Ok(cached);
+                }
+            }
+        }
         if value("input_format").is_some() {
             return self.transfer(area, values);
         }
@@ -3509,6 +3564,42 @@ mod tests {
 
     fn checker() -> Vec<u8> {
         (0..64).flat_map(|i| if (i % 8 + i / 8) % 2 == 0 { [250, 40, 30, 255] } else { [20, 60, 240, 128] }).collect()
+    }
+
+    #[test]
+    fn lm_alias_matches_generic_pixels() {
+        let mut e = match VkExec::new() {
+            Ok(exec) => exec,
+            Err(err) => return eprintln!("no Vulkan here, skipped: {err}"),
+        };
+        let format = vk::Format::R8G8B8A8_UNORM;
+        let input = e.texture(format, (256, 416)).unwrap();
+        let pixels: Vec<_> = (0..256 * 416 * 4u32).map(|i| (i * 73 + i / 7 + i / 1024 * 17) as u8).collect();
+        e.upload(input, &pixels).unwrap();
+        let out = e.texture(format, (128, 416)).unwrap();
+        // Rename the reference uniform so made_for cannot specialize both dispatches.
+        let generic = e.compute(&REINTERPRET_SOURCE.replace("delta", "reference_delta")).unwrap();
+        let original = e.compute(REINTERPRET_SOURCE).unwrap();
+        for (sb, sf) in [(4, 0), (2, 2), (2, 3), (2, 4)] {
+            for (tt, st) in [(0, 1), (1, 0), (1, 1), (0, 0)] {
+                let values: [(&str, &[i32]); 5] = [
+                    ("target_shape", &[128, 416, 4, 0]), ("source_shape", &[256, 416, sb, sf]),
+                    ("tiled", &[tt, st]), ("delta", &[0]), ("rows", &[0, 416]),
+                ];
+                let area = [0, 0, 128, 416];
+                let fast = e.made_for(area, original, &values).unwrap();
+                assert_ne!(fast, original);
+                if e.device.paints { assert!(e.computes.get(fast.0).unwrap().paint.is_some()); }
+                let [expected, got] = [generic, original].map(|program| {
+                    let mut values = values;
+                    if program == generic { values[3].0 = "reference_delta"; }
+                    e.upload(out, &vec![if program == generic { 123 } else { 45 }; 128 * 416 * 4]).unwrap();
+                    e.dispatch(program, [input, out], &values, (16, 52), area).unwrap();
+                    e.read(out, 4).unwrap()
+                });
+                assert_eq!(expected.iter().zip(&got).position(|(a, b)| a != b), None, "format {sf}, tiled {tt}/{st}");
+            }
+        }
     }
 
     #[test]

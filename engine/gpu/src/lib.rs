@@ -316,7 +316,7 @@ pub(crate) fn fast() -> bool {
 
 /// a wait for the GPU. a hang is said after 5 seconds and closes the game after
 /// 20, time the program was held doesn't count.
-#[cfg(feature = "gles")]
+#[cfg(any(feature = "gles", feature = "vulkan"))]
 pub(crate) fn wait_for_gpu(mut over: impl FnMut(u64) -> bool) {
     let (mut waited, mut said) = (0.0, false);
     loop {
@@ -467,6 +467,9 @@ pub struct Gpu {
     sent: Vec<(u32, u64)>,
     /// what the screens showed when the panel last did.
     pub presented: Option<[(u32, u64); 2]>,
+    /// highest monotonic GPU `sent` sequence presented on each screen.
+    #[serde(skip)]
+    presented_max: [u64; 2],
     /// the presents since, with nothing new to show.
     pub unchanged: u32,
     /// the frame the last picture went up at.
@@ -632,6 +635,7 @@ impl Gpu {
             sent: Vec::new(),
             unchanged: 0,
             presented: None,
+            presented_max: [0; 2],
             presented_frame: 0,
             presented_new: f64::NEG_INFINITY,
             shown: 0,
@@ -974,12 +978,13 @@ impl Gpu {
         let reached = self.on_screen(memory, destination, output_bytes);
         // a picture copied to the right eye's own buffer, which the panels
         // never show, as Planet Robobot sends each one to both eyes
-        let right_only = fast() && self.skip_right_eye && self.right_eye_known() && matches!(reached, Some((0, buffer)) if self.right_buffers.contains(&buffer));
+        let right_buf = matches!(reached, Some((0, buffer)) if self.right_buffers.contains(&buffer));
+        let right_only = fast() && self.skip_right_eye && self.right_eye_known() && right_buf;
         if let Some((screen, buffer)) = reached {
             self.stale[screen].retain(|&stale| stale != buffer);
             if self.skipping || right_only {
                 self.stale[screen].push(buffer);
-            } else {
+            } else if !(screen == 0 && right_buf) {
                 self.fresh[screen] = Some(buffer);
                 // one drawn at the other screen's size is only worked on there
                 self.spoiled[screen] = drew && self.screens_drawn == 2 >> (1 - screen);
@@ -1276,7 +1281,7 @@ impl Gpu {
             self.stale[screen].retain(|&stale| stale != buffer);
             if from_skipped {
                 self.stale[screen].push(buffer);
-            } else {
+            } else if !(screen == 0 && self.right_buffers.contains(&buffer)) {
                 (self.fresh[screen], self.spoiled[screen]) = (Some(buffer), false);
             }
         }
@@ -2007,6 +2012,29 @@ impl Gpu {
             let last = self.sent.iter().find(|&&(buffer, _)| buffer == shown).map(|&(_, last)| last);
             (shown, last.unwrap_or_else(|| self.painted(memory, screen, shown)))
         })
+    }
+
+    /// Records a non-black panel presentation and returns true only when at
+    /// least one screen actually advanced to a newer picture (strictly higher
+    /// GPU `sent` sequence, or changed CPU-painted address/hash). Prevents
+    /// double-buffer ping-ponging back to an older frame from inflating FPS.
+    pub fn note_presented(&mut self, state: [(u32, u64); 2], prev: Option<[(u32, u64); 2]>) -> [bool; 2] {
+        let mut advanced = [false; 2];
+        for screen in 0..2 {
+            let (addr, _) = state[screen];
+            if addr == 0 {
+                continue;
+            }
+            if let Some(&(_, seq)) = self.sent.iter().find(|&&(buffer, _)| buffer == addr) {
+                if seq > self.presented_max[screen] {
+                    self.presented_max[screen] = seq;
+                    advanced[screen] = true;
+                }
+            } else if prev.is_none_or(|p| p[screen] != state[screen]) {
+                advanced[screen] = true;
+            }
+        }
+        advanced
     }
 
     /// a hash of a screen the CPU paints itself, a boot logo, as nothing
@@ -2970,6 +2998,61 @@ mod tests {
         // the bottom screen's own named as the right eye's
         gpu.set_framebuffer(1, 0, 0x5000, 0, 0, 0);
         assert!(gpu.right_buffers.is_empty());
+    }
+
+    #[test]
+    fn right_eye_copy_does_not_steal_fresh_left_buffer() {
+        let mut memory = FlatMemory(vec![0; 0x200000]);
+        let mut gpu = Gpu::new();
+        let (left_a, right_a) = (0x10000, 0x60000);
+        let (left_b, right_b) = (0xB0000, 0x100000);
+        gpu.set_framebuffer(0, 0, left_a, right_a, 720, 0);
+        gpu.set_framebuffer(0, 1, left_b, right_b, 720, 0);
+        // Simulate right-eye skipping disabled after a miss (as in Kirby: Planet Robobot).
+        gpu.skip_right_eye = false;
+        let dims = 240 | (400 << 16);
+        let flags = 1 << 12;
+        // Drawn frame writes left_b then right_b.
+        gpu.skipping = false;
+        gpu.display_transfer(&mut memory, 0x1000, left_b, dims, dims, flags);
+        gpu.display_transfer(&mut memory, 0x1000, right_b, dims, dims, flags);
+        assert_eq!(gpu.fresh[0], Some(left_b), "right eye must not overwrite fresh[0]");
+        let first = gpu.showing(&mut memory);
+        assert_eq!(first[0].0, left_b);
+        // Subsequent skipped frames mark left_a and left_b stale; shown_address must stay on left_b.
+        gpu.skipping = true;
+        gpu.display_transfer(&mut memory, 0x1000, left_a, dims, dims, flags);
+        gpu.display_transfer(&mut memory, 0x1000, left_b, dims, dims, flags);
+        assert_eq!(gpu.shown_address(0), left_b);
+        assert_eq!(gpu.showing(&mut memory), first, "skipped frames must not trigger a phantom right-eye change");
+    }
+
+    #[test]
+    fn note_presented_ignores_stale_buffer_ping_pong() {
+        let mut memory = FlatMemory(vec![0; 0x200000]);
+        let mut gpu = Gpu::new();
+        let (buf_a, buf_b) = (0x10000, 0x80000);
+        gpu.set_framebuffer(0, 0, buf_a, buf_a, 720, 0);
+        gpu.set_framebuffer(0, 1, buf_b, buf_b, 720, 0);
+        let dims = 240 | (400 << 16);
+        let flags = 1 << 12;
+        // Frame 1 into buf_a, Frame 2 into buf_b.
+        gpu.display_transfer(&mut memory, 0x1000, buf_a, dims, dims, flags);
+        gpu.display_transfer(&mut memory, 0x1000, buf_b, dims, dims, flags);
+        let s_b = gpu.showing(&mut memory);
+        assert_eq!(gpu.note_presented(s_b, None), [true, false]);
+        // Flip back to older buf_a without drawing anything new: must NOT count as unique.
+        gpu.set_framebuffer(0, 0, buf_a, buf_a, 720, 0);
+        let s_a = gpu.showing(&mut memory);
+        assert_ne!(s_a, s_b);
+        assert_eq!(gpu.note_presented(s_a, Some(s_b)), [false, false]);
+        // Flip back to buf_b (still same seq): must NOT count as unique.
+        gpu.set_framebuffer(0, 1, buf_b, buf_b, 720, 0);
+        assert_eq!(gpu.note_presented(s_b, Some(s_a)), [false, false]);
+        // Now draw Frame 3 into buf_b: strictly higher seq -> counts as unique on top only.
+        gpu.display_transfer(&mut memory, 0x1000, buf_b, dims, dims, flags);
+        let s_b2 = gpu.showing(&mut memory);
+        assert_eq!(gpu.note_presented(s_b2, Some(s_b)), [true, false]);
     }
 
     #[test]

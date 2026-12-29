@@ -317,6 +317,7 @@ impl<'a> Translator<'a> {
         let mut open = String::new();
         let mut dead = false;
         let mut at = start;
+        let mut lowest = start;
         while at < end {
             skips.retain(|&(_, destination)| destination > at);
             jumped.retain(|(destination, temps)| {
@@ -369,6 +370,14 @@ impl<'a> Translator<'a> {
             match (op.opcode, fixed(&op, self.switches)) {
                 (CallU | JmpU, Some(false)) => {
                     at = next;
+                    continue;
+                }
+                // A known, unconditional tail jump to an earlier routine.
+                // Only at top level, outside pending conditional skips. Each
+                // such jump must reach a new low, so a cycle falls back.
+                (JmpU, Some(true)) if depth == 0 && skips.is_empty() && destination < lowest => {
+                    lowest = destination;
+                    at = destination;
                     continue;
                 }
                 // past what it jumps over, unless a skip open here ends
@@ -1553,6 +1562,29 @@ mod tests {
             shorter += usize::from(folded.lines().count() < general.lines().count());
         }
         assert!(compiled > 150 && shorter > 50, "{compiled} compiled, {shorter} shorter");
+    }
+
+    /// a uniform tail jump to an earlier routine at the top level is written
+    /// out as straight code instead of a dispatch loop.
+    #[test]
+    fn a_uniform_tail_jump_to_an_earlier_routine_stays_structured() {
+        let mut random = Random(16);
+        let mut program = vec![0u32; 8];
+        program[0] = 0x21 << 26;
+        program[1] = 0x21 << 26;
+        program[2] = 0x22 << 26;
+        program[3] = 0x21 << 26;
+        program[4] = 0x21 << 26;
+        // JmpU to 0, taken when bool 0 is set in the switches.
+        program[5] = 0x2D << 26;
+        program[6] = 0x22 << 26;
+        let unit = unit(&program, 4, &mut random);
+        let semantics: [u32; SEMANTICS] = std::array::from_fn(|_| u32::MAX);
+        let decoded = unit.prepared().unwrap();
+        let folded = translate(&decoded, 4, &semantics, Some(1)).unwrap();
+        assert!(!folded.contains("switch (pc)"), "{folded}");
+        let general = translate(&decoded, 4, &semantics, None).unwrap();
+        assert!(general.contains("switch (pc)"), "{general}");
     }
 
     /// execution falling into the words after a program, which run to the
