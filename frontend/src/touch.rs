@@ -294,7 +294,7 @@ impl Controls {
                 let scale = placed.size.clamp(*SIZES.start(), *SIZES.end()) * u;
                 parts(&placed.control).iter().map(move |&(kind, dx, dy, radius)| {
                     let (radius, tall) = match kind {
-                        Kind::Flat(_, name) => (((font.faces[SMALL].width(name) / 2.0 / u + 0.3).max(0.8)) * scale, 0.42 * scale),
+                        Kind::Flat(_, name) => (((font.width(SMALL, name) / 2.0 / u + 0.3).max(0.8)) * scale, 0.42 * scale),
                         _ => (radius * scale, radius * scale),
                     };
                     Control { kind, of, at: [placed.x * w + dx * scale, placed.y * h + dy * scale], radius, tall }
@@ -474,7 +474,7 @@ impl Controls {
         let (w, h, u) = (size.0 as f32, size.1 as f32, unit(size));
         let mut rows: Vec<(f32, Vec<Tool>)> = vec![(0.0, Vec::new())];
         for name in names {
-            let wide = font.faces[BIG].width(name) + 1.2 * u;
+            let wide = font.width(BIG, name) + 1.2 * u;
             if rows.last().is_some_and(|(used, row)| !row.is_empty() && used + wide > w * 0.9) {
                 rows.push((0.0, Vec::new()));
             }

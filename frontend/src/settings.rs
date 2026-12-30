@@ -166,6 +166,14 @@ pub enum Power {
     Performance,
 }
 
+/// Large for a small panel, as the handhelds' of 3.5 inches and less. Until
+/// it is set, a launcher asks for Large with ZAKURO_LARGE_TEXT=1.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum TextSize {
+    Normal,
+    Large,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Speed {
     Slow,
@@ -329,6 +337,8 @@ pub struct Settings {
     /// the frame cap.
     #[serde(skip_serializing)]
     pub interpolate_to: u32,
+    /// the menu's and the app's text.
+    pub text_size: TextSize,
     pub show_fps: bool,
     /// the battery and the time under the screens.
     pub show_clock: bool,
@@ -438,6 +448,7 @@ impl Default for Settings {
             resolution: if strong() { 2.0 } else { 1.0 },
             interpolation: false,
             interpolate_to: 0,
+            text_size: if std::env::var_os("ZAKURO_LARGE_TEXT").is_some_and(|value| value != "0") { TextSize::Large } else { TextSize::Normal },
             show_fps: false,
             show_clock: true,
             show_building: true,

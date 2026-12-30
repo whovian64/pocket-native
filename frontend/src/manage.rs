@@ -1199,7 +1199,7 @@ impl App {
         }
         canvas.fill([0.0, 408.0, width, 409.0], rgba([32, 48, 72], 255));
         for (line, text) in menu::wrap(canvas, SMALL, rows[self.on().min(2)].2, width - 40.0).iter().take(2).enumerate() {
-            canvas.text(SMALL, text, 20.0, 415.0 + line as f32 * 16.0, rgba(DIM, 255), false);
+            canvas.text(SMALL, text, 20.0, 415.0 + line as f32 * menu::line_height(canvas), rgba(DIM, 255), false);
         }
     }
 
@@ -1324,7 +1324,10 @@ pub fn run(system: &mut System, font: &Font, settings: Settings, settings_path: 
             let mut canvas = Canvas::new(font, PANEL);
             match &app.typing {
                 Some((open, _)) => open.draw(&mut canvas),
-                None => app.draw(&mut canvas),
+                None => {
+                    canvas = canvas.sized(app.settings.text_size);
+                    app.draw(&mut canvas);
+                }
             }
             let mut finished = canvas.finish();
             finished.bottom = app.typing.is_some();
@@ -1692,7 +1695,7 @@ mod tests {
         let (card, out) = (std::env::var("PN_CARD").unwrap(), PathBuf::from(std::env::var("PN_SHOTS").unwrap()));
         let font = Font::load();
         let shot = |app: &App, name: &str| {
-            let mut canvas = Canvas::new(&font, PANEL);
+            let mut canvas = Canvas::new(&font, PANEL).sized(app.settings.text_size);
             app.draw(&mut canvas);
             std::fs::write(out.join(format!("{name}.ppm")), picture(&canvas.finish())).unwrap();
         };

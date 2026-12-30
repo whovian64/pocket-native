@@ -2,6 +2,10 @@
 """Bakes the menu font into assets/fonts/menu.font.
 
     tools/bake_font.py MPLUSRounded1c-Medium.ttf assets/fonts/menu.font
+    tools/bake_font.py MPLUSRounded1c-Medium.ttf assets/fonts/menu-large.font 30 26 38 32
+
+The second one is for the large text size, the sizes in half pixels: the first
+file's, then larger ones for the menu and the app.
 
 M PLUS Rounded 1c comes from https://github.com/google/fonts (ofl/mplusrounded1c).
 The file holds one alpha atlas and, for each size, its glyphs:
@@ -17,12 +21,12 @@ import sys
 
 from PIL import Image, ImageDraw, ImageFont
 
-SIZES = (15, 13)
 CHARACTERS = [chr(c) for c in range(32, 127)] + [chr(c) for c in range(160, 256)] + list("…←→↑↓")
-WIDTH = 512
+WIDTH_LARGE = 1024
 
 
-def main(ttf, out):
+def main(ttf, out, *sizes):
+    SIZES, WIDTH = ([int(size) for size in sizes], WIDTH_LARGE) if sizes else ((15, 13), 512)
     fonts = [ImageFont.truetype(ttf, size) for size in SIZES]
     placed, x, y, row = [], 1, 1, 0
     for font in fonts:
@@ -52,4 +56,4 @@ def main(ttf, out):
 
 
 if __name__ == "__main__":
-    main(*sys.argv[1:3])
+    main(*sys.argv[1:])
