@@ -278,6 +278,10 @@ pub fn run(mut args: Vec<String>) {
         eprintln!("usage: pocket-native <rom>, or pocket-native --probe <rom> [frames]");
         std::process::exit(2);
     };
+    #[cfg(target_os = "linux")]
+    if !probing && std::path::Path::new("/sys/module/pvrsrvkm").exists() {
+        powervr_settings(std::path::Path::new("."));
+    }
     // Download Play's folder in place of a game, the children it can start in it
     let download_play = std::path::Path::new(&path).is_dir();
     let app = path == "--manage";
@@ -1597,6 +1601,24 @@ fn prepare_shaders(system: &mut System, font: &Font, settings: &Settings, pad: &
     true
 }
 
+/// PowerVR's driver compiles shaders again in the background, a core at 100%
+/// for minutes: on a TrimUI Brick New Super Mario Bros. 2 ran out of memory
+/// while it did, and building its shaders took far longer. The driver reads its
+/// settings from the folder it runs in, as it is loaded. One there is left alone.
+#[cfg(target_os = "linux")]
+fn powervr_settings(dir: &std::path::Path) {
+    use std::io::Write;
+    match std::fs::File::options().write(true).create_new(true).open(dir.join("powervr.ini")) {
+        Ok(mut file) => {
+            if let Err(error) = file.write_all(b"[default]\nShaderRecompileEnable=0\n") {
+                log::warn!("powervr.ini could not be written, {error}");
+            }
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
+        Err(error) => log::warn!("powervr.ini could not be written, {error}"),
+    }
+}
+
 /// the first argument for a start that only builds a game's shaders.
 pub const SHADERS: &str = "--shaders";
 
@@ -1882,4 +1904,20 @@ fn cheat_name_keyboard(keys: &HashSet<u16>, touching: bool) -> keyboard::Keyboar
         ..Default::default()
     };
     keyboard::Keyboard::new(request, keys, touching).taking_none_of(cheats.names())
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod powervr_tests {
+    #[test]
+    fn powervr_settings_are_written_once() {
+        let dir = std::env::temp_dir().join(format!("pn-powervr-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("powervr.ini");
+        super::powervr_settings(&dir);
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "[default]\nShaderRecompileEnable=0\n");
+        std::fs::write(&file, "mine").unwrap();
+        super::powervr_settings(&dir);
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "mine");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 }
