@@ -1226,7 +1226,7 @@ impl Compiler {
                     let result = if job.preload && SKIP.load(std::sync::atomic::Ordering::Relaxed) {
                         Err(SKIPPED.to_owned())
                     } else {
-                        maker.make(&job.vertex, &job.fragment, !job.preload || job.key.0[29] != 0).and_then(|()| Err(TRANSLATED.to_owned()))
+                        maker.make(&job.key, &job.vertex, &job.fragment, !job.preload || job.key.0[29] != 0).and_then(|()| Err(TRANSLATED.to_owned()))
                     };
                     if one_built() == 1 {
                         trim_heap();

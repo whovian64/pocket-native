@@ -35,6 +35,8 @@ mod prepare;
 mod programs;
 mod sources;
 #[cfg(feature = "vulkan")]
+mod frag_naga;
+#[cfg(feature = "vulkan")]
 #[cfg_attr(not(test), allow(dead_code))]
 mod vk;
 
@@ -2768,10 +2770,16 @@ fn sim_wait(gl: &glow::Context) {
 
 /// does the clears left for a draw into their surfaces, all of them or the
 /// one surface's.
-fn make_program(gl: &glow::Context, vertex: &str, fragment: &str, cached: Option<&std::path::Path>) -> Result<glow::Program, String> {
+fn make_program(
+    gl: &glow::Context,
+    vertex: &str,
+    fragment: &str,
+    cached: Option<&std::path::Path>,
+    #[cfg_attr(not(feature = "vulkan"), allow(unused_variables))] pkey: Option<&ProgramKey>,
+) -> Result<glow::Program, String> {
     #[cfg(feature = "vulkan")]
     if vulkan() {
-        return vk(|vk| vk.program(vertex, fragment));
+        return vk(|vk| vk.program_for(vertex, fragment, pkey));
     }
     build_program(gl, vertex, fragment, cached)
 }
@@ -5824,12 +5832,12 @@ impl Gles {
                 return Ok(Some(program));
             }
             disturb();
-            let program = match make_program(&this.gl, &compiled, &fragment, cached.as_deref()) {
+            let program = match make_program(&this.gl, &compiled, &fragment, cached.as_deref(), Some(&key)) {
                 Ok(program) => program,
                 Err(error) if error != REFUSED && this.retried.insert(key.clone()) => {
                     log::warn!("{error}");
                     this.make_room("the driver could not build a program");
-                    make_program(&this.gl, &compiled, &fragment, cached.as_deref())?
+                    make_program(&this.gl, &compiled, &fragment, cached.as_deref(), Some(&key))?
                 }
                 Err(error) => return Err(error),
             };
