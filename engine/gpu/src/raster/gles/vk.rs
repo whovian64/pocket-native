@@ -924,7 +924,16 @@ const TRANSLATOR: u64 = {
         }
         hash
     }
-    mix(mix(mix(0xcbf2_9ce4_8422_2325, concat!("packed ", env!("CARGO_PKG_VERSION")).as_bytes()), include_bytes!("sources.rs")), include_bytes!("../vulkan.rs"))
+    mix(
+        mix(
+            mix(
+                mix(0xcbf2_9ce4_8422_2325, concat!("packed ", env!("CARGO_PKG_VERSION")).as_bytes()),
+                include_bytes!("sources.rs"),
+            ),
+            include_bytes!("frag_naga.rs"),
+        ),
+        include_bytes!("../vulkan.rs"),
+    )
 };
 
 /// the saved modules' folder, those of other translations let go of once
@@ -962,6 +971,27 @@ fn saved_spirv(path: &std::path::Path) -> Option<Vec<u32>> {
 /// a stage's SPIR-V, saved by its key for the next time
 fn spirv(key: u64, stage: naga::ShaderStage, source: &str) -> Result<Vec<u32>, String> {
     kept_spirv(key, || vulkan::spirv(stage, &vulkan_glsl(source)))
+}
+
+/// fragment stage SPIR-V: tries direct Naga IR from `ProgramKey` first to skip
+/// `naga::front::glsl::Frontend::parse`, falling back to GLSL for rare paths.
+fn spirv_frag(key: u64, source: &str, pkey: Option<&ProgramKey>) -> Result<Vec<u32>, String> {
+    static NO_DIRECT: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let disabled = *NO_DIRECT.get_or_init(|| crate::switch("ZAKURO_NO_FRAG_NAGA", "direct fragment Naga IR disabled"));
+    kept_spirv(key, || {
+        if !disabled && std::env::var_os("ZAKURO_FS_DEBUG").is_none() {
+            if let Some(pkey) = pkey {
+                let pushes = vulkan::PUSHES.load(std::sync::atomic::Ordering::Relaxed);
+                if let Some(direct) = frag_naga::build_fragment_module(&pkey.0, pkey.1, &pkey.2, pushes) {
+                    match vulkan::spirv_from_module(naga::ShaderStage::Fragment, &direct.module, direct.half_full_locs.as_deref()) {
+                        Ok(words) => return Ok(words),
+                        Err(error) => log::warn!("direct fragment IR fell back to GLSL: {error}"),
+                    }
+                }
+            }
+        }
+        vulkan::spirv(naga::ShaderStage::Fragment, &vulkan_glsl(source))
+    })
 }
 
 /// the same for the renderer's own copies and fills, written for Vulkan
@@ -1005,12 +1035,17 @@ pub(super) struct Maker {
 impl Maker {
     /// a program's SPIR-V saved and, where the game is about to draw with it,
     /// a pipeline of it made, which leaves its shaders compiled
-    pub(super) fn make(&self, vertex: &str, fragment: &str, drawn: bool) -> Result<(), String> {
+    pub(super) fn make(&self, pkey: &ProgramKey, vertex: &str, fragment: &str, drawn: bool) -> Result<(), String> {
         let device = &self.device.device;
         let mut modules = Vec::with_capacity(2);
         let mut made = Ok(());
         for (key, stage, source) in stages(vertex, fragment) {
-            match spirv(key, stage, source).and_then(|words| self.device.module(&words)) {
+            let words = if stage == naga::ShaderStage::Fragment {
+                spirv_frag(key, source, Some(pkey))
+            } else {
+                spirv(key, stage, source)
+            };
+            match words.and_then(|words| self.device.module(&words)) {
                 Ok(module) => modules.push(module),
                 Err(error) => made = made.and(Err(error)),
             }
@@ -2083,22 +2118,31 @@ void main() {
         }
     }
 
+    #[allow(dead_code)]
     pub(super) fn program(&mut self, vertex: &str, fragment: &str) -> Result<glow::Program, String> {
+        self.program_for(vertex, fragment, None)
+    }
+
+    pub(super) fn program_for(&mut self, vertex: &str, fragment: &str, pkey: Option<&ProgramKey>) -> Result<glow::Program, String> {
         let inputs = inputs_of(vertex);
         let [first, second] = stages(vertex, fragment);
-        let vertex = self.module(first)?;
-        let fragment = self.module(second).inspect_err(|_| self.let_go(first.0))?;
+        let vertex = self.module(first, None)?;
+        let fragment = self.module(second, pkey).inspect_err(|_| self.let_go(first.0))?;
         let stages = [first.0, second.0];
         Ok(glow::NativeProgram(self.programs.insert(Program { vertex, fragment, stages, inputs, pipelines: Default::default(), name: None })))
     }
 
     /// a stage's module, shared by the programs with its source
-    fn module(&mut self, (key, stage, source): (u64, naga::ShaderStage, &str)) -> Result<vk::ShaderModule, String> {
+    fn module(&mut self, (key, stage, source): (u64, naga::ShaderStage, &str), pkey: Option<&ProgramKey>) -> Result<vk::ShaderModule, String> {
         if let Some((module, users)) = self.modules.get_mut(&key) {
             *users += 1;
             return Ok(*module);
         }
-        let words = spirv(key, stage, source)?;
+        let words = if stage == naga::ShaderStage::Fragment {
+            spirv_frag(key, source, pkey)?
+        } else {
+            spirv(key, stage, source)?
+        };
         let module = self.device.module(&words)?;
         self.modules.insert(key, (module, 1));
         Ok(module)
@@ -3692,6 +3736,314 @@ mod tests {
         );
         assert!(distinct.len() > 50, "{} colours drawn", distinct.len());
         assert!(worst <= 1 && differ.len() < 64, "{} px differ, worst by {worst}", differ.len());
+    }
+
+    #[test]
+    fn direct_fragment_ir_matches_glsl_unlit_and_lit() {
+        let mut exec = match VkExec::new() {
+            Ok(exec) => exec,
+            Err(error) => return eprintln!("no Vulkan here, skipped: {error}"),
+        };
+        let pushes = exec.device.pushes;
+        let program_from_words = |exec: &mut VkExec, frag_words: &[u32]| -> glow::Program {
+            let [first, _] = stages(VERTEX_SOURCE, "");
+            let vertex = exec.module(first, None).unwrap();
+            let fragment = exec.device.module(frag_words).unwrap();
+            let inputs = inputs_of(VERTEX_SOURCE);
+            glow::NativeProgram(exec.programs.insert(Program {
+                vertex,
+                fragment,
+                stages: [first.0, 0],
+                inputs,
+                pipelines: Default::default(),
+                name: None,
+            }))
+        };
+
+        let color_a = exec.texture(vk::Format::R8G8B8A8_UNORM, (SIZE as u32, SIZE as u32)).unwrap();
+        let color_b = exec.texture(vk::Format::R8G8B8A8_UNORM, (SIZE as u32, SIZE as u32)).unwrap();
+        let depth_fmt = exec.device.depth_format();
+        let depth_a = exec.texture(depth_fmt, (SIZE as u32, SIZE as u32)).unwrap();
+        let depth_b = exec.texture(depth_fmt, (SIZE as u32, SIZE as u32)).unwrap();
+        let fb_a = exec.target(color_a, Some(depth_a)).unwrap();
+        let fb_b = exec.target(color_b, Some(depth_b)).unwrap();
+        let blank = exec.texture(vk::Format::R8G8B8A8_UNORM, (1, 1)).unwrap();
+        exec.upload(blank, &[128, 128, 128, 255]).unwrap();
+        let tex0 = exec.texture(vk::Format::R8G8B8A8_UNORM, (8, 8)).unwrap();
+        exec.upload(tex0, &checker()).unwrap();
+        let tex1 = exec.texture(vk::Format::R8G8B8A8_UNORM, (8, 8)).unwrap();
+        let bump_bytes: Vec<u8> = (0..64u32)
+            .flat_map(|i| {
+                let x = i % 8;
+                let y = i / 8;
+                [(96 + x * 12) as u8, (96 + y * 12) as u8, (180 + ((x ^ y) * 8)) as u8, (120 + x * 16) as u8]
+            })
+            .collect();
+        exec.upload(tex1, &bump_bytes).unwrap();
+        let alpha0 = exec.texture(vk::Format::R8G8B8A8_UNORM, (8, 8)).unwrap();
+        let alpha_bytes: Vec<u8> = (0..64u32)
+            .flat_map(|i| {
+                let a = (40 + (i * 3) % 210) as u8;
+                [a, a, a, a]
+            })
+            .collect();
+        exec.upload(alpha0, &alpha_bytes).unwrap();
+        let sampler = exec.sampler(false, true).unwrap();
+
+        // Rich LUT + fog tables SSBO (Matches layout of Tables in raster.frag)
+        let fog_end = (24 * 256 + 3 * 128 + 2 * 256 + 2 * 256 + 128) as usize;
+        let mut table_floats = vec![0.0f32; fog_end * 2];
+        for i in 0..fog_end {
+            let t = (i % 256) as f32 / 255.0;
+            let bank = (i / 256) as f32;
+            let base = (0.15 + 0.7 * ((t + bank * 0.13) % 1.0)).clamp(0.0, 1.0);
+            let diff = 0.05 * ((i % 17) as f32 / 16.0 - 0.5);
+            table_floats[i * 2] = base;
+            table_floats[i * 2 + 1] = diff;
+        }
+        let tables_bytes: Arc<[u8]> = Arc::from(
+            table_floats
+                .iter()
+                .flat_map(|f| f.to_le_bytes())
+                .collect::<Vec<u8>>(),
+        );
+
+        // Build rich Draw uniforms: TEV, units/border, lighting config/flags/lookups/ambient/lights, colors, fog
+        let mut u = vec![0u32; UNIFORM_WORDS];
+        let f = |v: f32| v.to_bits();
+        // units[0..3] at word offsets 52..64 (after 12*4 tev + 4 misc = 52)
+        // unit0: wrap S=clamp_to_border (0), T=clamp_to_border (0) -> word[52]=0, border=0xFFE08040
+        u[52] = 0;
+        u[53] = 0xFF_E0_80_40;
+        u[56] = 0x2200; // repeat
+        u[57] = 0xFF_20_40_60;
+        // lookups[0..7] at word offsets 76..104: w = scale as f32 bits
+        for i in 0..7 {
+            u[76 + i * 4] = 1;
+            u[76 + i * 4 + 1] = (i as u32) % 6;
+            u[76 + i * 4 + 2] = (i % 2) as u32;
+            u[76 + i * 4 + 3] = f(if i % 2 == 0 { 1.0 } else { 1.5 });
+        }
+        // global_ambient at word offset 104..108
+        u[104..108].copy_from_slice(&[f(0.12), f(0.10), f(0.15), f(1.0)]);
+        // lights[0..4] starting at word offset 108, stride 36 words (9 vec4s)
+        let light_specs: [([f32; 3], [f32; 3], [f32; 3], [f32; 3], [f32; 3], [f32; 3], [f32; 3], [f32; 2], u32); 4] = [
+            ([0.9, 0.7, 0.5], [0.4, 0.6, 0.8], [0.85, 0.75, 0.65], [0.1, 0.1, 0.12], [0.6, 0.7, 0.8], [-0.3, -0.5, -0.8], [0.5, 0.2, 0.1], [0.1, 0.5], 1 | 2 | 4 | 32 | 64),
+            ([0.6, 0.8, 0.9], [0.7, 0.5, 0.3], [0.45, 0.80, 0.55], [0.05, 0.08, 0.05], [-0.4, 0.3, 1.2], [0.2, -0.4, -0.9], [-0.2, 0.4, 0.3], [0.05, 0.4], 8 | 16 | 32 | 64),
+            ([0.5, 0.5, 0.9], [0.8, 0.3, 0.6], [0.35, 0.45, 0.90], [0.04, 0.04, 0.08], [0.2, -0.8, 0.5], [0.0, 0.5, -0.8], [0.1, -0.3, 0.2], [0.2, 0.3], 1 | 16),
+            ([0.7, 0.4, 0.4], [0.3, 0.7, 0.4], [0.70, 0.30, 0.40], [0.06, 0.03, 0.03], [0.1, 0.1, 1.5], [0.1, 0.1, -0.9], [0.0, 0.0, 1.0], [0.0, 0.2], 0),
+        ];
+        for (idx, (s0, s1, diff, amb, pos, dir, spot, dist, flags)) in light_specs.into_iter().enumerate() {
+            let base = 108 + idx * 36;
+            u[base..base + 4].copy_from_slice(&[f(s0[0]), f(s0[1]), f(s0[2]), 0]);
+            u[base + 4..base + 8].copy_from_slice(&[f(s1[0]), f(s1[1]), f(s1[2]), 0]);
+            u[base + 8..base + 12].copy_from_slice(&[f(diff[0]), f(diff[1]), f(diff[2]), 0]);
+            u[base + 12..base + 16].copy_from_slice(&[f(amb[0]), f(amb[1]), f(amb[2]), 0]);
+            u[base + 16..base + 20].copy_from_slice(&[f(pos[0]), f(pos[1]), f(pos[2]), 0]);
+            u[base + 20..base + 24].copy_from_slice(&[f(dir[0]), f(dir[1]), f(dir[2]), 0]);
+            u[base + 24..base + 28].copy_from_slice(&[f(spot[0]), f(spot[1]), f(spot[2]), 0]);
+            u[base + 28..base + 32].copy_from_slice(&[f(dist[0]), f(dist[1]), 0, 0]);
+            u[base + 32..base + 36].copy_from_slice(&[flags, idx as u32, 0, 0]);
+        }
+        // colors[0..7] + reference (at word offset 404..436) + fog (436..440)
+        let colors_at = UNIFORM_WORDS - FOG_WORDS - COLOR_WORDS;
+        for stage in 0..7 {
+            let base = colors_at + stage * 4;
+            u[base..base + 4].copy_from_slice(&[
+                f(0.2 + stage as f32 * 0.1),
+                f(0.8 - stage as f32 * 0.08),
+                f(0.35 + (stage % 3) as f32 * 0.25),
+                f(0.9),
+            ]);
+        }
+        // reference.x = 60.0 (alpha test threshold in 0..255)
+        u[colors_at + 7 * 4] = f(60.0);
+        // fog.x = RGB color 0x00_40_80_C0, fog.y = shadow config (bit0=0 divide by w, bias=0x1000)
+        u[UNIFORM_WORDS - FOG_WORDS] = 0x00_40_80_C0;
+        u[UNIFORM_WORDS - FOG_WORDS + 1] = 0x00_00_10_00;
+        let uniforms: Arc<[u32]> = u.into();
+        let uhash = words_hash(&uniforms);
+
+        // Rich full-screen quad with varying color, uv0/uv1/uv2, depth, quaternion, view
+        let make_vert = |x: f32, y: f32, z: f32, col: [f32; 4], uv0: [f32; 2], uv1: [f32; 2], uv2: [f32; 2], q: [f32; 4], v: [f32; 4]| -> [f32; 24] {
+            let mut out = [0f32; 24];
+            out[0..4].copy_from_slice(&[x, y, 0.0, 1.0]);
+            out[4..8].copy_from_slice(&col);
+            out[8..12].copy_from_slice(&[uv0[0], uv0[1], uv1[0], uv1[1]]);
+            out[12..16].copy_from_slice(&[uv2[0], uv2[1], z, 0.0]);
+            out[16..20].copy_from_slice(&q);
+            out[20..24].copy_from_slice(&v);
+            out
+        };
+        let verts = bytes(&[
+            make_vert(-1.0, -1.0, 0.15, [0.95, 0.25, 0.15, 0.90], [-0.2, -0.2], [0.0, 0.0], [0.1, 0.2], [0.1, 0.2, 0.1, 0.96], [-0.5, -0.4, 1.2, 0.9]),
+            make_vert(1.0, -1.0, 0.45, [0.20, 0.90, 0.30, 0.70], [1.2, -0.1], [1.0, 0.0], [0.9, 0.1], [-0.2, 0.1, 0.3, 0.92], [0.6, -0.3, 1.0, 0.7]),
+            make_vert(1.0, 1.0, 0.85, [0.15, 0.35, 0.95, 0.85], [1.1, 1.2], [1.0, 1.0], [0.8, 0.9], [0.3, -0.2, 0.1, 0.92], [0.4, 0.7, 0.8, 0.6]),
+            make_vert(-1.0, -1.0, 0.15, [0.95, 0.25, 0.15, 0.90], [-0.2, -0.2], [0.0, 0.0], [0.1, 0.2], [0.1, 0.2, 0.1, 0.96], [-0.5, -0.4, 1.2, 0.9]),
+            make_vert(1.0, 1.0, 0.85, [0.15, 0.35, 0.95, 0.85], [1.1, 1.2], [1.0, 1.0], [0.8, 0.9], [0.3, -0.2, 0.1, 0.92], [0.4, 0.7, 0.8, 0.6]),
+            make_vert(-1.0, 1.0, 0.55, [0.85, 0.80, 0.20, 0.35], [-0.1, 1.1], [0.0, 1.0], [0.2, 0.8], [-0.1, -0.3, 0.2, 0.92], [-0.3, 0.6, 1.1, 0.8]),
+        ]);
+
+        // Case 1: Unlit + 2D textures + BORDER + APART + held buffer + multiple TEV ops + alpha test + fog
+        let mut c_unlit = [0u32; FRAGMENT_CONSTANTS];
+        c_unlit[0] = 0x0003_0030; // stage0: rgb=primary*tex0, a=tex0
+        c_unlit[1] = 0x004F_004F; // stage1: rgb=prev+tex1, a=prev+tex1
+        c_unlit[2] = 0x0ED4_0ED4; // stage2: interpolate(tex1, held, const)
+        c_unlit[3] = 0x00FE_00FE; // stage3: add_signed(const, prev)
+        c_unlit[4] = 0x0F4E_0F4E; // stage4: multiply_add(const, tex1, prev)
+        c_unlit[5] = 0x000F_000F; // stage5: pass
+        c_unlit[12] = 0x0000_0001; // stage0: rgb=modulate, a=replace
+        c_unlit[13] = 0x0002_0002; // stage1: add
+        c_unlit[14] = 0x0004_0004; // stage2: interpolate
+        c_unlit[15] = 0x0003_0003; // stage3: add_signed
+        c_unlit[16] = 0x0008_0008; // stage4: multiply_add
+        c_unlit[18] = 0x0001_0001; // stage0: 2x scale
+        c_unlit[24] = 5 | 0x1100; // fog + stage0 buffer copy
+        c_unlit[25] = 0x3 | (1 << 24); // unit0+1, unit0 APART, BORDER (bit 20 = 0)
+        c_unlit[27] = 1 | (6 << 4); // alpha test >
+
+        // Case 2: Full PICA Fragment Lighting (config 8, 4 lights, bump normal+Z, shadow inverted pri+sec+alpha, all 7 LUTs, Fresnel, fog)
+        let mut shape_lit = vec![0u32; 29];
+        shape_lit[0] = 8; // config 8 (rotated tangent + anisotropic)
+        shape_lit[1] = 4; // 4 lights
+        shape_lit[2] = 1 | (1 << 4) | 0x100; // bump normal from unit1 with Z-reconstruct
+        shape_lit[3] = 1 | 0x100 | 0x200 | 0x400 | 0x800; // shadow unit0 inverted, pri+sec+alpha
+        shape_lit[4] = 1; // fresnel primary
+        shape_lit[5] = 1; // fresnel secondary
+        shape_lit[6] = 1; // clamp highlights
+        shape_lit[7] = 3; // needs half + view
+        for i in 0..7 {
+            shape_lit[8 + i * 3] = 1;
+            shape_lit[9 + i * 3] = (i as u32) % 6;
+            shape_lit[10 + i * 3] = (i % 2) as u32;
+        }
+        shape_lit.extend([
+            1 | 2 | 4 | 32 | 64, 0,
+            8 | 16 | 32 | 64, 1,
+            1 | 16, 2,
+            0, 3,
+        ]);
+        let mut c_lit = [0u32; FRAGMENT_CONSTANTS];
+        c_lit[0] = 0x0010_0010; // stage0: primary * frag_pri
+        c_lit[1] = 0x002F_002F; // stage1: prev + frag_sec
+        c_lit[2] = 0x004F_004F; // stage2: prev * tex1
+        c_lit[3..6].fill(0x000F_000F); // stages 3..5: pass-through
+        c_lit[12] = 0x0001_0001; // modulate
+        c_lit[13] = 0x0002_0002; // add
+        c_lit[14] = 0x0001_0001; // modulate
+        c_lit[24] = 5 | 0x1_0000; // fog with inverted depth
+        c_lit[25] = 0x3 | SHADOW | (1 << 21); // unit0 shadow + unit1 bump (no border)
+        c_lit[26] = 1;
+
+        // Case 3: Projected unit0 + config 0 lighting + tangent bump mode 2 + NO_ALPHA
+        let mut shape_lit2 = shape_lit.clone();
+        shape_lit2[0] = 0; // config 0
+        shape_lit2[2] = 2 | (1 << 4); // bump tangent mode 2 without Z-reconstruct
+        shape_lit2[3] = 0; // no shadow
+        let mut c_lit2 = [0u32; FRAGMENT_CONSTANTS];
+        c_lit2[0] = 0x0031_0031; // frag_pri * tex0
+        c_lit2[1] = 0x002F_002F; // prev + frag_sec
+        c_lit2[2..6].fill(0x000F_000F); // stages 2..5: pass-through
+        c_lit2[12] = 0x0001_0001;
+        c_lit2[13] = 0x0002_0002;
+        c_lit2[25] = 0x3 | PROJECTED | (1 << 20) | (1 << 21);
+        c_lit2[26] = 1;
+        c_lit2[27] = 0x200; // NO_ALPHA
+
+        let cases: &[(&str, [u32; FRAGMENT_CONSTANTS], &[u32])] = &[
+            ("unlit_full", c_unlit, &[]),
+            ("lit_config8_bump_shadow_luts_fog", c_lit, &shape_lit),
+            ("lit_config0_projected_tangent_noalpha", c_lit2, &shape_lit2),
+        ];
+
+        let clear_color = Kind::Color(ColorFormat::Rgba8);
+        let clear_depth = Kind::Depth(4);
+        let unused = glow::NativeVertexArray(NonZeroU32::new(1).unwrap());
+        let full = [0, 0, SIZE, SIZE];
+
+        for &(name, constants, shape) in cases {
+            let frag_src = sources::fragment_source(&constants, false, shape);
+            let glsl_words = vulkan::spirv(naga::ShaderStage::Fragment, &vulkan_glsl(&frag_src))
+                .unwrap_or_else(|e| panic!("{name}: GLSL spirv failed: {e}"));
+            let direct = frag_naga::build_fragment_module(&constants, false, shape, pushes)
+                .unwrap_or_else(|| panic!("{name}: build_fragment_module returned None"));
+            let direct_words = vulkan::spirv_from_module(
+                naga::ShaderStage::Fragment,
+                &direct.module,
+                direct.half_full_locs.as_deref(),
+            )
+            .unwrap_or_else(|e| panic!("{name}: spirv_from_module failed: {e}"));
+
+            let prog_a = program_from_words(&mut exec, &glsl_words);
+            let prog_b = program_from_words(&mut exec, &direct_words);
+
+            let make_job = |framebuffer, color, depth, program| DrawJob {
+                occlusion: None,
+                framebuffer,
+                program,
+                fingerprint: 0,
+                depth_range: (0.0, 1.0),
+                scissor: full,
+                color_mask: 0xF,
+                blend: None,
+                depth: None,
+                depth_mask: false,
+                stencil: None,
+                bound: [
+                    (tex0, Some(sampler)),
+                    (tex1, Some(sampler)),
+                    (blank, Some(sampler)),
+                    (alpha0, Some(sampler)),
+                    (blank, Some(sampler)),
+                    (blank, Some(sampler)),
+                ],
+                cube: None,
+                uniforms: uniforms.clone(),
+                uniforms_hash: uhash,
+                vertex_array: unused,
+                shaded_array: unused,
+                geometry: Submit::Triangles { viewport: full, vertices: verts.clone(), count: 6 },
+                targets: [Some(color), Some(depth)],
+                sources: [None; 3],
+                tables: Some((1, tables_bytes.clone())),
+                shadow: None,
+                overwrite_scissor: false,
+                stand_in: 0,
+            };
+
+            exec.clear(color_a, clear_color, &[0x11, 0x22, 0x33, 0x44]);
+            exec.clear(depth_a, clear_depth, &[0xFF, 0xFF, 0xFF, 0x00]);
+            exec.submit(make_job(fb_a, color_a, depth_a, prog_a)).unwrap();
+            let px_a = exec.read(color_a, 4).unwrap();
+
+            exec.clear(color_b, clear_color, &[0x11, 0x22, 0x33, 0x44]);
+            exec.clear(depth_b, clear_depth, &[0xFF, 0xFF, 0xFF, 0x00]);
+            exec.submit(make_job(fb_b, color_b, depth_b, prog_b)).unwrap();
+            let px_b = exec.read(color_b, 4).unwrap();
+
+            let differ: Vec<usize> = (0..px_a.len() / 4)
+                .filter(|&p| px_a[p * 4..p * 4 + 4] != px_b[p * 4..p * 4 + 4])
+                .collect();
+            let worst = (0..px_a.len()).map(|i| px_a[i].abs_diff(px_b[i])).max().unwrap_or(0);
+            let distinct: std::collections::HashSet<&[u8]> = px_b.chunks(4).collect();
+            eprintln!(
+                "frag_naga parity [{name}]: glsl={}w direct={}w, {} colours, {} px differ, worst={worst}, first={:?}",
+                glsl_words.len(),
+                direct_words.len(),
+                distinct.len(),
+                differ.len(),
+                differ.iter().take(4).map(|&p| (p % SIZE as usize, p / SIZE as usize, &px_a[p * 4..p * 4 + 4], &px_b[p * 4..p * 4 + 4])).collect::<Vec<_>>()
+            );
+            if !shape.is_empty() {
+                assert!(
+                    direct_words.len() > 2500 && frag_src.contains("const uint LIGHTING = 1u;"),
+                    "{name}: lighting was unexpectedly dead-eliminated (direct={}w)",
+                    direct_words.len()
+                );
+            }
+            assert!(distinct.len() > 100, "{name}: expected rich image, got only {} distinct colours", distinct.len());
+            assert!(differ.is_empty(), "{name}: {} px differ (worst={worst})", differ.len());
+        }
     }
 }
 
