@@ -326,13 +326,20 @@ pub(super) fn compilers() -> usize {
 }
 
 /// how many threads compile before the game starts: every core on Panfrost,
-/// short of memory aside.
+/// short of memory aside, and on PowerVR where only shaders are built. There
+/// four took half the time of one on a TrimUI Brick, for 100 MB more, and the
+/// same programs came out.
 fn compilers_before_play() -> usize {
     static COUNT: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
     *COUNT.get_or_init(|| {
-        let panfrost = RENDERER.get().is_some_and(|renderer| renderer.contains("Panfrost")) && !low_ram() && std::env::var_os("ZAKURO_COMPILERS").is_none();
+        let named = |name: &str| RENDERER.get().is_some_and(|renderer| renderer.contains(name));
+        let every = (named("Panfrost") && !low_ram() || named("PowerVR") && super::display::off_screen()) && std::env::var_os("ZAKURO_COMPILERS").is_none();
         let cores = std::thread::available_parallelism().map_or(1, |cores| cores.get().min(4));
-        if panfrost { cores.max(compilers()) } else { compilers() }
+        let count = if every { cores.max(compilers()) } else { compilers() };
+        if count > compilers() {
+            log::info!("{count} threads compiling programs until the game starts");
+        }
+        count
     })
 }
 
