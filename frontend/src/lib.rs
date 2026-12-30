@@ -1031,7 +1031,7 @@ pub fn run(mut args: Vec<String>) {
             // they would lose it paused
             if menu.open && !download_play && !zakuro_core::services::uds::room(&system).is_empty() {
                 if !menu_drawn || menu_shown.is_none() {
-                    let mut canvas = Canvas::new(&font, PANEL);
+                    let mut canvas = Canvas::new(&font, PANEL).sized(settings.text_size);
                     menu::set_wireless(zakuro_core::services::uds::activity(&system), zakuro_core::services::uds::found(&system), zakuro_core::services::uds::room(&system), zakuro_core::services::uds::room_status(&system), &settings);
                     menu.draw(&mut canvas, &settings, &game, &profile, &title);
                     (menu_shown, menu_drawn) = (Some(Arc::new(canvas.finish())), true);
@@ -1043,7 +1043,7 @@ pub fn run(mut args: Vec<String>) {
                 let drawn_controls = controls_overlay.as_ref().map(|overlay| Arc::as_ptr(overlay) as usize);
                 if !menu_drawn || drawn_controls != menu_controls {
                     if !menu_drawn {
-                        let mut canvas = Canvas::new(&font, PANEL);
+                        let mut canvas = Canvas::new(&font, PANEL).sized(settings.text_size);
                         menu::set_wireless(zakuro_core::services::uds::activity(&system), zakuro_core::services::uds::found(&system), zakuro_core::services::uds::room(&system), zakuro_core::services::uds::room_status(&system), &settings);
                         menu.draw(&mut canvas, &settings, &game, &profile, &title);
                         overlay = Some(Arc::new(canvas.finish()));
@@ -1586,7 +1586,7 @@ fn prepare_shaders(system: &mut System, font: &Font, settings: &Settings, pad: &
         }
         let screen = (elapsed >= Duration::from_millis(250)).then(|| {
             let remaining = from.filter(|&(_, then)| done > then).map(|(at, then)| (elapsed - at).mul_f64(left as f64 / (done - then) as f64));
-            let mut canvas = Canvas::new(font, PANEL);
+            let mut canvas = Canvas::new(font, PANEL).sized(settings.text_size);
             menu::preparing(&mut canvas, PANEL, done, total, remaining);
             Arc::new(canvas.finish())
         });

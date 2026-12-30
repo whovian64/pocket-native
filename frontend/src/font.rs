@@ -4,9 +4,12 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
+use crate::settings::TextSize;
 use zakuro_gpu::{Overlay, OverlayMesh, OverlayTexture, OverlayVertex};
 
 const FONT: &[u8] = include_bytes!("../../assets/fonts/menu.font");
+/// the same at twice the size, then larger faces, for TextSize::Large.
+const LARGE_FONT: &[u8] = include_bytes!("../../assets/fonts/menu-large.font");
 const LOGO: &[u8] = include_bytes!("../../assets/logo/mono.alpha");
 const COLOR_LOGO: &[u8] = include_bytes!("../../assets/logo/colour.rgba");
 /// the overlay's textures: one white texel for the boxes, the atlas, and a
@@ -18,6 +21,7 @@ const DISC_SIZE: u32 = 64;
 const LOGO_ID: u64 = 4;
 /// the color logo's among the pictures, past any row's.
 const COLOR_LOGO_ID: u64 = 1 << 16;
+const LARGE_ATLAS: u64 = 1 << 32;
 
 #[derive(Clone, Copy)]
 struct Glyph {
@@ -33,13 +37,24 @@ struct Glyph {
 pub struct Face {
     glyphs: HashMap<char, Glyph>,
     pub ascent: f32,
+    /// a line's height.
+    line: f32,
+    /// what a pixel of the atlas is on the canvas.
+    scale: f32,
+}
+
+/// one of the baked fonts, its faces and the atlas they are in.
+struct Baked {
+    faces: Vec<Face>,
+    size: [u32; 2],
+    /// the atlas as premultiplied white.
+    pixels: Vec<u8>,
 }
 
 pub struct Font {
-    pub faces: Vec<Face>,
-    size: [u32; 2],
-    /// the atlas as premultiplied white.
-    pixels: Arc<Vec<u8>>,
+    usual: Baked,
+    /// read once the text is first drawn large.
+    large: std::sync::OnceLock<Baked>,
     /// the disc as premultiplied white, its edge smoothed.
     disc: Arc<Vec<u8>>,
 }
@@ -50,28 +65,34 @@ fn read<const N: usize>(data: &[u8], at: &mut usize) -> [u8; N] {
     bytes
 }
 
-impl Font {
-    pub fn load() -> Font {
-        assert_eq!(&FONT[..4], b"PNF1", "the menu font is not one tools/bake_font.py made");
+impl Baked {
+    fn read(data: &[u8], scale: f32) -> Baked {
+        assert_eq!(&data[..4], b"PNF1", "the menu font is not one tools/bake_font.py made");
         let mut at = 4;
-        let u16_at = |at: &mut usize| u16::from_le_bytes(read(FONT, at));
+        let u16_at = |at: &mut usize| u16::from_le_bytes(read(data, at));
         let (width, height, count) = (u16_at(&mut at), u16_at(&mut at), u16_at(&mut at));
         let mut faces = Vec::new();
         for _ in 0..count {
-            let (_, _, ascent, glyphs) = (u16_at(&mut at), u16_at(&mut at), u16_at(&mut at), u16_at(&mut at));
+            let (_, line, ascent, glyphs) = (u16_at(&mut at), u16_at(&mut at), u16_at(&mut at), u16_at(&mut at));
             let mut table = HashMap::new();
             for _ in 0..glyphs {
-                let code = u32::from_le_bytes(read(FONT, &mut at));
+                let code = u32::from_le_bytes(read(data, &mut at));
                 let [x, y, w, h] = [0; 4].map(|_| u16_at(&mut at));
-                let (left, top) = (i16::from_le_bytes(read(FONT, &mut at)), i16::from_le_bytes(read(FONT, &mut at)));
+                let (left, top) = (i16::from_le_bytes(read(data, &mut at)), i16::from_le_bytes(read(data, &mut at)));
                 let advance = u16_at(&mut at);
                 if let Some(char) = char::from_u32(code) {
                     table.insert(char, Glyph { x, y, width: w, height: h, left, top, advance });
                 }
             }
-            faces.push(Face { glyphs: table, ascent: ascent as f32 });
+            faces.push(Face { glyphs: table, ascent: ascent as f32 * scale, line: line as f32 * scale, scale });
         }
-        let pixels = FONT[at..at + width as usize * height as usize].iter().flat_map(|&alpha| [alpha; 4]).collect();
+        let pixels = data[at..at + width as usize * height as usize].iter().flat_map(|&alpha| [alpha; 4]).collect();
+        Baked { faces, size: [width as u32, height as u32], pixels }
+    }
+}
+
+impl Font {
+    pub fn load() -> Font {
         let middle = DISC_SIZE as f32 / 2.0;
         let disc = (0..DISC_SIZE * DISC_SIZE)
             .flat_map(|at| {
@@ -79,19 +100,27 @@ impl Font {
                 [((middle - x.hypot(y)).clamp(0.0, 1.0) * 255.0) as u8; 4]
             })
             .collect();
-        Font { faces, size: [width as u32, height as u32], pixels: Arc::new(pixels), disc: Arc::new(disc) }
+        Font { usual: Baked::read(FONT, 1.0), large: std::sync::OnceLock::new(), disc: Arc::new(disc) }
+    }
+
+    /// how wide a text is at the usual size.
+    pub fn width(&self, face: usize, text: &str) -> f32 {
+        self.usual.faces[face].width(text)
     }
 }
 
 impl Face {
     pub fn width(&self, text: &str) -> f32 {
-        text.chars().map(|char| self.glyphs.get(&char).map_or(0.0, |glyph| glyph.advance as f32)).sum()
+        text.chars().map(|char| self.glyphs.get(&char).map_or(0.0, |glyph| glyph.advance as f32 * self.scale)).sum()
     }
 }
 
 /// boxes and text over the screens, in panel pixels from the top left.
 pub struct Canvas<'a> {
     font: &'a Font,
+    baked: &'a Baked,
+    /// how far the larger faces are past the usual ones, 0 without them.
+    larger: usize,
     boxes: OverlayMesh,
     discs: OverlayMesh,
     text: OverlayMesh,
@@ -116,21 +145,34 @@ pub fn rgba([r, g, b]: [u8; 3], alpha: u8) -> [u8; 4] {
 impl<'a> Canvas<'a> {
     pub fn new(font: &'a Font, (width, height): (u32, u32)) -> Canvas<'a> {
         let mesh = |texture| OverlayMesh { texture, clip: [0, 0, width, height], vertices: Vec::new(), indices: Vec::new() };
-        Canvas { font, boxes: mesh(WHITE), discs: mesh(DISC), text: mesh(ATLAS), logo: None, pictures: Vec::new() }
+        Canvas { font, baked: &font.usual, larger: 0, boxes: mesh(WHITE), discs: mesh(DISC), text: mesh(ATLAS), logo: None, pictures: Vec::new() }
+    }
+
+    /// the menu's and the app's, its text the size set. Each line of large
+    /// text stays about the middle of where the usual one is.
+    pub fn sized(mut self, size: TextSize) -> Canvas<'a> {
+        if size == TextSize::Large {
+            (self.baked, self.larger) = (self.font.large.get_or_init(|| Baked::read(LARGE_FONT, 0.5)), 2);
+        }
+        self
+    }
+
+    pub fn large(&self) -> bool {
+        self.larger != 0
     }
 
     pub fn measure(&self, face: usize, text: &str) -> f32 {
-        self.font.faces[face].width(text)
+        self.baked.faces[face + self.larger].width(text)
     }
 
     /// whether the font has most of the text: a name only in Japanese has
     /// nothing to see.
     pub fn draws(&self, text: &str) -> bool {
-        text.chars().filter(|char| self.font.faces[0].glyphs.contains_key(char)).count() * 2 > text.chars().count()
+        text.chars().filter(|char| self.baked.faces[0].glyphs.contains_key(char)).count() * 2 > text.chars().count()
     }
 
     pub fn ascent(&self, face: usize) -> f32 {
-        self.font.faces[face].ascent
+        self.baked.faces[face + self.larger].ascent
     }
 
     pub fn disc(&mut self, [x, y]: [f32; 2], radius: f32, color: [u8; 4]) {
@@ -151,20 +193,23 @@ impl<'a> Canvas<'a> {
     /// text from x, its top at y, in face size, right aligned at x when
     /// right is set.
     pub fn text(&mut self, face: usize, text: &str, x: f32, y: f32, color: [u8; 4], right: bool) {
-        let face = &self.font.faces[face];
-        let [width, height] = self.font.size.map(|size| size as f32);
+        let y = y - (self.baked.faces[face + self.larger].line - self.baked.faces[face].line) / 2.0;
+        let face = &self.baked.faces[face + self.larger];
+        let scale = face.scale;
+        let [width, height] = self.baked.size.map(|size| size as f32);
         let mut pen = if right { x - face.width(text) } else { x };
         let baseline = (y + face.ascent).round();
         for char in text.chars() {
             let Some(&glyph) = face.glyphs.get(&char) else { continue };
             if glyph.width > 0 {
-                let left = (pen + glyph.left as f32).round();
-                let top = baseline + glyph.top as f32;
+                let left = pen + glyph.left as f32 * scale;
+                let left = if scale == 1.0 { left.round() } else { left };
+                let top = baseline + glyph.top as f32 * scale;
                 let (u, v) = (glyph.x as f32 / width, glyph.y as f32 / height);
                 let (du, dv) = (glyph.width as f32 / width, glyph.height as f32 / height);
-                quad(&mut self.text, [left, top, left + glyph.width as f32, top + glyph.height as f32], [u, v, u + du, v + dv], color);
+                quad(&mut self.text, [left, top, left + glyph.width as f32 * scale, top + glyph.height as f32 * scale], [u, v, u + du, v + dv], color);
             }
-            pen += glyph.advance as f32;
+            pen += glyph.advance as f32 * scale;
         }
     }
 
@@ -217,10 +262,10 @@ impl<'a> Canvas<'a> {
     pub fn finish(self) -> Overlay {
         let mut textures = vec![
             OverlayTexture { id: WHITE, offset: None, size: [1, 1], pixels: vec![255; 4], linear: false },
-            OverlayTexture { id: ATLAS, offset: None, size: self.font.size, pixels: self.font.pixels.to_vec(), linear: false },
+            OverlayTexture { id: if self.large() { LARGE_ATLAS } else { ATLAS }, offset: None, size: self.baked.size, pixels: self.baked.pixels.clone(), linear: self.large() },
             OverlayTexture { id: DISC, offset: None, size: [DISC_SIZE; 2], pixels: self.font.disc.to_vec(), linear: true },
         ];
-        let mut meshes = vec![self.boxes, self.discs, self.text];
+        let mut meshes = vec![self.boxes, self.discs, OverlayMesh { texture: textures[1].id, ..self.text }];
         if let Some(logo) = self.logo {
             let [width, height] = Canvas::logo_size().map(|side| side as u32);
             textures.push(OverlayTexture { id: LOGO_ID, offset: None, size: [width, height], pixels: LOGO[4..].iter().flat_map(|&alpha| [alpha; 4]).collect(), linear: false });

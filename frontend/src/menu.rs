@@ -11,7 +11,7 @@ use crate::profile::{Profile, Under};
 use crate::Typing;
 use zakuro_core::services::dlp::{Download, Session};
 use zakuro_core::wireless::{mac_string, parse_mac, Found, Mac};
-use crate::settings::{defaults, Advanced, Aspect, Buttons, Corner, Crashed, Cursor, Dpad, GameSettings, Invert, Key, Layout, Power, Renderer, RightStick, RoomMode, Rotation, Settings, Speed, Stick, Stretch, Widescreen, CRASHED_NOTE};
+use crate::settings::{defaults, Advanced, Aspect, Buttons, Corner, Crashed, Cursor, Dpad, GameSettings, Invert, Key, Layout, Power, Renderer, RightStick, RoomMode, Rotation, Settings, Speed, Stick, Stretch, TextSize, Widescreen, CRASHED_NOTE};
 
 pub const PANEL: [u8; 3] = [13, 20, 32];
 pub const EDGE: [u8; 3] = [40, 110, 210];
@@ -24,7 +24,13 @@ pub const WARNING: [u8; 3] = [255, 196, 90];
 /// the face sizes in the font, the list's and the small one.
 pub const BIG: usize = 0;
 pub const SMALL: usize = 1;
-pub const ROW: f32 = 19.0;
+/// a row's height in the menu over a game, and a line's in the help.
+fn row_height(canvas: &Canvas) -> f32 {
+    if canvas.large() { 25.0 } else { 19.0 }
+}
+pub fn line_height(canvas: &Canvas) -> f32 {
+    if canvas.large() { 19.0 } else { 16.0 }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Field {
@@ -46,6 +52,7 @@ enum Field {
     SmallSolid,
     Stretch,
     Interpolate,
+    TextSize,
     ShowFps,
     ShowClock,
     ShowBuilding,
@@ -508,7 +515,7 @@ fn every(page: Page, profile: &Profile, settings: &Settings) -> Vec<(&'static st
         Page::Settings if profile.under == Under::AllGames => vec![
             ("Layout and filter", vec![Field::Layout, Field::SmallCorner, Field::SmallSize, Field::SmallSolid, Field::Open(Page::Filters)]),
             ("Screens", vec![Field::Aspect, Field::Widescreen, Field::Resolution, Field::Smooth, Field::Stretch, Field::Interpolate, Field::Rotation]),
-            ("Overlay", vec![Field::ShowFps, Field::ShowClock, Field::ShowBuilding, Field::ShowSaving]),
+            ("Overlay", vec![Field::TextSize, Field::ShowFps, Field::ShowClock, Field::ShowBuilding, Field::ShowSaving]),
             ("", vec![Field::Usual]),
         ],
         Page::Device if profile.under == Under::AllGames => vec![
@@ -533,7 +540,7 @@ fn every(page: Page, profile: &Profile, settings: &Settings) -> Vec<(&'static st
         Page::Settings => vec![
             ("Layout and filter", vec![Field::Layout, Field::SmallCorner, Field::SmallSize, Field::SmallSolid, Field::EditLayout, Field::Open(Page::Filters), Field::OwnScreens, Field::SetDefault]),
             ("Screens", vec![Field::Aspect, Field::Widescreen, Field::Resolution, Field::Smooth, Field::Stretch, Field::Interpolate, Field::Rotation]),
-            ("Overlay", vec![Field::ShowFps, Field::ShowClock, Field::ShowBuilding, Field::ShowSaving]),
+            ("Overlay", vec![Field::TextSize, Field::ShowFps, Field::ShowClock, Field::ShowBuilding, Field::ShowSaving]),
             ("Speed", vec![Field::FrameCap, Field::Toggle(36), Field::Toggle(38), Field::Power, Field::Toggle(0), Field::Toggle(29), Field::Toggle(30), Field::FrameSkip, Field::FastForward]),
             back,
         ],
@@ -718,6 +725,7 @@ fn label(field: Field, settings: &Settings, game: &GameSettings, profile: &Profi
             .into(),
         ),
         Field::Interpolate => ("Frame interpolation", ON_OFF[settings.interpolation as usize].into()),
+        Field::TextSize => ("Text size", format!("{:?}", settings.text_size)),
         Field::ShowFps => ("Show fps", if settings.show_fps { "On" } else { "Off" }.into()),
         Field::ShowClock => ("Clock and battery", if settings.show_clock { "On" } else { "Off" }.into()),
         Field::ShowBuilding => ("Shader popup", if settings.show_building { "On" } else { "Off" }.into()),
@@ -1038,6 +1046,7 @@ fn change(field: Field, by: isize, settings: &mut Settings, game: &mut GameSetti
             settings.stretched = Stretch::ALL[(at + by).rem_euclid(Stretch::ALL.len() as isize) as usize];
         }
         Field::Interpolate => settings.interpolation = !settings.interpolation,
+        Field::TextSize => settings.text_size = step(&[TextSize::Normal, TextSize::Large], settings.text_size, by),
         Field::ShowFps => settings.show_fps = !settings.show_fps,
         Field::ShowClock => settings.show_clock = !settings.show_clock,
         Field::ShowBuilding => settings.show_building = !settings.show_building,
@@ -1127,6 +1136,7 @@ fn change(field: Field, by: isize, settings: &mut Settings, game: &mut GameSetti
             (settings.default_screens, settings.screens) = (None, usual.default_screens());
             (settings.aspect, settings.widescreen, settings.resolution, settings.smooth) = (usual.aspect, usual.widescreen, usual.resolution, usual.smooth);
             (settings.stretched, settings.interpolation, settings.rotation) = (usual.stretched, usual.interpolation, usual.rotation);
+            settings.text_size = usual.text_size;
             (settings.show_fps, settings.show_clock, settings.show_building, settings.show_saving) = (usual.show_fps, usual.show_clock, usual.show_building, usual.show_saving);
         }
         Field::Usual => {
@@ -1160,6 +1170,7 @@ fn help(field: Field, profile: &Profile) -> &str {
         Field::Widescreen => "More 3D at the sides, or above and below on 4:3, the HUD stretched. Auto: on for wide screens. From next start.",
         Field::Stretch => "On two displays, stretches each screen to fill its display.",
         Field::Interpolate => "Adds in-between frames. Under a cap of 60, fills up to 60.",
+        Field::TextSize => "How large the text in the menus is.",
         Field::ShowFps => "Shows fps and temperatures.",
         Field::ShowClock => "Shows battery and time in the bottom left.",
         Field::ShowBuilding => "Shows a notice while shaders build.",
@@ -1908,7 +1919,7 @@ impl Menu {
             return self.draw_page(canvas, settings, game, profile, title);
         }
         canvas.fill([0.0, 0.0, 640.0, 480.0], rgba([0, 0, 0], 150));
-        let (x0, y0, x1, y1) = (120.0, 16.0, 520.0, 464.0);
+        let (x0, y0, x1, y1) = if canvas.large() { (40.0, 6.0, 600.0, 474.0) } else { (120.0, 16.0, 520.0, 464.0) };
         canvas.fill([x0, y0, x1, y1], rgba(PANEL, 255));
         canvas.fill([x0 + 2.0, y0 + 2.0, x1 - 2.0, y0 + 30.0], rgba(HEADER, 255));
         canvas.outline([x0, y0, x1, y1], 2.0, rgba(EDGE, 255));
@@ -1928,8 +1939,9 @@ impl Menu {
         }
 
         // two lines of help above the footer
-        let help_top = y1 - 66.0;
-        self.draw_rows(canvas, [x0, y0 + 41.0, x1, help_top - 4.0], [y1 - 21.0, ROW, ROW], settings, game, profile);
+        let help_top = y1 - 34.0 - 2.0 * line_height(canvas);
+        let row = row_height(canvas);
+        self.draw_rows(canvas, [x0, y0 + 41.0, x1, help_top - 4.0], [y1 - 21.0, row, row], settings, game, profile);
         canvas.fill([x0 + 10.0, help_top, x1 - 10.0, help_top + 1.0], rgba([32, 48, 72], 255));
         self.draw_help(canvas, [x0 + 14.0, help_top + 6.0, x1 - 14.0], settings, game, profile);
         canvas.fill([x0 + 10.0, y1 - 27.0, x1 - 10.0, y1 - 26.0], rgba([32, 48, 72], 255));
@@ -1968,7 +1980,7 @@ impl Menu {
     /// for more are and how tall a field's row and a heading's.
     fn draw_rows(&self, canvas: &mut Canvas, [x0, top, x1, bottom]: [f32; 4], [more_at, tall, head]: [f32; 3], settings: &Settings, game: &GameSettings, profile: &Profile) {
         // the text in its row, and the lit part of it
-        let (inset, lit) = if tall > ROW { (7.0, [0.0, tall - 2.0]) } else { (0.0, [2.0, 2.0 + tall]) };
+        let (inset, lit) = if tall >= TALL { (7.0, [0.0, tall - 2.0]) } else { ((tall - 19.0) / 2.0, if canvas.large() { [0.0, tall] } else { [2.0, 2.0 + tall] }) };
         // from the top of the list, scrolled to keep the selected field in view
         let mut rows = Vec::new();
         let (mut y, mut index, mut selected) = (0.0, 0, 0.0);
@@ -1998,7 +2010,7 @@ impl Menu {
             (false, true) => "↓",
             (false, false) => "",
         };
-        canvas.text(SMALL, more, if tall > ROW { x0 + 20.0 } else { (x0 + x1) / 2.0 + 6.0 }, more_at, rgba(ACCENT, 255), false);
+        canvas.text(SMALL, more, if tall >= TALL { x0 + 20.0 } else { (x0 + x1) / 2.0 + 6.0 }, more_at, rgba(ACCENT, 255), false);
         for (y, field, text) in rows {
             let y = y - scroll;
             if y < 0.0 || y + if field.is_some() { tall } else { head } > height {
@@ -2046,7 +2058,7 @@ impl Menu {
                 let color = match (selected, dim) {
                     (true, _) => TEXT,
                     (false, true) => DIM,
-                    _ if tall > ROW => TEXT,
+                    _ if tall >= TALL => TEXT,
                     (false, false) => ACCENT,
                 };
                 // a player's connection, three bars at the right
@@ -2081,7 +2093,7 @@ impl Menu {
             };
             let lines = wrap(canvas, SMALL, &text, right - left);
             for (line, text) in lines.iter().take(2).enumerate() {
-                canvas.text(SMALL, text, left, top + line as f32 * 16.0, rgba(color, 255), false);
+                canvas.text(SMALL, text, left, top + line as f32 * line_height(canvas), rgba(color, 255), false);
             }
         }
     }
@@ -2380,8 +2392,9 @@ pub mod tests {
     #[test]
     fn the_help_fits_its_two_lines() {
         let font = Font::load();
-        let canvas = Canvas::new(&font, (640, 480));
-        for (under, wide) in [(Under::Game, 400.0 - 28.0), (Under::AllGames, 600.0), (Under::OneGame, 600.0)] {
+        // the menu over a game is wider with large text
+        for (size, under, wide) in [(TextSize::Normal, 400.0 - 28.0), (TextSize::Large, 560.0 - 28.0)].into_iter().flat_map(|(size, game)| [(size, Under::Game, game), (size, Under::AllGames, 600.0), (size, Under::OneGame, 600.0)]) {
+            let canvas = Canvas::new(&font, (640, 480)).sized(size);
             let profile = Profile { under, ..Profile::default() };
             let long: Vec<String> = everywhere(&profile)
                 .into_iter()
@@ -2390,8 +2403,24 @@ pub mod tests {
                     (lines.is_empty() || lines.len() > 2).then(|| format!("{field:?}: {lines:?}"))
                 })
                 .collect();
-            assert!(long.is_empty(), "{under:?} {long:#?}");
+            assert!(long.is_empty(), "{size:?} {under:?} {long:#?}");
         }
+    }
+
+    /// large text is larger, in the menu it was set in, and stays set.
+    #[test]
+    fn the_text_size_is_a_setting() {
+        let (mut settings, mut game, profile) = (Settings { text_size: TextSize::Normal, ..Settings::default() }, GameSettings::default(), Profile::default());
+        let font = Font::load();
+        let wide = |settings: &Settings| Canvas::new(&font, (640, 480)).sized(settings.text_size).measure(BIG, "Resolution");
+        let normal = wide(&settings);
+        change(Field::TextSize, 1, &mut settings, &mut game, &profile);
+        assert_eq!(settings.text_size, TextSize::Large);
+        assert!(wide(&settings) > normal * 1.15);
+        let kept: Settings = toml::from_str(&toml::to_string(&settings).unwrap()).unwrap();
+        assert_eq!(kept.text_size, TextSize::Large);
+        change(Field::TextSize, 1, &mut settings, &mut game, &profile);
+        assert_eq!((settings.text_size, wide(&settings)), (TextSize::Normal, normal));
     }
 
     /// every toggle is on a page, once: one added to TOGGLES needs a place
@@ -2410,7 +2439,7 @@ pub mod tests {
     fn every_setting_has_its_place() {
         let fields = everywhere(&Profile::default());
         let settings = [
-            Field::Layout, Field::Aspect, Field::Widescreen, Field::Resolution, Field::Smooth, Field::OwnScreens, Field::SetDefault, Field::SmallCorner, Field::SmallSize, Field::SmallSolid, Field::EditLayout, Field::Stretch, Field::Interpolate, Field::ShowFps, Field::ShowClock, Field::ShowBuilding, Field::ShowSaving, Field::Rotation,
+            Field::Layout, Field::Aspect, Field::Widescreen, Field::Resolution, Field::Smooth, Field::OwnScreens, Field::SetDefault, Field::SmallCorner, Field::SmallSize, Field::SmallSolid, Field::EditLayout, Field::Stretch, Field::Interpolate, Field::TextSize, Field::ShowFps, Field::ShowClock, Field::ShowBuilding, Field::ShowSaving, Field::Rotation,
             Field::FrameCap, Field::FastForward, Field::Power, Field::FrameSkip, Field::TouchSpeed, Field::Cursor, Field::Buttons, Field::LeftStick, Field::Dpad, Field::RightStick, Field::ReverseTiltX, Field::ReverseTiltY,
             Field::TouchControls, Field::TouchSolid, Field::EditControls, Field::SaveReport, Field::Language, Field::Region, Field::Name, Field::PlayCoins, Field::Wireless, Field::WirelessStatus, Field::Port, Field::AddPeer, Field::Identity, Field::Room, Field::Amiibo, Field::Renderer, Field::GpuDriver, Field::GlDriver, Field::ImportDriver, Field::Resume, Field::StateSlot, Field::SaveState, Field::LoadState, Field::Reset, Field::Quit, Field::Restart, Field::Compatible, Field::Defaults, Field::Unmap,
         ];
