@@ -84,7 +84,7 @@ if [ -s "$folder/title.hints" ]; then
     echo "== with $(wc -l < "$hints") places the handheld interpreted"
 fi
 # the game's code mods and code cheats on go into its code
-RECOMP_CFLAGS=-DRECOMP_FASTMEM RECOMP_A64=1 CC=aarch64-linux-gnu-gcc-8 "$CARGO_TARGET_DIR/release/3dsrecomp" build "$game" "/work/recomp/$id" --mods "$top" --titles titles ${update:+--update "$update"}
+RECOMP_CFLAGS=-DRECOMP_FASTMEM RECOMP_A64=1 CC=gcc "$CARGO_TARGET_DIR/release/3dsrecomp" build "$game" "/work/recomp/$id" --mods "$top" --titles titles ${update:+--update "$update"}
 
 echo "== finding the game's shaders"
 rm -rf /work/vertex
@@ -128,7 +128,7 @@ mkdir -p "$folder/sysdata"
 # Android app that has it already
 if [ -z "${PN_GAME_ONLY:-}" ]; then
     mkdir -p "$engine"
-    aarch64-linux-gnu-strip -o "$engine/pocket-native" "$CARGO_TARGET_DIR/aarch64-unknown-linux-gnu/release/pocket-native"
+    strip -o "$engine/pocket-native" "$CARGO_TARGET_DIR/aarch64-unknown-linux-gnu/release/pocket-native"
     (cd "$engine" && sha256sum pocket-native > pocket-native.sha256)
     rm -rf "$engine/titles" && cp -r titles "$engine/titles"
     for script in run migrate power 3ds; do cp "scripts/device/$script.sh" "$engine/$script"; done
@@ -136,7 +136,7 @@ if [ -z "${PN_GAME_ONLY:-}" ]; then
     python3 tools/third_party.py "$engine/THIRD_PARTY_LICENSES.txt" >/dev/null
     chmod +x "$engine/run" "$engine/migrate" "$engine/power" "$engine/3ds" "$engine/pocket-native"
 fi
-aarch64-linux-gnu-strip -o "$folder/title.so" "/work/recomp/$id/$id.so"
+strip -o "$folder/title.so" "/work/recomp/$id/$id.so"
 # gcc's objects aren't kept for an update on the handheld, and an earlier
 # build's aren't this one's
 rm -rf "$folder/parts"
