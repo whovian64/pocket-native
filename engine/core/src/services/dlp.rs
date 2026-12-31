@@ -104,6 +104,8 @@ struct Found {
     packets: [Option<Vec<u8>>; 5],
     title: Option<Vec<u8>>,
     ignored: bool,
+    /// the console's tick at its last beacon.
+    heard: u64,
 }
 
 #[derive(Default, Serialize, Deserialize)]
@@ -756,7 +758,8 @@ fn server_info(found: &Found) -> Vec<u8> {
             out[0x10 + i * 0x28 + j * 4..0x14 + i * 0x28 + j * 4].copy_from_slice(&word.to_le_bytes());
         }
     }
-    out[0x294] = 6;
+    // titles drop a session not heard of for 5 seconds
+    out[0x290..0x298].copy_from_slice(&found.heard.to_le_bytes());
     out
 }
 
@@ -867,6 +870,7 @@ fn take_part(system: &mut System) {
         return;
     }
     let mut changed = false;
+    let now = system.cpu.cycles;
     if system.services.dlp.scanning {
         for beacon in uds::take_beacons(system) {
             if frames::beacon_wlan_comm_id(&beacon.data) != Some(COMM_ID) {
@@ -881,8 +885,9 @@ fn take_part(system: &mut System) {
                 changed |= found.title.is_some() && found.network[network::TOTAL_NODES] != network[network::TOTAL_NODES];
                 found.network = network;
                 found.nodes = nodes;
+                found.heard = now;
             } else if dlp.found.iter().filter(|found| found.title.is_some()).count() < dlp.max_found {
-                dlp.found.push(Found { mac: beacon.from, network, nodes, packets: Default::default(), title: None, ignored: false });
+                dlp.found.push(Found { mac: beacon.from, network, nodes, packets: Default::default(), title: None, ignored: false, heard: now });
             }
         }
     }
@@ -1078,6 +1083,29 @@ mod tests {
         assert_eq!(guest.request(0x000C, &[], 0)[1] >> 24, COMPLETE);
         assert_eq!(guest.request(0x000F, &[], 0)[1..4], [0x6867_6665, 0x6C6B_6A69, 0x6D]);
         assert_eq!(host.request(0x000B, &[16, 0, 0], 0)[1], 0, "the clients went on to the title's network");
+    }
+
+    /// Mario Kart 7 deletes a session last heard of over 5 seconds ago, going
+    /// by the tick at the end of its info.
+    #[test]
+    fn a_session_still_there_was_just_heard_of() {
+        let air = Air::default();
+        let mut host = Console::new(&air, 1, "dlp:SRVR");
+        let mut guest = Console::new(&air, 2, "dlp:FKCL");
+        // well into the title
+        guest.system.cpu.cycles = nanos_to_ticks(600_000_000_000);
+        assert_eq!(host.request(0x0005, &[0, 0], 0)[0], 0);
+        assert_eq!(guest.request(0x0005, &[CHANNEL_HANDLE, (TITLE & 0xFFFF_FFFF) as u32, (CHILD_HIGH >> 32) as u32, 0, 0, 0], 0)[0], 0);
+        let mac = [u32::from_le_bytes([0x40, 0xF4, 0x07, 0]), u32::from_le_bytes([0, 1, 0, 0])];
+        for _ in 0..3 {
+            run(&mut host, &mut guest, 2000);
+            let out = guest.take();
+            assert_eq!(guest.request(0x0007, &mac, 0)[0], 0);
+            let mut heard = [0u8; 8];
+            guest.system.memory.read_bytes(out + 0x290, &mut heard);
+            let ago = guest.system.cpu.cycles - u64::from_le_bytes(heard);
+            assert!(ago < nanos_to_ticks(1_000_000_000), "heard of {ago} ticks ago");
+        }
     }
 
     /// Download Play, with no title of its own, finds the session, joins it
